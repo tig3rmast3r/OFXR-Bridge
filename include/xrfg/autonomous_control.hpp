@@ -3,6 +3,7 @@
 #include "xrfg/gpu_usage_status.hpp"
 #include "xrfg/cpu_usage_status.hpp"
 #include "xrfg/keybinds.hpp"
+#include "xrfg/rife_compile_progress.hpp"
 
 #include <array>
 #include <cstdint>
@@ -196,6 +197,7 @@ struct RuntimeStatus {
     bool afw_only_session{}; // active startup latch, including Independent terminal reconstruction
     bool rife_execution_active{}; // a fresh, live worker receipt exists (false is not proof of Torch)
     unsigned rife_error{}; // fresh receipt: 1 timeout, 2 unavailable, 3 optimization failure
+    RifeCompileProgress rife_compile{};
     int osr_mode{-1},osr_lower_quality{-1}; // last successfully submitted reconstruction
     AerFramegenEvidenceSnapshot ofr_evidence{};
     bool ofr_running{}; // confirmed retimed output, not preparation or flag alone

@@ -178,6 +178,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
         out.rife_tensorrt=rife.active && rife.tensorrt;
         out.rife_vulkan=rife.active && rife.vulkan;
         out.rife_error=rife.active?rife.error:0U;
+        if (out.rife_execution_active) out.rife_compile=rife.compile;
     }
     const auto observed=native_ingress::upscaler_observation();
     const auto guides=dlss_motion_vector_statistics();

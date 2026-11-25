@@ -67,7 +67,8 @@ GPU, resolution, model and other enabled features.
 
 For model **4.4**, the runtime can build an FP16 TensorRT engine for the current
 GPU, image dimensions and eye count. The information meter shows **Optimizing,
-please wait** while a separate process compiles it. Optimized PyTorch generation
+please wait** with the compiler phase and elapsed time against a seven-minute
+limit. A separate process builds the engine. Optimized PyTorch generation
 continues during compilation; a missing compiled engine is not an installation
 failure.
 

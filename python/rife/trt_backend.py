@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 import torch
@@ -18,6 +19,12 @@ from trt_cache import ADAPTER_VERSION, BUILD_TIMEOUT, SCHEMA, atomic_json, cache
 _dll_directories = []
 _trt = None
 _logger = None
+_BUILD_PHASES = {
+    b"waiting for shared builder lock": 1,
+    b"loading Torch": 2,
+    b"exporting RIFE4.4 flow/mask ONNX19": 3,
+    b"building static TensorRT engine": 4,
+}
 
 
 def load_backend(runtime_root):
@@ -276,7 +283,9 @@ class Backend:
                    "app_root": str(self.app_root.resolve()), "cache_directory": str(self.directory.resolve()),
                    "device_index": self.device}
         atomic_json(request_path, request)
-        log = (self.directory / (key + ".build.log")).open("ab", buffering=0)
+        log_path = self.directory / (key + ".build.log")
+        log = log_path.open("ab", buffering=0)
+        log_offset = log.tell()
         flags = 0
         if os.name == "nt":
             flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
@@ -289,7 +298,50 @@ class Backend:
             log.close()
             raise
         self._job = {"key": key, "spec": spec, "process": process, "started": time.monotonic(),
-                     "result": result_path, "log": log}
+                     "result": result_path, "log": log, "phase": 0}
+        try:
+            threading.Thread(target=self._watch_build_phase, args=(self._job, log_path, log_offset),
+                             daemon=True).start()
+        except RuntimeError:
+            pass  # Elapsed time is still available if the observer cannot start.
+
+    def _watch_build_phase(self, job, log_path, offset):
+        # Read compiler milestones off the inference thread. The TensorRT call
+        # itself has no milestones in this log, so only the timer advances there.
+        compiler_seen = False
+        while self._job is job:
+            try:
+                with log_path.open("rb") as reader:
+                    reader.seek(offset)
+                    data = reader.read(16384)
+            except OSError:
+                return
+            lines, separator, remainder = data.rpartition(b"\n")
+            if separator:
+                offset += len(lines) + 1
+                for line in lines.splitlines():
+                    if not line.startswith(b"RIFE optimizer ["):
+                        continue
+                    message = line.partition(b"] ")[2]
+                    if message == b"compiler started":
+                        if compiler_seen:
+                            return  # Another process appended to the same cache log.
+                        compiler_seen = True
+                    if compiler_seen:
+                        job["phase"] = _BUILD_PHASES.get(message, job["phase"])
+                    if job["phase"] == 4:
+                        return
+            elif len(remainder) == 16384:
+                return  # An unexpected long line must not keep rereading the log.
+            time.sleep(.25)
+
+    def compile_progress(self):
+        job = self._job
+        if job is None:
+            return {}
+        elapsed = int(time.monotonic() - job["started"])
+        return {"compile_elapsed": min(int(self.BUILD_TIMEOUT), max(0, elapsed)),
+                "compile_limit": int(self.BUILD_TIMEOUT), "compile_phase": job["phase"]}
 
     def try_infer(self, a, b, fraction):
         """Return (output-or-None, optimizing). Never wait for compilation."""

@@ -83,7 +83,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 108201;
+constexpr std::uint32_t kAbi = 108301;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1687,7 +1687,28 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
         if(r.rife_error==1)add("TensorRT compilation timed out; PyTorch fallback");
         else if(r.rife_error==2)add("TensorRT unavailable; PyTorch fallback");
         else if(r.rife_error)add("TensorRT optimization failed; PyTorch fallback (see RIFECache build log)");
-        else if(r.rife_optimizing)add("Optimizing, please wait");
+        else if (r.rife_optimizing) {
+            const auto& compile = r.rife_compile;
+            if (compile.limit_seconds && !r.pending && r.applied_revision == s.revision &&
+                r.generation_state != GenerationState::paused) {
+                const char* phase = "compiling";
+                switch (compile.phase) {
+                case RifeCompilePhase::waiting: phase = "waiting for builder"; break;
+                case RifeCompilePhase::loading: phase = "loading compiler"; break;
+                case RifeCompilePhase::exporting: phase = "exporting ONNX"; break;
+                case RifeCompilePhase::building: phase = "building engine"; break;
+                default: break;
+                }
+                const unsigned elapsed = std::min(compile.elapsed_seconds, compile.limit_seconds);
+                const unsigned limit = compile.limit_seconds;
+                char progress[64]{};
+                std::snprintf(progress,sizeof(progress),"RIFE %s %u:%02u / %u:%02u",
+                    phase,elapsed/60,elapsed%60,limit/60,limit%60);
+                add(progress);
+            } else {
+                add("Optimizing, please wait");
+            }
+        }
         else if(r.rife_vulkan)add("Vulkan RIFE (experimental)");
         else if(r.rife_tensorrt)add("TensorRT FP16");
     }
