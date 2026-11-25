@@ -120,6 +120,7 @@ struct PrivateOpenXrRuntime::Impl {
     struct Packet {
         bool batch_credit{};
         bool phase_head{};
+        bool d11_pair_copy{};
         std::uint64_t accepted_ordinal{};
         std::int64_t first_output_target{},spare_ns{},copy_ns{};
         XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
@@ -190,6 +191,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::thread consumer,preparer,waiter,copy_completer;
     std::deque<std::shared_ptr<Packet>> copying;
     bool preparer_done{true}; // mutex; completion drains even after stop
+    bool copy_completion_active{}; // mutex; includes the current packet, outside copying
     std::optional<WaitJob> wait_job;
     std::optional<WaitResult> wait_result;
     bool wait_active{};
@@ -215,7 +217,7 @@ struct PrivateOpenXrRuntime::Impl {
     unsigned refused_frames{};
     std::atomic_bool pair_next{};
     std::atomic<XrTime> next_content_time{};
-    struct EndTiming {std::int64_t due{};bool phase_head{};DWORD thread{};};
+    struct EndTiming {std::int64_t due{};bool phase_head{},d11_pair_copy{};DWORD thread{};};
     EndTiming next_independent_end; // passed to the submitting thread's reservation under mutex
     std::atomic<XrTime> last_end_display{}; // written by the consumer thread: the slot time of the last native End
     std::atomic<XrTime> last_end_prediction{}; // native cycle, independent of an OSR content timestamp
@@ -725,7 +727,11 @@ struct PrivateOpenXrRuntime::Impl {
                 if(SUCCEEDED(copied)){copied=delivery_context11->Signal(copy11.Get(),copy_serial+1);if(SUCCEEDED(copied))++copy_serial;}
                 delivery_context11->Flush();if(diagnostic)trace(13,packet.sequence);
                 finish_capture_copy(packet,copied);
-                if(SUCCEEDED(copied))copied=await(copy11.Get(),copy_serial,false);
+                if(SUCCEEDED(copied)) {
+                    if(options.pipeline_d11_pair_copies && packet.d11_pair_copy && XR_SUCCEEDED(result)) {
+                        packet.copy_value=copy_serial;packet.copy_started=copy_started;
+                    } else copied=await(copy11.Get(),copy_serial,false);
+                }
             }
             if(!packet.copy_value) {
                 const auto elapsed=clock_ns()-copy_started;packet.work_ns+=elapsed;
@@ -765,6 +771,18 @@ struct PrivateOpenXrRuntime::Impl {
             options.trace(69,packet->sequence,packet->prepared_at,packet->independent_available_at);}
         retire(packet);fifo->retire();
     }
+    // Unflagged packets, including bypass on a live switch, keep their place
+    // behind any older asynchronous D3D11 copy.
+    bool queue_d11_completion(std::shared_ptr<Packet>& packet) {
+        if(d12() || !options.pipeline_d11_pair_copies)return false;
+        {
+            std::scoped_lock lock(mutex);
+            if(!packet->copy_value && !copy_completion_active && copying.empty())return false;
+            copying.push_back(std::move(packet));
+        }
+        changed.notify_all();
+        return true;
+    }
     void prepare() noexcept {
         try {
             while(!stopping) {
@@ -803,6 +821,8 @@ struct PrivateOpenXrRuntime::Impl {
                 if(pipelined_copy() && !options.release_on_binding_queue_submit) {
                     {std::scoped_lock lock(mutex);copying.push_back(std::move(packet));}
                     changed.notify_all();
+                } else if(queue_d11_completion(packet)) {
+                    continue;
                 } else if(packet->copy_value) {
                     // All writes are submitted to the graphics queue bound to
                     // this XR session. The runtime can order its own reads on
@@ -836,10 +856,12 @@ struct PrivateOpenXrRuntime::Impl {
             {std::unique_lock lock(mutex);
              changed.wait(lock,[&]{return preparer_done || !copying.empty();});
              if(copying.empty())break;
-             packet=std::move(copying.front());copying.pop_front();}
+             packet=std::move(copying.front());copying.pop_front();copy_completion_active=true;}
             // This event belongs ONLY to the completer. The preparer may be
             // waiting concurrently on a different source/publication fence.
-            const auto completed=await(copy12.Get(),packet->copy_value,false,copy_completion_event);
+            const HRESULT completed=!packet->copy_value?S_OK:d12()
+                ? await(copy12.Get(),packet->copy_value,false,copy_completion_event)
+                : await(copy11.Get(),packet->copy_value,false,copy_completion_event);
             if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
             try {
                 if(packet->copy_bank<copy_banks.size()) {
@@ -857,6 +879,11 @@ struct PrivateOpenXrRuntime::Impl {
                     if(tracing())trace(14,packet->sequence);
                     {std::scoped_lock lock(mutex);bank.busy=false;}
                     changed.notify_all();
+                } else if(!d12() && packet->copy_value) {
+                    packet->work_ns+=clock_ns()-packet->copy_started;
+                    if(tracing())trace(14,packet->sequence);
+                    if(SUCCEEDED(completed))
+                        for(auto& target:packet->copies_needed)target->ready_for_release=true;
                 }
                 if(FAILED(completed) || stopping) {
                     if(FAILED(completed) && !stopping)fail(xr(completed));
@@ -870,6 +897,8 @@ struct PrivateOpenXrRuntime::Impl {
                 if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);
                 if(packet && !packet->copy_owns_sources){retire(packet);fifo->retire();}
             }
+            {std::scoped_lock lock(mutex);copy_completion_active=false;}
+            changed.notify_all();
         }
     }
     XrResult real_wait(XrFrameState& prediction) {
@@ -2036,13 +2065,15 @@ XrResult PrivateOpenXrRuntime::start() {
     s.prepared.clear();s.wait_job.reset();s.wait_result.reset();s.wait_active=false;s.accepted_packets=s.content_wait_jobs=0;
     if(!s.options.independent_pacing)s.optical_wait_ordinals.clear();
     s.independent_misses.clear();s.independent_preparing.reset();
-    s.copying.clear();s.preparer_done=false;for(auto& bank:s.copy_banks)bank.busy=false;
+    s.copying.clear();s.preparer_done=false;s.copy_completion_active=false;
+    for(auto& bank:s.copy_banks)bank.busy=false;
     s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_ready_residence=0;
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
     if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
-    if(s.pipelined_copy())s.copy_completer=std::thread([&s]{s.complete_copies();});
+    if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
+        s.copy_completer=std::thread([&s]{s.complete_copies();});
     s.preparer=std::thread([&s]{s.prepare();});
     s.consumer=std::thread([&s]{s.run();});return XR_SUCCESS;
 }
@@ -2262,9 +2293,9 @@ XrTime PrivateOpenXrRuntime::last_native_display_time() const noexcept {
     return impl_->options.independent_pacing?impl_->last_end_prediction.load():impl_->last_end_display.load();
 }
 void PrivateOpenXrRuntime::set_next_end_content_time(XrTime time) noexcept {impl_->next_content_time.store(time);}
-void PrivateOpenXrRuntime::set_next_independent_deadline(std::int64_t due,bool phase_head) noexcept {
+void PrivateOpenXrRuntime::set_next_independent_deadline(std::int64_t due,bool phase_head,bool d11_pair_copy) noexcept {
     std::scoped_lock lock(impl_->mutex);
-    impl_->next_independent_end={due,phase_head,GetCurrentThreadId()};
+    impl_->next_independent_end={due,phase_head,d11_pair_copy,GetCurrentThreadId()};
 }
 XrResult PrivateOpenXrRuntime::end_frame(const XrFrameEndInfo* info,const std::shared_ptr<InterfaceDeliveryReceipt>& delivery) {
     if(!info || info->type!=XR_TYPE_FRAME_END_INFO)return XR_ERROR_VALIDATION_FAILURE;
@@ -2318,6 +2349,7 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     packet->independent_due=reservation->independent_end.due;
     packet->phase_head=reservation->independent_end.phase_head;
     packet->clean_bypass=s.clean_bypass.load();
+    packet->d11_pair_copy=reservation->independent_end.d11_pair_copy && !packet->clean_bypass;
     packet->director=!packet->clean_bypass && s.director_enabled.load();
     packet->rife_handoff=!packet->clean_bypass && s.rife_handoff.load();
     packet->aer_optical_handoff=!packet->clean_bypass && s.aer_optical_handoff.load();

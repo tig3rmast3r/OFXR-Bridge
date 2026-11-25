@@ -137,7 +137,7 @@ struct Fixture {
     std::int64_t physical_origin{};
     std::atomic_bool physical_clock_enabled{true};
     std::shared_ptr<xrfg::PrivateOpenXrRuntime> transport;
-    explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
+    explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false,bool d11_pair_copies=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
         current=this;
         if(d12) {
             ComPtr<IDXGIAdapter> software;
@@ -168,6 +168,7 @@ struct Fixture {
         options.d11_release_readiness=release_readiness;
         options.physical_period=[]{return independent_fixture_mode?0:period;};options.capacity=capacity;
         options.independent_pacing=independent_fixture_mode;
+        options.pipeline_d11_pair_copies=d11_pair_copies;
         options.release_on_binding_queue_submit=independent_fixture_binding_queue_handoff;
         if(!independent_fixture_auto)options.independent_buffer=[]{return independent_fixture_buffer.load();};
         options.adaptive_buffer=adaptive_buffer;
@@ -1924,6 +1925,47 @@ void independent_paced_wait_test() {
     f.transport->stop();independent_fixture_mode=false;
     std::puts("Independent throttled native Wait: immediate End/no unconditional period/no reserve PASS");
 }
+void independent_d11_pair_copies_test(bool pipelined) {
+    independent_fixture_mode=true;
+    Fixture f(false,true,{},false,true,false,8,false,pipelined);
+    const auto first=f.make_chain(),second=f.make_chain(),bypass=f.make_chain();
+    std::promise<void> reached_completion, release_completion, second_copy, bypass_copy;
+    auto reached=reached_completion.get_future();
+    auto release=release_completion.get_future().share();
+    auto second_submitted=second_copy.get_future();
+    auto bypass_submitted=bypass_copy.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t sequence,std::int64_t) {
+        if(stage==14 && sequence==1) {
+            reached_completion.set_value();
+            release.wait();
+        }
+        if(stage==13 && sequence==2)second_copy.set_value();
+        if(stage==13 && sequence==3)bypass_copy.set_value();
+    };
+    f.unblock();
+    const auto submit=[&](XrSwapchain chain,unsigned value,bool pair) {
+        f.write(chain,value);
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(0,false,pair);
+        xr_ok(f.submit(chain,float(value)),"submit D3D11 copy overlap input");
+    };
+    submit(first,21,true);
+    check(reached.wait_for(2s)==std::future_status::ready,"first D3D11 copy reached the completion gate");
+    submit(second,42,true);
+    submit(bypass,63,false);
+    const auto ready=pipelined?std::future_status::ready:std::future_status::timeout;
+    check(second_submitted.wait_for(pipelined?2s:100ms)==ready,
+        "the second D3D11 copy must submit while the first completion is held");
+    if(pipelined)check(bypass_submitted.wait_for(2s)==std::future_status::ready,
+        "an unflagged submission must retain its place behind older copies");
+    check(f.native_releases==0 && f.real_ends==0,"no native release while the first completion is held");
+    release_completion.set_value();
+    f.wait_count(3);
+    xr_ok(f.transport->drain(),"drain D3D11 copy overlap outputs");
+    check(f.pixels==std::vector<unsigned>({21,42,63}),"exact FIFO pixels across a copy-policy transition");
+    f.transport->stop();
+    independent_fixture_mode=false;
+}
 void independent_osr_content_test(bool d12) {
     independent_fixture_mode=true;
     Fixture f(d12,true,[](unsigned){return int(period/2/1000);},false,true,false,8,false);
@@ -2360,6 +2402,12 @@ int main(int argc,char** argv){
     if(argc>1 && std::string_view(argv[1])=="independent-deadline-d11") {independent_deadline_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-paced") {independent_paced_wait_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-osr-content") {independent_osr_content_test(true);independent_osr_content_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-d11-pair-copies") {
+        independent_d11_pair_copies_test(false);
+        independent_d11_pair_copies_test(true);
+        std::puts("Independent D3D11 copy overlap, native release gate and exact FIFO PASS");
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="independent") {independent_contract_test(true);independent_contract_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-queued") {independent_fixture_mode=true;queued_d11_publication_test(false);queued_d11_publication_test(true);return 0;}
     if(argc>1 && std::string_view(argv[1])=="queued-publication") {

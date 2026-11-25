@@ -118,6 +118,7 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     } else {options.device11=state->d3d11_device.Get();options.context11=state->d3d11_context.Get();}
     options.delivery_device11=state->private_delivery_device11.Get();
     options.delivery_context11=state->private_delivery_context11.Get();
+    options.pipeline_d11_pair_copies=options.device11 && state->independent_pacing && original->steamvr_runtime;
     options.d11_release_readiness=options.device11 && (state->independent_pacing || (state->luke_afw_enabled && original->steamvr_runtime));
     // Common private admission, independent of pacing. Image storage is
     // unchanged; Legacy/AFW-only bypass installation of this endpoint.

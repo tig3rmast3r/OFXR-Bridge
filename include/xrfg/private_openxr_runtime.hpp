@@ -124,6 +124,7 @@ public:
         std::function<unsigned()> independent_buffer; // optional fixture override; production uses automatic 4-refresh ceiling
         bool independent_pacing{}; // dedicated common consumer; ignores legacy clocks/reserves
         bool release_on_binding_queue_submit{}; // queue12 is the actual native D3D12 binding
+        bool pipeline_d11_pair_copies{}; // Independent pairs on the native D3D11 endpoint
         bool director_enabled{true}; // false: ordered native-runtime paced bypass
         // SteamVR only. Framework capacity3 enables its adaptive timing reserve.
         // Native Director: Normal3, Buffer4, with the same near-refresh reserve learner.
@@ -208,7 +209,7 @@ public:
     // runtime reprojects the frame from the pose it was made for even when it
     // reaches a later slot than planned. Native-paced and Independent delivery.
     void set_next_end_content_time(XrTime time) noexcept;
-    void set_next_independent_deadline(std::int64_t,bool phase_head=false) noexcept;
+    void set_next_independent_deadline(std::int64_t, bool phase_head=false, bool d11_pair_copy=false) noexcept;
     // The last native delivery slot (0 before the first). Independent delivery
     // exposes its actual native prediction here, separately from the OSR
     // content timestamp carried by End, so OSR's grid stays tied to the runtime.
