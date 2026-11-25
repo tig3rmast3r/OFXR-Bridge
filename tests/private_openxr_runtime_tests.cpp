@@ -2525,15 +2525,17 @@ void d11_early_begin_test() {
     f.prediction_horizon_ns=4*period;
     struct Sample {std::int64_t begin{},boundary{},entered{},wait{};};
     std::map<std::uint64_t,Sample> samples;
+    std::atomic_uint acquired_behind_end{},binding_submissions{},ordered_copies{};
     f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t at) {
+        if(stage==12 && seq>1)++acquired_behind_end;
+        if(stage==90)++binding_submissions;
+        if(stage==99)++ordered_copies;
         if(stage==96)samples[seq].begin=at;
         if(stage==97)samples[seq].boundary=at;
         if(stage==61)samples[seq].entered=at;
         if(stage==60)samples[seq].wait=at;
     };
     constexpr unsigned count=7;
-    std::atomic_uint completed{};
-    f.prepared_callback=[&](std::uint64_t){++completed;};
     std::vector<unsigned> expected;
     for(unsigned i=0;i<count;++i) {
         const auto chain=f.make_chain();
@@ -2545,9 +2547,12 @@ void d11_early_begin_test() {
     }
     f.wait_entered();
     const auto expires=std::chrono::steady_clock::now()+2s;
-    while(completed<count && std::chrono::steady_clock::now()<expires)
+    while(!acquired_behind_end && std::chrono::steady_clock::now()<expires)
         std::this_thread::sleep_for(1ms);
-    check(completed==count,"all native copies finish while initial End is held");
+    check(acquired_behind_end!=0,"next native image is acquired independently of the current End");
+    std::this_thread::sleep_for(15ms);
+    check(binding_submissions==1,
+          "later native writes must not enter the first End's binding-context command stream");
     f.unblock();f.wait_count(count);
     xr_ok(f.transport->drain(),"drain the prepared OFA images");
     f.transport->stop();
@@ -2572,6 +2577,8 @@ void d11_early_begin_test() {
     }
     check(samples.size()==count && early>=4 && saved>=3,
           "ready packets open early and absorb a measured 3.25ms Begin cost");
+    check(binding_submissions==count && ordered_copies>=1,
+          "waiting for the prior End releases every later binding copy");
     check(f.pixels==expected && f.positions==std::vector<float>({1,2,3,4,5,6,7}),
           "early setup preserves all native images and their metadata");
     for(std::size_t i=1;i<f.targets.size();++i) {
