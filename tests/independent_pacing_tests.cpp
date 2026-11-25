@@ -65,7 +65,35 @@ static void osr_pair_phase_tests() {
   std::printf("OSR stereo pair: recovered %.3fms with zero pending at source appointments, stable native slots\n",shift/1e6);
  }
 }
+static void osr_binding_reserve_tests() {
+ const std::int64_t p=11'111'111,due=1'000'000'000;
+ xrfg::IndependentDeliveryReserve precise,legacy;
+ precise.set_limit(4*p);legacy.set_limit(4*p);
+ // The observed arrival was only about 0.16 ms past the tolerated half
+ // refresh when the previous policy retained another 11.11 ms.
+ constexpr std::int64_t overrun=162'800;
+ for(unsigned i=0;i<2;++i) {
+  precise.observe(due+p/2+overrun,due,p,true);
+  legacy.observe(due+p/2+overrun,due,p);
+ }
+ check(precise.reserve()==overrun+1'000'000);
+ check(legacy.reserve()==p);
+ check(!xrfg::independent_expired(due,due+p/2+overrun,precise.reserve(),p));
+ check(precise.take_refill()==precise.reserve());
+ // An observation from a previous generator cannot combine with an OFA
+ // sample to earn an increase. A persistent larger overrun can still grow.
+ xrfg::IndependentDeliveryReserve transition;
+ transition.set_limit(4*p);
+ transition.observe(due+2*p,due,p);
+ transition.observe(due+2*p,due,p,true);
+ check(!transition.reserve());
+ transition.observe(due+2*p,due,p,true);
+ check(transition.reserve()==2*p-p/2+1'000'000);
+ check(!xrfg::independent_expired(due,due+2*p,transition.reserve(),p));
+}
+
 int main(){
+ osr_binding_reserve_tests();
  source_phase_tests();
  aer_copy_overlap_tests();
  osr_pair_phase_tests();

@@ -169,7 +169,8 @@ struct Fixture {
         options.physical_period=[]{return independent_fixture_mode?0:period;};options.capacity=capacity;
         options.independent_pacing=independent_fixture_mode;
         options.pipeline_d11_pair_copies=d11_pair_copies;
-        options.release_on_binding_queue_submit=independent_fixture_binding_queue_handoff;
+        options.release_on_binding_queue_submit=d12 && independent_fixture_binding_queue_handoff;
+        options.release_on_d11_binding_submit=source_device11 && independent_fixture_binding_queue_handoff;
         if(!independent_fixture_auto)options.independent_buffer=[]{return independent_fixture_buffer.load();};
         options.adaptive_buffer=adaptive_buffer;
         options.native_frame_contract=native_contract_fixture_mode;
@@ -1927,6 +1928,8 @@ void independent_paced_wait_test() {
 }
 void independent_d11_pair_copies_test(bool pipelined) {
     independent_fixture_mode=true;
+    independent_fixture_d11_delivery=pipelined;
+    independent_fixture_binding_queue_handoff=pipelined;
     Fixture f(false,true,{},false,true,false,8,false,pipelined);
     const auto first=f.make_chain(),second=f.make_chain(),bypass=f.make_chain();
     std::promise<void> reached_completion, release_completion, second_copy, bypass_copy;
@@ -1939,20 +1942,23 @@ void independent_d11_pair_copies_test(bool pipelined) {
             reached_completion.set_value();
             release.wait();
         }
+        if(stage==90 && sequence==2)
+            check(false,"binding-context publication cannot overtake a deferred predecessor");
         if(stage==13 && sequence==2)second_copy.set_value();
         if(stage==13 && sequence==3)bypass_copy.set_value();
     };
     f.unblock();
-    const auto submit=[&](XrSwapchain chain,unsigned value,bool pair) {
+    using Copy=xrfg::IndependentD3D11Copy;
+    const auto submit=[&](XrSwapchain chain,unsigned value,Copy copy) {
         f.write(chain,value);
         f.begin_virtual();
-        f.transport->set_next_independent_deadline(0,false,pair);
+        f.transport->set_next_independent_deadline(0,false,copy);
         xr_ok(f.submit(chain,float(value)),"submit D3D11 copy overlap input");
     };
-    submit(first,21,true);
+    submit(first,21,Copy::deferred_completion);
     check(reached.wait_for(2s)==std::future_status::ready,"first D3D11 copy reached the completion gate");
-    submit(second,42,true);
-    submit(bypass,63,false);
+    submit(second,42,Copy::binding_context);
+    submit(bypass,63,Copy::synchronous);
     const auto ready=pipelined?std::future_status::ready:std::future_status::timeout;
     check(second_submitted.wait_for(pipelined?2s:100ms)==ready,
         "the second D3D11 copy must submit while the first completion is held");
@@ -1964,6 +1970,8 @@ void independent_d11_pair_copies_test(bool pipelined) {
     xr_ok(f.transport->drain(),"drain D3D11 copy overlap outputs");
     check(f.pixels==std::vector<unsigned>({21,42,63}),"exact FIFO pixels across a copy-policy transition");
     f.transport->stop();
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
     independent_fixture_mode=false;
 }
 void independent_osr_content_test(bool d12) {
@@ -2378,7 +2386,80 @@ void binding_queue_handoff_test(bool render) {
     independent_fixture_mode=false;
 }
 
+void d11_binding_context_handoff_test(bool render) {
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.native_should_render=render;
+    const auto chain=f.make_chain(false,1);
+    f.write(chain,83);
+    ComPtr<ID3D11Device5> native,producer;
+    ComPtr<ID3D11DeviceContext4> native_context,source_context;
+    ok(f.device11.As(&native),"native D3D11 device5");
+    ok(f.source_device11.As(&producer),"producer D3D11 device5");
+    ok(f.context.As(&native_context),"binding immediate context4");
+    ok(f.source_context11.As(&source_context),"source immediate context4");
+    ComPtr<ID3D11Fence> native_gate,producer_gate;
+    ok(native->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&native_gate)),"binding context GPU gate");
+    HANDLE shared{};ok(native_gate->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&shared),"share native GPU gate");
+    const auto opened=producer->OpenSharedFence(shared,IID_PPV_ARGS(&producer_gate));
+    CloseHandle(shared);ok(opened,"open native gate on the source device");
+    ok(native_context->Wait(native_gate.Get(),1),"block only the delivery context");
+    native_context->Flush();
+
+    std::promise<void> measured;
+    auto completion=measured.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+        if(stage==63 && seq==1)measured.set_value();
+    };
+    auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+    f.begin_virtual();
+    f.transport->set_next_independent_deadline(0,false,xrfg::IndependentD3D11Copy::binding_context);
+    xr_ok(f.submit(chain,1,XR_NULL_HANDLE,receipt),"source with a queued native D3D11 copy");
+    if(render) {
+        f.wait_entered();
+    } else {
+        const auto limit=std::chrono::steady_clock::now()+2s;
+        while((!receipt->outcome.load() || f.transport->independent_load().pending) &&
+              std::chrono::steady_clock::now()<limit)std::this_thread::sleep_for(1ms);
+        check(receipt->outcome==-1 && !f.transport->independent_load().pending,
+              "native End retires its empty slot while D3D11 copy is still queued");
+    }
+    check(!native_gate->GetCompletedValue() && f.native_releases==1,
+          "binding context Release can follow submission before GPU completion");
+    check(completion.wait_for(0ms)==std::future_status::timeout,"no readiness sample before the exact GPU fence");
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    unsigned index{};
+    check(f.transport->try_acquire_image(chain,&acquire,&index)==XR_TIMEOUT_EXPIRED,
+          "producer image remains retained until the cross-device copy completes");
+    check(f.transport->try_destroy_swapchain(chain)==XR_ERROR_CALL_ORDER_INVALID,
+          "pending D3D11 copy protects swapchain lifetime");
+    auto drained=std::async(std::launch::async,[&]{return f.transport->drain();});
+    check(drained.wait_for(20ms)==std::future_status::timeout,"drain waits for the D3D11 copy");
+    ok(source_context->Signal(producer_gate.Get(),1),"release the binding context GPU gate");
+    source_context->Flush();f.unblock();
+    if(render)f.wait_count(1);
+    check(drained.wait_for(3s)==std::future_status::ready,"copy completion retires the final D3D11 lease");
+    xr_ok(drained.get(),"drain completed D3D11 binding copy");
+    check(completion.wait_for(2s)==std::future_status::ready,"real fence completion trains the delivery reserve");
+    if(render)
+        check(receipt->outcome==1 && f.pixels==std::vector<unsigned>{83} && f.positions==std::vector<float>{1},
+              "ordered reads on the binding device preserve native pixels and pose");
+    xr_ok(f.transport->destroy_swapchain(chain),"destroy completed D3D11 swapchain");
+    f.transport->stop();
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="d11-binding-context-handoff") {
+        d11_binding_context_handoff_test(true);d11_binding_context_handoff_test(false);
+        std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){binding_queue_handoff_test(true);binding_queue_handoff_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="legacy-optical-clock"){for(bool directed:{false,true})optical_tagged_clock_checks(directed);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-startup"){independent_startup_session_test(true);independent_startup_session_test(false);return 0;}

@@ -9952,7 +9952,7 @@ struct GeneratedFrameEndInfo {
     xrfg::InterfaceFrameStamp interface_stamp{};
     std::int64_t independent_due_ns{}; // frozen before generation; final consumer alone expires it
     bool independent_phase_head{};
-    bool independent_d11_pair_copy{};
+    xrfg::IndependentD3D11Copy independent_d11_copy{};
     std::vector<std::shared_ptr<xrfg::D3D12NativeFrameResult>> native_results;
     unsigned native_output{};
     struct Readiness {
@@ -11699,7 +11699,7 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
                     if(state->independent_pacing && state->private_runtime)
                         state->private_runtime->set_next_independent_deadline(owned?owned->independent_due_ns:0,
                             owned && owned->independent_phase_head && synthetic && !repeat_held,
-                            owned && owned->independent_d11_pair_copy && !repeat_held);
+                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous);
                     if(!repeat_held) report_native_frame_content(state.get(),owned);
                     if(optical_source_admission(*state))native_handover_ready=std::chrono::steady_clock::now();
                     if(!state->private_runtime && !repeat_held && owned && owned->batch_admission_credit) {
@@ -15691,15 +15691,19 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 if(job->pair){if(synthetic && !job->first_published)endpoints.push_back(std::move(synthetic));if(extra_synthetic)endpoints.push_back(std::move(extra_synthetic));if(third_synthetic)endpoints.push_back(std::move(third_synthetic));}
                 if(real)endpoints.push_back(std::move(real));
                 unsigned output_index=job->first_published?1U:0U;
-                const bool d11_pair_copy=job->post_afw_frame && job->pair && !job->triple && !job->quad &&
+                auto d11_copy=xrfg::IndependentD3D11Copy::synchronous;
+                if(job->post_afw_frame && job->pair && !job->triple && !job->quad &&
                     !state->nvidia_options.ofr && prepared.kind==PreparedGenerationKind::pair &&
-                    state->graphics_binding==SessionGraphicsBinding::d3d11;
+                    state->graphics_binding==SessionGraphicsBinding::d3d11) {
+                    d11_copy=job->osr_pair_phase ? xrfg::IndependentD3D11Copy::binding_context
+                                                : xrfg::IndependentD3D11Copy::deferred_completion;
+                }
                 // The caller holds presenter_mutex. Assign consecutive slots
                 // across the entire source, skipping absent midpoints.
                 const auto append=[&](std::shared_ptr<GeneratedFrameEndInfo> image) {
                     if(!image)return;
                     image->independent_due_ns=job->independent_first_due_ns+(output_index++)*job->independent_period_ns;
-                    image->independent_d11_pair_copy=d11_pair_copy;
+                    image->independent_d11_copy=d11_copy;
                     auto output=std::make_shared<ThreeSlotFrame>();output->queued_at=job->current->queued_at;
                     output->source_sequence=job->current->source_sequence;
                     output->previous_sequence=job->current->previous_sequence;output->frame=std::move(image);

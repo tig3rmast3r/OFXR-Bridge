@@ -129,6 +129,7 @@ class IndependentDeliveryReserve {
     std::int64_t last_delivery_{};
     IndependentRecoveryWindow recovery_;
     unsigned late_{},window_{};
+    bool fine_grained_{};
     void unstable() noexcept {last_delivery_=0;recovery_.reset();}
 public:
     void set_limit(std::int64_t limit) noexcept {
@@ -142,8 +143,13 @@ public:
     }
     std::int64_t reserve() const noexcept {return reserve_;}
     std::int64_t take_refill() noexcept {auto n=refill_;refill_=0;return n;}
-    void observe(std::int64_t available,std::int64_t expected,std::int64_t period) noexcept {
+    void observe(std::int64_t available,std::int64_t expected,std::int64_t period,
+                 bool fine_grained=false) noexcept {
         if(!limit_ || period<=0 || !expected)return;
+        if(fine_grained_!=fine_grained) {
+            fine_grained_=fine_grained;
+            unstable();late_=window_=0;peak_=0;
+        }
         const auto late=available-expected;
         // Loading or a disconnected runtime is not evidence for a larger
         // buffer. Keep the established margin instead of suddenly dropping it.
@@ -151,8 +157,12 @@ public:
         if(late>period/2) {
             unstable();peak_=std::max(peak_,late);++late_;
             if(late_>=2) {
-                const auto missed=(peak_+period/2)/period;
-                const auto next=std::min(limit_,reserve_+missed*period);
+                // The final consumer already tolerates half a refresh. On
+                // the native D3D11 OSR pair, cover the excess plus a small
+                // guard instead of retaining another whole refresh of age.
+                const auto extra=fine_grained ? peak_-period/2+std::min<std::int64_t>(1'000'000,period/8)
+                                              : ((peak_+period/2)/period)*period;
+                const auto next=std::min(limit_,reserve_+extra);
                 refill_+=std::max(std::int64_t{},next-reserve_);reserve_=next;
                 late_=window_=0;peak_=0;
             }
