@@ -7665,10 +7665,14 @@ XrResult layer_wait_frame_impl(
                 if(paired)target=std::max(target,observed);
                 state->independent_source_clock.postpone(step);target+=step;
                 auto& logger=xrfg::bridge_flight_logger();
-                if(paired && load.pair_head.binding_wait>=0)
+                if(paired && load.pair_head.binding_wait>=0) {
                     logger.event(xrfg::BridgeFlightOperation::presenter_transition,113502,
                         step,load.pair_head.binding_wait,load.pair_head.entered);
-                else if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                    const auto& head=load.pair_head;
+                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113503,
+                        step,std::max<std::int64_t>(0,head.entered-head.copy_queued),
+                        head.due>0?std::max<std::int64_t>(0,head.entered-head.due):0);
+                } else if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
                     113501,step,load.pair_head.entered-load.pair_head.ready,load.pair_head.entered);
                 else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
                     113500,step,load.ready_residence,load.prepared);

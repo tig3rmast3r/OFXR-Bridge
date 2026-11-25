@@ -132,9 +132,49 @@ static void osr_binding_source_phase_tests() {
  std::puts("OSR D3D11 source phase recovers repeated binding backlog and holds the low phase");
 }
 
+static void osr_binding_slot_phase_tests() {
+ for(const std::int64_t period:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  xrfg::IndependentSourcePhase phase;
+  auto now=1'000'000'000LL;
+  std::uint64_t delivered{},expired{};
+  std::int64_t prior_step{};
+  const auto observe=[&](std::int64_t copy_lead,bool late_slot) {
+   now+=2*period+prior_step;
+   delivered+=2;
+   const auto entered=now-period;
+   const xrfg::IndependentPairHead head{
+       entered,entered-period/4,0,entered-copy_lead,entered-(late_slot?period:0)};
+   prior_step=phase.observe(now,period,2,0,0,delivered,expired,0,false,&head);
+   return prior_step;
+  };
+  const auto guard=std::min<std::int64_t>(3'000'000,period/3);
+  const auto backlog=period-300'000;
+  for(unsigned pair=0;pair<80;++pair)check(!observe(backlog,false));
+  check(!observe(backlog,true));
+  check(!observe(backlog,true));
+  check(!observe(backlog,false)); // an isolated late burst is not a new phase
+  auto lead=backlog;
+  for(unsigned pair=0;pair<100;++pair) {
+   // The rounded due slot moves on the first few corrections. The copy stays
+   // queued comfortably before End until the source phase catches up.
+   const auto step=observe(lead,backlog-lead<300'000);
+   if(pair<2)check(!step);
+   if(pair==2)check(step>0);
+   check(step>=0 && step<=200'000 && step<=lead-guard);
+   lead-=step;
+  }
+  check(lead==guard && phase.trimmed()==backlog-guard);
+  for(unsigned pair=0;pair<80;++pair)check(!observe(backlog,false));
+  ++expired;
+  for(unsigned pair=0;pair<2;++pair)check(!observe(backlog,true));
+ }
+ std::puts("OSR D3D11 source phase recovers the extra slot after binding copy submission");
+}
+
 int main(){
  osr_binding_reserve_tests();
  osr_binding_source_phase_tests();
+ osr_binding_slot_phase_tests();
  source_phase_tests();
  aer_copy_overlap_tests();
  osr_pair_phase_tests();

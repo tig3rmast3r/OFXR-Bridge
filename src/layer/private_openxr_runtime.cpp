@@ -1287,7 +1287,8 @@ struct PrivateOpenXrRuntime::Impl {
                 std::scoped_lock lock(mutex);
                 if(entered>independent_pair_head.entered)
                     independent_pair_head={entered,std::max(ready,packet.prepared_at),
-                        d11_binding_handoff(packet)?packet.binding_wait:-1};
+                        d11_binding_handoff(packet)?packet.binding_wait:-1,
+                        packet.prepared_at,packet.independent_due};
             }
         };
         std::shared_ptr<Packet> held;

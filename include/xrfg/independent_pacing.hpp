@@ -56,6 +56,7 @@ inline std::size_t independent_phase_ready_count(bool split_aer,
 struct IndependentPairHead {
     std::int64_t entered{},ready{};
     std::int64_t binding_wait{-1}; // -1 when not using the ordered D3D11 binding
+    std::int64_t copy_queued{},due{};
 };
 // Consume surplus output ownership by postponing future source appointments,
 // never by accelerating native End or discarding rendered images. Qualification
@@ -111,12 +112,20 @@ public:
             if(head->binding_wait>=0) {
                 // The final fence describes work dispatched only AFTER the
                 // preceding native End. Its proximity to this End hides a
-                // ready source waiting behind the previous frame. Use only
-                // the midpoint's measured hold; the real peer normally waits
-                // its own refresh even during low-latency operation.
-                residence=head->binding_wait;
+                // ready source waiting behind the previous frame. The
+                // midpoint can also spend a refresh on the binding context
+                // before its own native End. Its real peer has a separate slot.
                 target=std::min<std::int64_t>(1'000'000,physical/6);
-                const bool next_band=binding_recovering_ ? residence<=target : residence>=physical/2;
+                const auto after_copy=head->copy_queued>0 ? head->entered-head->copy_queued : 0;
+                const auto copy_guard=std::min<std::int64_t>(3'000'000,physical/3);
+                const bool late_slot=head->due>0 && head->entered-head->due>=physical*3/4 &&
+                    after_copy>=physical*3/4;
+                // A source adjustment can move the rounded due slot before the
+                // queued copy's lead has drained. Once armed, keep sampling the
+                // lead to the actual End and leave the copy a submission guard.
+                residence=std::max(head->binding_wait,after_copy-copy_guard+target);
+                const bool next_band=binding_recovering_ ? residence<=target :
+                    head->binding_wait>=physical/2 || late_slot;
                 binding_phase_samples_=stable && next_band ? binding_phase_samples_+1 : 0;
                 // Confirm that recovery has settled through a longer run
                 // of short holds, without moving a source for a short sample.
