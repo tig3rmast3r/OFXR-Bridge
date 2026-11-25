@@ -146,7 +146,7 @@ struct PrivateOpenXrRuntime::Impl {
         bool capture_recording{};
         unsigned copy_bank{2};
         std::uint64_t copy_value{};
-        std::int64_t copy_started{},reserved_at{};
+        std::int64_t copy_started{},reserved_at{},binding_wait{};
         bool measure_copy{};
         bool copy_owns_sources{}; // the completion worker retires these readers, even after End
         std::atomic<std::int64_t> copy_completed_at{};
@@ -640,6 +640,7 @@ struct PrivateOpenXrRuntime::Impl {
         if(stopping)return XR_ERROR_SESSION_NOT_RUNNING;
         lock.unlock();
         const auto elapsed=clock_ns()-started;
+        packet.binding_wait=elapsed;
         packet.reserved_at+=elapsed; // our ordering constraint is not input lateness
         if(tracing())options.trace(99,packet.sequence,previous,elapsed);
         return XR_SUCCESS;
@@ -1285,7 +1286,8 @@ struct PrivateOpenXrRuntime::Impl {
             if(packet.phase_head) {
                 std::scoped_lock lock(mutex);
                 if(entered>independent_pair_head.entered)
-                    independent_pair_head={entered,std::max(ready,packet.prepared_at)};
+                    independent_pair_head={entered,std::max(ready,packet.prepared_at),
+                        d11_binding_handoff(packet)?packet.binding_wait:-1};
             }
         };
         std::shared_ptr<Packet> held;

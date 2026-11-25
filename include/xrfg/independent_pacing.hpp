@@ -55,6 +55,7 @@ inline std::size_t independent_phase_ready_count(bool split_aer,
 // A queued GPU publication supplies its completed copy time.
 struct IndependentPairHead {
     std::int64_t entered{},ready{};
+    std::int64_t binding_wait{-1}; // -1 when not using the ordered D3D11 binding
 };
 // Consume surplus output ownership by postponing future source appointments,
 // never by accelerating native End or discarding rendered images. Qualification
@@ -68,6 +69,8 @@ class IndependentSourcePhase {
     bool split_aer_{},aer_recovering_{};
     bool paired_head_mode_{};
     std::int64_t last_head_{};
+    unsigned binding_phase_samples_{};
+    bool binding_recovering_{};
 public:
     void reset() noexcept {*this={};}
     std::int64_t trimmed() const noexcept {return trimmed_;}
@@ -90,6 +93,11 @@ public:
         const bool missed=lost || idle!=idle_;
         delivered_=delivered;expired_=expired;idle_=idle;
         const bool healthy=recovery_.observe(now,physical,fresh-std::min(fresh,lost));
+        const bool stable=healthy && fresh && !missed && elapsed && elapsed<=physical*8;
+        if(!stable || !paired || head->binding_wait<0) {
+            binding_phase_samples_=0;
+            binding_recovering_=false;
+        }
         auto target=physical/2+2'000'000;
         if(paired) {
             // Sampling the queue from the next app Wait misses a head that
@@ -100,6 +108,25 @@ public:
             last_head_=head->entered;
             residence=head->entered-head->ready;
             target=std::min<std::int64_t>(1'000'000,physical/8);
+            if(head->binding_wait>=0) {
+                // The final fence describes work dispatched only AFTER the
+                // preceding native End. Its proximity to this End hides a
+                // ready source waiting behind the previous frame. Use only
+                // the midpoint's measured hold; the real peer normally waits
+                // its own refresh even during low-latency operation.
+                residence=head->binding_wait;
+                target=std::min<std::int64_t>(1'000'000,physical/6);
+                const bool next_band=binding_recovering_ ? residence<=target : residence>=physical/2;
+                binding_phase_samples_=stable && next_band ? binding_phase_samples_+1 : 0;
+                // Confirm that recovery has settled through a longer run
+                // of short holds, without moving a source for a short sample.
+                const auto confirmations=binding_recovering_ ? 6U : 3U;
+                if(binding_phase_samples_==confirmations) {
+                    binding_recovering_=!binding_recovering_;
+                    binding_phase_samples_=0;
+                }
+                if(!binding_recovering_)return 0;
+            }
         }
         if(split_aer) {
             // A real native output can already own the other prepared image;
@@ -110,7 +137,7 @@ public:
             if(healthy && fresh && !missed && elapsed && elapsed<=physical*8 &&
                 ready && residence>target+physical/4)aer_recovering_=true;
         }
-        if(!healthy || !fresh || missed || !elapsed || elapsed>physical*8 ||
+        if(!stable ||
             (!paired && ready<(split_aer?1U:2U)) || residence<=target || (split_aer&&!aer_recovering_))return 0;
         // At most8ms/second and200us per source. Closed-loop ready ownership
         // and residence end recovery; a lifetime one-P cap cannot recover a

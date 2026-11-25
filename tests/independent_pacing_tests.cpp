@@ -92,8 +92,49 @@ static void osr_binding_reserve_tests() {
  check(!xrfg::independent_expired(due,due+2*p,transition.reserve(),p));
 }
 
+static void osr_binding_source_phase_tests() {
+ for(const std::int64_t period:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  xrfg::IndependentSourcePhase phase;
+  auto now=1'000'000'000LL;
+  std::uint64_t delivered=0, idle=0;
+  std::int64_t prior_step{};
+  const auto observe=[&](std::int64_t gate,std::int64_t ready_lead) {
+   now+=2*period+prior_step;delivered+=2;
+   const auto entered=now-period;
+   const xrfg::IndependentPairHead head{entered,entered-ready_lead,gate};
+   prior_step=phase.observe(now,period,2,0,0,delivered,0,idle,false,&head);
+   return prior_step;
+  };
+  const auto guard=std::min<std::int64_t>(1'000'000,period/6);
+  const auto backlog=period-100'000;
+  // At settled low latency a completed fence can be far ahead of End.
+  // A single congested receipt must also leave that source phase alone.
+  for(unsigned i=0;i<80;++i)check(!observe(i==65?backlog:guard-10'000,period/2));
+  for(unsigned episode=0;episode<2;++episode) {
+   auto remaining=backlog;
+   for(unsigned source=0;source<100;++source) {
+    // The V1080 plateau reports the synthetic copy complete after End,
+    // even though almost a whole refresh elapsed behind the previous End.
+    if(source==8)check(!observe(guard-10'000,-period*2/7));
+    const auto step=observe(remaining,-period*2/7);
+    if(source<2)check(!step);
+    if(source==8)check(step>0); // one low receipt does not end recovery
+    check(step>=0 && step<=200'000 && step<=remaining-guard);
+    remaining-=step;
+   }
+   check(remaining==guard);
+   for(unsigned i=0;i<20;++i)check(!observe(guard+period/12,period/2));
+  }
+  check(phase.trimmed()==2*(backlog-guard));
+  ++idle;
+  for(unsigned i=0;i<2;++i)check(!observe(backlog,0));
+ }
+ std::puts("OSR D3D11 source phase recovers repeated binding backlog and holds the low phase");
+}
+
 int main(){
  osr_binding_reserve_tests();
+ osr_binding_source_phase_tests();
  source_phase_tests();
  aer_copy_overlap_tests();
  osr_pair_phase_tests();
