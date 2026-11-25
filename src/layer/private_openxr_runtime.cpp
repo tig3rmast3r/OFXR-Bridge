@@ -1173,7 +1173,7 @@ struct PrivateOpenXrRuntime::Impl {
     // head now, so the preparer may acquire/wait/copy the following image while
     // this head waits for its physical End slot. Keep it in the FIFO: no later
     // packet may replace the last-released native image before its own turn.
-    bool release_independent_head_before(std::int64_t boundary) {
+    bool release_independent_head_before(std::int64_t boundary,std::int64_t begin_lead,bool& early_begin) {
         while(!stopping) {
             std::shared_ptr<Packet> head;
             {std::scoped_lock lock(mutex);
@@ -1186,6 +1186,25 @@ struct PrivateOpenXrRuntime::Impl {
                     const auto result=release_prepared(*head);
                     if(XR_FAILED(result)){if(!stopping)fail(result);return false;}
                     if(new_release)options.trace(73,head->sequence,clock_ns(),boundary);
+                    if(begin_lead && head->copy_owns_sources && d11_binding_handoff(*head)) {
+                        // Give the copy until the earlier setup appointment.
+                        // An in-flight copy retains the normal V1077 cycle.
+                        if(!sleep_until(boundary-begin_lead,250'000))return false;
+                        if(head->copy_completed_at.load() && clock_ns()<boundary && !expired_independent(*head)) {
+                            std::optional<XrFrameState> next;
+                            {
+                                std::scoped_lock lock(mutex);
+                                if(wait_result && wait_result->result==XR_SUCCESS &&
+                                   wait_result->prediction.shouldRender &&
+                                   wait_result->prediction.predictedDisplayTime>last_end_prediction.load())
+                                    next=wait_result->prediction;
+                            }
+                            if(next && prediction_qpc(*next).value_or(0)>boundary+1'250'000) {
+                                early_begin=true;
+                                return true;
+                            }
+                        }
+                    }
                 }
                 return sleep_until(boundary,1'250'000);
             }
@@ -1260,21 +1279,26 @@ struct PrivateOpenXrRuntime::Impl {
                 // A Wait grants a delivery window. Prepared images wake this
                 // consumer immediately within it; Wait return is not a cutoff.
                 cadence.claim(clock_ns(),last_period);
-                const auto boundary=last_wait_cost<last_period/2?cadence.entry(clock_ns()):clock_ns();
-                if(!release_independent_head_before(boundary))break;
+                const bool fast_wait=last_wait_cost<last_period/2;
+                const auto boundary=fast_wait?cadence.entry(clock_ns()):clock_ns();
+                const auto begin_lead=options.release_on_d11_binding_submit && cadence.delivered() && fast_wait && !begun
+                    ? std::min<std::int64_t>(4'000'000,last_period*3/8) : 0;
+                bool early_begin=false;
+                if(!release_independent_head_before(boundary,begin_lead,early_begin))break;
                 auto clock=take_wait();if(!clock)break;
                 prediction=clock->prediction;
                 const auto wait_enter=clock->entered,wait_leave=clock->returned;
                 auto result=clock->result;
                 if(XR_FAILED(result)){if(!stopping)fail(result);break;}
                 XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+                const auto begin_enter=options.release_on_d11_binding_submit?clock_ns():0;
                 result=options.real.begin(options.real.session,&begin);
                 if(XR_FAILED(result)){if(!stopping)fail(result);break;}
                 begun=true;
                 const auto begun_at=clock_ns();
-                // Start the next native Wait BEFORE preparation/current End.
-                // Its completion cannot block this cycle's valid handoff.
-                if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                // Start the next Wait independently of End. An early Begin
+                // must not move the next native Wait ahead of this slot.
+                if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
                 const auto physical=period(prediction.predictedDisplayPeriod);
                 last_wait_cost=wait_leave-wait_enter;last_period=physical;
                 cadence.claim(begun_at,physical,prediction.predictedDisplayTime>last_end_prediction);
@@ -1282,14 +1306,16 @@ struct PrivateOpenXrRuntime::Impl {
                 // A prefetched prediction can arrive during the prior End.
                 // Bound its delivery horizon at THIS Begin, while a genuinely
                 // expired predicted time still closes the window immediately.
-                const auto window=independent_window_end(begun_at,prediction_qpc(prediction).value_or(0),physical);
+                const auto window_start=early_begin?std::max(begun_at,boundary):begun_at;
+                const auto window=independent_window_end(window_start,prediction_qpc(prediction).value_or(0),physical);
                 independent_cycle_at=cadence.target();
                 const auto cutoff=window-1'250'000; // wake before the final native-entry guard
                 const auto entry_deadline=window-250'000;
                 // A fresh blocking native Wait already grants a paced cycle.
                 // Fast Waits enter a little BEFORE the absolute appointment;
                 // Wait/Begin/Release cost is not added to every new period.
-                const auto granted=cadence.entry(clock_ns(),cadence.delivered() && last_wait_cost<physical/2);
+                const auto granted=std::max(early_begin?boundary:std::int64_t{},
+                    cadence.entry(clock_ns(),cadence.delivered() && last_wait_cost<physical/2));
                 // A prefetched prediction may be too old for this appointment.
                 // Consume a fresh native cycle without advancing the output
                 // grid or discarding the prepared FIFO head.
@@ -1421,6 +1447,10 @@ struct PrivateOpenXrRuntime::Impl {
                     // actual native delivery slot. Diagnostic receipts only.
                     options.trace(93,packet->sequence,prediction.predictedDisplayTime,packet->content_time);
                     options.trace(94,packet->sequence,packet->info.displayTime,packet->clean_bypass);
+                    if(begin_enter && d11_binding_handoff(*packet)) {
+                        options.trace(96,packet->sequence,begin_enter,begun_at);
+                        options.trace(97,packet->sequence,boundary,early_begin);
+                    }
                     options.trace(60,packet->sequence,wait_enter,wait_leave);
                     options.trace(61,packet->sequence,entered,packet->prepared_at);
                     options.trace(62,packet->sequence,reserve.reserve(),reserve.take_refill());

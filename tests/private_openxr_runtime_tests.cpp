@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <map>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -2454,7 +2455,82 @@ void d11_binding_context_handoff_test(bool render) {
     independent_fixture_mode=false;
 }
 
+void d11_early_begin_test() {
+    const auto saved_period=period;
+    period=11'111'111;
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_begin_work=3'250'000;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.prediction_horizon_ns=4*period;
+    struct Sample {std::int64_t begin{},boundary{},entered{},wait{};};
+    std::map<std::uint64_t,Sample> samples;
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t at) {
+        if(stage==96)samples[seq].begin=at;
+        if(stage==97)samples[seq].boundary=at;
+        if(stage==61)samples[seq].entered=at;
+        if(stage==60)samples[seq].wait=at;
+    };
+    constexpr unsigned count=7;
+    std::atomic_uint completed{};
+    f.prepared_callback=[&](std::uint64_t){++completed;};
+    std::vector<unsigned> expected;
+    for(unsigned i=0;i<count;++i) {
+        const auto chain=f.make_chain();
+        f.write(chain,48+17*i);
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(0,(i%2)==0,xrfg::IndependentD3D11Copy::binding_context);
+        xr_ok(f.submit(chain,float(i+1)),"queue a ready OSR output on the native binding");
+        expected.push_back(48+17*i);
+    }
+    f.wait_entered();
+    const auto expires=std::chrono::steady_clock::now()+2s;
+    while(completed<count && std::chrono::steady_clock::now()<expires)
+        std::this_thread::sleep_for(1ms);
+    check(completed==count,"all native copies finish while initial End is held");
+    f.unblock();f.wait_count(count);
+    xr_ok(f.transport->drain(),"drain the prepared OFA images");
+    f.transport->stop();
+
+    auto early=0U, saved=0U;
+    std::int64_t previous_boundary{};
+    bool previous_early{};
+    for(const auto& [sequence,sample]:samples) {
+        check(sample.begin && sample.boundary && sample.entered && sample.wait,
+              "each direct native packet has the full Begin/End timing witness");
+        const auto opened_early=sample.begin<sample.boundary;
+        if(opened_early) {
+            ++early;
+            check(sample.boundary-sample.begin<=4'000'000,"early Begin stays within the allowed lead");
+            check(sample.entered>=sample.boundary,"End cannot move before its original delivery appointment");
+            if(sample.entered-sample.boundary<2'000'000)++saved;
+        }
+        if(previous_early)check(sample.wait>=previous_boundary,
+              "next native Wait keeps the preceding slot floor");
+        previous_boundary=sample.boundary;
+        previous_early=opened_early;
+    }
+    check(samples.size()==count && early>=4 && saved>=3,
+          "ready packets open early and absorb a measured 3.25ms Begin cost");
+    check(f.pixels==expected && f.positions==std::vector<float>({1,2,3,4,5,6,7}),
+          "early setup preserves all native images and their metadata");
+    for(std::size_t i=1;i<f.targets.size();++i) {
+        check(f.targets[i]>f.targets[i-1],"early setup keeps distinct native predictions");
+        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"early setup cannot bunch native End calls");
+    }
+    std::printf("D3D11 native Begin lead: %u/%u early, %u absorb 3.25ms setup, exact native pixels and slots PASS\n",
+        early,count,saved);
+    independent_fixture_begin_work=0;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="d11-early-begin") {d11_early_begin_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="d11-binding-context-handoff") {
         d11_binding_context_handoff_test(true);d11_binding_context_handoff_test(false);
         std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");
