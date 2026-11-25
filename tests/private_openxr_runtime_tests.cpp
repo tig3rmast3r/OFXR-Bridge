@@ -2455,6 +2455,64 @@ void d11_binding_context_handoff_test(bool render) {
     independent_fixture_mode=false;
 }
 
+void d11_copy_interruption_test() {
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_auto=true;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.prediction_horizon_ns=10*period;
+    const auto first=f.make_chain(),second=f.make_chain();
+    f.write(first,83);f.write(second,131);
+
+    ComPtr<ID3D11Device5> device,producer;
+    ComPtr<ID3D11DeviceContext4> context,producer_context;
+    ComPtr<ID3D11Fence> gate,producer_gate;
+    ok(f.device11.As(&device),"native device for the interruption");
+    ok(f.context.As(&context),"native context for the interruption");
+    ok(f.source_device11.As(&producer),"producer device for the interruption");
+    ok(f.source_context11.As(&producer_context),"producer context for the interruption");
+    ok(device->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&gate)),"native interruption fence");
+    HANDLE shared{};
+    ok(gate->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&shared),"share the interruption fence");
+    const auto opened=producer->OpenSharedFence(shared,IID_PPV_ARGS(&producer_gate));
+    CloseHandle(shared);ok(opened,"open the interruption fence on the producer");
+    ok(context->Wait(gate.Get(),1),"hold queued native copies");
+    context->Flush();
+
+    std::atomic_uint interruptions{};
+    f.diagnostic_work=[&](int stage,std::uint64_t sequence,std::int64_t) {
+        if(stage==98 && sequence==1)++interruptions;
+    };
+    const auto due=ns()+2*period;
+    const auto submit=[&](XrSwapchain chain,std::int64_t at,float pose) {
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(at,pose==1,xrfg::IndependentD3D11Copy::binding_context);
+        xr_ok(f.submit(chain,pose),"queue an OFA output");
+    };
+    submit(first,due,1);
+    f.wait_entered();
+    submit(second,due+period,2);
+    std::this_thread::sleep_for(45ms);
+    check(ns()>due+period+period/2,"peer would expire at the steady deadline during the stall");
+    ok(producer_context->Signal(producer_gate.Get(),1),"complete both interrupted copies");
+    producer_context->Flush();
+    f.unblock();
+    f.wait_count(2);
+    xr_ok(f.transport->drain(),"retire both interrupted outputs");
+    f.transport->stop();
+    check(interruptions==1,"one late native copy gap is one interruption");
+    check(f.pixels==std::vector<unsigned>({83,131}) && f.positions==std::vector<float>({1,2}),
+          "temporary allowance preserves already queued pixels and poses");
+    check(f.transport->independent_load().reserve==0,"an interruption does not buy future admission credits");
+    std::puts("Native D3D11 copy interruption: queued pair kept, future reserve unchanged");
+    independent_fixture_auto=false;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+}
+
 void d11_early_begin_test() {
     const auto saved_period=period;
     period=11'111'111;
@@ -2531,6 +2589,7 @@ void d11_early_begin_test() {
 
 int main(int argc,char** argv){
     if(argc>1 && std::string_view(argv[1])=="d11-early-begin") {d11_early_begin_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="d11-copy-interruption") {d11_copy_interruption_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="d11-binding-context-handoff") {
         d11_binding_context_handoff_test(true);d11_binding_context_handoff_test(false);
         std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");

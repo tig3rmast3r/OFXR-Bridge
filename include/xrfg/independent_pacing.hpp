@@ -143,17 +143,20 @@ public:
     }
     std::int64_t reserve() const noexcept {return reserve_;}
     std::int64_t take_refill() noexcept {auto n=refill_;refill_=0;return n;}
+    void interrupted() noexcept {
+        unstable();late_=window_=0;peak_=0;
+    }
     void observe(std::int64_t available,std::int64_t expected,std::int64_t period,
                  bool fine_grained=false) noexcept {
         if(!limit_ || period<=0 || !expected)return;
         if(fine_grained_!=fine_grained) {
             fine_grained_=fine_grained;
-            unstable();late_=window_=0;peak_=0;
+            interrupted();
         }
         const auto late=available-expected;
         // Loading or a disconnected runtime is not evidence for a larger
         // buffer. Keep the established margin instead of suddenly dropping it.
-        if(late>period*8){unstable();late_=window_=0;peak_=0;return;}
+        if(late>period*8){interrupted();return;}
         if(late>period/2) {
             unstable();peak_=std::max(peak_,late);++late_;
             if(late_>=2) {
@@ -186,6 +189,14 @@ public:
         reserve_=std::max(std::int64_t{},reserve_-std::max(std::int64_t{},step));
     }
 };
+// A binding-queue write that straddles a gap in accepted native delivery is
+// evidence of an interruption. Its eventual completion can make several
+// already queued outputs appear late together.
+inline bool independent_copy_interrupted(std::int64_t last_handoff,std::int64_t resumed,
+    std::int64_t submitted,std::int64_t completed,std::int64_t period) noexcept {
+    return last_handoff>0 && period>0 && resumed-last_handoff>2*period &&
+        submitted>0 && submitted<=last_handoff && (!completed || completed-last_handoff>2*period);
+}
 inline bool independent_expired(std::int64_t due,std::int64_t now,std::int64_t allowance,std::int64_t period) noexcept {
     // Due identifies a nominal physical slot. Test the current decision time,
     // never a future window end: that could reject an image before it is due.

@@ -208,12 +208,23 @@ struct PrivateOpenXrRuntime::Impl {
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
     std::atomic<std::int64_t> independent_cycle_at{};
+    std::atomic<std::int64_t> independent_interrupted_before{},independent_reserve_limit{};
     struct IndependentMiss {std::int64_t due{},available{};bool fine_grained{};};
     std::deque<IndependentMiss> independent_misses; // queue-free availability; mutex guarded
+    bool interrupted_slot(std::int64_t due,bool binding_handoff) const noexcept {
+        return binding_handoff && due>0 && due<independent_interrupted_before.load();
+    }
+    std::int64_t independent_allowance(const Packet& packet,std::int64_t learned) const noexcept {
+        // The already disrupted slots can use the full expiry allowance until
+        // their finite deadlines pass. Expose only the learned reserve to
+        // source admission so recovery cannot fund a new, deeper queue.
+        return interrupted_slot(packet.independent_due,d11_binding_handoff(packet))
+            ? independent_reserve_limit.load() : learned;
+    }
     bool expired_independent(const Packet& packet) const noexcept {
         const auto physical=independent_period.load();
         return independent_expired(packet.independent_due,clock_ns(),
-            independent_reserve.load(),physical>0?physical:11'111'111);
+            independent_allowance(packet,independent_reserve.load()),physical>0?physical:11'111'111);
     }
     std::atomic_bool stopping{true};
     unsigned refused_frames{};
@@ -1230,6 +1241,7 @@ struct PrivateOpenXrRuntime::Impl {
             ~FinishCycle(){if(advance)clock.finish(handed,pair_head);}
         };
         std::int64_t last_wait_cost{},last_period{11'111'111};
+        std::int64_t last_binding_handoff{};
         struct DeliverySample {std::shared_ptr<Packet> packet;std::int64_t entered{};};
         std::deque<DeliverySample> pending_samples;
         const auto record_residence=[&](const Packet& packet,std::int64_t entered,std::int64_t ready,std::int64_t physical) {
@@ -1322,11 +1334,28 @@ struct PrivateOpenXrRuntime::Impl {
                 if(granted>=cutoff){cycle.advance=false;continue;}
                 if(!sleep_until(granted,500'000))break;
                 const auto cap=options.independent_buffer?std::min(kIndependentMaximumReserveFrames,options.independent_buffer()):kIndependentMaximumReserveFrames;
+                if(options.release_on_d11_binding_submit && independent_interrupted_before.load())
+                    independent_reserve_limit=physical*cap;
                 reserve.set_limit(physical*cap);independent_reserve=reserve.reserve();
+                if(last_binding_handoff>independent_interrupted_before.load() &&
+                   begun_at-last_binding_handoff>2*physical) {
+                    const auto stalled=std::find_if(pending_samples.begin(),pending_samples.end(),[&](const auto& sample) {
+                        return d11_binding_handoff(*sample.packet) &&
+                            independent_copy_interrupted(last_binding_handoff,begun_at,
+                                sample.packet->prepared_at,sample.packet->copy_completed_at.load(),physical);
+                    });
+                    if(stalled!=pending_samples.end()) {
+                        independent_reserve_limit=physical*cap;
+                        independent_interrupted_before=begun_at;
+                        reserve.interrupted();
+                        if(tracing())options.trace(98,stalled->packet->sequence,last_binding_handoff,begun_at);
+                    }
+                }
                 std::deque<IndependentMiss> misses;
                 {std::scoped_lock lock(mutex);misses.swap(independent_misses);}
                 for(const auto& [due,at,fine_grained]:misses)
-                    reserve.observe(at,due+reserve.reserve(),physical,fine_grained);
+                    if(!interrupted_slot(due,fine_grained))
+                        reserve.observe(at,due+reserve.reserve(),physical,fine_grained);
                 // Retire measurements in presentation order. The presenter
                 // never waits here. Only measured GPU completion can train
                 // the buffer or shorten its allowance on a queued handoff.
@@ -1335,8 +1364,9 @@ struct PrivateOpenXrRuntime::Impl {
                     const auto ready=sample->copy_completed_at.load();
                     if(!ready)break;
                     const auto available=sample->source_ready_at+ready-sample->reserved_at;
-                    if(sample->independent_due) {
-                        reserve.observe(available,sample->independent_due+reserve.reserve(),physical,d11_binding_handoff(*sample));
+                    const bool binding=d11_binding_handoff(*sample);
+                    if(sample->independent_due && !interrupted_slot(sample->independent_due,binding)) {
+                        reserve.observe(available,sample->independent_due+reserve.reserve(),physical,binding);
                         if(entered && independent_ready_residence.load()<=physical/2+2'000'000)
                             reserve.delivered(available,sample->independent_due+reserve.reserve(),entered,physical);
                     }
@@ -1349,7 +1379,8 @@ struct PrivateOpenXrRuntime::Impl {
                 {std::scoped_lock lock(mutex);preparing=independent_preparing.lock();}
                 if(preparing && preparing->independent_due) {
                     const auto at=clock_ns();
-                    if(independent_expired(preparing->independent_due,at,reserve.reserve(),physical)) {
+                    if(independent_expired(preparing->independent_due,at,
+                        independent_allowance(*preparing,reserve.reserve()),physical)) {
                         // The preparer will report exact availability after its
                         // source fence completes. Native decision time includes
                         // our queue residence and is not a GPU lateness sample.
@@ -1377,7 +1408,9 @@ struct PrivateOpenXrRuntime::Impl {
                         // An immutable repeat behind an outstanding write has
                         // no independent GPU sample to add to the learner.
                         packet->deadline_observed=true;
-                    } else if(packet->independent_due && !packet->deadline_observed.exchange(true)) {
+                    } else if(packet->independent_due &&
+                              !interrupted_slot(packet->independent_due,d11_binding_handoff(*packet)) &&
+                              !packet->deadline_observed.exchange(true)) {
                         reserve.observe(packet->independent_available_at,packet->independent_due+reserve.reserve(),physical,d11_binding_handoff(*packet));
                         independent_reserve=reserve.reserve();
                         packet->deadline_observed=true;
@@ -1388,7 +1421,9 @@ struct PrivateOpenXrRuntime::Impl {
                     if(XR_FAILED(result)){if(!stopping)fail(result);retire(packet);fifo->retire();packet.reset();break;}
                     const bool stale_pose=packet->content_time && packet->content_time<=last_end_prediction.load();
                     if(stale_pose && options.trace)options.trace(95,packet->sequence,packet->content_time,last_end_prediction.load());
-                    if(!stale_pose && !packet->expired_by_director.load() && !independent_expired(packet->independent_due,clock_ns(),reserve.reserve(),physical))break;
+                    if(!stale_pose && !packet->expired_by_director.load() &&
+                        !independent_expired(packet->independent_due,clock_ns(),
+                            independent_allowance(*packet,reserve.reserve()),physical))break;
                     retire_expired(packet);packet.reset();
                 }
                 if(XR_FAILED(result))break;
@@ -1424,7 +1459,8 @@ struct PrivateOpenXrRuntime::Impl {
                 const auto entered=clock_ns();result=options.real.end(options.real.session,&end);
                 if(result==XR_SUCCESS && end.layerCount){cycle.handed=entered;cycle.pair_head=packet->phase_head;}
                 const auto returned=clock_ns();begun=false;
-                if(pending_samples.empty() && result==XR_SUCCESS && end.layerCount && packet->independent_due) {
+                if(pending_samples.empty() && result==XR_SUCCESS && end.layerCount && packet->independent_due &&
+                    !interrupted_slot(packet->independent_due,d11_binding_handoff(*packet))) {
                     // GPU readiness alone does not prove that native queue age
                     // has drained. Preserve expiry allowance while source-phase
                     // recovery consumes that age, using its same residence goal.
@@ -1433,6 +1469,7 @@ struct PrivateOpenXrRuntime::Impl {
                     independent_reserve=reserve.reserve();
                 }
                 if(result==XR_SUCCESS && end.layerCount) {
+                    last_binding_handoff=d11_binding_handoff(*packet)?entered:0;
                     if(packet->copy_owns_sources)pending_samples.back().entered=entered;
                     else if(pending_samples.empty())record_residence(*packet,entered,packet->prepared_at,physical);
                     ++independent_delivered_count;
@@ -2115,6 +2152,7 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_ready_residence=0;
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
+    s.independent_interrupted_before=0;s.independent_reserve_limit=0;
     s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
     if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
