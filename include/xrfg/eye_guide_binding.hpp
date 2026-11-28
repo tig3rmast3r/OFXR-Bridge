@@ -65,12 +65,12 @@ struct EyeGuideBinding {
         return confirmed && key.producer == producer && key.compositor_stream == compositor_stream;
     }
 
-    // Confirmed shared REAL VR render identity advancing strictly forward by
-    // a normal render step (1..4). Stale/repeated renders or large jumps
-    // still require a pixel-marker check so lagging IDs cannot misbind.
+    // Confirmed REAL VR render or source-clock binding advancing strictly
+    // forward by a normal render step (1..4). Stale/repeated renders or large
+    // jumps still require a pixel-marker check so lagging IDs cannot misbind.
     [[nodiscard]] bool accepts_fresh_render(std::uint32_t producer,
         std::uint64_t compositor_stream, std::uint64_t render) const noexcept {
-        return accepts(producer, compositor_stream) && key.shared_render_identity &&
+        return accepts(producer, compositor_stream) &&
             render > last_render && render - last_render <= 4U;
     }
 
