@@ -118,6 +118,32 @@ inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uin
 }
 
 #if defined(_WIN64)
+// The title can use its callback between OpenXR instances. Keep the callback
+// resident and modify only the process-private copy of the validated slot.
+inline PresetResult install_image_callback(
+    void* address, void* original, void* callback) noexcept {
+    HMODULE retained{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(callback), &retained)) {
+        return PresetResult::write_failed;
+    }
+    auto* slot = static_cast<void* volatile*>(address);
+    DWORD protection{};
+    if (!VirtualProtect(address, sizeof(*slot), PAGE_WRITECOPY, &protection)) {
+        return PresetResult::write_failed;
+    }
+    const auto previous = InterlockedCompareExchangePointer(slot, callback, original);
+    DWORD temporary_protection{};
+    if (!VirtualProtect(address, sizeof(*slot), protection, &temporary_protection)) {
+        if (previous == original) {
+            InterlockedCompareExchangePointer(slot, original, callback);
+            static_cast<void>(VirtualProtect(address, sizeof(*slot), protection, &temporary_protection));
+        }
+        return PresetResult::protection_failed;
+    }
+    return previous == original ? PresetResult::applied : PresetResult::wrong_image;
+}
+
 namespace kcd2 {
 
 struct DisplayMode {
@@ -187,31 +213,75 @@ inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::u
     }
     if (current != expected_address) return PresetResult::wrong_image;
 
-    // The game can continue querying its list between OpenXR instances.
-    HMODULE retained{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(callback_address), &retained)) {
-        return PresetResult::write_failed;
-    }
-    DWORD protection{};
-    if (!VirtualProtect(base + slot_rva, sizeof(*slot), PAGE_WRITECOPY, &protection)) {
-        return PresetResult::write_failed;
-    }
     original_provider.store(expected_provider, std::memory_order_release);
     requested_mode.store(packed, std::memory_order_release);
-    const auto previous = InterlockedCompareExchangePointer(slot, callback_address, expected_address);
-    DWORD temporary_protection{};
-    if (!VirtualProtect(base + slot_rva, sizeof(*slot), protection, &temporary_protection)) {
-        if (previous == expected_address) {
-            InterlockedCompareExchangePointer(slot, expected_address, callback_address);
-            static_cast<void>(VirtualProtect(base + slot_rva, sizeof(*slot), protection, &temporary_protection));
-        }
-        return PresetResult::protection_failed;
-    }
-    return previous == expected_address ? PresetResult::applied : PresetResult::wrong_image;
+    return install_image_callback(base + slot_rva, expected_address, callback_address);
 }
 
 } // namespace kcd2
+
+namespace spiderman {
+
+using ResizeAspectQuery = bool (*)(const void*, std::uint64_t*, float*) noexcept;
+inline std::atomic<ResizeAspectQuery> original_query{};
+inline std::atomic<float> headset_aspect{1.0f};
+
+inline bool query_headset_aspect(
+    const void* runtime, std::uint64_t* source_size, float* aspect) noexcept {
+    const auto original = original_query.load(std::memory_order_acquire);
+    const bool available = original(runtime, source_size, aspect);
+    if (available && *aspect == 1.0f) {
+        *aspect = headset_aspect.load(std::memory_order_acquire);
+    }
+    return available;
+}
+
+// R.E.A.L. 2611.27.2.5768: runtime_SPIDEY supplies a literal 1.0 aspect to
+// both startup and interactive resizing, which bypasses the ratio presets.
+inline PresetResult override_resize_aspect(
+    HMODULE module, std::uint32_t width, std::uint32_t height) noexcept {
+    constexpr std::uint32_t slot_rva = 0x5ac6f0;
+    constexpr std::uint32_t query_rva = 0x250500;
+    constexpr std::uint32_t type_name_rva = 0x7a1450;
+    constexpr char type_name[] = ".?AVruntime_SPIDEY@@";
+    constexpr unsigned char stock_query[] = {
+        0x48, 0x8b, 0x81, 0x88, 0x12, 0x84, 0x00, // Return the existing source size.
+        0x48, 0x89, 0x02, 0xb0, 0x01,
+        0x41, 0xc7, 0x00, 0x00, 0x00, 0x80, 0x3f, 0xc3, // Fixed 1.0 aspect.
+    };
+    static_assert(slot_rva % alignof(void*) == 0);
+    const auto* nt = realvr_image_headers(module);
+    const auto base = reinterpret_cast<unsigned char*>(module);
+    if (!width || !height || !nt ||
+        nt->FileHeader.TimeDateStamp != 0x6b08c074 || nt->OptionalHeader.SizeOfImage != 0x691f000 ||
+        std::memcmp(base + type_name_rva, type_name, sizeof(type_name)) != 0 ||
+        std::memcmp(base + query_rva, stock_query, sizeof(stock_query)) != 0) {
+        return PresetResult::wrong_image;
+    }
+
+    auto* slot = reinterpret_cast<void* volatile*>(base + slot_rva);
+    auto* expected_address = static_cast<void*>(base + query_rva);
+    auto* callback_address = reinterpret_cast<void*>(&query_headset_aspect);
+    const auto expected_query = reinterpret_cast<ResizeAspectQuery>(expected_address);
+    const auto published_query = original_query.load(std::memory_order_acquire);
+    if (!readonly_image_data(module, base + slot_rva, sizeof(*slot)) ||
+        (published_query && published_query != expected_query)) {
+        return PresetResult::wrong_image;
+    }
+    const auto current = *slot;
+    const auto ratio = static_cast<float>(width) / static_cast<float>(height);
+    if (current == callback_address && published_query == expected_query) {
+        headset_aspect.store(ratio, std::memory_order_release);
+        return PresetResult::already_applied;
+    }
+    if (current != expected_address) return PresetResult::wrong_image;
+
+    original_query.store(expected_query, std::memory_order_release);
+    headset_aspect.store(ratio, std::memory_order_release);
+    return install_image_callback(base + slot_rva, expected_address, callback_address);
+}
+
+} // namespace spiderman
 
 inline AspectTarget target_for_process() noexcept {
     wchar_t executable[32768]{};
@@ -232,17 +302,32 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
     // Serialize instance creation attempts that could touch the same page.
     static SRWLOCK preset_lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&preset_lock);
-    const auto result = target == AspectTarget::kcd2_mode_list
-        ? kcd2::add_display_mode(module, width, height)
-        : replace_preset(module, width, height);
+    auto result = PresetResult::wrong_image;
+    switch (target) {
+        case AspectTarget::kcd2_mode_list:
+            result = kcd2::add_display_mode(module, width, height);
+            break;
+        case AspectTarget::spiderman_resize:
+            result = spiderman::override_resize_aspect(module, width, height);
+            break;
+        case AspectTarget::ratio_preset:
+            result = replace_preset(module, width, height);
+            break;
+        case AspectTarget::unsupported:
+            break;
+    }
     ReleaseSRWLockExclusive(&preset_lock);
     FreeLibrary(module);
     switch (result) {
         case PresetResult::applied:
         case PresetResult::already_applied:
-            OutputDebugStringW(target == AspectTarget::kcd2_mode_list
-                ? L"OFXR headset aspect: added KCD2 video mode.\n"
-                : L"OFXR headset aspect: updated R.E.A.L. preset.\n");
+            if (target == AspectTarget::kcd2_mode_list) {
+                OutputDebugStringW(L"OFXR headset aspect: added KCD2 video mode.\n");
+            } else if (target == AspectTarget::spiderman_resize) {
+                OutputDebugStringW(L"OFXR headset aspect: updated Spider-Man Remastered resize aspect.\n");
+            } else {
+                OutputDebugStringW(L"OFXR headset aspect: updated R.E.A.L. preset.\n");
+            }
             break;
         case PresetResult::wrong_image:
             OutputDebugStringW(L"OFXR headset aspect: unexpected R.E.A.L. build or mode data.\n");

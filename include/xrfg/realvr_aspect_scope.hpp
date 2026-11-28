@@ -4,15 +4,15 @@
 
 namespace xrfg::realvr_aspect {
 
-enum class AspectTarget { unsupported, ratio_preset, kcd2_mode_list };
+enum class AspectTarget { unsupported, ratio_preset, kcd2_mode_list, spiderman_resize };
 
 inline AspectTarget target_for_executable(const wchar_t* name) noexcept {
     if (!name) return AspectTarget::unsupported;
     if (_wcsicmp(name, L"KingdomCome.exe") == 0) return AspectTarget::kcd2_mode_list;
+    if (_wcsicmp(name, L"Spider-Man.exe") == 0) return AspectTarget::spiderman_resize;
     constexpr const wchar_t* executables[] = {
         L"DOOMTheDarkAges.exe",
         L"GhostOfTsushima.exe",
-        L"Spider-Man.exe",
         L"HorizonForbiddenWest.exe",
         L"TheGreatCircle.exe",
         L"Outlaws.exe",

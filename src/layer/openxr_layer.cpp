@@ -6559,6 +6559,9 @@ void inspect_view_configuration(
                 if (aspect_target == xrfg::realvr_aspect::AspectTarget::kcd2_mode_list) {
                     logger.event(xrfg::BridgeFlightOperation::realvr_kcd2_mode_list,
                         static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
+                } else if (aspect_target == xrfg::realvr_aspect::AspectTarget::spiderman_resize) {
+                    logger.event(xrfg::BridgeFlightOperation::realvr_spiderman_resize,
+                        static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
                 }
             }
         }
