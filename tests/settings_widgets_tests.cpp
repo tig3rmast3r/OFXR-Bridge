@@ -852,9 +852,10 @@ void headset_aspect_widgets() {
         std::pair{global_configuration_path(),false},
         std::pair{game_configuration_path(L"DeadSpace.exe"),false},
         std::pair{game_configuration_path(L"DOOMTheDarkAges.exe"),true},
+        std::pair{game_configuration_path(L"GhostOfTsushima.exe"),true},
     };
     for(bool compact:{false,true}) {
-        for(const auto& [profile,doom]:profiles) {
+        for(const auto& [profile,supported]:profiles) {
             ScopedConfigurationSelection select(profile);
             auto report=snapshot();
             report.desired.ofr_enabled=true;
@@ -882,7 +883,7 @@ void headset_aspect_widgets() {
                 }
                 const bool shown=view.rendered_text.find("Headset aspect")!=std::string::npos;
                 require(shown==advanced,"Advanced displays the aspect trial in every profile");
-                if(shown)require(view.rendered_text.find(doom ? "Requires restart" : "Select Doom profile")!=std::string::npos,
+                if(shown)require(view.rendered_text.find(supported ? "Requires restart" : "Select supported profile")!=std::string::npos,
                     "aspect trial shows the profile hint or restart badge");
             }
         }
