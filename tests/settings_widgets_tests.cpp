@@ -48,7 +48,7 @@ struct Context {
         }
         ImGui::DestroyContext(context);
     }
-    void draw(bool capture_text=false) {
+    void draw(bool capture_text=false, bool defer_publication=false) {
         ImGui::SetCurrentContext(context);
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -56,7 +56,8 @@ struct Context {
         ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration |
             ImGuiWindowFlags_NoSavedSettings);
         if(capture_text)ImGui::LogToBuffer();
-        render_settings_widgets(widgets, injected_snapshot?*injected_snapshot:snapshot(), {.compact = compact,.desktop_profile_header = profile_header});
+        render_settings_widgets(widgets, injected_snapshot?*injected_snapshot:snapshot(),
+            {.compact = compact, .defer_publication = defer_publication, .desktop_profile_header = profile_header});
         if(capture_text){rendered_text=GImGui->LogBuffer.c_str();ImGui::LogFinish();}
         ImGui::End();
         ImGui::Render();
@@ -853,6 +854,11 @@ void headset_aspect_widgets() {
         std::pair{game_configuration_path(L"DeadSpace.exe"),false},
         std::pair{game_configuration_path(L"DOOMTheDarkAges.exe"),true},
         std::pair{game_configuration_path(L"GhostOfTsushima.exe"),true},
+        std::pair{game_configuration_path(L"Spider-Man.exe"),true},
+        std::pair{game_configuration_path(L"HorizonForbiddenWest.exe"),true},
+        std::pair{game_configuration_path(L"TheGreatCircle.exe"),true},
+        std::pair{game_configuration_path(L"Outlaws.exe"),true},
+        std::pair{game_configuration_path(L"Outlaws_Plus.exe"),true},
     };
     for(bool compact:{false,true}) {
         for(const auto& [profile,supported]:profiles) {
@@ -883,8 +889,16 @@ void headset_aspect_widgets() {
                 }
                 const bool shown=view.rendered_text.find("Headset aspect")!=std::string::npos;
                 require(shown==advanced,"Advanced displays the aspect trial in every profile");
-                if(shown)require(view.rendered_text.find(supported ? "Requires restart" : "Select supported profile")!=std::string::npos,
-                    "aspect trial shows the profile hint or restart badge");
+                if (shown) {
+                    require(view.rendered_text.find(supported ? "Requires restart" : "Select supported profile")!=std::string::npos,
+                        "aspect trial shows the profile hint or restart badge");
+                    if (supported) {
+                        view.activate("/Overlay_", "Headset aspect");
+                        view.draw(false, true);
+                        require(view.widgets.draft.realvr_match_headset_aspect,
+                            "headset aspect toggles for " + profile.filename().string());
+                    }
+                }
             }
         }
     }

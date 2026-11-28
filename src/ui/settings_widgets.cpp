@@ -1146,8 +1146,7 @@ bool overlay(Panel& p) {
         const bool supported = realvr_aspect::supported_executable(configuration_path().stem().c_str());
         constexpr Help headset_aspect{
             "Headset aspect",
-            "Match the first R.E.A.L. resolution preset to the headset. Select the profile for Doom "
-            "The Dark Ages or Ghost of Tsushima. Supports R.E.A.L. 2611.27.2.5768 and 2611.5.2.5692. "
+            "Match the first resolution preset to the headset. Requires R.E.A.L. 2611.27.2.5768. "
             "The PPD slider controls render size."};
         changed |= toggle_row(p,"Headset aspect","Headset aspect",
             draft.realvr_match_headset_aspect,headset_aspect,!supported,
