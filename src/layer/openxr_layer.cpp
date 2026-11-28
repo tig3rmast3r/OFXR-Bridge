@@ -64,6 +64,9 @@
 #include "xrfg/provider_api.hpp"
 #include "xrfg/two_frame_capture.hpp"
 #include "xrfg/luke_host_config.hpp"
+#if defined(_WIN64)
+#include "doom_resolution_trial.hpp"
+#endif
 #include <atomic>
 #include "xrfg/openxr_fps_overlay.hpp"
 #include "xrfg/steamvr_delivery.hpp"
@@ -6474,6 +6477,9 @@ XrResult layer_create_api_layer_instance_impl(
         return result;
     }
 
+#if defined(_WIN64)
+    xrfg::doom_resolution_trial::apply();
+#endif
     const bool loaded =
         load_function(next_get_instance_proc_addr, created_instance, "xrDestroyInstance", dispatch->destroy_instance) &&
         load_function(next_get_instance_proc_addr, created_instance, "xrCreateSession", dispatch->create_session) &&
