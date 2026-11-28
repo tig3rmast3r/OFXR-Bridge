@@ -8,7 +8,9 @@ thread_local Draw draw;
 struct State {
     std::mutex mutex;
     xrfg::UevrStockBootstrap policy;
+#if defined(_WIN64)
     SafetyHookMid gate,accepted;
+#endif
     std::atomic_bool installed{},requested{},callbacks_ready{};
     HMODULE attempted{};
     unsigned last_phase{~0u},last_settings_reasons{~0u},accepted_frames{},observations{};
@@ -23,15 +25,12 @@ bool ready() noexcept {
     if(!active())return true;
     auto& s=state();std::scoped_lock lock(s.mutex);return s.policy.ready;
 }
-void gate(SafetyHookContext& ctx) noexcept {
 #if defined(_WIN64)
+void gate(SafetyHookContext& ctx) noexcept {
     if(draw.pulse) {ctx.rflags=xrfg::uevr_stock_bootstrap_flags(ctx.rflags,true);draw.overrode=true;}
-#endif
 }
 void accepted(SafetyHookContext& ctx) noexcept {
-#if defined(_WIN64)
     if(draw.pulse && draw.overrode && ctx.rax==2)draw.accepted=true;
-#endif
 }
 
 bool module_hash(HMODULE module) {
@@ -67,7 +66,6 @@ bool code_matches(std::uintptr_t address,const std::array<std::uint8_t,N>& expec
     return ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),bytes.data(),N,&read) &&
         read==N && bytes==expected;
 }
-#if defined(_WIN64)
 std::vector<std::uint8_t> module_snapshot(HMODULE module) {
     MODULEINFO info{};
     if(!GetModuleInformation(GetCurrentProcess(),module,&info,sizeof(info)) ||
