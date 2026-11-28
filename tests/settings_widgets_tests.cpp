@@ -848,9 +848,13 @@ void independent_widgets() {
 #include "basic_independent_widgets.inc"
 
 void headset_aspect_widgets() {
+    const std::array profiles{
+        std::pair{global_configuration_path(),false},
+        std::pair{game_configuration_path(L"DeadSpace.exe"),false},
+        std::pair{game_configuration_path(L"DOOMTheDarkAges.exe"),true},
+    };
     for(bool compact:{false,true}) {
-        for(bool doom:{false,true}) {
-            const auto profile=game_configuration_path(doom?L"DOOMTheDarkAges.exe":L"DeadSpace.exe");
+        for(const auto& [profile,doom]:profiles) {
             ScopedConfigurationSelection select(profile);
             auto report=snapshot();
             report.desired.ofr_enabled=true;
@@ -863,11 +867,11 @@ void headset_aspect_widgets() {
                 view.draw();
                 view.select_tab("Reconstruction");
                 view.draw(true);
-                require(view.rendered_text.find("Headset aspect (experimental)")==std::string::npos,
+                require(view.rendered_text.find("Headset aspect")==std::string::npos,
                     "aspect trial lives outside Reconstruction");
                 view.select_tab("Overlay");
                 view.draw(true);
-                require(view.rendered_text.find("Headset aspect (experimental)")==std::string::npos,
+                require(view.rendered_text.find("Headset aspect")==std::string::npos,
                     "closed disclosure hides aspect trial");
                 if (advanced) {
                     view.activate("/Overlay_", "Experimental");
@@ -876,10 +880,10 @@ void headset_aspect_widgets() {
                     require(view.rendered_text.find("Reduce black bars")!=std::string::npos,
                         "experimental overlay group opened");
                 }
-                const bool shown=view.rendered_text.find("Headset aspect (experimental)")!=std::string::npos;
-                require(shown==(advanced && doom),"aspect trial available only for Doom in Advanced");
-                if(shown)require(view.rendered_text.find("Requires restart")!=std::string::npos,
-                    "aspect trial shows the restart badge");
+                const bool shown=view.rendered_text.find("Headset aspect")!=std::string::npos;
+                require(shown==advanced,"Advanced displays the aspect trial in every profile");
+                if(shown)require(view.rendered_text.find(doom ? "Requires restart" : "Select Doom profile")!=std::string::npos,
+                    "aspect trial shows the profile hint or restart badge");
             }
         }
     }

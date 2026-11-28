@@ -1143,14 +1143,14 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
-        if (realvr_aspect::supported_executable(configuration_path().stem().c_str())) {
-            constexpr Help headset_aspect{
-                "Headset aspect (experimental)",
-                "Use the headset's recommended aspect ratio for the first R.E.A.L. resolution preset. "
-                "Doom The Dark Ages with R.E.A.L. 2611.5.2.5692. The PPD slider controls the render size."};
-            changed |= toggle_row(p,"Headset aspect (experimental)","Headset aspect",
-                draft.realvr_match_headset_aspect,headset_aspect,false,"Requires restart");
-        }
+        const bool supported = realvr_aspect::supported_executable(configuration_path().stem().c_str());
+        constexpr Help headset_aspect{
+            "Headset aspect",
+            "Match the first R.E.A.L. resolution preset to the headset. Select the Doom The Dark Ages "
+            "profile to use it with R.E.A.L. 2611.5.2.5692. The PPD slider controls render size."};
+        changed |= toggle_row(p,"Headset aspect","Headset aspect",
+            draft.realvr_match_headset_aspect,headset_aspect,!supported,
+            supported ? "Requires restart" : "Select Doom profile");
         disclosure_end();
     }
     return changed;
