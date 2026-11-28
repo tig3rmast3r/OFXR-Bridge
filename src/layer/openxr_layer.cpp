@@ -3239,7 +3239,8 @@ std::shared_ptr<const xrfg::DlssMotionVectorFrame> resolve_eye_metadata(
     if(!release_token&&lookup==EyeMetadataLookup::release_identity_only) {
         if (!fresh_shared_binding || !guide_render) return {};
         return xrfg::resolve_luke_guide_render(key.guide_stream, key.guide_epoch,
-            key.producer_owner, *guide_render, queue, device, key.producer);
+            key.producer_owner, *guide_render, queue, device,
+            key.shared_render_identity ? key.producer : 0);
     }
     if (token) {
         auto guide = xrfg::resolve_luke_guide_token(token, queue, device);

@@ -2432,8 +2432,10 @@ void test_luke_interleaved_origins(D3D12WarpFixture& fixture, unsigned native_sp
                 binding.observe(key, frame->source_clock_sequence, frame->source_clock_sequence);
                 require(binding.accepts(1, 9) && !binding.accepts(1, 10) && !binding.accepts(2, 9),
                     "two exact anchors did not bind one compositor stream and producer");
-                require(!binding.accepts_fresh_render(1, 9, frame->source_clock_sequence + 1),
-                    "legacy clock binding must not bypass marker readbacks");
+                require(binding.accepts_fresh_render(1, 9, frame->source_clock_sequence + 1) &&
+                    !binding.accepts_fresh_render(1, 9, frame->source_clock_sequence) &&
+                    !binding.accepts_fresh_render(1, 9, frame->source_clock_sequence + 5),
+                    "confirmed source-clock binding must accept 1..4 forward steps and reject stale or jumped renders");
                 binding.observe(key, frame->source_clock_sequence, frame->source_clock_sequence + 1);
                 require(!binding.accepts(1, 9), "a marker disagreement retained the binding");
                 const xrfg::EyeGuideKey shared_key{9, frame->source_clock_owner, frame->stream, frame->epoch, 1, true};
