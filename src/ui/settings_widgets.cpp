@@ -1019,17 +1019,9 @@ bool framewarp(Panel& p) {
         reason(p,line);
     }
     ImGui::EndDisabled();
-    // Ignore queued navigation activations on the disabled reconstruction controls.
-    if(aer)changed=false;
-    else p.ui.draft=draft;
-    if (draft.advanced_mode && realvr_aspect::supported_executable(configuration_path().stem().c_str())) {
-        constexpr Help headset_aspect{
-            "Headset aspect (experimental)",
-            "Use the headset's recommended aspect ratio for the first R.E.A.L. resolution preset. "
-            "Doom The Dark Ages with R.E.A.L. 2611.5.2.5692. The PPD slider controls the render size."};
-        changed |= toggle_row(p,"Headset aspect (experimental)","Headset aspect",
-            p.ui.draft.realvr_match_headset_aspect,headset_aspect,false,"Requires restart");
-    }
+    // Ignore queued navigation activations as well as ordinary disabled input.
+    if(aer)return false;
+    p.ui.draft=draft;
     return changed;
 }
 
@@ -1151,6 +1143,14 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
+        if (realvr_aspect::supported_executable(configuration_path().stem().c_str())) {
+            constexpr Help headset_aspect{
+                "Headset aspect (experimental)",
+                "Use the headset's recommended aspect ratio for the first R.E.A.L. resolution preset. "
+                "Doom The Dark Ages with R.E.A.L. 2611.5.2.5692. The PPD slider controls the render size."};
+            changed |= toggle_row(p,"Headset aspect (experimental)","Headset aspect",
+                draft.realvr_match_headset_aspect,headset_aspect,false,"Requires restart");
+        }
         disclosure_end();
     }
     return changed;

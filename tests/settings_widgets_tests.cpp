@@ -863,6 +863,19 @@ void headset_aspect_widgets() {
                 view.draw();
                 view.select_tab("Reconstruction");
                 view.draw(true);
+                require(view.rendered_text.find("Headset aspect (experimental)")==std::string::npos,
+                    "aspect trial lives outside Reconstruction");
+                view.select_tab("Overlay");
+                view.draw(true);
+                require(view.rendered_text.find("Headset aspect (experimental)")==std::string::npos,
+                    "closed disclosure hides aspect trial");
+                if (advanced) {
+                    view.activate("/Overlay_", "Experimental");
+                    view.draw();
+                    view.draw(true);
+                    require(view.rendered_text.find("Reduce black bars")!=std::string::npos,
+                        "experimental overlay group opened");
+                }
                 const bool shown=view.rendered_text.find("Headset aspect (experimental)")!=std::string::npos;
                 require(shown==(advanced && doom),"aspect trial available only for Doom in Advanced");
                 if(shown)require(view.rendered_text.find("Requires restart")!=std::string::npos,
