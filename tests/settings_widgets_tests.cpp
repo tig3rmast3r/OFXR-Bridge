@@ -1,5 +1,6 @@
 #include "xrfg/settings_widgets.hpp"
 #include "xrfg/benchmark_suite.hpp"
+#include "xrfg/desktop_profiles.hpp"
 #include "xrfg/dlssg_profile.hpp"
 #include "xrfg/rife_model_catalog.hpp"
 #include <fstream>
