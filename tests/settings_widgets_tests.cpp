@@ -859,6 +859,7 @@ void headset_aspect_widgets() {
         std::pair{game_configuration_path(L"TheGreatCircle.exe"),true},
         std::pair{game_configuration_path(L"Outlaws.exe"),true},
         std::pair{game_configuration_path(L"Outlaws_Plus.exe"),true},
+        std::pair{game_configuration_path(L"KingdomCome.exe"),true},
     };
     for(bool compact:{false,true}) {
         for(const auto& [profile,supported]:profiles) {

@@ -4,8 +4,11 @@
 
 namespace xrfg::realvr_aspect {
 
-inline bool supported_executable(const wchar_t* name) noexcept {
-    if (!name) return false;
+enum class AspectTarget { unsupported, ratio_preset, kcd2_mode_list };
+
+inline AspectTarget target_for_executable(const wchar_t* name) noexcept {
+    if (!name) return AspectTarget::unsupported;
+    if (_wcsicmp(name, L"KingdomCome.exe") == 0) return AspectTarget::kcd2_mode_list;
     constexpr const wchar_t* executables[] = {
         L"DOOMTheDarkAges.exe",
         L"GhostOfTsushima.exe",
@@ -16,9 +19,9 @@ inline bool supported_executable(const wchar_t* name) noexcept {
         L"Outlaws_Plus.exe",
     };
     for (const auto* executable : executables) {
-        if (_wcsicmp(name, executable) == 0) return true;
+        if (_wcsicmp(name, executable) == 0) return AspectTarget::ratio_preset;
     }
-    return false;
+    return AspectTarget::unsupported;
 }
 
 } // namespace xrfg::realvr_aspect

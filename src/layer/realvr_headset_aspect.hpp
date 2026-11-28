@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -14,7 +16,32 @@
 
 namespace xrfg::realvr_aspect {
 
-enum class PresetResult { applied, already_applied, wrong_image, write_failed, protection_failed };
+enum class PresetResult { applied, already_applied, wrong_image, write_failed, protection_failed, module_unavailable };
+
+inline const IMAGE_NT_HEADERS64* realvr_image_headers(HMODULE module) noexcept {
+    const auto base = reinterpret_cast<const unsigned char*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (!module || dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        dos->e_lfanew > 4096 - static_cast<LONG>(sizeof(IMAGE_NT_HEADERS64))) {
+        return nullptr;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !GetProcAddress(module, "RealVRVersion")) {
+        return nullptr;
+    }
+    return nt;
+}
+
+inline bool readonly_image_data(HMODULE module, const void* address, std::size_t size) noexcept {
+    MEMORY_BASIC_INFORMATION region{};
+    return VirtualQuery(address, &region, sizeof(region)) == sizeof(region) &&
+        region.AllocationBase == module && region.Type == MEM_IMAGE &&
+        region.State == MEM_COMMIT && region.Protect == PAGE_READONLY &&
+        reinterpret_cast<std::uintptr_t>(address) + size <=
+            reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
+}
 
 inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uint32_t height) noexcept {
     struct PresetLayout {
@@ -49,35 +76,21 @@ inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uin
     const LONG64 aspect = (static_cast<LONG64>(denominator) << 32) | numerator;
 
     const auto base = reinterpret_cast<unsigned char*>(module);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (!module || dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
-        dos->e_lfanew > 4096 - static_cast<LONG>(sizeof(IMAGE_NT_HEADERS64))) {
-        return PresetResult::wrong_image;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        return PresetResult::wrong_image;
-    }
+    const auto* nt = realvr_image_headers(module);
+    if (!nt) return PresetResult::wrong_image;
 
     const auto layout = std::find_if(layouts.begin(), layouts.end(), [nt](const auto& candidate) {
         return candidate.timestamp == nt->FileHeader.TimeDateStamp &&
                candidate.image_size == nt->OptionalHeader.SizeOfImage;
     });
-    if (layout == layouts.end() || !GetProcAddress(module, "RealVRVersion") ||
+    if (layout == layouts.end() ||
         std::memcmp(base + layout->menu_rva, layout->menu_reference.data(), layout->menu_reference.size()) != 0 ||
         std::memcmp(base + layout->resize_rva, layout->resize_reference.data(), layout->resize_reference.size()) != 0) {
         return PresetResult::wrong_image;
     }
 
     auto* table = base + layout->table_rva;
-    MEMORY_BASIC_INFORMATION region{};
-    if (VirtualQuery(table, &region, sizeof(region)) != sizeof(region) ||
-        region.AllocationBase != base || region.Type != MEM_IMAGE ||
-        region.State != MEM_COMMIT || region.Protect != PAGE_READONLY ||
-        reinterpret_cast<std::uintptr_t>(table + sizeof(stock_aspects)) >
-            reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize) {
+    if (!readonly_image_data(module, table, sizeof(stock_aspects))) {
         return PresetResult::wrong_image;
     }
 
@@ -104,35 +117,135 @@ inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uin
     return prior == aspect ? PresetResult::already_applied : PresetResult::wrong_image;
 }
 
-inline bool supported_process() noexcept {
-    wchar_t executable[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
-    if (length == 0 || length == ARRAYSIZE(executable)) return false;
-    const auto* separator = std::wcsrchr(executable, L'\\');
-    return supported_executable(separator ? separator + 1 : executable);
+#if defined(_WIN64)
+namespace kcd2 {
+
+struct DisplayMode {
+    std::uint32_t width, height;
+    bool operator==(const DisplayMode&) const = default;
+};
+static_assert(sizeof(DisplayMode) == 8);
+using ModeProvider = std::uint32_t (*)(const void*, std::uint32_t, DisplayMode*) noexcept;
+constexpr std::uint32_t stock_mode_count = 14;
+inline std::atomic<ModeProvider> original_provider{};
+inline std::atomic<std::uint64_t> requested_mode{};
+
+inline std::uint32_t enumerate_with_headset_mode(
+    const void* manager, std::uint32_t index, DisplayMode* mode) noexcept {
+    const auto original = original_provider.load(std::memory_order_acquire);
+    const auto packed = requested_mode.load(std::memory_order_acquire);
+    const DisplayMode headset{static_cast<std::uint32_t>(packed >> 32), static_cast<std::uint32_t>(packed)};
+    DisplayMode scratch{};
+    if (!original) return 0;
+    const auto count = original(manager, index, mode ? mode : &scratch);
+    if (!packed || count != stock_mode_count) return count;
+
+    for (std::uint32_t base_index = 0; base_index < count; ++base_index) {
+        original(manager, base_index, &scratch);
+        if (scratch == headset) return count;
+    }
+    if (index == count && mode) *mode = headset;
+    return count + 1;
 }
 
-inline void apply(std::uint32_t width, std::uint32_t height) noexcept {
+// R.E.A.L. 2611.27.2.5768. KCD2Mgr supplies the same mode list to DXGI
+// GetDisplayModeList/GetDisplayModeList1 and Win32 EnumDisplaySettings.
+inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::uint32_t height) noexcept {
+    constexpr std::uint32_t slot_rva = 0x5cd470;
+    constexpr std::uint32_t provider_rva = 0x234240;
+    constexpr std::uint32_t type_name_rva = 0x7ab548;
+    constexpr char type_name[] = ".?AVKCD2Mgr@@";
+    constexpr unsigned char provider_prologue[] = {
+        0x40, 0x57, 0x48, 0x83, 0xec, 0x20, 0x44, 0x8b, 0x89, 0xf0, 0x01, 0x00, 0x00,
+        0xb8, 0x06, 0x00, 0x00, 0x00, 0x44, 0x3b, 0xc8, 0x49, 0x8b, 0xf8,
+        0x44, 0x0f, 0x47, 0xc8, 0x83, 0xfa, 0x02, 0x73,
+    };
+    static_assert(slot_rva % alignof(void*) == 0);
+    const auto* nt = realvr_image_headers(module);
+    const auto base = reinterpret_cast<unsigned char*>(module);
+    if (!width || !height || width > INT32_MAX || height > INT32_MAX ||
+        !nt || nt->FileHeader.TimeDateStamp != 0x6b08c074 || nt->OptionalHeader.SizeOfImage != 0x691f000 ||
+        std::memcmp(base + type_name_rva, type_name, sizeof(type_name)) != 0 ||
+        std::memcmp(base + provider_rva, provider_prologue, sizeof(provider_prologue)) != 0) {
+        return PresetResult::wrong_image;
+    }
+
+    auto* slot = reinterpret_cast<void* volatile*>(base + slot_rva);
+    auto* expected_address = static_cast<void*>(base + provider_rva);
+    auto* callback_address = reinterpret_cast<void*>(&enumerate_with_headset_mode);
+    const auto expected_provider = reinterpret_cast<ModeProvider>(expected_address);
+    const auto published_provider = original_provider.load(std::memory_order_acquire);
+    if (!readonly_image_data(module, base + slot_rva, sizeof(*slot)) ||
+        (published_provider && published_provider != expected_provider)) {
+        return PresetResult::wrong_image;
+    }
+    const auto current = *slot;
+    const auto packed = (std::uint64_t{width} << 32) | height;
+    if (current == callback_address && published_provider == expected_provider) {
+        requested_mode.store(packed, std::memory_order_release);
+        return PresetResult::already_applied;
+    }
+    if (current != expected_address) return PresetResult::wrong_image;
+
+    // The game can continue querying its list between OpenXR instances.
+    HMODULE retained{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(callback_address), &retained)) {
+        return PresetResult::write_failed;
+    }
+    DWORD protection{};
+    if (!VirtualProtect(base + slot_rva, sizeof(*slot), PAGE_WRITECOPY, &protection)) {
+        return PresetResult::write_failed;
+    }
+    original_provider.store(expected_provider, std::memory_order_release);
+    requested_mode.store(packed, std::memory_order_release);
+    const auto previous = InterlockedCompareExchangePointer(slot, callback_address, expected_address);
+    DWORD temporary_protection{};
+    if (!VirtualProtect(base + slot_rva, sizeof(*slot), protection, &temporary_protection)) {
+        if (previous == expected_address) {
+            InterlockedCompareExchangePointer(slot, expected_address, callback_address);
+            static_cast<void>(VirtualProtect(base + slot_rva, sizeof(*slot), protection, &temporary_protection));
+        }
+        return PresetResult::protection_failed;
+    }
+    return previous == expected_address ? PresetResult::applied : PresetResult::wrong_image;
+}
+
+} // namespace kcd2
+
+inline AspectTarget target_for_process() noexcept {
+    wchar_t executable[32768]{};
+    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+    if (length == 0 || length == ARRAYSIZE(executable)) return AspectTarget::unsupported;
+    const auto* separator = std::wcsrchr(executable, L'\\');
+    return target_for_executable(separator ? separator + 1 : executable);
+}
+
+inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_t height) noexcept {
     const auto loaded = xrfg::luke_dispatch_module();
     HMODULE module{};
     if (!loaded || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
             reinterpret_cast<LPCWSTR>(loaded), &module)) {
         OutputDebugStringW(L"OFXR headset aspect: R.E.A.L. module is not loaded.\n");
-        return;
+        return PresetResult::module_unavailable;
     }
     // Serialize instance creation attempts that could touch the same page.
     static SRWLOCK preset_lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&preset_lock);
-    const auto result = replace_preset(module, width, height);
+    const auto result = target == AspectTarget::kcd2_mode_list
+        ? kcd2::add_display_mode(module, width, height)
+        : replace_preset(module, width, height);
     ReleaseSRWLockExclusive(&preset_lock);
     FreeLibrary(module);
     switch (result) {
         case PresetResult::applied:
         case PresetResult::already_applied:
-            OutputDebugStringW(L"OFXR headset aspect: updated R.E.A.L. preset.\n");
+            OutputDebugStringW(target == AspectTarget::kcd2_mode_list
+                ? L"OFXR headset aspect: added KCD2 video mode.\n"
+                : L"OFXR headset aspect: updated R.E.A.L. preset.\n");
             break;
         case PresetResult::wrong_image:
-            OutputDebugStringW(L"OFXR headset aspect: unexpected R.E.A.L. build or preset data.\n");
+            OutputDebugStringW(L"OFXR headset aspect: unexpected R.E.A.L. build or mode data.\n");
             break;
         case PresetResult::write_failed:
             OutputDebugStringW(L"OFXR headset aspect: could not obtain a private writable page.\n");
@@ -140,7 +253,11 @@ inline void apply(std::uint32_t width, std::uint32_t height) noexcept {
         case PresetResult::protection_failed:
             OutputDebugStringW(L"OFXR headset aspect: could not restore the original page protection.\n");
             break;
+        case PresetResult::module_unavailable:
+            break;
     }
+    return result;
 }
+#endif
 
 } // namespace xrfg::realvr_aspect

@@ -1143,13 +1143,20 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
-        const bool supported = realvr_aspect::supported_executable(configuration_path().stem().c_str());
+        const auto aspect_target = realvr_aspect::target_for_executable(configuration_path().stem().c_str());
+        const bool supported = aspect_target != realvr_aspect::AspectTarget::unsupported;
         constexpr Help headset_aspect{
             "Headset aspect",
             "Match the first resolution preset to the headset. Requires R.E.A.L. 2611.27.2.5768. "
             "The PPD slider controls render size."};
+        constexpr Help kcd2_headset_aspect{
+            "Headset aspect",
+            "Adds the headset's recommended resolution to the game's video menu. Requires R.E.A.L. 2611.27.2.5768. "
+            "Select the new resolution after VR starts."};
         changed |= toggle_row(p,"Headset aspect","Headset aspect",
-            draft.realvr_match_headset_aspect,headset_aspect,!supported,
+            draft.realvr_match_headset_aspect,
+            aspect_target == realvr_aspect::AspectTarget::kcd2_mode_list ? kcd2_headset_aspect : headset_aspect,
+            !supported,
             supported ? "Requires restart" : "Select supported profile");
         disclosure_end();
     }

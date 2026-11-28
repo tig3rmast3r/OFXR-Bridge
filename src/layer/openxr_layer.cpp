@@ -6524,7 +6524,8 @@ void inspect_view_configuration(
         auto& logger = xrfg::bridge_flight_logger();
         const bool logging = logger.enabled();
 #if defined(_WIN64)
-        const bool match_aspect = xrfg::realvr_aspect::supported_process() &&
+        const auto aspect_target = xrfg::realvr_aspect::target_for_process();
+        const bool match_aspect = aspect_target != xrfg::realvr_aspect::AspectTarget::unsupported &&
             xrfg::autonomous::snapshot().desired.use_realvr_headset_aspect();
 #else
         const bool match_aspect = false;
@@ -6554,7 +6555,11 @@ void inspect_view_configuration(
             const auto right_height = views[1].recommendedImageRectHeight;
             if (width && height && right_width && right_height &&
                 std::uint64_t{width} * right_height == std::uint64_t{right_width} * height) {
-                xrfg::realvr_aspect::apply(width, height);
+                const auto result = xrfg::realvr_aspect::apply(aspect_target, width, height);
+                if (aspect_target == xrfg::realvr_aspect::AspectTarget::kcd2_mode_list) {
+                    logger.event(xrfg::BridgeFlightOperation::realvr_kcd2_mode_list,
+                        static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
+                }
             }
         }
 #endif

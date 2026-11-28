@@ -230,6 +230,7 @@ enum class BridgeFlightOperation : std::uint32_t {
     benchmark_command, // V558: a=requested revision,b=automatic suite active,c=run ID. Closes preceding interval before apply.
     benchmark_stages, // V608: a=game/preparation microseconds,b=delivery microseconds,c=revision; result=valid
     eye_frame_metadata, // a=swapchain, b=release serial, c=image/identity/token evidence
+    realvr_kcd2_mode_list, // result=PresetResult, a=headset width and height
 };
 
 struct BridgeFlightToken {
