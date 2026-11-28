@@ -9,6 +9,21 @@ Texture2DArray<float2> GameMotionVectors : register(t6);
 // interpolation for the other reconstruction paths' existing pixel contract.
 SamplerState HybridLinearClamp : register(s0);
 static bool hybrid_layout = false;
+static float2 hybrid_inv_prev_size = float2(1.0, 1.0);
+static float2 hybrid_inv_curr_size = float2(1.0, 1.0);
+
+void init_hybrid_current_size() {
+    uint cw, ch, cl;
+    CurrentFrame.GetDimensions(cw, ch, cl);
+    hybrid_inv_curr_size = 1.0 / max(float2(cw, ch), float2(1.0, 1.0));
+}
+
+void init_hybrid_frame_sizes() {
+    uint pw, ph, pl;
+    PreviousFrame.GetDimensions(pw, ph, pl);
+    hybrid_inv_prev_size = 1.0 / max(float2(pw, ph), float2(1.0, 1.0));
+    init_hybrid_current_size();
+}
 // FidelityFX Hybrid uses the 0.2 extra-surface budget; other entries keep two.
 #ifndef XRFG_HYBRID_MAX_SURFACE_SOLVES
 #define XRFG_HYBRID_MAX_SURFACE_SOLVES 2
@@ -32,6 +47,9 @@ Texture2DArray<uint> DepthSplat : register(t9);
 ByteAddressBuffer GameDepthRegion : register(t11);
 Texture2DArray<float2> InsetMotionVectors : register(t12);
 Texture2DArray<float> InsetDepth : register(t13);
+// Precomputed 1-bit per-texel silhouette-graze mask (1 = within 1 guide depth
+// texel of a nearer moving silhouette in Frame B; slice 0 = base, slice 1 = inset).
+Texture2DArray<uint> GrazeMask : register(t14);
 // Hybrid's HUD fix (0.2 V559, V573): the still mask BuildStillMask writes, at
 // half the output's resolution over the whole image, four slices per image
 // slice: 4s the texels whose edge has stayed in place for enough pairs in a
@@ -44,8 +62,10 @@ Texture2DArray<float> InsetDepth : register(t13);
 Texture2DArray<uint> StillMask : register(t10);
 RWTexture2D<float4> PackedColor : register(u0);
 #ifdef XRFG_DEPTH_SPLAT
-// The pass that writes the splat, with one slice per output of the bound eye.
+// The pass that writes the splat, with one slice per output of the bound eye,
+// plus the precomputed 1-bit silhouette-graze mask at u1.
 RWTexture2DArray<uint> DepthSplatOut : register(u0);
+RWTexture2DArray<uint> GrazeMaskOut : register(u1);
 #endif
 #ifdef XRFG_STILL_MASK
 // The passes that write the still mask, every image slice's.
@@ -249,10 +269,8 @@ float4 bilinear_previous_source(float2 coordinate, uint slice) {
         float2(0.0, 0.0),
         float2(float(Width - 1), float(Height - 1)));
     if (hybrid_layout) {
-        uint width, height, layers;
-        PreviousFrame.GetDimensions(width, height, layers);
         return PreviousFrame.SampleLevel(HybridLinearClamp,
-            float3((bounded + 0.5) / float2(width, height), float(slice)), 0.0);
+            float3((bounded + 0.5) * hybrid_inv_prev_size, float(slice)), 0.0);
     }
     int2 top_left = int2(floor(bounded));
     int2 bottom_right = min(
@@ -280,10 +298,8 @@ float4 bilinear_previous_source_extent(
         float2(0.0, 0.0),
         float2(extent - 1U));
     if (hybrid_layout) {
-        uint width, height, layers;
-        PreviousFrame.GetDimensions(width, height, layers);
         return PreviousFrame.SampleLevel(HybridLinearClamp,
-            float3((bounded + 0.5) / float2(width, height), float(slice)), 0.0);
+            float3((bounded + 0.5) * hybrid_inv_prev_size, float(slice)), 0.0);
     }
     int2 top_left = int2(floor(bounded));
     int2 bottom_right = min(
@@ -307,10 +323,8 @@ float4 bilinear_current_source(float2 coordinate, uint slice) {
         float2(0.0, 0.0),
         float2(float(Width - 1), float(Height - 1)));
     if (hybrid_layout) {
-        uint width, height, layers;
-        CurrentFrame.GetDimensions(width, height, layers);
         return CurrentFrame.SampleLevel(HybridLinearClamp,
-            float3((bounded + 0.5) / float2(width, height), float(slice)), 0.0);
+            float3((bounded + 0.5) * hybrid_inv_curr_size, float(slice)), 0.0);
     }
     int2 top_left = int2(floor(bounded));
     int2 bottom_right = min(
@@ -531,6 +545,7 @@ void PackFlowInput(uint3 thread_id : SV_DispatchThreadID) {
         if (source_coordinate.y < float(Height)) {
 #ifdef XRFG_HYBRID_QUARTER_INPUT
             hybrid_layout = true;
+            init_hybrid_current_size();
             // One hardware linear tap filters 2x2 pixels; at a quarter, four
             // of them cover the 4x4 the packed pixel stands for without 20
             // manual Load() fetches.
@@ -584,6 +599,7 @@ void PackNvidiaFlowInput(uint3 thread_id : SV_DispatchThreadID) {
     }
 #ifdef XRFG_HYBRID_PACK_LINEAR
     hybrid_layout = true;
+    init_hybrid_frame_sizes();
 #endif
 
     float4 previous_color = float4(0.0, 0.0, 0.0, 1.0);
@@ -817,8 +833,13 @@ float4 game_motion_output_rect() {
 // SynthesisFlags bit 29 signals t12/t13 and t11 bytes 16..95 are populated;
 // bit 30 signals DepthSplat (t9) carries an inset slice bank in its upper half;
 // bit 31 selects the inset slice bank during ClearDepthSplat/BuildDepthSplat.
+#ifdef XRFG_HYBRID_NO_FOVEATED_INSET
+bool foveated_inset_available() { return false; }
+bool depth_splat_inset_available() { return false; }
+#else
 bool foveated_inset_available() { return hybrid_layout && (SynthesisFlags & (1u << 29u)) != 0u; }
 bool depth_splat_inset_available() { return (SynthesisFlags & (1u << 30u)) != 0u; }
+#endif
 bool depth_splat_inset_pass() { return (SynthesisFlags & (1u << 31u)) != 0u; }
 
 float4 inset_output_rect() { return asfloat(GameDepthRegion.Load4(16)); }
@@ -1016,8 +1037,13 @@ bool hybrid_motion_invalid_at(float2 pixel) {
 // is inverted, larger nearer. SynthesisFlags bit 5: this eye's splat is at
 // t9; bits 27-28: which synthetic output this draw or splat pass is.
 bool game_depth_available() { return (GameMotionPadding & 0x8000u) != 0u; }
+#ifdef XRFG_HYBRID_NO_DEPTH_SEARCH
+bool depth_splat_available() { return false; }
+#else
 bool depth_splat_available() { return (SynthesisFlags & 32u) != 0u; }
-uint depth_splat_output() { return (SynthesisFlags >> 27) & 3u; }
+#endif
+uint depth_splat_outputs() { return (SynthesisFlags >> 25u) & 3u; }
+uint depth_splat_output() { return (SynthesisFlags >> 27u) & 3u; }
 // A surface is nearer than another by this factor, and its own samples in
 // A and B must agree within this (0.2's Nearer and Depth agreement).
 static const float kDepthNearerFactor = 1.5;
@@ -1465,8 +1491,19 @@ bool game_motion_surface_at(float2 pixel, float2 start, out float4 previous_colo
     float2 previous_coordinate = start;
     bool found = true;
     [unroll] for (uint step = 0; step < 3; ++step) {
+#ifdef XRFG_HYBRID_SINGLE_MOTION_LOAD
+        float2 backward;
+        if (hybrid_layout) {
+            bool mv_valid = true;
+            backward = game_motion_for_pixel_checked(endpoint, Slice, ViewIndex, mv_valid);
+            found = found && mv_valid;
+        } else {
+            backward = game_motion_for_pixel(endpoint, Slice, ViewIndex);
+        }
+#else
         found=found && !(hybrid_layout && hybrid_motion_invalid_at(endpoint));
         float2 backward = game_motion_for_pixel(endpoint, Slice, ViewIndex);
+#endif
         MappedCoordinate mapped = map_source_to_target(endpoint + backward, PreviousMappings[ViewIndex]);
         found = found && mapped.valid >= 0.5;
         previous_coordinate = mapped.coordinate;
@@ -1505,10 +1542,8 @@ uint depth_priority_rank(float nearness) {
 // trailing-edge disoccluded background and must use B alone without blending
 // the occluder from A.
 uint load_depth_splat_word(float2 coordinate, uint slice_index, bool frame_a_slice) {
-    uint sw, sh, slices;
-    DepthSplat.GetDimensions(sw, sh, slices);
-    bool has_inset = depth_splat_inset_available() && foveated_inset_available() && slices >= 4u;
-    uint base_slices = has_inset ? (slices >> 1u) : slices;
+    uint base_slices = max(depth_splat_outputs(), 1u) + 1u;
+    bool has_inset = depth_splat_inset_available() && foveated_inset_available();
     uint word = 0u;
     [branch] if (has_inset) {
         float2 iuv;
@@ -1516,11 +1551,11 @@ uint load_depth_splat_word(float2 coordinate, uint slice_index, bool frame_a_sli
             float2 ext = inset_depth_splat_extent();
             float2 limit = max(ceil(ext), float2(1.0, 1.0));
             int2 texel = int2(clamp(floor(iuv * ext), float2(0.0, 0.0), limit));
-            uint inset_slice = frame_a_slice ? (slices - 1u) : (base_slices + slice_index);
+            uint inset_slice = base_slices + (frame_a_slice ? (base_slices - 1u) : slice_index);
             word = DepthSplat.Load(int4(texel, int(inset_slice), 0));
         }
     }
-    if (word == 0u && (!frame_a_slice || base_slices > 1u)) {
+    if (word == 0u) {
         uint base_slice = frame_a_slice ? (base_slices - 1u) : slice_index;
         word = DepthSplat.Load(int4(coverage_mask_texel(coordinate), int(base_slice), 0));
     }
@@ -1543,96 +1578,30 @@ bool a_frame_occluded(float2 a_coord, float b_nearness, float2 b_displacement) {
     return occluded;
 }
 
-bool b_point_occluded(float2 coord, float ref_nearness, float2 ref_displacement, uint slice, uint view_index) {
-    float b_near = game_nearness(coord);
-    bool occluded = nearer(b_near, ref_nearness);
-    [branch] if (!occluded && depth_priority_rank(b_near) > depth_priority_rank(ref_nearness)) {
-        float2 b_motion = game_motion_for_pixel(coord, slice, view_index);
-        MappedCoordinate b_prev = map_source_to_target(
-            coord + b_motion, PreviousMappings[view_index]);
-        float2 b_disp = b_prev.valid >= 0.5 ? (b_prev.coordinate - coord) : ref_displacement;
-        occluded = length(b_disp - ref_displacement) > 3.0;
-    }
-    return occluded;
-}
-
 // True when `coord` sits on background within one guide depth texel of a
 // nearer foreground silhouette whose guide motion differs from `coord`'s own.
-// Bilinear / DLSS upscaled colour bleeds ~1-2 px past half-res depth texels,
-// so Frame B at `coord` can carry the foreground's AA fringe even though its
-// own depth texel is background.
-bool b_frame_silhouette_graze(float2 coord, float base_nearness) {
+// Precomputed once per game frame inside BuildDepthSplat into GrazeMask (t14)
+// so the synthesis pixel shader pays one R8_UINT load instead of 8-tap loops.
+bool b_frame_silhouette_graze_mask(float2 coord) {
     bool grazed = false;
-    static const int2 kOffsets[8] = {
-        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
-        int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
-    };
-    bool use_inset = false;
-    float2 iuv = float2(0.0, 0.0);
-    [branch] if (foveated_inset_available() && (inset_flags() & 2u) != 0u) {
-        use_inset = pixel_in_rect(coord, inset_output_rect(), iuv);
+    bool handled = false;
+    [branch] if (depth_splat_inset_available() && foveated_inset_available() && (inset_flags() & 2u) != 0u) {
+        float2 iuv;
+        if (pixel_in_rect(coord, inset_output_rect(), iuv)) {
+            float2 ext = inset_depth_splat_extent();
+            int2 max_tex = max(int2(ceil(ext)) - int2(1, 1), int2(0, 0));
+            int2 texel = clamp(int2(floor(iuv * ext)), int2(0, 0), max_tex);
+            grazed = GrazeMask.Load(int4(texel, 1, 0)) != 0u;
+            handled = true;
+        }
     }
-    [branch] if (use_inset) {
-        float4 dreg = inset_depth_rect();
-        int2 dmin = int2(dreg.xy);
-        int2 dmax = int2(dreg.xy + dreg.zw - 1.0);
-        int2 center = clamp(int2(dreg.xy + iuv * dreg.zw), dmin, dmax);
-        bool inverted = (inset_flags() & 4u) != 0u;
-        float4 mreg = inset_motion_rect();
-        float4 so = inset_scale_offset();
-        int2 mmin = int2(mreg.xy);
-        int2 mmax = int2(mreg.xy + mreg.zw - 1.0);
-        bool same_grid = all(abs(dreg - mreg) < 0.5);
-        int2 base_mt = same_grid ? center : clamp(int2(mreg.xy + iuv * mreg.zw), mmin, mmax);
-        bool base_mv_loaded = false;
-        float2 base_mv = float2(0.0, 0.0);
-        [unroll] for (uint k = 0; k < 8u; ++k) {
-            int2 nt = clamp(center + kOffsets[k], dmin, dmax);
-            float d = InsetDepth.Load(int4(nt, 0, 0));
-            float n_near = inverted ? d : 1.0 - d;
-            if (nearer(n_near, base_nearness)) {
-                if (!base_mv_loaded) {
-                    float2 raw0 = InsetMotionVectors.Load(int4(base_mt, 0, 0));
-                    base_mv = all(isfinite(raw0)) ? raw0 * so.xy : float2(0.0, 0.0);
-                    base_mv_loaded = true;
-                }
-                int2 n_mt = same_grid ? nt : clamp(int2(mreg.xy + ((float2(nt) - dreg.xy + 0.5) / max(dreg.zw, float2(1.0, 1.0))) * mreg.zw), mmin, mmax);
-                float2 raw1 = InsetMotionVectors.Load(int4(n_mt, 0, 0));
-                float2 n_mv = all(isfinite(raw1)) ? raw1 * so.xy : base_mv;
-                if (length(n_mv - base_mv) > 1.5) {
-                    grazed = true;
-                }
-            }
-        }
-    } else {
-        float4 dreg = game_depth_region();
-        int2 dmin = int2(dreg.xy);
-        int2 dmax = int2(dreg.xy + dreg.zw - 1.0);
-        int2 center = game_depth_texel(coord);
-        bool inverted = (GameMotionPadding & 0x80000000u) != 0u;
-        float4 mreg = GameMotionRect;
-        int2 mmin = int2(mreg.xy);
-        int2 mmax = int2(mreg.xy + mreg.zw - 1.0);
-        bool same_grid = all(abs(dreg - mreg) < 0.5);
-        bool base_mv_loaded = false;
-        float2 base_mv = float2(0.0, 0.0);
-        [unroll] for (uint k = 0; k < 8u; ++k) {
-            int2 nt = clamp(center + kOffsets[k], dmin, dmax);
-            float d = GameDepth.Load(int4(nt, 0, 0));
-            float n_near = inverted ? d : 1.0 - d;
-            if (nearer(n_near, base_nearness)) {
-                if (!base_mv_loaded) {
-                    base_mv = game_motion_texel(coord);
-                    base_mv_loaded = true;
-                }
-                int2 n_mt = same_grid ? nt : clamp(int2(mreg.xy + ((float2(nt) - dreg.xy + 0.5) / max(dreg.zw, float2(1.0, 1.0))) * mreg.zw), mmin, mmax);
-                float2 raw1 = GameMotionVectors.Load(int4(n_mt, 0, 0));
-                float2 n_mv = all(isfinite(raw1)) ? raw1 * GameMotionScale : base_mv;
-                if (length(n_mv - base_mv) > 1.5) {
-                    grazed = true;
-                }
-            }
-        }
+    if (!handled) {
+        float4 output_rect = game_motion_output_rect();
+        float2 uv = (coord - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
+        float2 ext = depth_splat_extent();
+        int2 max_tex = max(int2(ceil(ext)) - int2(1, 1), int2(0, 0));
+        int2 texel = clamp(int2(floor(uv * ext)), int2(0, 0), max_tex);
+        grazed = GrazeMask.Load(int4(texel, 0, 0)) != 0u;
     }
     return grazed;
 }
@@ -2073,11 +2042,15 @@ float4 synthesize_midpoint(
                         // parity (which lands on the occluder when the
                         // background moves faster than the foreground).
                         float covered_nearness = 0.0;
+                        const bool splat_active = hybrid_layout && game_depth_available() &&
+                            depth_splat_available() && repeated_capture_flag() == 0;
+                        const float b_near = (splat_active || (!camera_explains && solve_residual >= 0.5 &&
+                            hybrid_layout && game_depth_available())) ? game_nearness(b_coordinate) : 0.0;
                         if (!camera_explains && solve_residual >= 0.5) {
                             float2 covered_displacement = last_displacement;
                             bool covered_resolved = false;
                             if (hybrid_layout && game_depth_available()) {
-                                float curr_near = game_nearness(b_coordinate);
+                                float curr_near = b_near;
                                 float prev_near = game_nearness(previous_step_endpoint);
                                 if (prev_near < curr_near) {
                                     covered_displacement = previous_step_displacement;
@@ -2096,8 +2069,7 @@ float4 synthesize_midpoint(
                                     // background — use an unobstructed sample
                                     // at `pixel` itself instead.
                                     float2 covered_b = pixel - (1.0 - synthesis_fraction()) * covered_displacement;
-                                    bool b_occluded = b_point_occluded(
-                                        covered_b, covered_nearness, covered_displacement, Slice, ViewIndex);
+                                    bool b_occluded = nearer(game_nearness(covered_b), covered_nearness);
                                     if (!b_occluded) {
                                         CameraSample covered_current = sample_current_target(
                                             covered_b, Slice, ViewIndex);
@@ -2109,31 +2081,13 @@ float4 synthesize_midpoint(
                                             covered_resolved = true;
                                         }
                                     } else {
-                                        bool pixel_b_occluded = b_point_occluded(
-                                            pixel, covered_nearness, covered_displacement, Slice, ViewIndex);
-                                        if (!pixel_b_occluded) {
-                                            output_color = saturate(current_fallback.color);
+                                        output_color = saturate(current_fallback.color);
+                                        if (!nearer(game_nearness(pixel), covered_nearness)) {
 #ifdef XRFG_HYBRID_EXPLAINED_SCORING
                                             last_disagreement = 0.0;
 #endif
-                                            covered_resolved = true;
-                                        } else if (!a_frame_occluded(pixel, covered_nearness, covered_displacement)) {
-                                            CameraSample prev_at_pixel = sample_previous_target(pixel, Slice, ViewIndex);
-                                            if (prev_at_pixel.valid >= 0.5) {
-                                                output_color = saturate(prev_at_pixel.color);
-#ifdef XRFG_HYBRID_EXPLAINED_SCORING
-                                                last_disagreement = 0.0;
-#endif
-                                                covered_resolved = true;
-                                            }
-                                        } else {
-                                            // Both warped endpoints and `pixel`
-                                            // itself are occluded in A and B;
-                                            // keep current_fallback without
-                                            // claiming zero disagreement.
-                                            output_color = saturate(current_fallback.color);
-                                            covered_resolved = true;
                                         }
+                                        covered_resolved = true;
                                     }
                                 }
                             }
@@ -2152,31 +2106,28 @@ float4 synthesize_midpoint(
                                 if (covered.valid >= 0.5) output_color = saturate(covered.color);
 #endif
                             }
-                        } else if (!camera_explains && hybrid_layout && game_depth_available() &&
-                                   depth_splat_available() && repeated_capture_flag() == 0 &&
-                                   a_frame_occluded(a_coordinate, game_nearness(b_coordinate), last_displacement)) {
+                        } else if (!camera_explains && splat_active &&
+                                   a_frame_occluded(a_coordinate, b_near, last_displacement)) {
                             // Trailing-edge disocclusion: a nearer surface
                             // occupied a_coordinate in Frame A, so A shows the
                             // occluder rather than this background surface.
                             // B alone explains it unless b_coordinate itself is
                             // grazing a nearer moving silhouette's AA fringe in
                             // B, in which case prefer an unoccluded `pixel` in B.
-                            float b_near = game_nearness(b_coordinate);
                             bool use_pixel_fallback = false;
                             [branch] if (disagreement > 0.02 &&
-                                         b_frame_silhouette_graze(b_coordinate, b_near) &&
-                                         !b_point_occluded(pixel, b_near, last_displacement, Slice, ViewIndex) &&
-                                         !b_frame_silhouette_graze(pixel, b_near)) {
+                                         b_frame_silhouette_graze_mask(b_coordinate) &&
+                                         !nearer(game_nearness(pixel), b_near) &&
+                                         !b_frame_silhouette_graze_mask(pixel)) {
                                 use_pixel_fallback = true;
                             }
                             output_color = saturate(use_pixel_fallback ? current_fallback.color : current_sample.color);
 #ifdef XRFG_HYBRID_EXPLAINED_SCORING
                             last_disagreement = 0.0;
 #endif
-                        } else if (!camera_explains && hybrid_layout && game_depth_available() &&
-                                   depth_splat_available() && repeated_capture_flag() == 0 &&
+                        } else if (!camera_explains && splat_active &&
                                    disagreement > 0.02 &&
-                                   b_frame_silhouette_graze(b_coordinate, game_nearness(b_coordinate))) {
+                                   b_frame_silhouette_graze_mask(b_coordinate)) {
                             // Leading-edge AA fringe: b_coordinate landed within
                             // one guide texel of a nearer moving silhouette in B
                             // while Frame A at a_coordinate is unobstructed
@@ -2247,11 +2198,10 @@ float4 synthesize_midpoint(
                         // at this texel at this instant; where it is nearer than
                         // the answer by the margin, one solve from where it is
                         // in B, held to its own agreement.
-                        if (hybrid_layout && game_depth_available() && depth_splat_available() &&
-                            repeated_capture_flag() == 0) {
+                        if (splat_active) {
                             float4 splat_color;
                             float ref_nearness = (!camera_explains && solve_residual >= 0.5)
-                                ? covered_nearness : game_nearness(b_coordinate);
+                                ? covered_nearness : b_near;
                             if (try_depth_splat_surface(pixel, ref_nearness, splat_color)) {
                                 output_color = splat_color;
                                 // Verified by depth and its own samples, so the
@@ -2330,6 +2280,7 @@ bool try_invalid_motion_depth_splat(FullscreenVertex input, out float4 color) {
 // The vectors keep a tie.
 float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
     hybrid_layout = true;
+    init_hybrid_frame_sizes();
     if (hybrid_motion_invalid_at(input.position.xy - .5)) {
         float4 splat_color;
         if (try_invalid_motion_depth_splat(input, splat_color)) return splat_color;
@@ -2347,6 +2298,7 @@ float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
 // the Hybrid route: the OFXR engine's flow branch, quality and direction.
 float4 synthesize_hybrid_nvidia(FullscreenVertex input, bool bidirectional, bool fast) {
     hybrid_layout = true;
+    init_hybrid_frame_sizes();
     float4 result = float4(0.0, 0.0, 0.0, 1.0);
     [branch] if (hybrid_motion_invalid_at(input.position.xy - .5)) {
         float4 splat_color;
@@ -2455,59 +2407,157 @@ float4 ReprojectGeneratedWithLateHudPS(FullscreenVertex input) : SV_Target {
 [numthreads(8, 8, 1)]
 void ClearDepthSplat(uint3 id : SV_DispatchThreadID) {
     hybrid_layout = true;
-    uint sw, sh, total_slices;
-    DepthSplatOut.GetDimensions(sw, sh, total_slices);
     bool inset_pass = depth_splat_inset_pass();
     float2 limit = ceil(inset_pass ? inset_depth_splat_extent() : depth_splat_extent());
-    uint slice = depth_splat_output() + (inset_pass ? (total_slices >> 1u) : 0u);
-    if (float(id.x) <= limit.x && float(id.y) <= limit.y) {
-        DepthSplatOut[uint3(id.xy, slice)] = 0u;
+    if (float(id.x) > limit.x || float(id.y) > limit.y) return;
+    uint outputs = max(depth_splat_outputs(), 1u);
+    uint slices_per_eye = outputs + 1u;
+    uint slice_base = inset_pass ? slices_per_eye : 0u;
+    [loop] for (uint s = 0u; s < slices_per_eye; ++s) {
+        DepthSplatOut[uint3(id.xy, slice_base + s)] = 0u;
     }
 }
 
+groupshared float gs_depth_near[10][10];
+
 [numthreads(8, 8, 1)]
-void BuildDepthSplat(uint3 id : SV_DispatchThreadID) {
+void BuildDepthSplat(
+    uint3 id : SV_DispatchThreadID,
+    uint3 gtid : SV_GroupThreadID,
+    uint3 gid : SV_GroupID) {
     hybrid_layout = true;
-    uint sw, sh, total_slices;
-    DepthSplatOut.GetDimensions(sw, sh, total_slices);
     bool inset_pass = depth_splat_inset_pass();
     float2 extent = inset_pass ? inset_depth_splat_extent() : depth_splat_extent();
+    uint outputs = max(depth_splat_outputs(), 1u);
+    uint packed_frac = (SynthesisFlags >> 8u) & 0xffffu;
+    bool fused = (outputs == 1u) || (packed_frac == 0u);
+    bool write_graze = fused || (depth_splat_output() == 0u);
+    float4 dreg = inset_pass ? inset_depth_rect() : game_depth_region();
+    int2 dmin = int2(dreg.xy);
+    int2 dmax = int2(dreg.xy + dreg.zw - 1.0);
+    bool inverted = inset_pass
+        ? ((inset_flags() & 4u) != 0u)
+        : ((GameMotionPadding & 0x80000000u) != 0u);
+    bool same_extent = all(abs(dreg.zw - extent) < 0.5);
+    [branch] if (write_graze && same_extent) {
+        int2 group_origin = dmin + int2(gid.xy) * 8 - int2(1, 1);
+        uint flat_tid = gtid.y * 8u + gtid.x;
+        for (uint idx = flat_tid; idx < 100u; idx += 64u) {
+            int2 loc = int2(idx % 10u, idx / 10u);
+            int2 gpos = clamp(group_origin + loc, dmin, dmax);
+            float dg = inset_pass
+                ? InsetDepth.Load(int4(gpos, 0, 0))
+                : GameDepth.Load(int4(gpos, 0, 0));
+            gs_depth_near[loc.y][loc.x] = inverted ? dg : 1.0 - dg;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (float(id.x) >= extent.x || float(id.y) >= extent.y) return;
     // The output pixel under this texel's centre: game_motion_texel's map,
     // inverted.
     float4 output_rect = inset_pass ? inset_output_rect() : game_motion_output_rect();
     float2 uv = (float2(id.xy) + 0.5) / max(extent, float2(1.0, 1.0));
     float2 pixel = output_rect.xy + uv * output_rect.zw - 0.5;
-    float2 motion;
     float nearness;
+    if (write_graze && same_extent) {
+        nearness = gs_depth_near[gtid.y + 1u][gtid.x + 1u];
+    } else {
+        int2 dtex = clamp(int2(dreg.xy + uv * dreg.zw), dmin, dmax);
+        float d = inset_pass
+            ? InsetDepth.Load(int4(dtex, 0, 0))
+            : GameDepth.Load(int4(dtex, 0, 0));
+        nearness = inverted ? d : 1.0 - d;
+    }
+    if (write_graze) {
+        float4 mreg = inset_pass ? inset_motion_rect() : GameMotionRect;
+        int2 mmin = int2(mreg.xy);
+        int2 mmax = int2(mreg.xy + mreg.zw - 1.0);
+        float2 mv_scale = inset_pass ? inset_scale_offset().xy : GameMotionScale;
+        bool same_grid = all(abs(dreg - mreg) < 0.5);
+        int2 center = same_extent ? clamp(dmin + int2(id.xy), dmin, dmax)
+                                  : clamp(int2(dreg.xy + uv * dreg.zw), dmin, dmax);
+        int2 base_mt = same_grid ? center : clamp(int2(mreg.xy + uv * mreg.zw), mmin, mmax);
+        bool base_mv_loaded = false;
+        float2 base_mv = float2(0.0, 0.0);
+        bool grazed = false;
+        [unroll] for (int dy = -1; dy <= 1; ++dy) {
+            [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                if ((dx == 0 && dy == 0) || grazed) continue;
+                float n_near;
+                int2 nt = clamp(center + int2(dx, dy), dmin, dmax);
+                if (same_extent) {
+                    n_near = gs_depth_near[int(gtid.y) + 1 + dy][int(gtid.x) + 1 + dx];
+                } else {
+                    float nd = inset_pass
+                        ? InsetDepth.Load(int4(nt, 0, 0))
+                        : GameDepth.Load(int4(nt, 0, 0));
+                    n_near = inverted ? nd : 1.0 - nd;
+                }
+                if (nearer(n_near, nearness)) {
+                    if (!base_mv_loaded) {
+                        float2 raw0 = inset_pass
+                            ? InsetMotionVectors.Load(int4(base_mt, 0, 0))
+                            : GameMotionVectors.Load(int4(base_mt, 0, 0));
+                        base_mv = all(isfinite(raw0)) ? raw0 * mv_scale : float2(0.0, 0.0);
+                        base_mv_loaded = true;
+                    }
+                    int2 n_mt = same_grid ? nt
+                        : clamp(int2(mreg.xy + ((float2(nt) - dreg.xy + 0.5) / max(dreg.zw, float2(1.0, 1.0))) * mreg.zw), mmin, mmax);
+                    float2 raw1 = inset_pass
+                        ? InsetMotionVectors.Load(int4(n_mt, 0, 0))
+                        : GameMotionVectors.Load(int4(n_mt, 0, 0));
+                    float2 n_mv = all(isfinite(raw1)) ? raw1 * mv_scale : base_mv;
+                    if (length(n_mv - base_mv) > 1.5) {
+                        grazed = true;
+                    }
+                }
+            }
+        }
+        GrazeMaskOut[uint3(id.xy, inset_pass ? 1u : 0u)] = grazed ? 1u : 0u;
+    }
+    float2 motion;
     if (inset_pass) {
         bool valid = true;
         motion = inset_motion_for_uv(uv, valid);
         if (!valid) return;
-        float4 dreg = inset_depth_rect();
-        int2 dtex = int2(clamp(dreg.xy + uv * dreg.zw, dreg.xy, dreg.xy + dreg.zw - 1.0));
-        float d = InsetDepth.Load(int4(dtex, 0, 0));
-        nearness = (inset_flags() & 4u) != 0u ? d : 1.0 - d;
     } else {
         motion = game_motion_for_pixel(pixel, Slice, ViewIndex);
         if (hybrid_motion_invalid_at(pixel)) return;
-        nearness = game_nearness(pixel);
     }
     MappedCoordinate previous = map_source_to_target(pixel + motion, PreviousMappings[ViewIndex]);
     if (previous.valid < 0.5) return;
     float2 displacement = previous.coordinate - pixel;
     uint word = coverage_mask_word(displacement,
         coverage_mask_depth_priority(nearness));
-    float2 midpoint = pixel + (1.0 - synthesis_fraction()) * displacement;
     float2 per_pixel = extent / max(output_rect.zw, float2(1.0, 1.0));
-    float2 at = (midpoint - output_rect.xy + 0.5) * per_pixel;
     int2 limit = int2(ceil(extent));
-    int2 base = int2(floor(at - 0.5));
-    uint slice = depth_splat_output() + (inset_pass ? (total_slices >> 1u) : 0u);
-    [unroll] for (uint corner = 0; corner < 4; ++corner) {
-        int2 texel = base + int2(corner & 1u, corner >> 1);
-        if (all(texel >= 0) && all(texel <= limit)) {
-            InterlockedMax(DepthSplatOut[uint3(uint2(texel), slice)], word);
+    uint slices_per_eye = outputs + 1u;
+    uint slice_base = inset_pass ? slices_per_eye : 0u;
+    if (fused) {
+        [loop] for (uint s = 0u; s < slices_per_eye; ++s) {
+            float frac = (s == outputs) ? 0.0
+                : (outputs == 1u ? synthesis_fraction() : float(s + 1u) / float(outputs + 1u));
+            float2 midpoint = pixel + (1.0 - frac) * displacement;
+            float2 at = (midpoint - output_rect.xy + 0.5) * per_pixel;
+            int2 base = int2(floor(at - 0.5));
+            uint slice = slice_base + s;
+            [unroll] for (uint corner = 0; corner < 4; ++corner) {
+                int2 texel = base + int2(corner & 1u, corner >> 1);
+                if (all(texel >= 0) && all(texel <= limit)) {
+                    InterlockedMax(DepthSplatOut[uint3(uint2(texel), slice)], word);
+                }
+            }
+        }
+    } else {
+        float2 midpoint = pixel + (1.0 - synthesis_fraction()) * displacement;
+        float2 at = (midpoint - output_rect.xy + 0.5) * per_pixel;
+        int2 base = int2(floor(at - 0.5));
+        uint slice = slice_base + depth_splat_output();
+        [unroll] for (uint corner = 0; corner < 4; ++corner) {
+            int2 texel = base + int2(corner & 1u, corner >> 1);
+            if (all(texel >= 0) && all(texel <= limit)) {
+                InterlockedMax(DepthSplatOut[uint3(uint2(texel), slice)], word);
+            }
         }
     }
 }
@@ -2673,6 +2723,7 @@ uint judge_still_age(
 [numthreads(8, 8, 1)]
 void BuildStillMask(uint3 id : SV_DispatchThreadID) {
     hybrid_layout = true;
+    init_hybrid_frame_sizes();
     uint2 size = (uint2(Width, Height) + 1u) / 2u;
     if (id.x >= size.x || id.y >= size.y) return;
     // The texel's even pixel, on a pixel centre: between two the samples blur
@@ -2839,6 +2890,7 @@ groupshared uint eye_order_counts[3];
 [numthreads(8, 8, 1)]
 void MeasureEyeOrder(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     hybrid_layout = true;
+    init_hybrid_frame_sizes();
     if (index < 3u) eye_order_counts[index] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint vote = eye_order_vote(id.xy);
