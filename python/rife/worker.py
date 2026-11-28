@@ -294,6 +294,8 @@ class Runner:
                 self._clear_torch()
             result = {"optimizing": any(r.get("optimizing", False) for r in results),
                       "backend": "tensorrt" if all(r.get("backend") == "tensorrt" for r in results) else "torch"}
+            if result["optimizing"] and self.trt is not None:
+                result.update(self.trt.compile_progress())
             errors = [r["optimization_error"] for r in results if r.get("optimization_error")]
             if errors:
                 result["optimization_error"] = errors[-1]
@@ -337,6 +339,8 @@ class Runner:
         if complete and backend == "tensorrt" and self.net is not None:
             self._clear_torch()
         result = {"optimizing": bool(optimizing), "backend": backend} if self.optimization_enabled else {}
+        if complete and optimizing and self.trt is not None:
+            result.update(self.trt.compile_progress())
         if model == 3 and self.trt is not None and self.trt.note:
             result["optimization_error"] = self.trt.note
         if request.get("memory") and self.memory:

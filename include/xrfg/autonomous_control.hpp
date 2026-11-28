@@ -3,6 +3,7 @@
 #include "xrfg/gpu_usage_status.hpp"
 #include "xrfg/cpu_usage_status.hpp"
 #include "xrfg/keybinds.hpp"
+#include "xrfg/rife_compile_progress.hpp"
 
 #include <array>
 #include <cstdint>
@@ -42,6 +43,10 @@ inline constexpr float kDefaultMenuScale = .75F;
 struct Settings {
     bool enabled{true};
     bool advanced_mode{}; // Global INI-only AdvancedMode; mirrored into each UI snapshot
+    bool realvr_match_headset_aspect{}; // Experimental, per-game, read at session creation
+    [[nodiscard]] bool use_realvr_headset_aspect() const noexcept {
+        return advanced_mode && realvr_match_headset_aspect;
+    }
     bool afw_only{}; // per-game startup choice, independent of Neural Rendering
     bool independent_pacing{}; // startup-only; sanitize forces ON outside Advanced
     bool independent_acquire_fix{true}; // retired INI compatibility; corrected acquire is always enabled
@@ -196,6 +201,7 @@ struct RuntimeStatus {
     bool afw_only_session{}; // active startup latch, including Independent terminal reconstruction
     bool rife_execution_active{}; // a fresh, live worker receipt exists (false is not proof of Torch)
     unsigned rife_error{}; // fresh receipt: 1 timeout, 2 unavailable, 3 optimization failure
+    RifeCompileProgress rife_compile{};
     int osr_mode{-1},osr_lower_quality{-1}; // last successfully submitted reconstruction
     AerFramegenEvidenceSnapshot ofr_evidence{};
     bool ofr_running{}; // confirmed retimed output, not preparation or flag alone

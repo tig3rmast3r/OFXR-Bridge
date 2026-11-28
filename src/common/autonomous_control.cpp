@@ -83,7 +83,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 113401;
+constexpr std::uint32_t kAbi = 113801;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -568,6 +568,7 @@ Settings parse_settings(std::string_view text) {
         if(key=="single_director") legacy_single_director=number!=0;
 #define READ_FIELD(name) if (key == #name) value.name = static_cast<decltype(value.name)>(number);
         READ_FIELD(independent_pacing) READ_FIELD(independent_acquire_fix) READ_FIELD(pacing_buffer) READ_FIELD(increase_buffer) READ_FIELD(enabled) READ_FIELD(afw_only) READ_FIELD(backend) READ_FIELD(motion_vectors)
+        READ_FIELD(realvr_match_headset_aspect)
         READ_FIELD(frame_generation) READ_FIELD(rife_resolution) READ_FIELD(rife_multiplier) READ_FIELD(rife_model) READ_FIELD(hybrid_backend) READ_FIELD(preset) READ_FIELD(scale)
         READ_FIELD(pacing_mode) READ_FIELD(backward) READ_FIELD(separate_synthesis) READ_FIELD(lower_vram) READ_FIELD(prefer_fps)
         READ_FIELD(triple_frame_gen) READ_FIELD(native_scale) READ_FIELD(frame_multiplier) READ_FIELD(hybrid_depth_search) READ_FIELD(hybrid_hud_fix) READ_FIELD(r19_camera)
@@ -614,6 +615,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     if(include_global_ui)output<<"AdvancedMode="<<value.advanced_mode<<'\n';
 #define WRITE_FIELD(name) output << #name << '=' << value.name << '\n';
     WRITE_FIELD(independent_pacing) WRITE_FIELD(independent_acquire_fix) WRITE_FIELD(pacing_buffer) WRITE_FIELD(increase_buffer) WRITE_FIELD(enabled) WRITE_FIELD(afw_only) WRITE_FIELD(backend) WRITE_FIELD(motion_vectors)
+    WRITE_FIELD(realvr_match_headset_aspect)
     WRITE_FIELD(frame_generation) WRITE_FIELD(rife_resolution) WRITE_FIELD(rife_multiplier) WRITE_FIELD(rife_model) WRITE_FIELD(hybrid_backend) WRITE_FIELD(preset) WRITE_FIELD(scale)
     WRITE_FIELD(pacing_mode) WRITE_FIELD(backward) WRITE_FIELD(separate_synthesis) WRITE_FIELD(lower_vram) WRITE_FIELD(prefer_fps)
     WRITE_FIELD(triple_frame_gen) WRITE_FIELD(native_scale) WRITE_FIELD(frame_multiplier) WRITE_FIELD(hybrid_depth_search) WRITE_FIELD(hybrid_hud_fix) WRITE_FIELD(r19_camera)
@@ -896,6 +898,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     MERGE_FIELD(afw_mode) MERGE_FIELD(afw_debug) MERGE_FIELD(afw_clear_before_warping)
     MERGE_FIELD(afw_ignore_motion_threshold) MERGE_FIELD(afw_depth_dilate_mode) MERGE_FIELD(afw_shading_rate)
     MERGE_FIELD(ofr_enabled) MERGE_FIELD(ofr_backend) MERGE_FIELD(ofr_scale) MERGE_FIELD(ofr_swap)
+    MERGE_FIELD(realvr_match_headset_aspect)
         MERGE_FIELD(luke_osr) MERGE_FIELD(luke_osr_lower_quality) MERGE_FIELD(luke_osr_cover) MERGE_FIELD(luke_osr_trim) MERGE_FIELD(luke_osr_fill) MERGE_FIELD(luke_advanced)
     MERGE_FIELD(nr_enabled) MERGE_FIELD(nr_second_pass) MERGE_FIELD(nr_before_sr) MERGE_FIELD(nr_intensity)
     MERGE_FIELD(nr_preset) MERGE_FIELD(nr_style) MERGE_FIELD(nr_local_structure)
@@ -1687,7 +1690,28 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
         if(r.rife_error==1)add("TensorRT compilation timed out; PyTorch fallback");
         else if(r.rife_error==2)add("TensorRT unavailable; PyTorch fallback");
         else if(r.rife_error)add("TensorRT optimization failed; PyTorch fallback (see RIFECache build log)");
-        else if(r.rife_optimizing)add("Optimizing, please wait");
+        else if (r.rife_optimizing) {
+            const auto& compile = r.rife_compile;
+            if (compile.limit_seconds && !r.pending && r.applied_revision == s.revision &&
+                r.generation_state != GenerationState::paused) {
+                const char* phase = "compiling";
+                switch (compile.phase) {
+                case RifeCompilePhase::waiting: phase = "waiting for builder"; break;
+                case RifeCompilePhase::loading: phase = "loading compiler"; break;
+                case RifeCompilePhase::exporting: phase = "exporting ONNX"; break;
+                case RifeCompilePhase::building: phase = "building engine"; break;
+                default: break;
+                }
+                const unsigned elapsed = std::min(compile.elapsed_seconds, compile.limit_seconds);
+                const unsigned limit = compile.limit_seconds;
+                char progress[64]{};
+                std::snprintf(progress,sizeof(progress),"RIFE %s %u:%02u / %u:%02u",
+                    phase,elapsed/60,elapsed%60,limit/60,limit%60);
+                add(progress);
+            } else {
+                add("Optimizing, please wait");
+            }
+        }
         else if(r.rife_vulkan)add("Vulkan RIFE (experimental)");
         else if(r.rife_tensorrt)add("TensorRT FP16");
     }

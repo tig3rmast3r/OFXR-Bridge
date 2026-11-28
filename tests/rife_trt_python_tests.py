@@ -140,10 +140,34 @@ class BackendTests(unittest.TestCase):
         process = self.process()
         with patch("trt_backend.subprocess.Popen", return_value=process) as popen:
             self.backend.try_infer(self.a, self.a, .5)
-            self.backend._job["started"] -= 181
+            self.assertEqual(self.backend.BUILD_TIMEOUT, 420)
+            self.backend._job["started"] -= 301
             self.assertEqual(self.backend.try_infer(self.a, self.a, .5), (None, True))
             self.assertEqual(popen.call_count, 1)
             process.terminate.assert_not_called()
+
+    def test_compile_progress_excludes_older_entries_in_the_cache_log(self):
+        key = cache_key(self.backend._spec(self.a))
+        log_path = self.backend.directory / (key + ".build.log")
+        log_path.write_bytes(b"RIFE optimizer [1.000] building static TensorRT engine\n")
+        with patch("trt_backend.subprocess.Popen", return_value=self.process()) as popen, \
+                patch("trt_backend.threading.Thread") as observer:
+            self.assertEqual(self.backend.try_infer(self.a, self.a, .5), (None, True))
+            watcher = observer.call_args.kwargs
+            self.assertGreater(watcher["args"][2], 0)
+            self.assertEqual(self.backend.compile_progress()["compile_phase"], 0)
+            popen.call_args.kwargs["stdout"].write(
+                b"RIFE optimizer [2.000] compiler started\n"
+                b"RIFE optimizer [2.100] waiting for shared builder lock\n"
+                b"RIFE optimizer [2.200] loading Torch\n"
+                b"RIFE optimizer [2.300] exporting RIFE4.4 flow/mask ONNX19\n"
+                b"RIFE optimizer [2.500] building static TensorRT engine\n")
+            watcher["target"](*watcher["args"])
+            with patch("trt_backend.time.monotonic", return_value=self.backend._job["started"] + 68):
+                self.assertEqual(self.backend.compile_progress(),
+                                 {"compile_elapsed": 68, "compile_limit": 420, "compile_phase": 4})
+        self.backend.close()
+        self.assertEqual(self.backend.compile_progress(), {})
 
     def test_failed_quality_retains_error_when_revisited_without_disk_reads(self):
         key = cache_key(self.backend._spec(self.a))
@@ -249,9 +273,11 @@ class WorkerProtocolTests(unittest.TestCase):
         self.runner.optimization_enabled = True
         self.runner.trt = Mock(note="")
         self.runner.trt.try_infer.return_value = (None, True)
+        progress = {"compile_elapsed": 68, "compile_limit": 420, "compile_phase": 4}
+        self.runner.trt.compile_progress.return_value = progress
         with patch.object(self.worker.torch.cuda, "current_stream", return_value=Mock()):
             result = self.runner.command({"op": "infer", "id": 1, "model": 3, "fraction": 1/3})
-        self.assertEqual(result, {"optimizing": True, "backend": "torch"})
+        self.assertEqual(result, {"optimizing": True, "backend": "torch", **progress})
         self.assertEqual(self.runner.infer_cached.call_count, 1)
         self.assertEqual(self.runner.infer_cached.call_args.args[0].shape[0], 2)
 
@@ -314,6 +340,18 @@ class WorkerProtocolTests(unittest.TestCase):
             result = self.runner.command({"op": "infer_batch", "requests": [{"id": 1, "model": 3}, {"id": 2, "model": 3}]})
         stream.synchronize.assert_called_once()
         self.assertEqual(result, {"optimizing": True, "backend": "torch", "optimization_error": "test failure"})
+
+    def test_fraction_batch_publishes_one_current_compiler_receipt(self):
+        self.runner.configs[2] = self.runner.configs[1]
+        self.runner.trt = Mock()
+        progress = {"compile_elapsed": 125, "compile_limit": 420, "compile_phase": 4}
+        self.runner.trt.compile_progress.return_value = progress
+        self.runner._infer = Mock(return_value={"optimizing": True, "backend": "torch"})
+        with patch.object(self.worker.torch.cuda, "current_stream", return_value=Mock()):
+            result = self.runner.command({"op": "infer_batch", "requests": [
+                {"id": 1, "model": 3, "fraction": 1/3}, {"id": 2, "model": 3, "fraction": 2/3}]})
+        self.assertEqual(result, {"optimizing": True, "backend": "torch", **progress})
+        self.runner.trt.compile_progress.assert_called_once_with()
 
     def configure(self, optimize=None):
         request = {"op": "configure", "id": 9, "luid": 0, "eyes": 2,

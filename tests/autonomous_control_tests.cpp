@@ -142,6 +142,16 @@ void codec() {
         const auto restored=xrfg::autonomous::parse_settings("[ofxr]\nAdvancedMode="+std::to_string(advanced)+"\nindependent_pacing="+std::to_string(selected)+"\n");
         require(restored.independent_pacing==(!advanced || selected),"Basic forces Independent;Advanced preserves explicit legacy/Independent choice");
     }
+    require(!desired.realvr_match_headset_aspect,"headset aspect trial defaults off");
+    for(bool advanced:{false,true}) {
+        const auto edited=xrfg::autonomous::parse_settings("[ofxr]\nAdvancedMode="+
+            std::to_string(advanced)+"\nrealvr_match_headset_aspect=1\n");
+        const auto restored=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(edited,true));
+        require(restored.realvr_match_headset_aspect &&
+            restored.use_realvr_headset_aspect()==advanced,"saved aspect trial activates only in Advanced");
+        const auto merged=xrfg::autonomous::merge_changes(desired,desired,edited);
+        require(merged.realvr_match_headset_aspect,"per-game aspect edit is merged");
+    }
     for(int factor:{2,3,4}) {
         auto optical=desired;optical.independent_pacing=true;optical.frame_generation=0;optical.backend=3;optical.frame_multiplier=factor;
         require(xrfg::autonomous::generation_multiplier(optical)==factor && xrfg::autonomous::runtime_multiplier(optical)==factor,"minimal OFXR honors selected normal multiplier despite saved legacy engine");

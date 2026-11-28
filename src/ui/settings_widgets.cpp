@@ -1,6 +1,7 @@
 #include <optional>
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/settings_widgets.hpp"
+#include "xrfg/realvr_aspect_scope.hpp"
 #include "xrfg/gpu_route_support.hpp"
 #include "xrfg/rife_resolution.hpp"
 #include "xrfg/dlssg_profile.hpp"
@@ -1018,9 +1019,17 @@ bool framewarp(Panel& p) {
         reason(p,line);
     }
     ImGui::EndDisabled();
-    // Ignore queued navigation activations as well as ordinary disabled input.
-    if(aer)return false;
-    p.ui.draft=draft;
+    // Ignore queued navigation activations on the disabled reconstruction controls.
+    if(aer)changed=false;
+    else p.ui.draft=draft;
+    if (draft.advanced_mode && realvr_aspect::supported_executable(configuration_path().stem().c_str())) {
+        constexpr Help headset_aspect{
+            "Headset aspect (experimental)",
+            "Use the headset's recommended aspect ratio for the first R.E.A.L. resolution preset. "
+            "Doom The Dark Ages with R.E.A.L. 2611.5.2.5692. The PPD slider controls the render size."};
+        changed |= toggle_row(p,"Headset aspect (experimental)","Headset aspect",
+            p.ui.draft.realvr_match_headset_aspect,headset_aspect,false,"Requires restart");
+    }
     return changed;
 }
 

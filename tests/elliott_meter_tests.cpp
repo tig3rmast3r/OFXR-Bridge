@@ -154,6 +154,15 @@ int main(int argc,char** argv){try{
     const auto optimizing_pixels=rasterize_elliott_meter(optimizing,now,false,false);
     check(count(optimizing_pixels,yellow)>100 && count(optimizing_pixels,green)>100,
         "optimization warning does not turn healthy fallback frame counters red");
+    auto building=optimizing;
+    building.runtime.rife_compile={125,420,RifeCompilePhase::building};
+    check(autonomous::interface_status_text(building,false).find("RIFE building engine 2:05 / 7:00")!=std::string::npos,
+        "meter details report the actual compiler phase and elapsed time");
+    check(rasterize_elliott_meter(building,now,false,false)!=optimizing_pixels,
+        "compiler progress is drawn in the Elliott meter");
+    building.runtime.rife_optimizing=false;
+    check(autonomous::interface_status_text(building,false).find("7:00")==std::string::npos,
+        "completed optimization does not show stale progress");
     auto warming=optimizing;warming.runtime.ready=0;
     warming.runtime.generation_state=autonomous::GenerationState::waiting;
     warming.runtime.telemetry={};

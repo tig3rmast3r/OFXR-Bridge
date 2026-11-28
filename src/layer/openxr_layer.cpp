@@ -64,6 +64,9 @@
 #include "xrfg/provider_api.hpp"
 #include "xrfg/two_frame_capture.hpp"
 #include "xrfg/luke_host_config.hpp"
+#if defined(_WIN64)
+#include "realvr_headset_aspect.hpp"
+#endif
 #include <atomic>
 #include "xrfg/openxr_fps_overlay.hpp"
 #include "xrfg/steamvr_delivery.hpp"
@@ -6513,13 +6516,19 @@ XrResult layer_get_instance_proc_addr_impl(
     return dispatch->get_instance_proc_addr(instance, name, function);
 }
 
-// view_configuration, once per view at session creation.
-void log_view_configuration(
+void inspect_view_configuration(
     const Dispatch& dispatch, XrInstance instance, XrSystemId system_id) noexcept {
     try {
-        if (!xrfg::bridge_flight_logger().enabled() || system_id == XR_NULL_SYSTEM_ID) {
-            return;
-        }
+        if (system_id == XR_NULL_SYSTEM_ID) return;
+        auto& logger = xrfg::bridge_flight_logger();
+        const bool logging = logger.enabled();
+#if defined(_WIN64)
+        const bool match_aspect = xrfg::realvr_aspect::supported_process() &&
+            xrfg::autonomous::snapshot().desired.use_realvr_headset_aspect();
+#else
+        const bool match_aspect = false;
+#endif
+        if (!logging && !match_aspect) return;
         PFN_xrEnumerateViewConfigurationViews enumerate = nullptr;
         if (!load_function(
                 dispatch.get_instance_proc_addr, instance,
@@ -6536,8 +6545,21 @@ void log_view_configuration(
                 static_cast<std::uint32_t>(views.size()), &count, views.data()))) {
             return;
         }
+#if defined(_WIN64)
+        if (match_aspect && count == 2) {
+            const auto width = views[0].recommendedImageRectWidth;
+            const auto height = views[0].recommendedImageRectHeight;
+            const auto right_width = views[1].recommendedImageRectWidth;
+            const auto right_height = views[1].recommendedImageRectHeight;
+            if (width && height && right_width && right_height &&
+                std::uint64_t{width} * right_height == std::uint64_t{right_width} * height) {
+                xrfg::realvr_aspect::apply(width, height);
+            }
+        }
+#endif
+        if (!logging) return;
         for (std::uint32_t index = 0; index < std::min<std::uint32_t>(count, 4); ++index) {
-            xrfg::bridge_flight_logger().event(
+            logger.event(
                 xrfg::BridgeFlightOperation::view_configuration,
                 index,
                 (static_cast<std::uint64_t>(views[index].recommendedImageRectWidth) << 32) |
@@ -7473,7 +7495,7 @@ XrResult layer_create_session_impl(
     // Before any frame call can reach the UEVR AFR hooks from another thread.
     if (GetModuleHandleW(L"UEVRBackend.dll")) state->uevr_afr = make_uevr_afr_osr_state();
     log_video_memory(*state, VideoMemoryStage::session, 0);
-    log_view_configuration(*dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
+    inspect_view_configuration(*dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
 
     // Optional instrumentation cannot fail an otherwise valid session.
     try {
@@ -8002,7 +8024,14 @@ XrResult layer_wait_frame_impl(
                 if(paired || stereo)target=std::max(target,observed);
                 state->independent_source_clock.postpone(step);target+=step;
                 auto& logger=xrfg::bridge_flight_logger();
-                if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                if(paired && load.pair_head.binding_wait>=0) {
+                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113510,
+                        step,load.pair_head.binding_wait,load.pair_head.entered);
+                    const auto& head=load.pair_head;
+                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113511,
+                        step,std::max<std::int64_t>(0,head.entered-head.copy_queued),
+                        head.source_due>0?std::max<std::int64_t>(0,head.entered-head.source_due):0);
+                } else if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
                     113501,step,load.pair_head.entered-load.pair_head.ready,load.pair_head.entered);
                 else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
                     113500,step,load.ready_residence,load.prepared);
@@ -10309,6 +10338,7 @@ struct GeneratedFrameEndInfo {
     std::int64_t independent_due_ns{}; // frozen before generation; final consumer alone expires it
     bool independent_phase_head{};
     xrfg::IndependentRecoveryTiming independent_recovery;
+    xrfg::IndependentD3D11Copy independent_d11_copy{};
     std::vector<std::shared_ptr<xrfg::D3D12NativeFrameResult>> native_results;
     unsigned native_output{};
     struct Readiness {
@@ -12080,7 +12110,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
                     if(state->independent_pacing && state->private_runtime)
                         state->private_runtime->set_next_independent_deadline(owned?owned->independent_due_ns:0,
                             owned && owned->independent_phase_head && synthetic && !repeat_held,
-                            owned?owned->independent_recovery:xrfg::IndependentRecoveryTiming{});
+                            owned?owned->independent_recovery:xrfg::IndependentRecoveryTiming{},
+                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous);
                     if(!repeat_held) report_native_frame_content(state.get(),owned);
                     if(optical_source_admission(*state))native_handover_ready=std::chrono::steady_clock::now();
                     if(!state->private_runtime && !repeat_held && owned && owned->batch_admission_credit) {
@@ -16302,11 +16333,19 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 if(job->pair){if(synthetic && !job->first_published)endpoints.push_back(std::move(synthetic));if(extra_synthetic)endpoints.push_back(std::move(extra_synthetic));if(third_synthetic)endpoints.push_back(std::move(third_synthetic));}
                 if(real)endpoints.push_back(std::move(real));
                 unsigned output_index=job->first_published?1U:0U;
+                auto d11_copy=xrfg::IndependentD3D11Copy::synchronous;
+                if(job->post_afw_frame && job->pair && !job->triple && !job->quad &&
+                    !state->nvidia_options.ofr && prepared.kind==PreparedGenerationKind::pair &&
+                    state->graphics_binding==SessionGraphicsBinding::d3d11) {
+                    d11_copy=job->osr_pair_phase ? xrfg::IndependentD3D11Copy::binding_context
+                                                : xrfg::IndependentD3D11Copy::deferred_completion;
+                }
                 // The caller holds presenter_mutex. Assign consecutive slots
                 // across the entire source, skipping absent midpoints.
                 const auto append=[&](std::shared_ptr<GeneratedFrameEndInfo> image) {
                     if(!image)return;
                     assign_independent_output_timing(*job,*image,output_index++);
+                    image->independent_d11_copy=d11_copy;
                     auto output=std::make_shared<ThreeSlotFrame>();output->queued_at=job->current->queued_at;
                     output->source_sequence=job->current->source_sequence;
                     output->previous_sequence=job->current->previous_sequence;output->frame=std::move(image);

@@ -846,6 +846,31 @@ void independent_widgets() {
 
 #include "basic_independent_widgets.inc"
 
+void headset_aspect_widgets() {
+    for(bool compact:{false,true}) {
+        for(bool doom:{false,true}) {
+            const auto profile=game_configuration_path(doom?L"DOOMTheDarkAges.exe":L"DeadSpace.exe");
+            ScopedConfigurationSelection select(profile);
+            auto report=snapshot();
+            report.desired.ofr_enabled=true;
+            report.desired.enabled=true;
+            Context view({compact?1024.F:690.F,1400},compact);
+            view.injected_snapshot=&report;
+            for(bool advanced:{false,true}) {
+                report.desired.advanced_mode=advanced;
+                ++report.revision;
+                view.draw();
+                view.select_tab("Reconstruction");
+                view.draw(true);
+                const bool shown=view.rendered_text.find("Headset aspect (experimental)")!=std::string::npos;
+                require(shown==(advanced && doom),"aspect trial available only for Doom in Advanced");
+                if(shown)require(view.rendered_text.find("Requires restart")!=std::string::npos,
+                    "aspect trial shows the restart badge");
+            }
+        }
+    }
+}
+
 void aer_framegen_widgets() {
     auto saved=snapshot().desired;auto settings=saved;
     for(bool compact:{false,true}) {
@@ -1064,6 +1089,7 @@ int main(int argc, char** argv) {
     try {
         if(argc==2 && std::strcmp(argv[1],"--release-040")==0) release_040_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--basic-independent") == 0) basic_independent_widgets();
+        else if (argc == 2 && std::strcmp(argv[1], "--headset-aspect") == 0) headset_aspect_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--independent-bench") == 0) independent_benchmark_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--independent") == 0) independent_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--radeon-routes") == 0) radeon_routes();

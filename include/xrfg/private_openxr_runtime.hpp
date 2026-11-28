@@ -54,6 +54,8 @@ struct PrivateRuntimeDispatch {
 // This retains last-released image semantics without additional XR swapchains.
 // Native D3D11 and D3D12 are supported; existing Vulkan/D3D11 translation binds
 // D3D12 below this endpoint and therefore uses the identical D3D12 transport.
+enum class IndependentD3D11Copy { synchronous, deferred_completion, binding_context };
+
 class PrivateOpenXrRuntime final {
 public:
     struct Options {
@@ -127,6 +129,8 @@ public:
         // Guided generators may become ready late inside an already granted
         // native window. Its final EndFrame guard and deadline stay unchanged.
         std::function<bool()> late_guided_readiness;
+        bool pipeline_d11_pair_copies{}; // Independent pairs on the native D3D11 endpoint
+        bool release_on_d11_binding_submit{}; // delivery_context11 is the bound device's immediate context
         bool director_enabled{true}; // false: ordered native-runtime paced bypass
         // SteamVR only. Framework capacity3 enables its adaptive timing reserve.
         // Native Director: Normal3, Buffer4, with the same near-refresh reserve learner.
@@ -215,7 +219,8 @@ public:
     // reaches a later slot than planned. Native-paced and Independent delivery.
     void set_next_end_content_time(XrTime time) noexcept;
     void set_next_independent_deadline(std::int64_t,bool phase_head=false,
-        IndependentRecoveryTiming recovery={}) noexcept;
+        IndependentRecoveryTiming recovery={},
+        IndependentD3D11Copy d11_copy=IndependentD3D11Copy::synchronous) noexcept;
     // The last native delivery slot (0 before the first). Independent delivery
     // exposes its actual native prediction here, separately from the OSR
     // content timestamp carried by End, so OSR's grid stays tied to the runtime.

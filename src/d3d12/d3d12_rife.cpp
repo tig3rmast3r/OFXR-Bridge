@@ -18,6 +18,7 @@
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <thread>
 
 namespace xrfg { namespace {
@@ -58,6 +59,7 @@ class Worker {
     bool memory_after_inference_{}; // protected by the transaction mutex
     std::atomic<bool> optimizing_{}, tensorrt_{};
     std::atomic<unsigned> optimization_error_{};
+    std::atomic<RifeCompileProgress> compile_progress_{};
     std::atomic<std::uint64_t> execution_updated_ms_{};
     std::atomic<std::uint64_t> memory_until_{};
     std::mutex memory_mutex_;
@@ -211,9 +213,11 @@ public:
         const auto updated=execution_updated_ms_.load(std::memory_order_acquire);
         const auto now=GetTickCount64();
         const bool active=alive() && updated && now>=updated && now-updated<5000;
-        return {updated,active,active && optimizing_.load(std::memory_order_relaxed),
+        const bool optimizing=active && optimizing_.load(std::memory_order_relaxed);
+        return {updated,active,optimizing,
             active && tensorrt_.load(std::memory_order_relaxed),
-            active?optimization_error_.load(std::memory_order_relaxed):0U,active&&vulkan_};
+            active?optimization_error_.load(std::memory_order_relaxed):0U,active&&vulkan_,
+            optimizing && !vulkan_ ? compile_progress_.load(std::memory_order_relaxed) : RifeCompileProgress{}};
     }
     RifeMemoryStatus memory(bool request) noexcept {
         const auto now=GetTickCount64();
@@ -273,6 +277,18 @@ private:
                     reply.find("not installed",error_at)!=std::string::npos ||
                     reply.find("unavailable",error_at)!=std::string::npos?2U:3U;
                 optimization_error_.store(error,std::memory_order_relaxed);
+                RifeCompileProgress progress;
+                std::uint64_t seconds{}, limit{}, phase{};
+                if (optimizing && !vulkan_ && !error &&
+                    number(reply,"\"compile_limit\"",limit) && limit && limit <= std::numeric_limits<std::uint16_t>::max() &&
+                    number(reply,"\"compile_elapsed\"",seconds)) {
+                    progress.elapsed_seconds=static_cast<std::uint16_t>(std::min(seconds,limit));
+                    progress.limit_seconds=static_cast<std::uint16_t>(limit);
+                    if (number(reply,"\"compile_phase\"",phase) &&
+                        phase <= static_cast<std::uint64_t>(RifeCompilePhase::building))
+                        progress.phase=static_cast<RifeCompilePhase>(phase);
+                }
+                compile_progress_.store(progress,std::memory_order_relaxed);
                 const auto updated=GetTickCount64();
                 execution_updated_ms_.store(updated,std::memory_order_release);
                 if(backend_flags){
@@ -328,6 +344,7 @@ RifeExecutionStatus rife_execution_status() noexcept {
         std::unique_lock lock(registry_mutex,std::try_to_lock);
         if(!lock.owns_lock())return {};
         RifeExecutionStatus result;
+        std::uint64_t compile_updated{};
         for(const auto& [luid,weak]:workers) {
             if(auto worker=weak.lock()) {
                 const auto value=worker->execution();
@@ -336,6 +353,10 @@ RifeExecutionStatus rife_execution_status() noexcept {
                 result.active=true;result.optimizing|=value.optimizing;result.tensorrt|=value.tensorrt;
                 result.vulkan|=value.vulkan;
                 result.error=std::max(result.error,value.error);
+                if (value.compile.limit_seconds && value.updated_ms >= compile_updated) {
+                    result.compile=value.compile;
+                    compile_updated=value.updated_ms;
+                }
             }
         }
         return result;

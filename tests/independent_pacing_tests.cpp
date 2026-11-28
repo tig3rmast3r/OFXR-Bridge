@@ -115,9 +115,118 @@ static void physical_clock_lock_tests() {
  }
  std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
 }
+static void osr_binding_reserve_tests() {
+ const std::int64_t p=11'111'111,due=1'000'000'000;
+ xrfg::IndependentDeliveryReserve precise,legacy;
+ precise.set_limit(4*p);legacy.set_limit(4*p);
+ // The observed arrival was only about 0.16 ms past the tolerated half
+ // refresh when the previous policy retained another 11.11 ms.
+ constexpr std::int64_t overrun=162'800;
+ for(unsigned i=0;i<2;++i) {
+  precise.observe(due+p/2+overrun,due,p,2U,true);
+  legacy.observe(due+p/2+overrun,due,p);
+ }
+ check(precise.reserve()==overrun+1'000'000);
+ check(legacy.reserve()==p);
+ check(!xrfg::independent_expired(due,due+p/2+overrun,precise.reserve(),p));
+ check(precise.take_refill()==precise.reserve());
+ // An observation from a previous generator cannot combine with an OFA
+ // sample to earn an increase. A persistent larger overrun can still grow.
+ xrfg::IndependentDeliveryReserve transition;
+ transition.set_limit(4*p);
+ transition.observe(due+2*p,due,p);
+ transition.observe(due+2*p,due,p,2U,true);
+ check(!transition.reserve());
+ transition.observe(due+2*p,due,p,2U,true);
+ check(transition.reserve()==2*p-p/2+1'000'000);
+ check(!xrfg::independent_expired(due,due+2*p,transition.reserve(),p));
+}
+
+static void osr_binding_source_phase_tests() {
+ for(const std::int64_t period:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  xrfg::IndependentSourcePhase phase;
+  auto now=1'000'000'000LL;
+  std::uint64_t delivered=0, idle=0;
+  std::int64_t prior_step{};
+  const auto observe=[&](std::int64_t gate,std::int64_t ready_lead) {
+   now+=2*period+prior_step;delivered+=2;
+   const auto entered=now-period;
+   const xrfg::IndependentPairHead head{entered,entered-ready_lead,0,gate};
+   prior_step=phase.observe(now,period,2,0,0,delivered,0,idle,false,&head);
+   return prior_step;
+  };
+  const auto guard=std::min<std::int64_t>(1'000'000,period/6);
+  const auto backlog=period-100'000;
+  // At settled low latency a completed fence can be far ahead of End.
+  // A single congested receipt must also leave that source phase alone.
+  for(unsigned i=0;i<80;++i)check(!observe(i==65?backlog:guard-10'000,period/2));
+  for(unsigned episode=0;episode<2;++episode) {
+   auto remaining=backlog;
+   for(unsigned source=0;source<100;++source) {
+    // The V1080 plateau reports the synthetic copy complete after End,
+    // even though almost a whole refresh elapsed behind the previous End.
+    if(source==8)check(!observe(guard-10'000,-period*2/7));
+    const auto step=observe(remaining,-period*2/7);
+    if(source<2)check(!step);
+    if(source==8)check(step>0); // one low receipt does not end recovery
+    check(step>=0 && step<=200'000 && step<=remaining-guard);
+    remaining-=step;
+   }
+   check(remaining==guard);
+   for(unsigned i=0;i<20;++i)check(!observe(guard+period/12,period/2));
+  }
+  check(phase.trimmed()==2*(backlog-guard));
+  ++idle;
+  for(unsigned i=0;i<2;++i)check(!observe(backlog,0));
+ }
+ std::puts("OSR D3D11 source phase recovers repeated binding backlog and holds the low phase");
+}
+
+static void osr_binding_slot_phase_tests() {
+ for(const std::int64_t period:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  xrfg::IndependentSourcePhase phase;
+  auto now=1'000'000'000LL;
+  std::uint64_t delivered{},expired{};
+  std::int64_t prior_step{};
+  const auto observe=[&](std::int64_t copy_lead,bool late_slot) {
+   now+=2*period+prior_step;
+   delivered+=2;
+   const auto entered=now-period;
+   const xrfg::IndependentPairHead head{
+       entered,entered-period/4,entered-(late_slot?period:0),0,entered-copy_lead};
+   prior_step=phase.observe(now,period,2,0,0,delivered,expired,0,false,&head);
+   return prior_step;
+  };
+  const auto guard=std::min<std::int64_t>(3'000'000,period/3);
+  const auto backlog=period-300'000;
+  for(unsigned pair=0;pair<80;++pair)check(!observe(backlog,false));
+  check(!observe(backlog,true));
+  check(!observe(backlog,true));
+  check(!observe(backlog,false)); // an isolated late burst is not a new phase
+  auto lead=backlog;
+  for(unsigned pair=0;pair<100;++pair) {
+   // The rounded due slot moves on the first few corrections. The copy stays
+   // queued comfortably before End until the source phase catches up.
+   const auto step=observe(lead,backlog-lead<300'000);
+   if(pair<2)check(!step);
+   if(pair==2)check(step>0);
+   check(step>=0 && step<=200'000 && step<=lead-guard);
+   lead-=step;
+  }
+  check(lead==guard && phase.trimmed()==backlog-guard);
+  for(unsigned pair=0;pair<80;++pair)check(!observe(backlog,false));
+  ++expired;
+  for(unsigned pair=0;pair<2;++pair)check(!observe(backlog,true));
+ }
+ std::puts("OSR D3D11 source phase recovers the extra slot after binding copy submission");
+}
+
 int main(){
  physical_clock_lock_tests();
  spacing_replay_tests();
+ osr_binding_reserve_tests();
+ osr_binding_source_phase_tests();
+ osr_binding_slot_phase_tests();
  source_phase_tests();
  aer_copy_overlap_tests();
  stereo_recovery_tests();

@@ -57,6 +57,8 @@ inline std::size_t independent_phase_ready_count(bool split_aer,
 struct IndependentPairHead {
     std::int64_t entered{},ready{};
     std::int64_t source_due{};
+    std::int64_t binding_wait{-1}; // -1 outside the ordered D3D11 binding
+    std::int64_t copy_queued{};
 };
 // Explicit within-batch scheduling, carried with the source's End reservation.
 // Offsets change accounting only; spacing protection retains the current
@@ -126,6 +128,8 @@ class IndependentSourcePhase {
     bool paired_head_mode_{};
     unsigned stereo_divisor_{};
     std::int64_t last_head_{};
+    unsigned binding_phase_samples_{};
+    bool binding_recovering_{};
 public:
     void reset() noexcept {*this={};}
     std::int64_t trimmed() const noexcept {return trimmed_;}
@@ -156,6 +160,11 @@ public:
         }
         const bool healthy=recovery_.observe(now,physical,fresh-std::min(fresh,lost),
             stereo?125'000'000:500'000'000);
+        const bool stable=healthy && fresh && !missed && elapsed && elapsed<=physical*8;
+        if(!stable || !paired || head->binding_wait<0) {
+            binding_phase_samples_=0;
+            binding_recovering_=false;
+        }
         auto target=physical/2+2'000'000;
         if(paired) {
             // Sampling the queue from the next app Wait misses a head that
@@ -166,6 +175,33 @@ public:
             last_head_=head->entered;
             residence=head->entered-head->ready;
             target=std::min<std::int64_t>(1'000'000,physical/8);
+            if(head->binding_wait>=0) {
+                // The final fence describes work dispatched only AFTER the
+                // preceding native End. Its proximity to this End hides a
+                // ready source waiting behind the previous frame. The
+                // midpoint can also spend a refresh on the binding context
+                // before its own native End. Its real peer has a separate slot.
+                target=std::min<std::int64_t>(1'000'000,physical/6);
+                const auto after_copy=head->copy_queued>0 ? head->entered-head->copy_queued : 0;
+                const auto copy_guard=std::min<std::int64_t>(3'000'000,physical/3);
+                const bool late_slot=head->source_due>0 && head->entered-head->source_due>=physical*3/4 &&
+                    after_copy>=physical*3/4;
+                // A source adjustment can move the rounded due slot before the
+                // queued copy's lead has drained. Once armed, keep sampling the
+                // lead to the actual End and leave the copy a submission guard.
+                residence=std::max(head->binding_wait,after_copy-copy_guard+target);
+                const bool next_band=binding_recovering_ ? residence<=target :
+                    head->binding_wait>=physical/2 || late_slot;
+                binding_phase_samples_=stable && next_band ? binding_phase_samples_+1 : 0;
+                // Confirm that recovery has settled through a longer run
+                // of short holds, without moving a source for a short sample.
+                const auto confirmations=binding_recovering_ ? 6U : 3U;
+                if(binding_phase_samples_==confirmations) {
+                    binding_recovering_=!binding_recovering_;
+                    binding_phase_samples_=0;
+                }
+                if(!binding_recovering_)return 0;
+            }
         }
         if(one_ready) {
             // A real native output can already own the other prepared image;
@@ -176,7 +212,7 @@ public:
             if(healthy && fresh && !missed && elapsed && elapsed<=physical*8 &&
                 ready && residence>target+physical/4)one_recovering_=true;
         }
-        if(!healthy || !fresh || missed || !elapsed || elapsed>physical*8 ||
+        if(!stable ||
             (!paired && ready<(one_ready?1U:2U)) || residence<=target || (one_ready&&!one_recovering_))return 0;
         // Optical stereo:24ms/second,500us per source after125ms of progress.
         // Other paths retain8ms/second,200us and500ms. Closed-loop ownership
@@ -201,6 +237,7 @@ class IndependentDeliveryReserve {
     std::int64_t source_due_{},source_period_{};
     std::int64_t delivery_peak_{},delivery_source_due_{},delivery_source_period_{};
     unsigned delivery_late_{},delivery_window_{};
+    bool fine_grained_{};
     void unstable() noexcept {last_delivery_=0;recovery_.reset();}
 public:
     void set_limit(std::int64_t limit) noexcept {
@@ -214,17 +251,30 @@ public:
     }
     std::int64_t reserve() const noexcept {return reserve_;}
     std::int64_t take_refill() noexcept {auto n=refill_;refill_=0;return n;}
-    void observe(std::int64_t available,std::int64_t expected,std::int64_t period,unsigned threshold=2) noexcept {
+    void interrupted() noexcept {
+        unstable();late_=window_=0;peak_=0;
+        delivery_late_=delivery_window_=0;delivery_peak_=0;
+    }
+    void observe(std::int64_t available,std::int64_t expected,std::int64_t period,
+                 unsigned threshold=2,bool fine_grained=false) noexcept {
         if(!limit_ || period<=0 || !expected)return;
+        if(fine_grained_!=fine_grained) {
+            fine_grained_=fine_grained;
+            interrupted();
+        }
         const auto late=available-expected;
         // Loading or a disconnected runtime is not evidence for a larger
         // buffer. Keep the established margin instead of suddenly dropping it.
-        if(late>period*8){unstable();late_=window_=0;peak_=0;return;}
+        if(late>period*8){interrupted();return;}
         if(late>period/2) {
             unstable();peak_=std::max(peak_,late);++late_;
             if(late_>=std::max(threshold,2U)) {
-                const auto missed=(peak_+period/2)/period;
-                const auto next=std::min(limit_,reserve_+missed*period);
+                // The final consumer already tolerates half a refresh. On
+                // the native D3D11 OSR pair, cover the excess plus a small
+                // guard instead of retaining another whole refresh of age.
+                const auto extra=fine_grained ? peak_-period/2+std::min<std::int64_t>(1'000'000,period/8)
+                                              : ((peak_+period/2)/period)*period;
+                const auto next=std::min(limit_,reserve_+extra);
                 refill_+=std::max(std::int64_t{},next-reserve_);reserve_=next;
                 late_=window_=0;peak_=0;
             }
@@ -232,8 +282,8 @@ public:
         if(++window_>=32){late_=window_=0;peak_=0;}
     }
     bool observe_source(std::int64_t available,std::int64_t due,std::int64_t period,
-        const IndependentRecoveryTiming& timing) noexcept {
-        if(!timing.accelerated){observe(available,due+reserve_,period);return true;}
+        const IndependentRecoveryTiming& timing,bool fine_grained=false) noexcept {
+        if(!timing.accelerated){observe(available,due+reserve_,period,2U,fine_grained);return true;}
         if(!due || period<=0)return false;
         const auto first=due-std::clamp(timing.scheduled_offset,std::int64_t{},3*period);
         if(source_period_!=period){source_period_=period;source_due_=0;late_=window_=0;peak_=0;}
@@ -247,7 +297,7 @@ public:
         // Normal GPU overlap is steady state at 3X/4X under load. Reject a brief
         // 1-2 source disturbance while still letting sustained overlap lateness
         // earn bounded reserve promptly instead of dropping 12+ frames first.
-        observe(available,first+reserve_,period,timing.source_overlap_only?3U:2U);return true;
+        observe(available,first+reserve_,period,timing.source_overlap_only?3U:2U,fine_grained);return true;
     }
     bool observe_delivery_expiry(std::int64_t prepared,std::int64_t due,std::int64_t period,
         const IndependentRecoveryTiming& timing) noexcept {
@@ -302,6 +352,14 @@ inline std::int64_t independent_queue_residence(std::int64_t entered,std::int64_
     const auto age=std::max(std::int64_t{},entered-ready);
     return std::clamp(age-std::clamp(scheduled_offset,std::int64_t{},period*3),
         std::int64_t{},period*4);
+}
+// A binding-queue write that straddles a gap in accepted native delivery is
+// evidence of an interruption. Its eventual completion can make several
+// already queued outputs appear late together.
+inline bool independent_copy_interrupted(std::int64_t last_handoff,std::int64_t resumed,
+    std::int64_t submitted,std::int64_t completed,std::int64_t period) noexcept {
+    return last_handoff>0 && period>0 && resumed-last_handoff>2*period &&
+        submitted>0 && submitted<=last_handoff && (!completed || completed-last_handoff>2*period);
 }
 inline bool independent_expired(std::int64_t due,std::int64_t now,std::int64_t allowance,std::int64_t period) noexcept {
     // Due identifies a nominal physical slot. Test the current decision time,

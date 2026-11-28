@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <map>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -143,7 +144,7 @@ struct Fixture {
     std::int64_t physical_origin{};
     std::atomic_bool physical_clock_enabled{true};
     std::shared_ptr<xrfg::PrivateOpenXrRuntime> transport;
-    explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
+    explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false,bool d11_pair_copies=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
         current=this;
         if(d12) {
             ComPtr<IDXGIAdapter> software;
@@ -174,7 +175,9 @@ struct Fixture {
         options.d11_release_readiness=release_readiness;
         options.physical_period=[]{return independent_fixture_mode?0:period;};options.capacity=capacity;
         options.independent_pacing=independent_fixture_mode;
-        options.release_on_binding_queue_submit=independent_fixture_binding_queue_handoff;
+        options.pipeline_d11_pair_copies=d11_pair_copies;
+        options.release_on_binding_queue_submit=d12 && independent_fixture_binding_queue_handoff;
+        options.release_on_d11_binding_submit=source_device11 && independent_fixture_binding_queue_handoff;
         options.late_guided_readiness=[]{return independent_fixture_late_readiness;};
         if(!independent_fixture_auto)options.independent_buffer=[]{return independent_fixture_buffer.load();};
         options.adaptive_buffer=adaptive_buffer;
@@ -2017,6 +2020,54 @@ void independent_paced_wait_test() {
     f.transport->stop();independent_fixture_mode=false;
     std::puts("Independent throttled native Wait: immediate End/no unconditional period/no reserve PASS");
 }
+void independent_d11_pair_copies_test(bool pipelined) {
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=pipelined;
+    independent_fixture_binding_queue_handoff=pipelined;
+    Fixture f(false,true,{},false,true,false,8,false,pipelined);
+    const auto first=f.make_chain(),second=f.make_chain(),bypass=f.make_chain();
+    std::promise<void> reached_completion, release_completion, second_copy, bypass_copy;
+    auto reached=reached_completion.get_future();
+    auto release=release_completion.get_future().share();
+    auto second_submitted=second_copy.get_future();
+    auto bypass_submitted=bypass_copy.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t sequence,std::int64_t) {
+        if(stage==14 && sequence==1) {
+            reached_completion.set_value();
+            release.wait();
+        }
+        if(stage==90 && sequence==2)
+            check(false,"binding-context publication cannot overtake a deferred predecessor");
+        if(stage==13 && sequence==2)second_copy.set_value();
+        if(stage==13 && sequence==3)bypass_copy.set_value();
+    };
+    f.unblock();
+    using Copy=xrfg::IndependentD3D11Copy;
+    const auto submit=[&](XrSwapchain chain,unsigned value,Copy copy) {
+        f.write(chain,value);
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(0,false,{},copy);
+        xr_ok(f.submit(chain,float(value)),"submit D3D11 copy overlap input");
+    };
+    submit(first,21,Copy::deferred_completion);
+    check(reached.wait_for(2s)==std::future_status::ready,"first D3D11 copy reached the completion gate");
+    submit(second,42,Copy::binding_context);
+    submit(bypass,63,Copy::synchronous);
+    const auto ready=pipelined?std::future_status::ready:std::future_status::timeout;
+    check(second_submitted.wait_for(pipelined?2s:100ms)==ready,
+        "the second D3D11 copy must submit while the first completion is held");
+    if(pipelined)check(bypass_submitted.wait_for(2s)==std::future_status::ready,
+        "an unflagged submission must retain its place behind older copies");
+    check(f.native_releases==0 && f.real_ends==0,"no native release while the first completion is held");
+    release_completion.set_value();
+    f.wait_count(3);
+    xr_ok(f.transport->drain(),"drain D3D11 copy overlap outputs");
+    check(f.pixels==std::vector<unsigned>({21,42,63}),"exact FIFO pixels across a copy-policy transition");
+    f.transport->stop();
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+}
 void independent_osr_content_test(bool d12) {
     independent_fixture_mode=true;
     Fixture f(d12,true,[](unsigned){return int(period/2/1000);},false,true,false,8,false);
@@ -2433,22 +2484,236 @@ void binding_queue_handoff_test(bool render) {
 #include "private_optional_creation_tests.inc"
 #include "private_background_creation_tests.inc"
 
-int main(int argc,char** argv){
-if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
-if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
-if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}
-if(argc>1 && std::string_view(argv[1])=="startup-learning") {independent_copy_queue_learning();independent_initialization_learning();return 0;}
-if(argc>1 && std::string_view(argv[1])=="source-recovery") {independent_source_recovery();return 0;}
-if(argc>1 && std::string_view(argv[1])=="ui-learning") {optional_creation_learning(true);return 0;}
-if(argc>1 && std::string_view(argv[1])=="ui-create") {
-    for(bool d12:{true,false}) {
-        for(unsigned transition=0;transition<3;++transition)optional_creation_progress(d12,transition);
-        optional_creation_learning(d12);
+void d11_binding_context_handoff_test(bool render) {
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.native_should_render=render;
+    const auto chain=f.make_chain(false,1);
+    f.write(chain,83);
+    ComPtr<ID3D11Device5> native,producer;
+    ComPtr<ID3D11DeviceContext4> native_context,source_context;
+    ok(f.device11.As(&native),"native D3D11 device5");
+    ok(f.source_device11.As(&producer),"producer D3D11 device5");
+    ok(f.context.As(&native_context),"binding immediate context4");
+    ok(f.source_context11.As(&source_context),"source immediate context4");
+    ComPtr<ID3D11Fence> native_gate,producer_gate;
+    ok(native->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&native_gate)),"binding context GPU gate");
+    HANDLE shared{};ok(native_gate->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&shared),"share native GPU gate");
+    const auto opened=producer->OpenSharedFence(shared,IID_PPV_ARGS(&producer_gate));
+    CloseHandle(shared);ok(opened,"open native gate on the source device");
+    ok(native_context->Wait(native_gate.Get(),1),"block only the delivery context");
+    native_context->Flush();
+
+    std::promise<void> measured;
+    auto completion=measured.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+        if(stage==63 && seq==1)measured.set_value();
+    };
+    auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+    f.begin_virtual();
+    f.transport->set_next_independent_deadline(0,false,{},xrfg::IndependentD3D11Copy::binding_context);
+    xr_ok(f.submit(chain,1,XR_NULL_HANDLE,receipt),"source with a queued native D3D11 copy");
+    if(render) {
+        f.wait_entered();
+    } else {
+        const auto limit=std::chrono::steady_clock::now()+2s;
+        while((!receipt->outcome.load() || f.transport->independent_load().pending) &&
+              std::chrono::steady_clock::now()<limit)std::this_thread::sleep_for(1ms);
+        check(receipt->outcome==-1 && !f.transport->independent_load().pending,
+              "native End retires its empty slot while D3D11 copy is still queued");
     }
-    return 0;
+    check(!native_gate->GetCompletedValue() && f.native_releases==1,
+          "binding context Release can follow submission before GPU completion");
+    check(completion.wait_for(0ms)==std::future_status::timeout,"no readiness sample before the exact GPU fence");
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    unsigned index{};
+    check(f.transport->try_acquire_image(chain,&acquire,&index)==XR_TIMEOUT_EXPIRED,
+          "producer image remains retained until the cross-device copy completes");
+    check(f.transport->try_destroy_swapchain(chain)==XR_ERROR_CALL_ORDER_INVALID,
+          "pending D3D11 copy protects swapchain lifetime");
+    auto drained=std::async(std::launch::async,[&]{return f.transport->drain();});
+    check(drained.wait_for(20ms)==std::future_status::timeout,"drain waits for the D3D11 copy");
+    ok(source_context->Signal(producer_gate.Get(),1),"release the binding context GPU gate");
+    source_context->Flush();f.unblock();
+    if(render)f.wait_count(1);
+    check(drained.wait_for(3s)==std::future_status::ready,"copy completion retires the final D3D11 lease");
+    xr_ok(drained.get(),"drain completed D3D11 binding copy");
+    check(completion.wait_for(2s)==std::future_status::ready,"real fence completion trains the delivery reserve");
+    if(render)
+        check(receipt->outcome==1 && f.pixels==std::vector<unsigned>{83} && f.positions==std::vector<float>{1},
+              "ordered reads on the binding device preserve native pixels and pose");
+    xr_ok(f.transport->destroy_swapchain(chain),"destroy completed D3D11 swapchain");
+    f.transport->stop();
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
 }
-if(argc>1 && std::string_view(argv[1])=="independent-batch-accounting"){for(bool handoff:{false,true})independent_residence_accounting_test(handoff);return 0;}
-if(argc>1 && std::string_view(argv[1])=="native-image-state"){native_image_state_checks();return 0;}
+
+void d11_copy_interruption_test() {
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_auto=true;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.prediction_horizon_ns=10*period;
+    const auto first=f.make_chain(),second=f.make_chain();
+    f.write(first,83);f.write(second,131);
+
+    ComPtr<ID3D11Device5> device,producer;
+    ComPtr<ID3D11DeviceContext4> context,producer_context;
+    ComPtr<ID3D11Fence> gate,producer_gate;
+    ok(f.device11.As(&device),"native device for the interruption");
+    ok(f.context.As(&context),"native context for the interruption");
+    ok(f.source_device11.As(&producer),"producer device for the interruption");
+    ok(f.source_context11.As(&producer_context),"producer context for the interruption");
+    ok(device->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&gate)),"native interruption fence");
+    HANDLE shared{};
+    ok(gate->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&shared),"share the interruption fence");
+    const auto opened=producer->OpenSharedFence(shared,IID_PPV_ARGS(&producer_gate));
+    CloseHandle(shared);ok(opened,"open the interruption fence on the producer");
+    ok(context->Wait(gate.Get(),1),"hold queued native copies");
+    context->Flush();
+
+    std::atomic_uint interruptions{};
+    f.diagnostic_work=[&](int stage,std::uint64_t sequence,std::int64_t) {
+        if(stage==110 && sequence==1)++interruptions;
+    };
+    const auto due=ns()+2*period;
+    const auto submit=[&](XrSwapchain chain,std::int64_t at,float pose) {
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(at,pose==1,{},xrfg::IndependentD3D11Copy::binding_context);
+        xr_ok(f.submit(chain,pose),"queue an OFA output");
+    };
+    submit(first,due,1);
+    f.wait_entered();
+    submit(second,due+period,2);
+    std::this_thread::sleep_for(45ms);
+    check(ns()>due+period+period/2,"peer would expire at the steady deadline during the stall");
+    ok(producer_context->Signal(producer_gate.Get(),1),"complete both interrupted copies");
+    producer_context->Flush();
+    f.unblock();
+    f.wait_count(2);
+    xr_ok(f.transport->drain(),"retire both interrupted outputs");
+    f.transport->stop();
+    check(interruptions==1,"one late native copy gap is one interruption");
+    check(f.pixels==std::vector<unsigned>({83,131}) && f.positions==std::vector<float>({1,2}),
+          "temporary allowance preserves already queued pixels and poses");
+    check(f.transport->independent_load().reserve==0,"an interruption does not buy future admission credits");
+    std::puts("Native D3D11 copy interruption: queued pair kept, future reserve unchanged");
+    independent_fixture_auto=false;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+}
+
+void d11_early_begin_test() {
+    const auto saved_period=period;
+    period=11'111'111;
+    independent_fixture_mode=true;
+    independent_fixture_d11_delivery=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_begin_work=3'250'000;
+    Fixture f(false,true,{},false,true,true,8,false,true);
+    f.throttled=false;
+    f.prediction_horizon_ns=4*period;
+    struct Sample {std::int64_t begin{},boundary{},entered{},wait{};};
+    std::map<std::uint64_t,Sample> samples;
+    std::atomic_uint acquired_behind_end{},binding_submissions{},ordered_copies{};
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t at) {
+        if(stage==12 && seq>1)++acquired_behind_end;
+        if(stage==90)++binding_submissions;
+        if(stage==111)++ordered_copies;
+        if(stage==108)samples[seq].begin=at;
+        if(stage==109)samples[seq].boundary=at;
+        if(stage==61)samples[seq].entered=at;
+        if(stage==60)samples[seq].wait=at;
+    };
+    constexpr unsigned count=7;
+    std::vector<unsigned> expected;
+    for(unsigned i=0;i<count;++i) {
+        const auto chain=f.make_chain();
+        f.write(chain,48+17*i);
+        f.begin_virtual();
+        f.transport->set_next_independent_deadline(0,(i%2)==0,{},xrfg::IndependentD3D11Copy::binding_context);
+        xr_ok(f.submit(chain,float(i+1)),"queue a ready OSR output on the native binding");
+        expected.push_back(48+17*i);
+    }
+    f.wait_entered();
+    const auto expires=std::chrono::steady_clock::now()+2s;
+    while(!acquired_behind_end && std::chrono::steady_clock::now()<expires)
+        std::this_thread::sleep_for(1ms);
+    check(acquired_behind_end!=0,"next native image is acquired independently of the current End");
+    std::this_thread::sleep_for(15ms);
+    check(binding_submissions==1,
+          "later native writes must not enter the first End's binding-context command stream");
+    f.unblock();f.wait_count(count);
+    xr_ok(f.transport->drain(),"drain the prepared OFA images");
+    f.transport->stop();
+
+    auto early=0U, saved=0U;
+    std::int64_t previous_boundary{};
+    bool previous_early{};
+    for(const auto& [sequence,sample]:samples) {
+        check(sample.begin && sample.boundary && sample.entered && sample.wait,
+              "each direct native packet has the full Begin/End timing witness");
+        const auto opened_early=sample.begin<sample.boundary;
+        if(opened_early) {
+            ++early;
+            check(sample.boundary-sample.begin<=4'000'000,"early Begin stays within the allowed lead");
+            check(sample.entered>=sample.boundary,"End cannot move before its original delivery appointment");
+            if(sample.entered-sample.boundary<2'000'000)++saved;
+        }
+        if(previous_early)check(sample.wait>=previous_boundary,
+              "next native Wait keeps the preceding slot floor");
+        previous_boundary=sample.boundary;
+        previous_early=opened_early;
+    }
+    check(samples.size()==count && early>=4 && saved>=3,
+          "ready packets open early and absorb a measured 3.25ms Begin cost");
+    check(binding_submissions==count && ordered_copies>=1,
+          "waiting for the prior End releases every later binding copy");
+    check(f.pixels==expected && f.positions==std::vector<float>({1,2,3,4,5,6,7}),
+          "early setup preserves all native images and their metadata");
+    for(std::size_t i=1;i<f.targets.size();++i) {
+        check(f.targets[i]>f.targets[i-1],"early setup keeps distinct native predictions");
+        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"early setup cannot bunch native End calls");
+    }
+    std::printf("D3D11 native Begin lead: %u/%u early, %u absorb 3.25ms setup, exact native pixels and slots PASS\n",
+        early,count,saved);
+    independent_fixture_begin_work=0;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_d11_delivery=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
+int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="startup-learning") {independent_copy_queue_learning();independent_initialization_learning();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="source-recovery") {independent_source_recovery();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="ui-learning") {optional_creation_learning(true);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="ui-create") {
+        for(bool d12:{true,false}) {
+            for(unsigned transition=0;transition<3;++transition)optional_creation_progress(d12,transition);
+            optional_creation_learning(d12);
+        }
+        return 0;
+    }
+    if(argc>1 && std::string_view(argv[1])=="independent-batch-accounting"){for(bool handoff:{false,true})independent_residence_accounting_test(handoff);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="native-image-state"){native_image_state_checks();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="d11-early-begin") {d11_early_begin_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="d11-copy-interruption") {d11_copy_interruption_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="d11-binding-context-handoff") {
+        d11_binding_context_handoff_test(true);d11_binding_context_handoff_test(false);
+        std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){binding_queue_handoff_test(true);binding_queue_handoff_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="legacy-optical-clock"){for(bool directed:{false,true})optical_tagged_clock_checks(directed);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-startup"){independent_startup_session_test(true);independent_startup_session_test(false);return 0;}
@@ -2472,6 +2737,12 @@ if(argc>1 && std::string_view(argv[1])=="native-image-state"){native_image_state
     if(argc>1 && std::string_view(argv[1])=="independent-deadline-d11") {independent_deadline_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-paced") {independent_paced_wait_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-osr-content") {independent_osr_content_test(true);independent_osr_content_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-d11-pair-copies") {
+        independent_d11_pair_copies_test(false);
+        independent_d11_pair_copies_test(true);
+        std::puts("Independent D3D11 copy overlap, native release gate and exact FIFO PASS");
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="independent") {independent_contract_test(true);independent_contract_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-queued") {independent_fixture_mode=true;queued_d11_publication_test(false);queued_d11_publication_test(true);return 0;}
     if(argc>1 && std::string_view(argv[1])=="queued-publication") {
