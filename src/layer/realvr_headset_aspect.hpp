@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -34,11 +35,12 @@ inline const IMAGE_NT_HEADERS64* realvr_image_headers(HMODULE module) noexcept {
     return nt;
 }
 
-inline bool readonly_image_data(HMODULE module, const void* address, std::size_t size) noexcept {
+inline bool protected_image_range(HMODULE module, const void* address, std::size_t size,
+    DWORD protection = PAGE_READONLY) noexcept {
     MEMORY_BASIC_INFORMATION region{};
     return VirtualQuery(address, &region, sizeof(region)) == sizeof(region) &&
         region.AllocationBase == module && region.Type == MEM_IMAGE &&
-        region.State == MEM_COMMIT && region.Protect == PAGE_READONLY &&
+        region.State == MEM_COMMIT && region.Protect == protection &&
         reinterpret_cast<std::uintptr_t>(address) + size <=
             reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
 }
@@ -90,7 +92,7 @@ inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uin
     }
 
     auto* table = base + layout->table_rva;
-    if (!readonly_image_data(module, table, sizeof(stock_aspects))) {
+    if (!protected_image_range(module, table, sizeof(stock_aspects))) {
         return PresetResult::wrong_image;
     }
 
@@ -201,7 +203,7 @@ inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::u
     auto* callback_address = reinterpret_cast<void*>(&enumerate_with_headset_mode);
     const auto expected_provider = reinterpret_cast<ModeProvider>(expected_address);
     const auto published_provider = original_provider.load(std::memory_order_acquire);
-    if (!readonly_image_data(module, base + slot_rva, sizeof(*slot)) ||
+    if (!protected_image_range(module, base + slot_rva, sizeof(*slot)) ||
         (published_provider && published_provider != expected_provider)) {
         return PresetResult::wrong_image;
     }
@@ -236,6 +238,80 @@ inline bool query_headset_aspect(
     return available;
 }
 
+inline PresetResult update_camera_projection(HMODULE module, bool install) noexcept {
+    // R.E.A.L. 2611.27.2.5768 converts a tangent to an angle only near a square.
+    // Spider-Man expects a horizontal angle with its aspect clamped to 16:9.
+    // Keep the original zero-height fallback, arctangent and VR-only checks.
+    constexpr std::uint32_t projection_rva = 0x24dbd0;
+    constexpr std::uint32_t aspect_limit_rva = 0x629f7c;
+    constexpr auto aspect_limit = std::bit_cast<std::uint32_t>(16.0f / 9.0f);
+    constexpr unsigned char dimensions[] = {
+        0x8b, 0x4f, 0x10, 0x85, 0xc9, 0x74, 0x3e, 0x8b, 0x47, 0x0c, 0x0f, 0x57, 0xc9,
+        0x0f, 0x57, 0xc0, 0xf3, 0x48, 0x0f, 0x2a, 0xc1, 0xf3, 0x48, 0x0f, 0x2a, 0xc8,
+        0xf3, 0x0f, 0x5e, 0xc8, 0xf3,
+    };
+    constexpr std::array<unsigned char, 16> stock{
+        0x41, 0x0f, 0x5c, 0xcf, 0x0f, 0x5a, 0xc1, 0x0f,
+        0x54, 0x05, 0x82, 0xd2, 0x3d, 0x00, 0x66, 0x0f,
+    };
+    constexpr std::array<unsigned char, 16> corrected{
+        0x0f, 0x5d, 0x0d, 0xa5, 0xc3, 0x3d, 0x00, // minss xmm1, [aspect_limit], with the preceding F3
+        0xc5, 0xf2, 0x59, 0x45, 0xe0,             // vmulss xmm0, xmm1, [rbp-20h]
+        0xeb, 0x1d, 0x90, 0x90,                   // Continue at the original atan call.
+    };
+    constexpr unsigned char conversion[] = {
+        0x5a, 0xc8, 0xf3, 0x0f, 0x10, 0x05, 0x72, 0xc1, 0x3d, 0x00, 0x0f, 0x2f, 0xc1,
+        0x73, 0x07, 0xf3, 0x0f, 0x10, 0x45, 0xe0, 0xeb, 0x0a, 0xf3, 0x0f, 0x10, 0x45,
+        0xe0, 0xe8, 0x30, 0x5e, 0x27, 0x00,
+    };
+    static_assert(projection_rva % 16 == 0);
+    const auto base = reinterpret_cast<unsigned char*>(module);
+    auto* code = base + projection_rva;
+    if (!IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE) ||
+        !IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128)) {
+        OutputDebugStringW(L"OFXR headset aspect: Spider-Man projection requires AVX and 128-bit compare exchange.\n");
+        return PresetResult::wrong_image;
+    }
+    if (!protected_image_range(module, code - sizeof(dimensions),
+            sizeof(dimensions) + stock.size() + sizeof(conversion), PAGE_EXECUTE_READ) ||
+        std::memcmp(code - sizeof(dimensions), dimensions, sizeof(dimensions)) != 0 ||
+        std::memcmp(code + stock.size(), conversion, sizeof(conversion)) != 0 ||
+        std::memcmp(base + aspect_limit_rva, &aspect_limit, sizeof(aspect_limit)) != 0) {
+        return PresetResult::wrong_image;
+    }
+    const auto& from = install ? stock : corrected;
+    const auto& to = install ? corrected : stock;
+    if (std::memcmp(code, to.data(), to.size()) == 0) return PresetResult::already_applied;
+    if (std::memcmp(code, from.data(), from.size()) != 0) return PresetResult::wrong_image;
+
+    DWORD protection{};
+    if (!VirtualProtect(code, from.size(), PAGE_EXECUTE_WRITECOPY, &protection)) {
+        return PresetResult::write_failed;
+    }
+    auto* destination = reinterpret_cast<volatile LONG64*>(code);
+    alignas(16) auto expected = std::bit_cast<std::array<LONG64, 2>>(from);
+    const auto replacement = std::bit_cast<std::array<LONG64, 2>>(to);
+    const bool exchanged =
+        InterlockedCompareExchange128(destination, replacement[1], replacement[0], expected.data()) != 0;
+    const auto rollback = [&] {
+        alignas(16) auto current = replacement;
+        InterlockedCompareExchange128(destination, expected[1], expected[0], current.data());
+        static_cast<void>(FlushInstructionCache(GetCurrentProcess(), code, from.size()));
+    };
+    auto result = exchanged ? PresetResult::applied : PresetResult::wrong_image;
+    if (exchanged && !FlushInstructionCache(GetCurrentProcess(), code, from.size())) {
+        rollback();
+        result = PresetResult::write_failed;
+    }
+    DWORD temporary_protection{};
+    if (!VirtualProtect(code, from.size(), protection, &temporary_protection)) {
+        if (result == PresetResult::applied) rollback();
+        static_cast<void>(VirtualProtect(code, from.size(), protection, &temporary_protection));
+        return PresetResult::protection_failed;
+    }
+    return result;
+}
+
 // R.E.A.L. 2611.27.2.5768: runtime_SPIDEY supplies a literal 1.0 aspect to
 // both startup and interactive resizing, which bypasses the ratio presets.
 inline PresetResult override_resize_aspect(
@@ -264,21 +340,35 @@ inline PresetResult override_resize_aspect(
     auto* callback_address = reinterpret_cast<void*>(&query_headset_aspect);
     const auto expected_query = reinterpret_cast<ResizeAspectQuery>(expected_address);
     const auto published_query = original_query.load(std::memory_order_acquire);
-    if (!readonly_image_data(module, base + slot_rva, sizeof(*slot)) ||
+    if (!protected_image_range(module, base + slot_rva, sizeof(*slot)) ||
         (published_query && published_query != expected_query)) {
         return PresetResult::wrong_image;
     }
     const auto current = *slot;
+    if (current != expected_address &&
+        (current != callback_address || published_query != expected_query)) {
+        return PresetResult::wrong_image;
+    }
+    const auto projection = update_camera_projection(module, true);
+    if (projection != PresetResult::applied && projection != PresetResult::already_applied) {
+        return projection;
+    }
     const auto ratio = static_cast<float>(width) / static_cast<float>(height);
-    if (current == callback_address && published_query == expected_query) {
+    if (current == callback_address) {
         headset_aspect.store(ratio, std::memory_order_release);
         return PresetResult::already_applied;
     }
-    if (current != expected_address) return PresetResult::wrong_image;
 
     original_query.store(expected_query, std::memory_order_release);
     headset_aspect.store(ratio, std::memory_order_release);
-    return install_image_callback(base + slot_rva, expected_address, callback_address);
+    const auto resized = install_image_callback(base + slot_rva, expected_address, callback_address);
+    if (resized != PresetResult::applied && projection == PresetResult::applied) {
+        const auto restored = update_camera_projection(module, false);
+        if (restored != PresetResult::applied && restored != PresetResult::already_applied) {
+            return restored;
+        }
+    }
+    return resized;
 }
 
 } // namespace spiderman
@@ -324,7 +414,7 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
             if (target == AspectTarget::kcd2_mode_list) {
                 OutputDebugStringW(L"OFXR headset aspect: added KCD2 video mode.\n");
             } else if (target == AspectTarget::spiderman_resize) {
-                OutputDebugStringW(L"OFXR headset aspect: updated Spider-Man Remastered resize aspect.\n");
+                OutputDebugStringW(L"OFXR headset aspect: updated Spider-Man Remastered resize and camera projection.\n");
             } else {
                 OutputDebugStringW(L"OFXR headset aspect: updated R.E.A.L. preset.\n");
             }
