@@ -6587,8 +6587,11 @@ void inspect_view_configuration(
             if (width && height && right_width && right_height &&
                 std::uint64_t{width} * right_height == std::uint64_t{right_width} * height) {
                 const auto result = xrfg::realvr_aspect::apply(aspect_target, width, height);
-                if (aspect_target == xrfg::realvr_aspect::AspectTarget::kcd2_mode_list) {
-                    logger.event(xrfg::BridgeFlightOperation::realvr_kcd2_mode_list,
+                if (xrfg::realvr_aspect::adds_display_mode(aspect_target)) {
+                    const auto operation = aspect_target == xrfg::realvr_aspect::AspectTarget::gtave_mode_list
+                        ? xrfg::BridgeFlightOperation::realvr_gtave_mode_list
+                        : xrfg::BridgeFlightOperation::realvr_kcd2_mode_list;
+                    logger.event(operation,
                         static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
                 } else if (aspect_target == xrfg::realvr_aspect::AspectTarget::spiderman_resize) {
                     logger.event(xrfg::BridgeFlightOperation::realvr_spiderman_resize,

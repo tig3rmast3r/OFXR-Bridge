@@ -1149,13 +1149,13 @@ bool overlay(Panel& p) {
             "Headset aspect",
             "Match the first resolution preset to the headset. Requires R.E.A.L. 2611.27.2.5768. "
             "The PPD slider controls render size."};
-        constexpr Help kcd2_headset_aspect{
+        constexpr Help headset_display_mode{
             "Headset aspect",
             "Adds the headset's recommended resolution to the game's video menu. Requires R.E.A.L. 2611.27.2.5768. "
             "Select the new resolution after VR starts."};
         changed |= toggle_row(p,"Headset aspect","Headset aspect",
             draft.realvr_match_headset_aspect,
-            aspect_target == realvr_aspect::AspectTarget::kcd2_mode_list ? kcd2_headset_aspect : headset_aspect,
+            realvr_aspect::adds_display_mode(aspect_target) ? headset_display_mode : headset_aspect,
             !supported,
             supported ? "Requires restart" : "Select supported profile");
         disclosure_end();

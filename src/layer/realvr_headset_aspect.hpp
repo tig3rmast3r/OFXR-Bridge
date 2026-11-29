@@ -146,7 +146,7 @@ inline PresetResult install_image_callback(
     return previous == original ? PresetResult::applied : PresetResult::wrong_image;
 }
 
-namespace kcd2 {
+namespace display_modes {
 
 struct DisplayMode {
     std::uint32_t width, height;
@@ -176,34 +176,47 @@ inline std::uint32_t enumerate_with_headset_mode(
     return count + 1;
 }
 
-// R.E.A.L. 2611.27.2.5768. KCD2Mgr supplies the same mode list to DXGI
+// R.E.A.L. 2611.27.2.5768. Both managers use the same provider for DXGI
 // GetDisplayModeList/GetDisplayModeList1 and Win32 EnumDisplaySettings.
-inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::uint32_t height) noexcept {
-    constexpr std::uint32_t slot_rva = 0x5cd470;
+inline PresetResult add_display_mode(
+    HMODULE module, AspectTarget target, std::uint32_t width, std::uint32_t height) noexcept {
+    struct ProviderSlot {
+        AspectTarget target;
+        std::uint32_t slot_rva;
+        std::uint32_t type_name_rva;
+        const char* type_name;
+    };
+    constexpr std::array slots{
+        ProviderSlot{AspectTarget::kcd2_mode_list, 0x5cd470, 0x7ab548, ".?AVKCD2Mgr@@"},
+        ProviderSlot{AspectTarget::gtave_mode_list, 0x5cdda0, 0x7ab2b0, ".?AVGTAVEMgr@@"},
+    };
     constexpr std::uint32_t provider_rva = 0x234240;
-    constexpr std::uint32_t type_name_rva = 0x7ab548;
-    constexpr char type_name[] = ".?AVKCD2Mgr@@";
     constexpr unsigned char provider_prologue[] = {
         0x40, 0x57, 0x48, 0x83, 0xec, 0x20, 0x44, 0x8b, 0x89, 0xf0, 0x01, 0x00, 0x00,
         0xb8, 0x06, 0x00, 0x00, 0x00, 0x44, 0x3b, 0xc8, 0x49, 0x8b, 0xf8,
         0x44, 0x0f, 0x47, 0xc8, 0x83, 0xfa, 0x02, 0x73,
     };
-    static_assert(slot_rva % alignof(void*) == 0);
+    static_assert(std::all_of(slots.begin(), slots.end(), [](const auto& slot) {
+        return slot.slot_rva % alignof(void*) == 0;
+    }));
+    const auto layout = std::find_if(slots.begin(), slots.end(), [target](const auto& slot) {
+        return slot.target == target;
+    });
     const auto* nt = realvr_image_headers(module);
     const auto base = reinterpret_cast<unsigned char*>(module);
-    if (!width || !height || width > INT32_MAX || height > INT32_MAX ||
+    if (layout == slots.end() || !width || !height || width > INT32_MAX || height > INT32_MAX ||
         !nt || nt->FileHeader.TimeDateStamp != 0x6b08c074 || nt->OptionalHeader.SizeOfImage != 0x691f000 ||
-        std::memcmp(base + type_name_rva, type_name, sizeof(type_name)) != 0 ||
+        std::memcmp(base + layout->type_name_rva, layout->type_name, std::strlen(layout->type_name) + 1) != 0 ||
         std::memcmp(base + provider_rva, provider_prologue, sizeof(provider_prologue)) != 0) {
         return PresetResult::wrong_image;
     }
 
-    auto* slot = reinterpret_cast<void* volatile*>(base + slot_rva);
+    auto* slot = reinterpret_cast<void* volatile*>(base + layout->slot_rva);
     auto* expected_address = static_cast<void*>(base + provider_rva);
     auto* callback_address = reinterpret_cast<void*>(&enumerate_with_headset_mode);
     const auto expected_provider = reinterpret_cast<ModeProvider>(expected_address);
     const auto published_provider = original_provider.load(std::memory_order_acquire);
-    if (!protected_image_range(module, base + slot_rva, sizeof(*slot)) ||
+    if (!protected_image_range(module, base + layout->slot_rva, sizeof(*slot)) ||
         (published_provider && published_provider != expected_provider)) {
         return PresetResult::wrong_image;
     }
@@ -217,10 +230,10 @@ inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::u
 
     original_provider.store(expected_provider, std::memory_order_release);
     requested_mode.store(packed, std::memory_order_release);
-    return install_image_callback(base + slot_rva, expected_address, callback_address);
+    return install_image_callback(base + layout->slot_rva, expected_address, callback_address);
 }
 
-} // namespace kcd2
+} // namespace display_modes
 
 namespace spiderman {
 
@@ -395,7 +408,8 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
     auto result = PresetResult::wrong_image;
     switch (target) {
         case AspectTarget::kcd2_mode_list:
-            result = kcd2::add_display_mode(module, width, height);
+        case AspectTarget::gtave_mode_list:
+            result = display_modes::add_display_mode(module, target, width, height);
             break;
         case AspectTarget::spiderman_resize:
             result = spiderman::override_resize_aspect(module, width, height);
@@ -411,8 +425,8 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
     switch (result) {
         case PresetResult::applied:
         case PresetResult::already_applied:
-            if (target == AspectTarget::kcd2_mode_list) {
-                OutputDebugStringW(L"OFXR headset aspect: added KCD2 video mode.\n");
+            if (adds_display_mode(target)) {
+                OutputDebugStringW(L"OFXR headset aspect: added headset video mode.\n");
             } else if (target == AspectTarget::spiderman_resize) {
                 OutputDebugStringW(L"OFXR headset aspect: updated Spider-Man Remastered resize and camera projection.\n");
             } else {

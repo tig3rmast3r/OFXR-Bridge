@@ -232,6 +232,7 @@ enum class BridgeFlightOperation : std::uint32_t {
     eye_frame_metadata, // a=swapchain, b=release serial, c=image/identity/token evidence
     realvr_kcd2_mode_list, // result=PresetResult, a=headset width and height
     realvr_spiderman_resize, // result=PresetResult, a=headset width and height
+    realvr_gtave_mode_list, // result=PresetResult, a=headset width and height
 };
 
 struct BridgeFlightToken {
