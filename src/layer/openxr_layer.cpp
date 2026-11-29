@@ -66,6 +66,9 @@
 #include "xrfg/luke_host_config.hpp"
 #if defined(_WIN64)
 #include "realvr_headset_aspect.hpp"
+#if defined(_WIN64)
+#include "realvr_resolution_observer.hpp"
+#endif
 #endif
 #include <atomic>
 #include "xrfg/openxr_fps_overlay.hpp"
@@ -824,6 +827,9 @@ struct SessionState {
     std::atomic_bool uevr_osr_active{};
     bool steamvr_separate_queue{true}; // immutable session preference, tray-only
     bool afw_only{}; // immutable session transport; does not disable Neural Rendering
+#if defined(_WIN64)
+    std::unique_ptr<xrfg::realvr_resolution::Observer> realvr_resolution;
+#endif
     xrfg::NativeBatchAdmission native_batch_admission; // presenter_mutex
     bool vdxr_legacy{true}; // immutable native/Legacy transport (VDXR and Pimax Auto)
     // SteamVR and native Pimax D12 use a binding queue independent of game work.
@@ -5754,6 +5760,15 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
             blackbar_record_locate(*state,*info,views[0].pose);
         if (XR_SUCCEEDED(result) && info && view_state && count && state->uevr_afr)
             uevr_afr_observe_locate(*state, *info, *view_state, *count, views);
+#if defined(_WIN64)
+        if (state->realvr_resolution && XR_SUCCEEDED(result) && info &&
+            info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
+            view_state && (view_state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
+            count && *count == 2 && capacity >= 2 && views) {
+            state->realvr_resolution->observe_views(views,
+                (view_state->viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0);
+        }
+#endif
         if (XR_SUCCEEDED(result) && info &&
             info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
             view_state && count && *count == 2 &&
@@ -6548,20 +6563,75 @@ XrResult layer_get_instance_proc_addr_impl(
     return dispatch->get_instance_proc_addr(instance, name, function);
 }
 
+#if defined(_WIN64)
+void observe_realvr_resolution(SessionState& state, const xrfg::realvr_aspect::Title& title,
+    const wchar_t* executable, XrInstance instance, XrSystemId system_id,
+    const std::array<XrViewConfigurationView, 4>& views) {
+    namespace lr = xrfg::realvr_resolution;
+    namespace aspect = xrfg::realvr_aspect;
+    lr::Report report;
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    report.launch = (std::uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+    for (unsigned i = 0; i < 2; ++i)
+        report.headset.recommended[i] = {views[i].recommendedImageRectWidth, views[i].recommendedImageRectHeight};
+    PFN_xrGetSystemProperties get_properties{};
+    XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
+    if (load_function(state.dispatch->get_instance_proc_addr, instance, "xrGetSystemProperties", get_properties) &&
+        XR_SUCCEEDED(get_properties(instance, system_id, &properties))) {
+        std::uint64_t identity = 14695981039346656037ULL ^ properties.vendorId;
+        for (const auto text : {std::string_view(state.dispatch->runtime_name), std::string_view(properties.systemName)})
+            for (unsigned char c : text) identity = (identity ^ c) * 1099511628211ULL;
+        report.headset.id = identity;
+    }
+    const auto module = xrfg::luke_dispatch_module();
+    report.version = aspect::file_version(module);
+    report.supported = report.version == aspect::supported_file_version && aspect::compatible_image(module);
+    if (report.supported && aspect::automatic_fix(title.target) &&
+        xrfg::autonomous::snapshot().desired.use_realvr_headset_aspect()) {
+        const auto previous = lr::load(title);
+        const auto comparison = lr::compare(previous);
+        report.setup = lr::Setup::needs_measurement;
+        if (lr::same_headset(previous.headset, report.headset) && lr::can_enable(title, previous) && comparison) {
+            const auto size = comparison->equivalent;
+            const auto result = aspect::apply(title.target, size.width, size.height);
+            const bool success = result == aspect::PresetResult::applied || result == aspect::PresetResult::already_applied;
+            report.setup = success ? lr::Setup::applied : lr::Setup::failed;
+            if (success) report.applied_size = size;
+            if (title.target == aspect::AspectTarget::kcd2_mode_list ||
+                title.target == aspect::AspectTarget::spiderman_resize) {
+                const auto operation = title.target == aspect::AspectTarget::kcd2_mode_list
+                    ? xrfg::BridgeFlightOperation::realvr_kcd2_mode_list
+                    : xrfg::BridgeFlightOperation::realvr_spiderman_resize;
+                xrfg::bridge_flight_logger().event(operation, static_cast<std::int64_t>(result),
+                    (std::uint64_t{size.width} << 32) | size.height);
+            }
+        }
+    }
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::realvr_resolution_fix,
+        static_cast<std::int64_t>(report.setup),
+        (std::uint64_t{report.applied_size.width} << 32) | report.applied_size.height,
+        report.version, report.supported);
+    state.realvr_resolution = std::make_unique<lr::Observer>(title, executable, report);
+}
+#endif
+
 void inspect_view_configuration(
-    const Dispatch& dispatch, XrInstance instance, XrSystemId system_id) noexcept {
+    SessionState& state, const Dispatch& dispatch, XrInstance instance, XrSystemId system_id) noexcept {
     try {
         if (system_id == XR_NULL_SYSTEM_ID) return;
         auto& logger = xrfg::bridge_flight_logger();
         const bool logging = logger.enabled();
 #if defined(_WIN64)
-        const auto aspect_target = xrfg::realvr_aspect::target_for_process();
-        const bool match_aspect = aspect_target != xrfg::realvr_aspect::AspectTarget::unsupported &&
-            xrfg::autonomous::snapshot().desired.use_realvr_headset_aspect();
+        wchar_t executable[32768]{};
+        const auto length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+        const auto separator = std::wcsrchr(executable, L'\\');
+        const auto* title = length && length < ARRAYSIZE(executable)
+            ? xrfg::realvr_aspect::title_for_executable(separator ? separator + 1 : executable) : nullptr;
+        if (!logging && (!title || !dispatch.steamvr_runtime)) return;
 #else
-        const bool match_aspect = false;
+        if (!logging) return;
 #endif
-        if (!logging && !match_aspect) return;
         PFN_xrEnumerateViewConfigurationViews enumerate = nullptr;
         if (!load_function(
                 dispatch.get_instance_proc_addr, instance,
@@ -6579,26 +6649,8 @@ void inspect_view_configuration(
             return;
         }
 #if defined(_WIN64)
-        if (match_aspect && count == 2) {
-            const auto width = views[0].recommendedImageRectWidth;
-            const auto height = views[0].recommendedImageRectHeight;
-            const auto right_width = views[1].recommendedImageRectWidth;
-            const auto right_height = views[1].recommendedImageRectHeight;
-            if (width && height && right_width && right_height &&
-                std::uint64_t{width} * right_height == std::uint64_t{right_width} * height) {
-                const auto result = xrfg::realvr_aspect::apply(aspect_target, width, height);
-                if (xrfg::realvr_aspect::adds_display_mode(aspect_target)) {
-                    const auto operation = aspect_target == xrfg::realvr_aspect::AspectTarget::gtave_mode_list
-                        ? xrfg::BridgeFlightOperation::realvr_gtave_mode_list
-                        : xrfg::BridgeFlightOperation::realvr_kcd2_mode_list;
-                    logger.event(operation,
-                        static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
-                } else if (aspect_target == xrfg::realvr_aspect::AspectTarget::spiderman_resize) {
-                    logger.event(xrfg::BridgeFlightOperation::realvr_spiderman_resize,
-                        static_cast<std::int64_t>(result), (std::uint64_t{width} << 32) | height);
-                }
-            }
-        }
+        if (title && count == 2 && dispatch.steamvr_runtime)
+            observe_realvr_resolution(state, *title, executable, instance, system_id, views);
 #endif
         if (!logging) return;
         for (std::uint32_t index = 0; index < std::min<std::uint32_t>(count, 4); ++index) {
@@ -7538,7 +7590,7 @@ XrResult layer_create_session_impl(
     // Before any frame call can reach the UEVR AFR hooks from another thread.
     if (GetModuleHandleW(L"UEVRBackend.dll")) state->uevr_afr = make_uevr_afr_osr_state();
     log_video_memory(*state, VideoMemoryStage::session, 0);
-    inspect_view_configuration(*dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
+    inspect_view_configuration(*state, *dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
 
     // Optional instrumentation cannot fail an otherwise valid session.
     try {
@@ -20270,6 +20322,9 @@ XrResult layer_end_frame_impl(
         return XR_ERROR_HANDLE_INVALID;
     }
 
+#if defined(_WIN64)
+    if (state->realvr_resolution) state->realvr_resolution->observe_frame(end_info);
+#endif
     if(state->independent_pacing)xrfg::trace_hud_geometry(end_info,0,handle_value(session));
     PrivateDepthStrip valid_projection_storage;
     end_info=filter_invalid_private_projections(*state,end_info,valid_projection_storage);

@@ -1143,24 +1143,161 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
-        const auto aspect_target = realvr_aspect::target_for_executable(configuration_path().stem().c_str());
-        const bool supported = aspect_target != realvr_aspect::AspectTarget::unsupported;
-        constexpr Help headset_aspect{
-            "Headset aspect",
-            "Match the first resolution preset to the headset. Requires R.E.A.L. 2611.27.2.5768. "
-            "The PPD slider controls render size."};
-        constexpr Help headset_display_mode{
-            "Headset aspect",
-            "Adds the headset's recommended resolution to the game's video menu. Requires R.E.A.L. 2611.27.2.5768. "
-            "Select the new resolution after VR starts."};
-        changed |= toggle_row(p,"Headset aspect","Headset aspect",
-            draft.realvr_match_headset_aspect,
-            realvr_aspect::adds_display_mode(aspect_target) ? headset_display_mode : headset_aspect,
-            !supported,
-            supported ? "Requires restart" : "Select supported profile");
         disclosure_end();
     }
     return changed;
+}
+
+std::string lr_raster(realvr_resolution::Size size, bool megapixels) {
+    if (!size.valid()) return "Waiting for measurement";
+    char text[72]{};
+    if (megapixels) std::snprintf(text, sizeof(text), "%u × %u (%.2f MP)", size.width, size.height,
+        size.pixels() / 1000000.);
+    else std::snprintf(text, sizeof(text), "%u × %u", size.width, size.height);
+    return text;
+}
+
+std::string lr_eye_rasters(const std::array<realvr_resolution::Size, 2>& eyes, bool megapixels) {
+    if (eyes[0] == eyes[1]) return lr_raster(eyes[0], megapixels) + " per eye";
+    return "L " + lr_raster(eyes[0], megapixels) + "   R " + lr_raster(eyes[1], megapixels);
+}
+
+void lr_value(const Panel& p, const char* label, const char* value) {
+    { FaceScope scope(face_sans, p.m.label); ImGui::TextDisabled("%s", label); }
+    ImGui::TextWrapped("%s", value);
+}
+
+void lr_resolution(Panel& p) {
+    namespace aspect = realvr_aspect;
+    namespace resolution = realvr_resolution;
+    auto& ui = p.ui;
+    if (ui.lr_game < 0 || std::size_t(ui.lr_game) >= aspect::titles.size()) {
+        const auto* active = aspect::title_for_executable(configuration_path().stem().c_str());
+        ui.lr_game = active ? int(active - aspect::titles.data()) : 0;
+    }
+    const auto refresh = [&] {
+        const auto& title = aspect::titles[ui.lr_game];
+        ui.lr_report = resolution::load(title);
+        ui.lr_headset = resolution::latest_headset();
+        ui.lr_enabled = aspect::automatic_fix(title.target) && realvr_resolution_enabled(title.executable);
+        ui.lr_refresh_at = GetTickCount64() + 400;
+    };
+    if (GetTickCount64() >= ui.lr_refresh_at) refresh();
+
+    title(p, "LR resolution fix");
+    reason(p, "Experimental, SteamVR only. Estimates a smaller render that keeps the useful pixels and field of view in both eyes.");
+    lr_value(p, "Currently supported Luke Ross version", aspect::supported_release);
+    group_title(p, "Headset");
+    const auto& headset = ui.lr_headset;
+    const bool steamvr_allowed = !p.state.connected || p.state.runtime.steamvr_runtime;
+    if (headset.recommended[0].valid() && headset.recommended[1].valid()) {
+        lr_value(p, steamvr_allowed ? "Headset resolution (OpenXR recommendation)" : "Last SteamVR headset resolution",
+            lr_eye_rasters(headset.recommended, false).c_str());
+        if (headset.fov[0].valid() && headset.fov[1].valid()) {
+            const auto centre = [](resolution::Bounds fov, bool horizontal) {
+                return 100. * (horizontal ? -fov.left / (fov.right - fov.left) : fov.up / (fov.up - fov.down));
+            };
+            char eyes[112]{};
+            std::snprintf(eyes, sizeof(eyes), "L %.1f%%, %.1f%%   R %.1f%%, %.1f%%",
+                centre(headset.fov[0], true), centre(headset.fov[0], false),
+                centre(headset.fov[1], true), centre(headset.fov[1], false));
+            lr_value(p, "Eye position (projection centre from top left)", eyes);
+            if (headset.ipd_mm > 0) {
+                std::snprintf(eyes, sizeof(eyes), "%.1f mm", headset.ipd_mm);
+                lr_value(p, "Tracked IPD", eyes);
+            }
+        } else {
+            lr_value(p, "Eye position", "Waiting for the headset field of view");
+        }
+    } else {
+        reason(p, "Launch a supported game in VR once to read the headset resolution and eye positions.");
+    }
+
+    group_title(p, "Game");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##LR game", aspect::titles[ui.lr_game].name)) {
+        for (std::size_t i = 0; i < aspect::titles.size(); ++i) {
+            if (ImGui::Selectable(aspect::titles[i].name, int(i) == ui.lr_game) && int(i) != ui.lr_game) {
+                ui.lr_game = int(i);
+                ui.lr_save_failed = false;
+                refresh();
+            }
+            if (int(i) == ui.lr_game) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    const auto& game = aspect::titles[ui.lr_game];
+    const auto& report = ui.lr_report;
+    const auto comparison = resolution::compare(report);
+    const bool enabled_allowed = steamvr_allowed && resolution::can_enable(game, report);
+    bool enabled = enabled_allowed && ui.lr_enabled;
+    if (toggle_row(p, "Enable", "LR resolution enable", enabled,
+        {"Enable LR resolution fix", "Applies to the selected game after restarting it."}, !enabled_allowed) &&
+        enabled_allowed) {
+        ui.lr_save_failed = !set_realvr_resolution_enabled(game.executable, enabled);
+        if (!ui.lr_save_failed) ui.lr_enabled = enabled;
+    }
+    if (ui.lr_save_failed) notice(p, Tone::danger, "Could not save the selected game setting.");
+    if (!steamvr_allowed) {
+        notice(p, Tone::warn, "LR resolution fix requires SteamVR.");
+    } else if (!report.launch) {
+        reason(p, "Launch this game in VR once to read its resolution.");
+    } else if (!report.supported) {
+        notice(p, Tone::warn, "Unsupported Luke Ross release");
+        if (report.version) {
+            char release[72]{};
+            std::snprintf(release, sizeof(release), "%u.%u.%u.%u",
+                unsigned(report.version >> 48), unsigned((report.version >> 32) & 0xffff),
+                unsigned((report.version >> 16) & 0xffff), unsigned(report.version & 0xffff));
+            lr_value(p, "Detected version", release);
+        }
+    } else if (!comparison) {
+        reason(p, "Waiting for a game render and two matching eye images.");
+    } else if (enabled && report.setup == resolution::Setup::needs_measurement) {
+        reason(p, "Restart the game to apply the measurements for this headset.");
+    } else if (enabled && report.setup == resolution::Setup::failed) {
+        notice(p, Tone::warn, "The resolution fix could not be applied at the last startup.");
+    }
+    if (report.headset.id && headset.id && !resolution::same_headset(report.headset, headset))
+        reason(p, "These game measurements use a different headset or render scale. Launch the game again to refresh them.");
+
+    if (game.target == aspect::AspectTarget::manual_config) {
+        reason(p, "With Crimson Desert closed, open %LOCALAPPDATA%\\Pearl Abyss\\CD\\save\\user_engine_option_save.xml. "
+            "Find _viewportSize under _resolutionOption and set its _value to the equivalent width and height.");
+        if (comparison) {
+            char xml[136]{};
+            std::snprintf(xml, sizeof(xml), "<OptionInt2Vector Name=\"_viewportSize\" _value=\"%u %u\"/>",
+                comparison->equivalent.width, comparison->equivalent.height);
+            ImGui::TextWrapped("%s", xml);
+        }
+    } else if (game.target == aspect::AspectTarget::native_match) {
+        reason(p, "R.E.A.L. already picks a headset-matched resolution in Dead Space. A resolution fix is unnecessary.");
+    } else if (game.target == aspect::AspectTarget::kcd2_mode_list) {
+        reason(p, "Restart the game after enabling the fix. Enter VR, then select the added resolution in the game's video menu.");
+        if (report.applied_size.valid()) lr_value(p, "Resolution added at startup", lr_raster(report.applied_size, false).c_str());
+    } else {
+        reason(p, "Restart the game after enabling the fix. Select 1:1 in R.E.A.L. and adjust the PPD slider to reach the equivalent render size.");
+    }
+
+    if (comparison) {
+        char waste[32]{}, fixed[32]{};
+        std::snprintf(waste, sizeof(waste), "%.2f%%", comparison->wasted_percent);
+        std::snprintf(fixed, sizeof(fixed), "%.2f%%", comparison->fixed_wasted_percent);
+        group_title(p, "Current render");
+        lr_value(p, "In-game resolution", lr_raster(report.source, true).c_str());
+        lr_value(p, "In-game on-screen result resolution", lr_eye_rasters(comparison->visible, true).c_str());
+        lr_value(p, "Wasted pixels", waste);
+        group_title(p, "Equivalent render");
+        lr_value(p, "Fixed resolution equivalent", lr_raster(comparison->equivalent, true).c_str());
+        lr_value(p, "Estimated on-screen result resolution", lr_eye_rasters(comparison->fixed_visible, true).c_str());
+        lr_value(p, "Estimated wasted pixels", fixed);
+        if (comparison->equivalent == report.source)
+            reason(p, "The current field of view and resolution leave no smaller equivalent render.");
+        else if (comparison->adjusted_fov)
+            reason(p, "The equivalent size includes the active horizontal and vertical FOV adjustments.");
+    } else if (report.source.valid()) {
+        lr_value(p, "In-game resolution", lr_raster(report.source, true).c_str());
+    }
 }
 
 bool logging(Panel& p) {
@@ -1438,9 +1575,11 @@ void status_pane(Panel& p) {
 }
 
 struct Section {const char* name;const char* child;Icon icon;};
-constexpr std::array<Section,6> kSections{{
+constexpr std::array<Section,7> kSections{{
     {"Frame generation","Generation",Icon::frames},{"Reconstruction","Framewarp",Icon::eyes},{"Neural Rendering","Neural",Icon::neural},
+    {"LR resolution fix","LRResolution",Icon::eyes},
     {"Overlay","Overlay",Icon::gauge},{"Logging","Logging",Icon::log},{"Tests","Tests",Icon::stopwatch}}};
+constexpr int kTestsSection = int(kSections.size()) - 1;
 
 // Each entry states the section's current value, so the pipeline reads at a glance.
 std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
@@ -1471,8 +1610,9 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         live=state.connected && draft.nr_enabled && state.runtime.nr_running;
         alert=state.connected && draft.nr_enabled && state.runtime.nr_model_missing;
         return alert ? "Model missing" : draft.nr_enabled ? "On" : "Off";
-    case 3: return draft.overlay_enabled ? "Counter on" : "Counter off";
-    case 4:
+    case 3: return "SteamVR";
+    case 4: return draft.overlay_enabled ? "Counter on" : "Counter off";
+    case 5:
         live=state.connected && state.runtime.logging_active;
         return draft.diagnostics ? "On" : "Off";
     default:
@@ -1487,7 +1627,7 @@ void rail(Panel& p,float width) {
     auto* list=ImGui::GetWindowDrawList();
     ImGui::SetCursorPosY(pad);
     for(int i=0;i<int(kSections.size());++i) {
-        if(i==5 && !ui.draft.advanced_mode)continue;
+        if(i==kTestsSection && !ui.draft.advanced_mode)continue;
         ImGui::SetCursorPosX(pad);
         const auto& section=kSections[i];
         const bool selected=ui.section==i;
@@ -1657,7 +1797,7 @@ bool render_settings_widgets(SettingsWidgetState& ui, const Snapshot& initial,
     Panel current{ui,state,options.compact,c,m};
 
     bool changed{};
-    if(!ui.draft.advanced_mode && ui.section==5)ui.section=0;
+    if(!ui.draft.advanced_mode && ui.section==kTestsSection)ui.section=0;
     const float rail_width=region.x<kNarrowWindow ? kRailNarrow : kRailWidth;
     const float main_width=std::max(120.F,region.x-rail_width-kStatusWidth);
     ImGui::SetCursorScreenPos({origin.x,origin.y+kHeaderHeight});
@@ -1679,8 +1819,9 @@ bool render_settings_widgets(SettingsWidgetState& ui, const Snapshot& initial,
     case 0: changed|=generation(current);break;
     case 1: changed|=framewarp(current);break;
     case 2: changed|=neural(current);break;
-    case 3: changed|=overlay(current);break;
-    case 4: changed|=logging(current);break;
+    case 3: lr_resolution(current);break;
+    case 4: changed|=overlay(current);break;
+    case 5: changed|=logging(current);break;
     default: changed|=tests(current);break;
     }
     ImGui::EndChild();

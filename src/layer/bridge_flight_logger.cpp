@@ -35,7 +35,7 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
     case BridgeFlightOperation::view_configuration: return "view_configuration";
     case BridgeFlightOperation::realvr_kcd2_mode_list: return "realvr_kcd2_mode_list";
     case BridgeFlightOperation::realvr_spiderman_resize: return "realvr_spiderman_resize";
-    case BridgeFlightOperation::realvr_gtave_mode_list: return "realvr_gtave_mode_list";
+    case BridgeFlightOperation::realvr_resolution_fix: return "realvr_resolution_fix";
     case BridgeFlightOperation::vulkan_negotiation: return "vulkan_negotiation";
     case BridgeFlightOperation::compositor_vsync: return "compositor_vsync";
     case BridgeFlightOperation::compositor_presentation: return "compositor_presentation";
@@ -202,7 +202,7 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
         operation == BridgeFlightOperation::view_configuration ||
         operation == BridgeFlightOperation::realvr_kcd2_mode_list ||
         operation == BridgeFlightOperation::realvr_spiderman_resize ||
-        operation == BridgeFlightOperation::realvr_gtave_mode_list ||
+        operation == BridgeFlightOperation::realvr_resolution_fix ||
         operation == BridgeFlightOperation::instance_create ||
         operation == BridgeFlightOperation::session_create ||
         operation == BridgeFlightOperation::swapchain_eligibility ||

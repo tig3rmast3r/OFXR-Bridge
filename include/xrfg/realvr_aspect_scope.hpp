@@ -1,32 +1,53 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <cwchar>
 
 namespace xrfg::realvr_aspect {
 
-enum class AspectTarget { unsupported, ratio_preset, kcd2_mode_list, spiderman_resize, gtave_mode_list };
+enum class AspectTarget { unsupported, ratio_preset, kcd2_mode_list, spiderman_resize, manual_config, native_match };
 
-inline constexpr bool adds_display_mode(AspectTarget target) noexcept {
-    return target == AspectTarget::kcd2_mode_list || target == AspectTarget::gtave_mode_list;
+struct Title {
+    const wchar_t* executable;
+    const char* name;
+    AspectTarget target;
+};
+
+inline constexpr std::array titles{
+    Title{L"DOOMTheDarkAges.exe", "DOOM: The Dark Ages", AspectTarget::ratio_preset},
+    Title{L"CrimsonDesert.exe", "Crimson Desert", AspectTarget::manual_config},
+    Title{L"Dead Space.exe", "Dead Space", AspectTarget::native_match},
+    Title{L"GhostOfTsushima.exe", "Ghost of Tsushima", AspectTarget::ratio_preset},
+    Title{L"HorizonForbiddenWest.exe", "Horizon Forbidden West", AspectTarget::ratio_preset},
+    Title{L"TheGreatCircle.exe", "Indiana Jones and the Great Circle", AspectTarget::ratio_preset},
+    Title{L"KingdomCome.exe", "Kingdom Come: Deliverance II", AspectTarget::kcd2_mode_list},
+    Title{L"Spider-Man.exe", "Marvel's Spider-Man Remastered", AspectTarget::spiderman_resize},
+    Title{L"Outlaws.exe", "Star Wars Outlaws", AspectTarget::ratio_preset},
+    Title{L"Outlaws_Plus.exe", "Star Wars Outlaws (Plus)", AspectTarget::ratio_preset},
+};
+
+inline constexpr char supported_release[] = "Early Access 2611.27.2 (2611.27.2.5768)";
+inline constexpr std::uint64_t supported_file_version =
+    (std::uint64_t{2611} << 48) | (std::uint64_t{27} << 32) | (std::uint64_t{2} << 16) | 5768;
+
+inline constexpr bool automatic_fix(AspectTarget target) noexcept {
+    return target == AspectTarget::ratio_preset || target == AspectTarget::kcd2_mode_list ||
+        target == AspectTarget::spiderman_resize;
+}
+
+inline const Title* title_for_executable(const wchar_t* name) noexcept {
+    if (!name) return nullptr;
+    if (_wcsicmp(name, L"DeadSpace.exe") == 0) name = L"Dead Space.exe";
+    for (const auto& title : titles) {
+        if (_wcsicmp(name, title.executable) == 0) return &title;
+    }
+    return nullptr;
 }
 
 inline AspectTarget target_for_executable(const wchar_t* name) noexcept {
-    if (!name) return AspectTarget::unsupported;
-    if (_wcsicmp(name, L"KingdomCome.exe") == 0) return AspectTarget::kcd2_mode_list;
-    if (_wcsicmp(name, L"GTA5_Enhanced.exe") == 0) return AspectTarget::gtave_mode_list;
-    if (_wcsicmp(name, L"Spider-Man.exe") == 0) return AspectTarget::spiderman_resize;
-    constexpr const wchar_t* executables[] = {
-        L"DOOMTheDarkAges.exe",
-        L"GhostOfTsushima.exe",
-        L"HorizonForbiddenWest.exe",
-        L"TheGreatCircle.exe",
-        L"Outlaws.exe",
-        L"Outlaws_Plus.exe",
-    };
-    for (const auto* executable : executables) {
-        if (_wcsicmp(name, executable) == 0) return AspectTarget::ratio_preset;
-    }
-    return AspectTarget::unsupported;
+    const auto* title = title_for_executable(name);
+    return title ? title->target : AspectTarget::unsupported;
 }
 
 } // namespace xrfg::realvr_aspect

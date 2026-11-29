@@ -43,9 +43,9 @@ inline constexpr float kDefaultMenuScale = .75F;
 struct Settings {
     bool enabled{true};
     bool advanced_mode{}; // Global INI-only AdvancedMode; mirrored into each UI snapshot
-    bool realvr_match_headset_aspect{}; // Experimental, per-game, read at session creation
+    bool realvr_match_headset_aspect{}; // Per-game LR resolution fix, read at session creation
     [[nodiscard]] bool use_realvr_headset_aspect() const noexcept {
-        return advanced_mode && realvr_match_headset_aspect;
+        return realvr_match_headset_aspect;
     }
     bool afw_only{}; // per-game startup choice, independent of Neural Rendering
     bool independent_pacing{}; // startup-only; sanitize forces ON outside Advanced
@@ -293,6 +293,8 @@ std::string_view interface_vectors_text(const Snapshot& value, std::uint64_t now
 std::filesystem::path global_configuration_path();
 std::filesystem::path common_folder();
 std::filesystem::path game_configuration_path(const std::filesystem::path& executable);
+bool realvr_resolution_enabled(const wchar_t* executable) noexcept;
+bool set_realvr_resolution_enabled(const wchar_t* executable, bool enabled) noexcept;
 // Active game profile in-process / while attached on desktop; base otherwise.
 std::filesystem::path configuration_path();
 // Called before any runtime settings or startup-only resources are read.

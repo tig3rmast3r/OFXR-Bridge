@@ -83,7 +83,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 114901;
+constexpr std::uint32_t kAbi = 115001;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -312,19 +312,23 @@ public:
     void unlock() { mutex.unlock(); }
 #endif
 };
-Channel& channel() {
-    if(process_profile_bound.load(std::memory_order_acquire)) {
-        // XR session/overlay objects can outlive ordinary static destructors
-        // during DLL detach. The OS releases this process-lifetime mapping;
-        // no late overlay destructor may observe an already unmapped Channel.
-        static auto* runtime=new Channel(process_profile);return *runtime;
-    }
-    const auto file=configuration_path();
+Channel& runtime_channel() {
+    // Overlay objects can outlive ordinary static destructors during DLL detach.
+    static auto* runtime=new Channel(process_profile);
+    return *runtime;
+}
+Channel& profile_channel(const std::filesystem::path& file) {
+    if(process_profile_bound.load(std::memory_order_acquire) && same_profile_file(file,process_profile))
+        return runtime_channel();
     static auto* mutex=new std::mutex;
     static auto* instances=new std::map<std::filesystem::path,std::unique_ptr<Channel>>;
     std::scoped_lock lock(*mutex);
     auto& instance=(*instances)[file];if(!instance)instance=std::make_unique<Channel>(file);
     return *instance;
+}
+Channel& channel() {
+    if(process_profile_bound.load(std::memory_order_acquire))return runtime_channel();
+    return profile_channel(configuration_path());
 }
 struct Lock {
     Channel& owner;
@@ -916,9 +920,8 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     return sanitize(current);
 }
 
-bool request_changes(const Settings& base, const Settings& desired) noexcept {
+static bool request_changes(Channel& connection, const Settings& base, const Settings& desired) noexcept {
     try {
-        auto& connection = channel();
         if(!connection.data)return false;
         const bool global=connection.global;
         const auto advanced=global?std::optional<bool>{}:global_advanced_mode(2000);
@@ -939,6 +942,35 @@ bool request_changes(const Settings& base, const Settings& desired) noexcept {
         connection.data->snapshot.desired = merged;
         ++connection.data->snapshot.revision;
         return true;
+    } catch (...) { return false; }
+}
+
+bool request_changes(const Settings& base, const Settings& desired) noexcept {
+    try { return request_changes(channel(), base, desired); } catch (...) { return false; }
+}
+
+bool realvr_resolution_enabled(const wchar_t* executable) noexcept {
+    try {
+        auto& connection = profile_channel(game_configuration_path(executable));
+        Lock lock(connection);
+        if (lock.acquired && connection.data)
+            return connection.data->snapshot.desired.realvr_match_headset_aspect;
+        return load(game_configuration_path(executable)).realvr_match_headset_aspect;
+    } catch (...) { return false; }
+}
+
+bool set_realvr_resolution_enabled(const wchar_t* executable, bool enabled) noexcept {
+    try {
+        auto& connection = profile_channel(game_configuration_path(executable));
+        Settings base;
+        {
+            Lock lock(connection);
+            if (!lock.acquired || !connection.data) return false;
+            base = connection.data->snapshot.desired;
+        }
+        auto edited = base;
+        edited.realvr_match_headset_aspect = enabled;
+        return request_changes(connection, base, edited);
     } catch (...) { return false; }
 }
 

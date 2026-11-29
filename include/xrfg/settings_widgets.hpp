@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xrfg/autonomous_control.hpp"
+#include "xrfg/realvr_resolution.hpp"
 #include <functional>
 
 namespace xrfg::autonomous {
@@ -26,6 +27,11 @@ struct SettingsWidgetState {
     int dlssg_model{}; // 0 driver default, 1 A, 2 C; driver writes are explicit only
     std::string dlssg_profile_status;
     int section{}; // selected entry of the left rail
+    int lr_game{-1};
+    std::uint64_t lr_refresh_at{};
+    realvr_resolution::Headset lr_headset;
+    realvr_resolution::Report lr_report;
+    bool lr_enabled{}, lr_save_failed{};
     double reset_armed_until{}; // Reset defaults needs a second click before this ImGui time
     const char* help_title{}; // help for what is hovered or focused this frame
     const char* help_body{};

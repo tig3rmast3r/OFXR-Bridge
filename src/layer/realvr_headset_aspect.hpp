@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cwchar>
 #include <numeric>
+#include <vector>
 
 namespace xrfg::realvr_aspect {
 
@@ -33,6 +34,31 @@ inline const IMAGE_NT_HEADERS64* realvr_image_headers(HMODULE module) noexcept {
         return nullptr;
     }
     return nt;
+}
+
+inline std::uint64_t file_version(HMODULE module) noexcept {
+    try {
+        if (!module) return 0;
+        wchar_t path[32768]{};
+        const auto length = GetModuleFileNameW(module, path, ARRAYSIZE(path));
+        if (!length || length == ARRAYSIZE(path)) return 0;
+        DWORD unused{};
+        const auto bytes = GetFileVersionInfoSizeW(path, &unused);
+        if (!bytes) return 0;
+        std::vector<unsigned char> version(bytes);
+        if (!GetFileVersionInfoW(path, 0, bytes, version.data())) return 0;
+        VS_FIXEDFILEINFO* info{};
+        UINT info_bytes{};
+        if (!VerQueryValueW(version.data(), L"\\", reinterpret_cast<void**>(&info), &info_bytes) ||
+            !info || info_bytes < sizeof(*info) || info->dwSignature != 0xfeef04bd) return 0;
+        return (std::uint64_t{info->dwFileVersionMS} << 32) | info->dwFileVersionLS;
+    } catch (...) { return 0; }
+}
+
+inline bool compatible_image(HMODULE module) noexcept {
+    const auto* nt = realvr_image_headers(module);
+    return nt && nt->FileHeader.TimeDateStamp == 0x6b08c074 &&
+        nt->OptionalHeader.SizeOfImage == 0x691f000;
 }
 
 inline bool protected_image_range(HMODULE module, const void* address, std::size_t size,
@@ -56,10 +82,6 @@ inline PresetResult replace_preset(HMODULE module, std::uint32_t width, std::uin
         std::array<unsigned char, 7> resize_reference;
     };
     constexpr std::array layouts{
-        // R.E.A.L. 2611.5.2.5692
-        PresetLayout{0x6aece162, 0x691d000, 0x598c90, 0x2cec39, 0x2cf4c2,
-            {0x4c, 0x8d, 0x35, 0x50, 0xa0, 0x2c, 0x00},
-            {0x48, 0x8d, 0x15, 0xc7, 0x97, 0x2c, 0x00}},
         // R.E.A.L. 2611.27.2.5768
         PresetLayout{0x6b08c074, 0x691f000, 0x599cc0, 0x2cf5f9, 0x2cfe82,
             {0x4c, 0x8d, 0x35, 0xc0, 0xa6, 0x2c, 0x00},
@@ -176,47 +198,32 @@ inline std::uint32_t enumerate_with_headset_mode(
     return count + 1;
 }
 
-// R.E.A.L. 2611.27.2.5768. Both managers use the same provider for DXGI
+// R.E.A.L. 2611.27.2.5768. KCD2 uses this provider for DXGI
 // GetDisplayModeList/GetDisplayModeList1 and Win32 EnumDisplaySettings.
-inline PresetResult add_display_mode(
-    HMODULE module, AspectTarget target, std::uint32_t width, std::uint32_t height) noexcept {
-    struct ProviderSlot {
-        AspectTarget target;
-        std::uint32_t slot_rva;
-        std::uint32_t type_name_rva;
-        const char* type_name;
-    };
-    constexpr std::array slots{
-        ProviderSlot{AspectTarget::kcd2_mode_list, 0x5cd470, 0x7ab548, ".?AVKCD2Mgr@@"},
-        ProviderSlot{AspectTarget::gtave_mode_list, 0x5cdda0, 0x7ab2b0, ".?AVGTAVEMgr@@"},
-    };
+inline PresetResult add_display_mode(HMODULE module, std::uint32_t width, std::uint32_t height) noexcept {
+    constexpr std::uint32_t slot_rva = 0x5cd470;
+    constexpr std::uint32_t type_name_rva = 0x7ab548;
+    constexpr char type_name[] = ".?AVKCD2Mgr@@";
     constexpr std::uint32_t provider_rva = 0x234240;
     constexpr unsigned char provider_prologue[] = {
         0x40, 0x57, 0x48, 0x83, 0xec, 0x20, 0x44, 0x8b, 0x89, 0xf0, 0x01, 0x00, 0x00,
         0xb8, 0x06, 0x00, 0x00, 0x00, 0x44, 0x3b, 0xc8, 0x49, 0x8b, 0xf8,
         0x44, 0x0f, 0x47, 0xc8, 0x83, 0xfa, 0x02, 0x73,
     };
-    static_assert(std::all_of(slots.begin(), slots.end(), [](const auto& slot) {
-        return slot.slot_rva % alignof(void*) == 0;
-    }));
-    const auto layout = std::find_if(slots.begin(), slots.end(), [target](const auto& slot) {
-        return slot.target == target;
-    });
-    const auto* nt = realvr_image_headers(module);
+    static_assert(slot_rva % alignof(void*) == 0);
     const auto base = reinterpret_cast<unsigned char*>(module);
-    if (layout == slots.end() || !width || !height || width > INT32_MAX || height > INT32_MAX ||
-        !nt || nt->FileHeader.TimeDateStamp != 0x6b08c074 || nt->OptionalHeader.SizeOfImage != 0x691f000 ||
-        std::memcmp(base + layout->type_name_rva, layout->type_name, std::strlen(layout->type_name) + 1) != 0 ||
+    if (!width || !height || width > INT32_MAX || height > INT32_MAX || !compatible_image(module) ||
+        std::memcmp(base + type_name_rva, type_name, sizeof(type_name)) != 0 ||
         std::memcmp(base + provider_rva, provider_prologue, sizeof(provider_prologue)) != 0) {
         return PresetResult::wrong_image;
     }
 
-    auto* slot = reinterpret_cast<void* volatile*>(base + layout->slot_rva);
+    auto* slot = reinterpret_cast<void* volatile*>(base + slot_rva);
     auto* expected_address = static_cast<void*>(base + provider_rva);
     auto* callback_address = reinterpret_cast<void*>(&enumerate_with_headset_mode);
     const auto expected_provider = reinterpret_cast<ModeProvider>(expected_address);
     const auto published_provider = original_provider.load(std::memory_order_acquire);
-    if (!protected_image_range(module, base + layout->slot_rva, sizeof(*slot)) ||
+    if (!protected_image_range(module, base + slot_rva, sizeof(*slot)) ||
         (published_provider && published_provider != expected_provider)) {
         return PresetResult::wrong_image;
     }
@@ -230,7 +237,7 @@ inline PresetResult add_display_mode(
 
     original_provider.store(expected_provider, std::memory_order_release);
     requested_mode.store(packed, std::memory_order_release);
-    return install_image_callback(base + layout->slot_rva, expected_address, callback_address);
+    return install_image_callback(base + slot_rva, expected_address, callback_address);
 }
 
 } // namespace display_modes
@@ -386,14 +393,6 @@ inline PresetResult override_resize_aspect(
 
 } // namespace spiderman
 
-inline AspectTarget target_for_process() noexcept {
-    wchar_t executable[32768]{};
-    const DWORD length = GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
-    if (length == 0 || length == ARRAYSIZE(executable)) return AspectTarget::unsupported;
-    const auto* separator = std::wcsrchr(executable, L'\\');
-    return target_for_executable(separator ? separator + 1 : executable);
-}
-
 inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_t height) noexcept {
     const auto loaded = xrfg::luke_dispatch_module();
     HMODULE module{};
@@ -402,14 +401,17 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
         OutputDebugStringW(L"OFXR headset aspect: R.E.A.L. module is not loaded.\n");
         return PresetResult::module_unavailable;
     }
+    if (!compatible_image(module) || file_version(module) != supported_file_version) {
+        FreeLibrary(module);
+        return PresetResult::wrong_image;
+    }
     // Serialize instance creation attempts that could touch the same page.
     static SRWLOCK preset_lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&preset_lock);
     auto result = PresetResult::wrong_image;
     switch (target) {
         case AspectTarget::kcd2_mode_list:
-        case AspectTarget::gtave_mode_list:
-            result = display_modes::add_display_mode(module, target, width, height);
+            result = display_modes::add_display_mode(module, width, height);
             break;
         case AspectTarget::spiderman_resize:
             result = spiderman::override_resize_aspect(module, width, height);
@@ -418,6 +420,8 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
             result = replace_preset(module, width, height);
             break;
         case AspectTarget::unsupported:
+        case AspectTarget::manual_config:
+        case AspectTarget::native_match:
             break;
     }
     ReleaseSRWLockExclusive(&preset_lock);
@@ -425,7 +429,7 @@ inline PresetResult apply(AspectTarget target, std::uint32_t width, std::uint32_
     switch (result) {
         case PresetResult::applied:
         case PresetResult::already_applied:
-            if (adds_display_mode(target)) {
+            if (target == AspectTarget::kcd2_mode_list) {
                 OutputDebugStringW(L"OFXR headset aspect: added headset video mode.\n");
             } else if (target == AspectTarget::spiderman_resize) {
                 OutputDebugStringW(L"OFXR headset aspect: updated Spider-Man Remastered resize and camera projection.\n");

@@ -662,7 +662,7 @@ void automatic_buttons() {
     require(snapshot().desired.preset==1&&snapshot().desired.scale==1,
         "visible Basic flow quality and size publish their selected values");
 
-    tray.widgets.section=5;basic_headset.widgets.section=5;
+    tray.widgets.section=6;basic_headset.widgets.section=6;
     tray.draw(true);basic_headset.draw(true);
     require(tray.widgets.section==0 && basic_headset.widgets.section==0,"Basic cannot retain the hidden Tests page");
     require(tray.rendered_text.find("Without vectors")==std::string::npos &&
@@ -848,62 +848,97 @@ void independent_widgets() {
 
 #include "basic_independent_widgets.inc"
 
-void headset_aspect_widgets() {
-    const std::array profiles{
-        std::pair{global_configuration_path(),false},
-        std::pair{game_configuration_path(L"DeadSpace.exe"),false},
-        std::pair{game_configuration_path(L"DOOMTheDarkAges.exe"),true},
-        std::pair{game_configuration_path(L"GhostOfTsushima.exe"),true},
-        std::pair{game_configuration_path(L"Spider-Man.exe"),true},
-        std::pair{game_configuration_path(L"HorizonForbiddenWest.exe"),true},
-        std::pair{game_configuration_path(L"TheGreatCircle.exe"),true},
-        std::pair{game_configuration_path(L"Outlaws.exe"),true},
-        std::pair{game_configuration_path(L"Outlaws_Plus.exe"),true},
-        std::pair{game_configuration_path(L"KingdomCome.exe"),true},
-        std::pair{game_configuration_path(L"GTA5_Enhanced.exe"),true},
-        std::pair{game_configuration_path(L"GTA5.exe"),false},
-    };
-    for(bool compact:{false,true}) {
-        for(const auto& [profile,supported]:profiles) {
-            ScopedConfigurationSelection select(profile);
-            auto report=snapshot();
-            report.desired.ofr_enabled=true;
-            report.desired.enabled=true;
-            Context view({compact?1024.F:690.F,1400},compact);
-            view.injected_snapshot=&report;
-            for(bool advanced:{false,true}) {
-                report.desired.advanced_mode=advanced;
-                ++report.revision;
-                view.draw();
-                view.select_tab("Reconstruction");
-                view.draw(true);
-                require(view.rendered_text.find("Headset aspect")==std::string::npos,
-                    "aspect trial lives outside Reconstruction");
-                view.select_tab("Overlay");
-                view.draw(true);
-                require(view.rendered_text.find("Headset aspect")==std::string::npos,
-                    "closed disclosure hides aspect trial");
-                if (advanced) {
-                    view.activate("/Overlay_", "Experimental");
-                    view.draw();
-                    view.draw(true);
-                    require(view.rendered_text.find("Reduce black bars")!=std::string::npos,
-                        "experimental overlay group opened");
-                }
-                const bool shown=view.rendered_text.find("Headset aspect")!=std::string::npos;
-                require(shown==advanced,"Advanced displays the aspect trial in every profile");
-                if (shown) {
-                    require(view.rendered_text.find(supported ? "Requires restart" : "Select supported profile")!=std::string::npos,
-                        "aspect trial shows the profile hint or restart badge");
-                    if (supported) {
-                        view.activate("/Overlay_", "Headset aspect");
-                        view.draw(false, true);
-                        require(view.widgets.draft.realvr_match_headset_aspect,
-                            "headset aspect toggles for " + profile.filename().string());
-                    }
-                }
-            }
+void lr_resolution_widgets() {
+    namespace aspect = xrfg::realvr_aspect;
+    namespace lr = xrfg::realvr_resolution;
+    const auto& doom = *aspect::title_for_executable(L"DOOMTheDarkAges.exe");
+    const auto& crimson = *aspect::title_for_executable(L"CrimsonDesert.exe");
+    const auto& dead_space = *aspect::title_for_executable(L"Dead Space.exe");
+    const auto profile = game_configuration_path(doom.executable);
+    const auto observations = common_folder() / L"lr-resolution.ini";
+    struct Cleanup {
+        std::filesystem::path profile, observations;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove(profile, ignored);
+            std::filesystem::remove(profile.parent_path(), ignored);
+            std::filesystem::remove(observations, ignored);
         }
+    } cleanup{profile, observations};
+    for (bool compact : {false, true}) {
+        std::filesystem::remove(observations);
+        auto status = snapshot();
+        status.desired.advanced_mode = false;
+        status.connected = true;
+        status.runtime.steamvr_runtime = true;
+        Context view({compact ? 1024.F : 690.F, 1400}, compact);
+        view.injected_snapshot = &status;
+        view.draw();
+        view.select_tab("LR resolution fix");
+        view.draw(true);
+        require(view.rendered_text.find(aspect::supported_release) != std::string::npos &&
+            view.rendered_text.find("Launch this game in VR once") != std::string::npos,
+            "Basic tray and headset have the LR resolution fix and first-run instructions");
+        view.activate("/LRResolution_", "LR resolution enable");
+        view.draw(); view.draw();
+        require(!realvr_resolution_enabled(doom.executable), "Enable is disabled until measurement");
+
+        lr::Report report;
+        report.launch = 1;
+        report.supported = true;
+        report.version = aspect::supported_file_version;
+        report.headset.id = 1;
+        report.headset.recommended.fill({3196, 2728});
+        report.headset.fov.fill({-1, 1, -.8F, .8F});
+        report.submitted_fov = report.headset.fov;
+        report.source = {3000, 3000};
+        report.submitted.fill({3000, 2400});
+        require(lr::save(doom, report), "fixture publishes measured Doom resolution");
+        view.widgets.lr_refresh_at = 0;
+        view.draw(true);
+        require(view.rendered_text.find("Eye position") != std::string::npos &&
+            view.rendered_text.find("Fixed resolution equivalent") != std::string::npos &&
+            view.rendered_text.find("3000 × 2400 (7.20 MP)") != std::string::npos,
+            "the headset inputs and quality-equivalent numbers appear together");
+        view.activate("/LRResolution_", "LR resolution enable");
+        view.draw(); view.draw();
+        require(realvr_resolution_enabled(doom.executable) && !snapshot().desired.realvr_match_headset_aspect,
+            "Enable changes the selected game rather than the desktop settings");
+        require(set_realvr_resolution_enabled(doom.executable, false), "reset fixture profile");
+        status.runtime.steamvr_runtime = false;
+        view.widgets.lr_refresh_at = 0;
+        view.draw(true);
+        require(view.rendered_text.find("requires SteamVR") != std::string::npos,
+            "another connected runtime explains the SteamVR gate");
+        view.activate("/LRResolution_", "LR resolution enable");
+        view.draw(); view.draw();
+        require(!realvr_resolution_enabled(doom.executable), "non-SteamVR launch cannot enable the fix");
+
+        status.runtime.steamvr_runtime = true;
+        auto unsupported = report;
+        unsupported.version -= 1;
+        unsupported.supported = false;
+        require(lr::save(doom, unsupported), "fixture publishes unsupported release");
+        view.widgets.lr_refresh_at = 0;
+        view.draw(true);
+        require(view.rendered_text.find("Unsupported Luke Ross release") != std::string::npos,
+            "unsupported installed release is shown");
+        view.activate("/LRResolution_", "LR resolution enable");
+        view.draw(); view.draw();
+        require(!realvr_resolution_enabled(doom.executable), "release mismatch also disables the control");
+
+        require(lr::save(crimson, report), "fixture publishes Crimson geometry");
+        view.widgets.lr_game = int(&crimson - aspect::titles.data());
+        view.widgets.lr_refresh_at = 0;
+        view.draw(true);
+        require(view.rendered_text.find("user_engine_option_save.xml") != std::string::npos &&
+            view.rendered_text.find("_viewportSize") != std::string::npos,
+            "Crimson shows the XML location and the equivalent value");
+        view.widgets.lr_game = int(&dead_space - aspect::titles.data());
+        view.widgets.lr_refresh_at = 0;
+        view.draw(true);
+        require(view.rendered_text.find("resolution fix is unnecessary") != std::string::npos,
+            "Dead Space is listed with the native aspect explanation");
     }
 }
 
@@ -1081,7 +1116,7 @@ void release_040_widgets() {
     require(!benchmark_enabled() && !start_benchmark(false,false),"Basic blocks even direct benchmark requests");
     for(bool compact:{false,true}) {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
-        view.widgets.section=5;view.draw();view.draw(true);
+        view.widgets.section=6;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
         require(view.rendered_text.find("0.4.0")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
@@ -1112,7 +1147,7 @@ void release_040_widgets() {
     auto advanced=snapshot().desired;advanced.advanced_mode=true;require(request(advanced),"enable Advanced");
     require(benchmark_enabled(),"Advanced can use saved explicit benchmark preference");
     Context view({1024,768},true);view.draw();view.select_tab("Tests");view.draw(true);
-    require(view.widgets.section==5 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
+    require(view.widgets.section==6 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
     advanced.advanced_mode=false;require(request(advanced),"leave Advanced");view.draw();
     require(!benchmark_enabled() && view.widgets.section==0,"live policy change hides Tests and disables benchmark execution");
 }
@@ -1125,7 +1160,7 @@ int main(int argc, char** argv) {
     try {
         if(argc==2 && std::strcmp(argv[1],"--release-040")==0) release_040_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--basic-independent") == 0) basic_independent_widgets();
-        else if (argc == 2 && std::strcmp(argv[1], "--headset-aspect") == 0) headset_aspect_widgets();
+        else if (argc == 2 && std::strcmp(argv[1], "--lr-resolution") == 0) lr_resolution_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--independent-bench") == 0) independent_benchmark_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--independent") == 0) independent_widgets();
         else if (argc == 2 && std::strcmp(argv[1], "--radeon-routes") == 0) radeon_routes();

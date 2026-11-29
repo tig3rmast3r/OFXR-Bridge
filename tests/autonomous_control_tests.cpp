@@ -148,7 +148,7 @@ void codec() {
             std::to_string(advanced)+"\nrealvr_match_headset_aspect=1\n");
         const auto restored=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(edited,true));
         require(restored.realvr_match_headset_aspect &&
-            restored.use_realvr_headset_aspect()==advanced,"saved aspect trial activates only in Advanced");
+            restored.use_realvr_headset_aspect(),"LR resolution preference works in Basic and Advanced");
         const auto merged=xrfg::autonomous::merge_changes(desired,desired,edited);
         require(merged.realvr_match_headset_aspect,"per-game aspect edit is merged");
     }
