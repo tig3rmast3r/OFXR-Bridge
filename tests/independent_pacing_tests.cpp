@@ -115,8 +115,40 @@ static void physical_clock_lock_tests() {
  }
  std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
 }
+static void physical_replay_cutoff_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  constexpr std::int64_t base=2'000'000'000LL;
+  const auto anchor_lead=std::min<std::int64_t>(2'000'000,p/4);
+  xrfg::IndependentDeliveryClock grid;
+  grid.claim(base-anchor_lead,p);grid.finish(base-anchor_lead);
+  // Consecutive empty-queue heartbeat replays at the physical replay cutoff
+  // must stay strictly below the next slot's P/2 + lead floor (preserving full
+  // 1P cadence instead of halving to 2P) and ahead of compositor_render_start.
+  std::int64_t prev_target=base-anchor_lead;
+  for(int i=1;i<=12;++i) {
+   const auto vsync=base+i*p;
+   const auto begun=vsync-anchor_lead-240'000;
+   const auto target=grid.claim(begun,p);
+   check(target==prev_target+p); // no skipped physical refresh slot!
+   const auto cutoff=begun+p-1'250'000;
+   const auto granted=grid.entry_in_window(begun,true,cutoff);
+   const auto replay_at=xrfg::independent_physical_replay_cutoff(granted,target,p,grid.lead(),cutoff);
+   check(replay_at>=granted && replay_at<cutoff);
+   check(replay_at+p/2+grid.lead()<target+p);
+   check(replay_at<vsync+p/2); // safely before SteamVR compositor_render_start
+   grid.finish(replay_at);
+   prev_target=target;
+  }
+  // Bounds: never earlier than granted, never later than cutoff.
+  const auto late_granted=base+p-2'000'000;
+  const auto late_cutoff=base+p-1'250'000;
+  check(xrfg::independent_physical_replay_cutoff(late_granted,base-anchor_lead,p,300'000,late_cutoff)==late_granted);
+ }
+ std::puts("PHYSICAL_REPLAY_CUTOFF 72/90/120Hz full-rate heartbeat cadence and compositor margin PASS");
+}
 int main(){
  physical_clock_lock_tests();
+ physical_replay_cutoff_tests();
  spacing_replay_tests();
  source_phase_tests();
  aer_copy_overlap_tests();

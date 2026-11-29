@@ -1353,7 +1353,9 @@ struct PrivateOpenXrRuntime::Impl {
                 // Native timing runs concurrently with generation/preparation.
                 // A Wait grants a delivery window. Prepared images wake this
                 // consumer immediately within it; Wait return is not a cutoff.
+                bool has_physical_clock=false;
                 if(options.physical_clock)if(const auto phys=options.physical_clock()) {
+                    has_physical_clock=true;
                     const auto step=cadence.sync_physical_clock(phys->at,
                         phys->period?phys->period:last_period);
                     if(step && tracing())options.trace(107,0,step,cadence.target());
@@ -1387,8 +1389,7 @@ struct PrivateOpenXrRuntime::Impl {
                 independent_cycle_at=cadence.target();
                 const auto cutoff=window-1'250'000; // wake before the final native-entry guard
                 const auto entry_deadline=window-250'000;
-                const auto readiness_deadline=independent_readiness_deadline(window,
-                    options.late_guided_readiness && options.late_guided_readiness());
+                const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
                 // Blocking Wait supplies runtime pacing, but a prefetched
                 // prediction does not guarantee spacing after a late End.
                 // Protected optical outputs retain that actual-handoff floor.
@@ -1404,6 +1405,12 @@ struct PrivateOpenXrRuntime::Impl {
                     if(tracing())options.trace(98,0,granted,cutoff);
                     cycle.advance=false;continue;
                 }
+                const auto replay_cutoff=has_physical_clock && cadence.delivered() && !guided_late
+                    ? independent_physical_replay_cutoff(granted,cadence.target(),physical,cadence.lead(),cutoff)
+                    : cutoff;
+                const auto readiness_deadline=guided_late
+                    ? independent_readiness_deadline(window,true)
+                    : replay_cutoff;
                 if(!sleep_until(granted,500'000))break;
                 const auto cap=options.independent_buffer?std::min(kIndependentMaximumReserveFrames,options.independent_buffer()):kIndependentMaximumReserveFrames;
                 reserve.set_limit(physical*cap);independent_reserve=reserve.reserve();
@@ -1504,7 +1511,7 @@ struct PrivateOpenXrRuntime::Impl {
                     // replay. Pins prevent concurrent overwrite/destruction.
                     // The extended guided window is for a fresh image only.
                     // A heartbeat must retain its original setup budget.
-                    const bool replay_budget=readiness_deadline==cutoff || clock_ns()<cutoff;
+                    const bool replay_budget=readiness_deadline==replay_cutoff || clock_ns()<replay_cutoff;
                     if(replay_budget && prediction.shouldRender && clock_ns()<entry_deadline && pin_held()) {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
