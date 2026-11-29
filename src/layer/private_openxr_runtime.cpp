@@ -757,7 +757,9 @@ struct PrivateOpenXrRuntime::Impl {
                     barriers[0].Transition.pResource=image.d12.Get();barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
                     barriers[1].Transition.pResource=endpoint.real12[target->index].Get();barriers[1].Transition.StateBefore=native_state;barriers[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
                     commands->ResourceBarrier(2,barriers);
-                    if(endpoint.info.mipCount==chain.info.mipCount) {
+                    const UINT dst_mips=endpoint.real12[target->index]->GetDesc().MipLevels;
+                    const UINT src_mips=image.d12->GetDesc().MipLevels;
+                    if(dst_mips==src_mips) {
                         commands->CopyResource(endpoint.real12[target->index].Get(),image.d12.Get());
                     } else {
                         const UINT slices=std::max(1U,chain.info.arraySize);
@@ -765,11 +767,11 @@ struct PrivateOpenXrRuntime::Impl {
                             D3D12_TEXTURE_COPY_LOCATION dst{};
                             dst.pResource=endpoint.real12[target->index].Get();
                             dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                            dst.SubresourceIndex=slice*endpoint.info.mipCount;
+                            dst.SubresourceIndex=slice*dst_mips;
                             D3D12_TEXTURE_COPY_LOCATION src{};
                             src.pResource=image.d12.Get();
                             src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                            src.SubresourceIndex=slice*chain.info.mipCount;
+                            src.SubresourceIndex=slice*src_mips;
                             commands->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
                         }
                     }
@@ -815,17 +817,20 @@ struct PrivateOpenXrRuntime::Impl {
                         if(FAILED(copied))break;
                     }
                     auto* const src11=image.delivery11?image.delivery11.Get():image.d11.Get();
-                    if(endpoint.info.mipCount==chain.info.mipCount) {
+                    D3D11_TEXTURE2D_DESC dst_desc{},src_desc{};
+                    endpoint.real11[target->index]->GetDesc(&dst_desc);
+                    src11->GetDesc(&src_desc);
+                    if(dst_desc.MipLevels==src_desc.MipLevels) {
                         delivery_context11->CopyResource(endpoint.real11[target->index].Get(),src11);
                     } else {
                         const UINT slices=std::max(1U,chain.info.arraySize);
                         for(UINT slice=0;slice<slices;++slice) {
                             delivery_context11->CopySubresourceRegion(
                                 endpoint.real11[target->index].Get(),
-                                D3D11CalcSubresource(0,slice,endpoint.info.mipCount),
+                                D3D11CalcSubresource(0,slice,dst_desc.MipLevels),
                                 0,0,0,
                                 src11,
-                                D3D11CalcSubresource(0,slice,chain.info.mipCount),
+                                D3D11CalcSubresource(0,slice,src_desc.MipLevels),
                                 nullptr);
                         }
                     }
@@ -2646,14 +2651,17 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     chain->images.resize(private_count);HRESULT made=S_OK;
     if(s.d12()) {
         auto desc=endpoint.real12.front()->GetDesc();D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
-        if(info->mipCount && desc.MipLevels!=info->mipCount)desc.MipLevels=static_cast<UINT16>(info->mipCount);
+        if(s.options.share_source_native_sink && pooled && !created &&
+           info->mipCount && info->mipCount<desc.MipLevels)
+            desc.MipLevels=static_cast<UINT16>(info->mipCount);
         for(auto& image:chain->images) {
             made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
             image.d12->SetName(L"OFXR private distributor image");
         }
     } else {
         D3D11_TEXTURE2D_DESC desc{};endpoint.real11.front()->GetDesc(&desc);
-        if(info->mipCount && desc.MipLevels!=info->mipCount) {
+        if(s.options.share_source_native_sink && pooled && !created &&
+           info->mipCount && info->mipCount<desc.MipLevels) {
             desc.MipLevels=info->mipCount;
             desc.MiscFlags&=~D3D11_RESOURCE_MISC_GENERATE_MIPS;
         }
