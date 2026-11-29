@@ -2366,6 +2366,14 @@ float4 synthesize_midpoint(
                             depth_splat_available() && repeated_capture_flag() == 0;
                         const float b_near = (splat_active || (!camera_explains && solve_residual >= 0.5 &&
                             hybrid_layout && game_depth_available())) ? game_nearness(b_coordinate) : 0.0;
+#ifdef XRFG_HYBRID_NO_FOVEATED_INSET
+                        const float2 hybrid_out_ext = game_motion_output_rect().zw;
+                        const bool high_res_foveated_periph =
+                            (SynthesisFlags & (1u << 29u)) != 0u &&
+                            (hybrid_out_ext.x * hybrid_out_ext.y) >= 16000000.0;
+#else
+                        const bool high_res_foveated_periph = false;
+#endif
                         if (!camera_explains && solve_residual >= 0.5) {
                             float2 covered_displacement = last_displacement;
                             bool covered_resolved = false;
@@ -2533,7 +2541,7 @@ float4 synthesize_midpoint(
 #if XRFG_HYBRID_MAX_SURFACE_SOLVES == 1
                             bool found_ring_start = false;
                             float2 ring_start = pixel;
-                            [branch] if (motion_edge) {
+                            [branch] if (motion_edge && !high_res_foveated_periph) {
                                 [loop] for (uint radius_index = 0; radius_index < 4 && !found_ring_start; ++radius_index) {
                                     float radius = 4.0 * float(1u << radius_index);
                                     [loop] for (uint direction = 0; direction < 8 && !found_ring_start; ++direction) {
@@ -2601,7 +2609,7 @@ float4 synthesize_midpoint(
                         bool escaped_stationary_fg = false;
 #ifdef XRFG_HYBRID_EXPLAINED_SCORING
                         [branch] if (!camera_explains && hybrid_layout &&
-                                     repeated_capture_flag() == 0 &&
+                                     !high_res_foveated_periph && repeated_capture_flag() == 0 &&
                                      rgb_error(output_color, current_fallback.color) > 0.0002) {
                             const float3 cur_fb_p = perceptual_rgb(current_fallback.color);
                             const float rep_p = perceptual_diff(perceptual_rgb(output_color), cur_fb_p);

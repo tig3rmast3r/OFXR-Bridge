@@ -6375,7 +6375,15 @@ struct D3D12FrameSynthesizer::Impl {
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
                         eye_splat |
                         (output << kDepthSplatOutputShift);
-                    view_periph_pso = eye_splat != 0U ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+                    const auto& eye_rect = target_views[view_index].image_rect;
+                    // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
+                    // keep full Depth Search inside the sharp foveated inset (+ margin)
+                    // while running the lightweight no-depth shader on the 4 outer
+                    // low-res peripheral strips (~85-91% of eye pixels).
+                    const bool high_res_foveated_periph = usable_foveated_inset(*view_guide) &&
+                        static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
+                    view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                        ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
                 }
                 const D3D12_GPU_DESCRIPTOR_HANDLE block = offset_gpu_handle(
                     gpu_start,
@@ -7028,7 +7036,15 @@ struct D3D12FrameSynthesizer::Impl {
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
                         eye_splat |
                         (output << kDepthSplatOutputShift);
-                    view_periph_pso = eye_splat != 0U ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+                    const auto& eye_rect = target_views[view_index].image_rect;
+                    // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
+                    // keep full Depth Search inside the sharp foveated inset (+ margin)
+                    // while running the lightweight no-depth shader on the 4 outer
+                    // low-res peripheral strips (~85-91% of eye pixels).
+                    const bool high_res_foveated_periph = usable_foveated_inset(*guide) &&
+                        static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
+                    view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                        ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
                 }
                 draw_commands->SetGraphicsRoot32BitConstants(
                     2,
