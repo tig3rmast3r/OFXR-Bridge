@@ -17424,14 +17424,22 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
             input->source_pin=true;input->pinned=true;job->sources.push_back(std::move(input));
         }
         job->panels=freeze_panel_inputs(*state,job->snapshot,mappings);
+        const bool claim_batch_deadlines=job->stereo_recovery ||
+            ((state->nvidia_options.ofr || state->luke_afw_enabled) && state->nvidia_options.rife_model<0);
         {std::scoped_lock lock(state->presenter_mutex);
          if(state->presenter_stop_requested)return XR_ERROR_SESSION_NOT_RUNNING;
          if(XR_FAILED(state->presenter_failure))return state->presenter_failure;
          job->pair=metadata_pairable && state->director_anchor_sequence!=0;
          job->triple=job->pair && (native_frame_multiplier(*state)>=3 || job->aer_direct_4x);
          job->quad=job->pair && (native_frame_multiplier(*state)>=4 || job->aer_direct_4x);
-         if(job->stereo_recovery)job->independent_first_due_ns=state->independent_batch_deadlines.claim(
-             job->independent_first_due_ns,job->independent_period_ns,job->pair?native_frame_multiplier(*state):1U);
+         if(claim_batch_deadlines) {
+             const unsigned batch_outputs=!job->pair?1U:state->nvidia_options.ofr
+                 ? (job->aer_direct_4x?4U:(job->snapshot.aer_fresh_mask==3?2U:1U)*
+                     (job->aer_double && !state->independent_aer_double_unavailable?2U:1U))
+                 : native_frame_multiplier(*state);
+             job->independent_first_due_ns=state->independent_batch_deadlines.claim(
+                 job->independent_first_due_ns,job->independent_period_ns,batch_outputs);
+         }
          job->current->source_sequence=state->next_source_sequence++;
          job->current->previous_sequence=job->pair?state->director_anchor_sequence:0;
          state->director_anchor_sequence=job->current->source_sequence;
@@ -17439,7 +17447,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
          if(source_credit)source_credit->release_locked(*state,1);}
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             98610,job->current->source_sequence,job->current->previous_sequence,job->sources.size());
-        if(job->stereo_recovery)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+        if(claim_batch_deadlines)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             113503,job->current->source_sequence,
             xrfg::independent_first_deadline(job->independent_source_ns,timing.period,timing.cycle_ns),job->independent_first_due_ns);
         if(job->stereo_recovery)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
