@@ -2129,7 +2129,11 @@ DlssMotionVectorIdentity peek_dlss_motion_vector_identity(
         for(const auto& [id,stream]:state.streams) {
             const auto& f=stream.latest;
             if(!f || f->output_x || f->output_y || f->output_width!=width || f->output_height!=height ||
-                f->publication<=out.publication || !same_identity(f->producer_queue.Get(),queue))continue;
+                f->publication<=out.publication)continue;
+            const bool queue_match=same_identity(f->producer_queue.Get(),queue) ||
+                (f->producer_fence && f->producer_fence_value!=0 &&
+                 same_device(f->producer_fence.Get(),queue));
+            if(!queue_match)continue;
             out={f->stream,f->epoch,f->serial,f->previous_serial,f->publication,f->reset};
         }
     } catch(...) {}

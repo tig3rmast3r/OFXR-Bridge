@@ -516,6 +516,26 @@ void failed_receipt_allocation_is_quarantined(Fixture& fixture) {
     std::puts("Snapshots: deterministic post-Execute bad_alloc seals markers; later Reset/reuse cannot clear quarantine (3 expected textures) PASS");
 }
 #endif
+void peek_identity_cross_queue(Fixture& fixture) {
+    begin_tracking();auto counts=std::make_shared<Counts>();
+    auto consumer=fixture.make_queue();
+    auto first=fixture.publish(41130,counts);
+    const auto same_before=xrfg::peek_dlss_motion_vector_identity(fixture.queue.Get(),64,64);
+    require(same_before.stream==41130 && same_before.serial==1,"same-queue peek missed published stream");
+    const auto cross_unsubmitted=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(cross_unsubmitted.stream==0,"cross-queue peek admitted unsubmitted publication without fence");
+    fixture.submit(first);
+    const auto cross_submitted=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(cross_submitted.stream==41130 && cross_submitted.serial==1,"cross-queue peek missed fence-synchronized same-device stream");
+    const auto wrong_size=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),32,64);
+    require(wrong_size.stream==0,"cross-queue peek ignored output dimensions");
+    auto second=fixture.publish(41131,counts);fixture.submit(second);
+    const auto newer=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(newer.stream==41131 && newer.serial==1,"cross-queue peek did not advance to newest same-device eye stream");
+    first.frame.reset();second.frame.reset();fixture.wait();disable();
+    require(!counts->live,"peek_identity_cross_queue retained snapshot allocations");
+    std::puts("Snapshots: peek_dlss_motion_vector_identity accepts fence-synced same-device queue and rejects unsubmitted/mismatched PASS");
+}
 void protected_history_pressure(Fixture& fixture) {
     begin_tracking();
     std::vector<std::shared_ptr<const xrfg::DlssMotionVectorFrame>> held;
@@ -565,6 +585,7 @@ int main(int argc,char** argv) {
 #ifndef XRFG_SNAPSHOT_LIFETIME_FIXTURE_ONLY
         failed_receipt_allocation_is_quarantined(fixture);
 #endif
-        unknown_writer_is_not_reset_cancellation(fixture);fixture.check_debug();return 0;
+        unknown_writer_is_not_reset_cancellation(fixture);
+        peek_identity_cross_queue(fixture);fixture.check_debug();return 0;
     }catch(const std::exception& error){std::fprintf(stderr,"DLSS snapshot lifetime FAIL: %s\n",error.what());return 1;}
 }
