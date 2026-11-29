@@ -15891,6 +15891,39 @@ void prime_worker_source(SynthesisJob& job) noexcept {
     job.current->previous_sequence = 0;
 }
 
+[[nodiscard]] bool independent_source_has_capture_gap(
+    const SessionState& state, const SynthesisJob& job) noexcept {
+    for (const auto& mapping : job.mappings) {
+        const auto chain = find_swapchain(mapping.application_swapchain);
+        if (!chain) continue;
+        if ((!chain->presentation_transform_known && job.presentation_transform.active) ||
+            (chain->presentation_transform_known && chain->presentation_transform_active != job.presentation_transform.active))
+            return true;
+        const auto src = std::find_if(job.sources.begin(), job.sources.end(),
+            [&](const auto& input) { return input && input->source.swapchain == mapping.application_swapchain; });
+        if (src == job.sources.end() || !(*src)->generation) continue;
+        const auto& generation = (*src)->generation;
+        if (!job.post_afw_frame) {
+            if (generation->synthesizer && generation->synthesizer->has_capture_gap((*src)->capture))
+                return true;
+            if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3 &&
+                generation->synthesizer &&
+                !generation->synthesizer->can_pair_fsr((*src)->motion_vectors)) {
+                xrfg::report_fsr_frame_generation_status(xrfg::FsrFrameGenerationStatus::waiting_for_guides);
+                return true;
+            }
+        } else {
+            const auto& inputs = job.post_afw_frame->inputs;
+            const auto found = std::find_if(inputs.begin(), inputs.end(),
+                [&](const auto& input) { return input.application_swapchain == mapping.application_swapchain; });
+            if (found == inputs.end() || !generation->afw_temporal_synthesizer ||
+                generation->afw_temporal_synthesizer->has_capture_gap(found->capture))
+                return true;
+        }
+    }
+    return false;
+}
+
 void log_skipped_stale_worker_source(const SynthesisJob& job, const PreparedProjectionFrame& prepared) noexcept {
     auto& logger = xrfg::bridge_flight_logger();
     logger.event(xrfg::BridgeFlightOperation::generation_prepare,
@@ -15952,6 +15985,20 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     (unsigned(job->recovery_source_overlap_only)<<1),
                 std::chrono::duration_cast<std::chrono::nanoseconds>(work_started-job->current->queued_at).count());
             if (std::exchange(prime_after_stale, false)) prime_worker_source(*job);
+            // Extra releases between EndFrames (e.g. UEVR AFR OSR activating on
+            // the second eye after the first eye already captured) can advance
+            // one eye's history serial by >1. Preflight here on the submission
+            // worker—where synthesizer->previous reflects all prior jobs—and
+            // prime both eyes instead of failing submit_pair with E_INVALIDARG.
+            if (state->independent_pacing && job->pair && independent_source_has_capture_gap(*state, *job)) {
+                xrfg::bridge_flight_logger().event(
+                    xrfg::BridgeFlightOperation::continuity_reset, 2,
+                    handle_value(state->handle),
+                    job->current->source_sequence,
+                    job->current->previous_sequence);
+                prime_worker_source(*job);
+                audit = {1, 0, job->current->source_sequence, 0};
+            }
             worker_token = xrfg::bridge_flight_logger().begin(
                 xrfg::BridgeFlightOperation::timing_worker_run,
                 job->current->source_sequence, job->current->previous_sequence);
