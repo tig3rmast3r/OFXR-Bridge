@@ -67,6 +67,17 @@ int aer_native_guide_cache_test() {
     check(!aer_native_same_eye_history(current),"N1 composition cannot cross a producer reset");
     middle->epoch=3;middle->raw_motion_native_span_confirmed=false;
     check(!aer_native_same_eye_history(current),"unobserved N1 span cannot authorize forced composition");
+    current.raw_motion_native_span_confirmed=false;
+    current.native_production_sequence=31;
+    middle->native_production_sequence=30;
+    previous->native_production_sequence=29;
+    check(!aer_native_same_eye_history(current) && aer_native_same_eye_history(current,true),
+        "Outlaws AER uses its measured N1 span for an exact public production chain");
+    --middle->native_production_sequence;
+    check(!aer_native_same_eye_history(current,true),
+        "an Outlaws public production gap blocks AER motion composition");
+    ++middle->native_production_sequence;
+    current.raw_motion_native_span_confirmed=true;
     current.previous_opposite_guide.reset();current.raw_motion_native_span=2;
     previous->stream=5;
     check(!aer_native_same_eye_history(current),"opposite/other-stream history cannot authorize native AER");

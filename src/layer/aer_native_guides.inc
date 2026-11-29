@@ -44,26 +44,34 @@ bool aer_native_guides_requested(const SessionState& state) noexcept {
          state.hybrid_requested);
 }
 
-bool aer_native_same_eye_history(const xrfg::DlssMotionVectorFrame& frame) noexcept {
+bool aer_native_same_eye_history(const xrfg::DlssMotionVectorFrame& frame,
+    bool outlaws_public_history = false) noexcept {
     const auto& previous=frame.previous_same_guide;
     const bool same =
         frame.stream && frame.epoch && frame.serial && frame.previous_serial && previous &&
         previous->stream==frame.stream && previous->epoch==frame.epoch &&
         previous->serial==frame.previous_serial && previous->serial<frame.serial;
-    if(!same || !frame.raw_motion_native_span_confirmed)return false;
-    if(frame.raw_motion_native_span==2)return true;
+    if(!same)return false;
+    if(frame.raw_motion_native_span==2)return frame.raw_motion_native_span_confirmed;
     // An original N1 field must traverse the exact intervening publication.
     // Merely accepting its same-eye key would feed opposite-eye motion to FG.
     const auto& middle=frame.previous_opposite_guide;
-    if(frame.luke_interleaved_history && middle &&
+    if(frame.raw_motion_native_span!=1 || !middle || middle->raw_motion_native_span!=1)return false;
+    const bool confirmed=frame.raw_motion_native_span_confirmed && middle->raw_motion_native_span_confirmed;
+    if(confirmed && frame.luke_interleaved_history &&
         xrfg::luke_interleaved_history_matches(xrfg::dlss_native_camera_history(frame),
             xrfg::dlss_native_camera_history(*middle),xrfg::dlss_native_camera_history(*previous)))
-        return middle->raw_motion_native_span_confirmed && middle->raw_motion_native_span==1;
-    return frame.raw_motion_native_span==1 && middle &&
+        return true;
+    // Matched Outlaws captures measured N-1 in the original public RR field.
+    // Apply that measurement to the exact logical production chain for AER.
+    const auto production=frame.native_production_sequence;
+    const bool outlaws_confirmed=outlaws_public_history && production>=3 &&
+        middle->native_production_sequence==production-1 &&
+        previous->native_production_sequence==production-2;
+    return (confirmed || outlaws_confirmed) &&
         middle->stream==frame.stream && middle->epoch==frame.epoch &&
         middle->serial==previous->serial+1 && frame.serial==middle->serial+1 &&
-        middle->publication==previous->publication+1 && frame.publication==middle->publication+1 &&
-        middle->raw_motion_native_span_confirmed && middle->raw_motion_native_span==1;
+        middle->publication==previous->publication+1 && frame.publication==middle->publication+1;
 }
 
 // The marker reader already owns its allocator/readback and refuses reuse
@@ -181,11 +189,14 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
         }
         unsigned read_mask{};
         std::array<std::shared_ptr<const xrfg::DlssMotionVectorFrame>, 2> metadata;
+        const auto has_same_eye_history = [&](const xrfg::DlssMotionVectorFrame& frame) {
+            return aer_native_same_eye_history(frame, session->luke_outlaws_preframe);
+        };
         const auto resolve_metadata = [&](unsigned eye, EyeMetadataLookup lookup) {
             auto candidate = resolve_eye_metadata(*chains[eye], inputs[eye].capture, eye,
                 cache.read_queue.Get(), session->d3d12_device.Get(), lookup);
             if (candidate && candidate->publication && candidate->motion_vectors && candidate->depth &&
-                aer_native_same_eye_history(*candidate)) metadata[eye] = std::move(candidate);
+                has_same_eye_history(*candidate)) metadata[eye] = std::move(candidate);
         };
         for(unsigned eye=0;eye<2;++eye) {
             auto& item=cache.eyes[eye];
@@ -234,8 +245,8 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
                 auto frame = select_luke_eye_guide(*chains[eye], inputs[eye].capture, eye,
                     std::move(metadata[eye]), item.attempted, item.token, item.marker_result,
                     cache.read_queue.Get(), session->d3d12_device.Get(), &identity_source);
-                if(GetTickCount64()>=cache.next_guide_report &&
-                    (!frame || !aer_native_same_eye_history(*frame))) {
+                const bool same_eye_history=frame && has_same_eye_history(*frame);
+                if(GetTickCount64()>=cache.next_guide_report && !same_eye_history) {
                     cache.next_guide_report=GetTickCount64()+1000;
                     const auto& previous=frame?frame->previous_same_guide:nullptr;
                     const auto& middle=frame?frame->previous_opposite_guide:nullptr;
@@ -264,7 +275,7 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
                     }
                 }
                 if(frame && frame->color_origin_token && frame->publication &&
-                    frame->motion_vectors && frame->depth && aer_native_same_eye_history(*frame)) {
+                    frame->motion_vectors && frame->depth && same_eye_history) {
                     if(frame->raw_motion_variable_interval) {
                         const auto refuse=[&] {std::scoped_lock lock(chains[eye]->mutex);
                             chains[eye]->last_released_motion_vectors.reset();complete=false;};
@@ -314,6 +325,7 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
                     }
                     if(frame->raw_motion_native_span==1) {
                         auto composed=std::make_shared<xrfg::DlssMotionVectorFrame>(*frame);
+                        composed->raw_motion_native_span_confirmed=true;
                         composed->bridge=frame->previous_opposite_guide;
                         frame=std::move(composed);
                     }
