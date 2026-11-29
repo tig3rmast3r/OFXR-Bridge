@@ -434,4 +434,123 @@ private:
     static constexpr std::size_t kCapacity = 8;
     std::deque<Entry> entries_;
 };
+
+// Un-freezes UEVR AFR's pair-held stick yaw on the pair's second eye when AER
+// Frame Gen is active, so Eye 1 renders at its actual second-tick camera yaw
+// (matching its world tick, as in Luke Ross AER) instead of Eye 0's held yaw.
+// Pure CPU state machine: no game objects or GPU state are retained.
+class UevrAerPairYaw {
+public:
+    struct Decision {
+        bool apply{};
+        double delta{};
+        unsigned status{}; // 1:second_eye 2:base_held 4:qualified 8:applied 16:same_draw_repeat
+        unsigned matches{};
+    };
+
+    void reset() noexcept { *this = {}; }
+
+    Decision observe(double base_yaw, std::int64_t xr_time, bool xr_valid,
+        double game_yaw, std::uintptr_t game_camera, std::uint64_t game_frame,
+        bool game_yaw_valid) noexcept {
+        Decision out{};
+        if (!std::isfinite(base_yaw) || !xr_valid || xr_time <= 0) {
+            reset();
+            return out;
+        }
+        // Idempotent within a single UE viewport Draw (e.g. reflection/capture view).
+        if (game_frame && applied_frame_ == game_frame && xr_time == pair_xr_time_) {
+            out.matches = matches_;
+            out.status = 1u | 16u | (applied_valid_ ? (2u | 4u | 8u) : 0u);
+            if (applied_valid_ && std::abs(uevr_wrap_degrees(base_yaw - applied_base_yaw_)) < 1e-3) {
+                out.apply = true;
+                out.delta = applied_delta_;
+            }
+            return out;
+        }
+        if (pair_valid_ && xr_time == pair_xr_time_ && game_frame > pair_game_frame_) {
+            out.status |= 1u;
+            out.matches = matches_;
+            applied_frame_ = game_frame;
+            applied_base_yaw_ = base_yaw;
+            applied_delta_ = 0;
+            applied_valid_ = false;
+            const bool base_held = std::abs(uevr_wrap_degrees(base_yaw - pair_base_yaw_)) < 1e-3;
+            if (base_held) out.status |= 2u;
+            const bool qualified = pair_game_valid_ && game_yaw_valid && matches_ >= 2 &&
+                game_camera && game_camera == pair_game_camera_ && std::isfinite(game_yaw);
+            if (qualified) out.status |= 4u;
+            if (base_held && qualified) {
+                const double delta = uevr_wrap_degrees(game_yaw - pair_game_yaw_);
+                if (std::isfinite(delta) && std::abs(delta) < 30.0) {
+                    out.delta = delta;
+                    if (std::abs(delta) > 1e-4) {
+                        out.apply = true;
+                        out.status |= 8u;
+                        applied_delta_ = delta;
+                        applied_valid_ = true;
+                    }
+                }
+            }
+            return out;
+        }
+        // Duplicate call during the pair's first Draw: keep Eye 0 unmodified.
+        if (pair_valid_ && xr_time == pair_xr_time_ && game_frame == pair_game_frame_) {
+            out.matches = matches_;
+            out.status = 16u;
+            return out;
+        }
+        // Pair's first eye (new OpenXR pose sample).
+        applied_frame_ = 0;
+        applied_valid_ = false;
+        applied_delta_ = 0;
+        pair_xr_time_ = xr_time;
+        pair_base_yaw_ = base_yaw;
+        pair_game_frame_ = game_frame;
+        pair_valid_ = true;
+        pair_game_valid_ = game_yaw_valid && game_camera && game_frame && std::isfinite(game_yaw);
+        if (pair_game_valid_) {
+            const double offset = uevr_wrap_degrees(base_yaw - game_yaw);
+            if (pair_game_camera_ == game_camera && matches_ > 0 &&
+                std::abs(uevr_wrap_degrees(offset - offset_)) < 0.25) {
+                matches_ = std::min(3u, matches_ + 1u);
+            } else {
+                matches_ = 1;
+            }
+            offset_ = offset;
+            pair_game_camera_ = game_camera;
+            pair_game_yaw_ = game_yaw;
+        } else {
+            matches_ = 0;
+            pair_game_camera_ = 0;
+            pair_game_yaw_ = 0;
+        }
+        out.matches = matches_;
+        return out;
+    }
+
+private:
+    std::int64_t pair_xr_time_{};
+    double pair_base_yaw_{};
+    double pair_game_yaw_{};
+    double offset_{};
+    std::uintptr_t pair_game_camera_{};
+    std::uint64_t pair_game_frame_{};
+    unsigned matches_{};
+    bool pair_valid_{};
+    bool pair_game_valid_{};
+    std::uint64_t applied_frame_{};
+    double applied_base_yaw_{};
+    double applied_delta_{};
+    bool applied_valid_{};
+};
+
+// Target half-pair game-thread spacing for UEVR AFR under AER Frame Gen:
+// 1 display period for 2X (2-period pair), 2 display periods for 4X (4-period pair).
+inline std::int64_t uevr_aer_half_pair_ns(std::int64_t display_period_ns,
+    bool independent_pacing, bool aer_4x) noexcept {
+    if (display_period_ns < 4'000'000 || display_period_ns > 25'000'000) return 0;
+    const std::int64_t half = display_period_ns * ((independent_pacing && aer_4x) ? 2LL : 1LL);
+    return std::min<std::int64_t>(half, 40'000'000);
+}
 }  // namespace xrfg

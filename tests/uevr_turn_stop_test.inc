@@ -109,6 +109,48 @@ static int uevr_turn_stop_test() {
     }
     session->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;session->nvidia_options.rife_model=0;
     check(pair(protected_route,protected_route.pair_yaw+4,0)==2,"RIFE camera policy changed");
-    std::puts("UEVR_TURN_STOP measured per-frame yaw: smooth turns, stop/restart/reversal, stale/held/missing camera fallback, head and other-route guards; float/double getter ABI PASS");
+
+    // AER Frame Gen Eye 1 stick-yaw un-freeze state machine.
+    {
+        xrfg::UevrAerPairYaw aer;
+        // Pair 1 (first match: not yet qualified).
+        auto d=aer.observe(100.0,1000,true,90.0,0x22,1,true);
+        check(!d.apply && d.matches==1,"first pair Eye 0 must not apply");
+        d=aer.observe(100.0,1000,true,95.0,0x22,2,true);
+        check(!d.apply && (d.status&1) && (d.status&2) && !(d.status&4),"unqualified camera must not mutate Eye 1");
+        // Pair 2 (matches==2 -> qualified; Eye 1 gets real second-tick stick yaw).
+        d=aer.observe(110.0,2000,true,100.0,0x22,3,true);
+        check(!d.apply && d.matches==2,"Eye 0 must stay untouched after qualification");
+        d=aer.observe(110.0,2000,true,105.5,0x22,4,true);
+        check(d.apply && std::abs(d.delta-5.5)<1e-6 && (d.status&8),"Eye 1 must receive measured stick yaw delta");
+        // Duplicate CalculateStereoViewOffset within same Draw must be idempotent.
+        d=aer.observe(110.0,2000,true,105.5,0x22,4,true);
+        check(d.apply && std::abs(d.delta-5.5)<1e-6 && (d.status&16),"duplicate Draw call must repeat exact delta");
+        // Stop on Pair 3: zero delta must not apply.
+        d=aer.observe(120.0,3000,true,110.0,0x22,5,true);
+        check(!d.apply && d.matches==3,"Pair 3 Eye 0 must keep matches==3");
+        d=aer.observe(120.0,3000,true,110.0,0x22,6,true);
+        check(!d.apply && std::abs(d.delta)<1e-6,"stationary Eye 1 must not mutate yaw");
+        // Reversal across +/-180 wrap boundary.
+        d=aer.observe(-178.0,4000,true,172.0,0x22,7,true);
+        check(!d.apply && d.matches==3,"wrap boundary offset must stay matched");
+        d=aer.observe(-178.0,4000,true,167.0,0x22,8,true);
+        check(d.apply && std::abs(d.delta-(-5.0))<1e-6,"reversal delta must preserve sign across wrap");
+        // Teleport/cut >= 30 deg must bypass.
+        d=aer.observe(10.0,5000,true,0.0,0x22,9,true);
+        d=aer.observe(10.0,5000,true,45.0,0x22,10,true);
+        check(!d.apply,"teleport/cut >= 30 deg must bypass");
+        // If UEVR did NOT hold base_yaw on Eye 1, do not double-apply.
+        d=aer.observe(20.0,6000,true,10.0,0x22,11,true);
+        d=aer.observe(25.0,6000,true,15.0,0x22,12,true);
+        check(!d.apply && !(d.status&2),"unheld base_yaw must not be double-rotated");
+        // Half-pair Eye 1 pacing target calculation.
+        check(xrfg::uevr_aer_half_pair_ns(11'111'111,true,false)==11'111'111,"90Hz AER 2X half-pair must be 1 period");
+        check(xrfg::uevr_aer_half_pair_ns(11'111'111,true,true)==22'222'222,"90Hz AER 4X half-pair must be 2 periods");
+        check(xrfg::uevr_aer_half_pair_ns(13'888'889,true,true)==27'777'778,"72Hz AER 4X half-pair must be 2 periods");
+        check(xrfg::uevr_aer_half_pair_ns(11'111'111,false,true)==11'111'111,"non-independent AER must stay 1 period");
+        check(xrfg::uevr_aer_half_pair_ns(0,true,true)==0,"missing display period must disable half-pair sleep");
+    }
+    std::puts("UEVR_TURN_STOP measured per-frame yaw: smooth turns, stop/restart/reversal, stale/held/missing camera fallback, head and other-route guards; float/double getter ABI; AER Eye 1 yaw un-freeze PASS");
     return 0;
 }

@@ -36,6 +36,11 @@ struct UevrCameraFeed {
     struct Located { std::int64_t time{}; std::array<XrPosef, 2> poses{}; };
     std::array<Located, 8> located{};
     unsigned located_next{};
+    // AER Frame Gen (ofr_enabled=1, OSR off): un-freeze Eye 1's stick yaw
+    // and pace Eye 1 halfway through the pair period so both eyes advance 50/50.
+    std::atomic_bool aer_yaw_active{};
+    std::atomic_int64_t aer_half_pair_ns{};
+    xrfg::UevrAerPairYaw aer_yaw;
 };
 UevrCameraFeed& uevr_camera_feed() {
     static UevrCameraFeed feed;
@@ -49,6 +54,40 @@ struct UevrGameYaw { double yaw{}; std::uintptr_t camera{}; std::uint64_t frame{
 thread_local UevrGameYaw t_uevr_game_yaw{};
 struct UevrGameFrame { std::uint64_t serial{}; ULONGLONG ticks{}; };
 thread_local UevrGameFrame t_uevr_game_frame{};
+thread_local std::chrono::steady_clock::time_point t_uevr_draw_started{};
+thread_local std::chrono::steady_clock::time_point t_uevr_post_wake_time{};
+thread_local std::int64_t t_uevr_tick_overhead_ns{};
+thread_local bool t_uevr_post_wake_valid{};
+thread_local bool t_uevr_draw_is_eye0{};
+
+void uevr_high_res_sleep_until(std::chrono::steady_clock::time_point target) noexcept {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= target) return;
+    struct Timer {
+        HANDLE handle{};
+        Timer() noexcept {
+            handle = CreateWaitableTimerExW(nullptr, nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+        ~Timer() { if (handle) CloseHandle(handle); }
+    };
+    thread_local Timer timer;
+    while (true) {
+        now = std::chrono::steady_clock::now();
+        const auto remaining_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(target - now).count();
+        if (remaining_ns <= 0) break;
+        if (timer.handle && remaining_ns > 500'000) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((remaining_ns - 250'000) / 100);
+            if (due.QuadPart < 0 && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer.handle, 50);
+                continue;
+            }
+        }
+        if (remaining_ns > 2'000'000) Sleep(1);
+        else YieldProcessor();
+    }
+}
 
 const UEVR_PluginInitializeParam* uevr_api() noexcept {
     const auto module = GetModuleHandleW(L"UEVRBackend.dll");
@@ -105,14 +144,57 @@ UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api) noexcept {
 }
 
 void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle, UEVR_FCanvasHandle) {
+    const auto now_tp = std::chrono::steady_clock::now();
+    if (t_uevr_post_wake_valid) {
+        const auto gap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp - t_uevr_post_wake_time).count();
+        if (gap_ns >= 0 && gap_ns <= 8'000'000) {
+            const auto clamped = std::clamp<std::int64_t>(gap_ns, 0, 4'000'000);
+            t_uevr_tick_overhead_ns = t_uevr_tick_overhead_ns > 0
+                ? (t_uevr_tick_overhead_ns * 3 + clamped) / 4 : clamped;
+        }
+        t_uevr_post_wake_valid = false;
+    }
+    t_uevr_draw_started = now_tp;
+    t_uevr_draw_is_eye0 = false;
     uevr_stock_bootstrap::before_draw(viewport);
     static std::atomic_uint64_t next_frame{};
     t_uevr_game_yaw = {};
     t_uevr_game_frame = {};
-    if (!xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) return;
+    const bool osr_active = xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed);
+    const bool aer_yaw_active = uevr_camera_feed().aer_yaw_active.load(std::memory_order_relaxed);
+    if (!osr_active && !aer_yaw_active) return;
     const auto control = xrfg::embedded::snapshot();
-    if (!control.desired.enabled || !control.desired.hybrid) return;
+    if (!control.desired.enabled || (!aer_yaw_active && !control.desired.hybrid)) return;
     t_uevr_game_frame = {++next_frame, GetTickCount64()};
+}
+
+void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle fviewport, UEVR_FCanvasHandle canvas) {
+    const bool bootstrap_pulsed = uevr_stock_bootstrap::draw.pulse;
+    uevr_stock_bootstrap::after_draw(viewport, fviewport, canvas);
+    if (!bootstrap_pulsed && t_uevr_draw_is_eye0 &&
+        !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
+        t_uevr_draw_is_eye0 = false;
+        auto& feed = uevr_camera_feed();
+        if (!feed.aer_yaw_active.load(std::memory_order_acquire)) return;
+        const auto half_ns = feed.aer_half_pair_ns.load(std::memory_order_acquire);
+        if (half_ns >= 4'000'000 && half_ns <= 40'000'000) {
+            const auto desired_ns = std::max<std::int64_t>(0, half_ns - t_uevr_tick_overhead_ns);
+            const auto target = t_uevr_draw_started + std::chrono::nanoseconds(desired_ns);
+            const auto before_wait = std::chrono::steady_clock::now();
+            uevr_high_res_sleep_until(target);
+            const auto after_wait = std::chrono::steady_clock::now();
+            t_uevr_post_wake_time = after_wait;
+            t_uevr_post_wake_valid = true;
+            const auto waited_us = std::chrono::duration_cast<std::chrono::microseconds>(after_wait - before_wait).count();
+            // 1425: Eye 0 -> Eye 1 half-pair pacing wait; result = waited us,
+            // b = half-pair target us, c = measured post-wake -> pre-draw tick overhead us.
+            xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+                waited_us, 1425, static_cast<std::uint64_t>(half_ns / 1000),
+                static_cast<std::uint64_t>(t_uevr_tick_overhead_ns / 1000));
+        }
+    } else {
+        t_uevr_draw_is_eye0 = false;
+    }
 }
 
 void uevr_sample_game_yaw(const UEVR_PluginInitializeParam* api) noexcept {
@@ -157,6 +239,40 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
         t_uevr_base_rotation = {r->pitch, r->yaw, r->roll};
     } else {
         t_uevr_base_rotation = {rotation->pitch, rotation->yaw, rotation->roll};
+    }
+    auto& feed = uevr_camera_feed();
+    if (feed.aer_yaw_active.load(std::memory_order_acquire) &&
+        !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
+        xrfg::UevrAerPairYaw::Decision decision{};
+        {
+            std::scoped_lock lock(feed.mutex);
+            decision = feed.aer_yaw.observe(t_uevr_base_rotation[1], feed.last_xr_time, feed.last_xr_valid,
+                t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid);
+        }
+        if ((decision.status & 1u) == 0 && (decision.status & 16u) == 0 && decision.matches >= 1) {
+            t_uevr_draw_is_eye0 = true;
+        }
+        if (decision.apply) {
+            if (is_double) {
+                auto* r = reinterpret_cast<UEVR_Rotatord*>(rotation);
+                r->yaw += decision.delta;
+            } else {
+                rotation->yaw = static_cast<float>(static_cast<double>(rotation->yaw) + decision.delta);
+            }
+        }
+        const auto bits = [](float v) {
+            std::uint32_t b{};
+            std::memcpy(&b, &v, sizeof(b));
+            return static_cast<std::uint64_t>(b);
+        };
+        // 1424: AER second-eye stick yaw un-freeze; result = status bits
+        // (1 second eye, 2 base held, 4 qualified, 8 applied, 16 repeat);
+        // b = base_yaw << 32 | delta (float bits); c = game_yaw << 32 | frame << 8 | matches.
+        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+            static_cast<std::int64_t>(decision.status), 1424,
+            (bits(static_cast<float>(t_uevr_base_rotation[1])) << 32) | bits(static_cast<float>(decision.delta)),
+            (bits(static_cast<float>(t_uevr_game_yaw.yaw)) << 32) |
+                ((t_uevr_game_yaw.frame & 0xffffffULL) << 8) | (decision.matches & 0xffULL));
     }
     t_uevr_base_valid = true;
 }
@@ -220,9 +336,9 @@ bool uevr_register_camera_feed() noexcept {
     const bool post = api->sdk->callbacks->on_post_calculate_stereo_view_offset(&uevr_post_view_offset);
     const bool game_camera = api->sdk->callbacks->on_pre_viewport_client_draw &&
         api->sdk->callbacks->on_pre_viewport_client_draw(&uevr_pre_viewport_draw);
+    const bool end = api->sdk->callbacks->on_post_viewport_client_draw &&
+        api->sdk->callbacks->on_post_viewport_client_draw(&uevr_post_viewport_draw);
     if(uevr_stock_bootstrap::state().installed.load(std::memory_order_acquire)) {
-        const bool end=api->sdk->callbacks->on_post_viewport_client_draw &&
-            api->sdk->callbacks->on_post_viewport_client_draw(&uevr_stock_bootstrap::after_draw);
         uevr_stock_bootstrap::state().callbacks_ready.store(pre && post && game_camera && end,std::memory_order_release);
     }
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
@@ -342,6 +458,7 @@ struct UevrAfrOsrState {
     bool pair_reconstructed{};
     bool inside{}; // our own frame calls and swapchain cycles
     bool active{};
+    bool aer_yaw_active{};
     std::uint64_t last_publication{};
     std::uint64_t source_generation{1};
     std::uint64_t last_camera_sequence{};
@@ -380,6 +497,15 @@ struct UevrAfrOsrState {
     ULONGLONG next_report{};
     std::uint64_t reconstructions{}, refusals{}, inserted{};
     xrfg::UevrOsrRenderer renderer;
+    ~UevrAfrOsrState() {
+        if (aer_yaw_active) {
+            auto& feed = uevr_camera_feed();
+            feed.aer_yaw_active.store(false, std::memory_order_release);
+            feed.aer_half_pair_ns.store(0, std::memory_order_release);
+            std::scoped_lock lock(feed.mutex);
+            feed.aer_yaw.reset();
+        }
+    }
 };
 
 // One release owns these observations and its exact private colour capture.
@@ -420,6 +546,7 @@ void uevr_afr_reset_sources(UevrAfrOsrState& afr) {
     feed.phase.reset();
     feed.last_xr_valid = false;
     feed.located = {};
+    feed.aer_yaw.reset();
 }
 
 std::shared_ptr<UevrAfrOsrState> make_uevr_afr_osr_state() noexcept {
@@ -572,7 +699,21 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
             static_cast<std::uint64_t>(static_cast<std::int64_t>(settings.synchronization)));
         afr->off_reasons = off_reasons;
     }
-    if (wanted) uevr_register_camera_feed();
+    const bool aer_yaw_wanted = !wanted && layout && session.menu_enabled && session.nvidia_options.ofr &&
+        settings.valid && settings.rendering_method == xrfg::kUevrRenderingMethodAlternating &&
+        settings.synchronization == xrfg::kUevrSynchronizationVeryLate;
+    const std::int64_t half_pair_ns = aer_yaw_wanted
+        ? xrfg::uevr_aer_half_pair_ns(afr->display_period, session.independent_pacing, session.independent_aer_double_requested)
+        : 0;
+    uevr_camera_feed().aer_half_pair_ns.store(half_pair_ns, std::memory_order_release);
+    if (aer_yaw_wanted != afr->aer_yaw_active) {
+        afr->aer_yaw_active = aer_yaw_wanted;
+        auto& feed = uevr_camera_feed();
+        feed.aer_yaw_active.store(aer_yaw_wanted, std::memory_order_release);
+        std::scoped_lock feed_lock(feed.mutex);
+        feed.aer_yaw.reset();
+    }
+    if (wanted || aer_yaw_wanted) uevr_register_camera_feed();
     if (wanted != afr->active) {
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
             wanted ? 1 : 0, 1400, static_cast<std::uint64_t>(settings.rendering_method),
@@ -591,7 +732,7 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         afr->eye_swapchain = eyes;
         afr->eye_layer = eye_layer;
         afr->space = space;
-        afr->located_space.store(wanted ? space : XR_NULL_HANDLE, std::memory_order_release);
+        afr->located_space.store((wanted || aer_yaw_wanted) ? space : XR_NULL_HANDLE, std::memory_order_release);
         afr->fov = fov;
         afr->submitted_pose = poses;
         afr->rect = rects;
@@ -601,6 +742,7 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         afr->layers = std::move(layers);
     } else {
         afr->layout = false;
+        afr->located_space.store(XR_NULL_HANDLE, std::memory_order_release);
     }
     // UEVR's frame: in OSR-only direct submission the runtime reprojects from
     // the pose its second eye was relocated for. When frame generation's
