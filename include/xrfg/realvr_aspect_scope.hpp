@@ -15,9 +15,9 @@ struct Title {
 };
 
 inline constexpr std::array titles{
-    Title{L"DOOMTheDarkAges.exe", "DOOM: The Dark Ages", AspectTarget::ratio_preset},
     Title{L"CrimsonDesert.exe", "Crimson Desert", AspectTarget::manual_config},
     Title{L"Dead Space.exe", "Dead Space", AspectTarget::native_match},
+    Title{L"DOOMTheDarkAges.exe", "DOOM: The Dark Ages", AspectTarget::ratio_preset},
     Title{L"GhostOfTsushima.exe", "Ghost of Tsushima", AspectTarget::ratio_preset},
     Title{L"HorizonForbiddenWest.exe", "Horizon Forbidden West", AspectTarget::ratio_preset},
     Title{L"TheGreatCircle.exe", "Indiana Jones and the Great Circle", AspectTarget::ratio_preset},

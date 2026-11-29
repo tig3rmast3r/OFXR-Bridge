@@ -1231,7 +1231,8 @@ void lr_resolution(Panel& p) {
     const auto comparison = resolution::compare(report);
     const bool enabled_allowed = steamvr_allowed && resolution::can_enable(game, report);
     bool enabled = enabled_allowed && ui.lr_enabled;
-    if (toggle_row(p, "Enable", "LR resolution enable", enabled,
+    if (aspect::automatic_fix(game.target) &&
+        toggle_row(p, "Enable", "LR resolution enable", enabled,
         {"Enable LR resolution fix", "Applies to the selected game after restarting it."}, !enabled_allowed) &&
         enabled_allowed) {
         ui.lr_save_failed = !set_realvr_resolution_enabled(game.executable, enabled);
@@ -1241,7 +1242,9 @@ void lr_resolution(Panel& p) {
     if (!steamvr_allowed) {
         notice(p, Tone::warn, "LR resolution fix requires SteamVR.");
     } else if (!report.launch) {
-        reason(p, "Launch this game in VR once to read its resolution.");
+        reason(p, game.target == aspect::AspectTarget::manual_config
+            ? "Launch Crimson Desert at least once in VR with SteamVR. OFXR will show the resolution to enter in the XML here."
+            : "Launch this game in VR once to read its resolution.");
     } else if (!report.supported) {
         notice(p, Tone::warn, "Unsupported Luke Ross release");
         if (report.version) {
@@ -1262,9 +1265,9 @@ void lr_resolution(Panel& p) {
         reason(p, "These game measurements use a different headset or render scale. Launch the game again to refresh them.");
 
     if (game.target == aspect::AspectTarget::manual_config) {
-        reason(p, "With Crimson Desert closed, open %LOCALAPPDATA%\\Pearl Abyss\\CD\\save\\user_engine_option_save.xml. "
-            "Find _viewportSize under _resolutionOption and set its _value to the equivalent width and height.");
-        if (comparison) {
+        if (steamvr_allowed && comparison) {
+            reason(p, "With Crimson Desert closed, open %LOCALAPPDATA%\\Pearl Abyss\\CD\\save\\user_engine_option_save.xml. "
+                "Find _viewportSize under _resolutionOption and set its _value to the equivalent width and height.");
             char xml[136]{};
             std::snprintf(xml, sizeof(xml), "<OptionInt2Vector Name=\"_viewportSize\" _value=\"%u %u\"/>",
                 comparison->equivalent.width, comparison->equivalent.height);

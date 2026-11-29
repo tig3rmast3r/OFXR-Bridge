@@ -8,6 +8,7 @@
 #include "imgui_internal.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -851,6 +852,9 @@ void independent_widgets() {
 void lr_resolution_widgets() {
     namespace aspect = xrfg::realvr_aspect;
     namespace lr = xrfg::realvr_resolution;
+    require(std::is_sorted(aspect::titles.begin(), aspect::titles.end(),
+        [](const aspect::Title& a, const aspect::Title& b) { return _stricmp(a.name, b.name) < 0; }),
+        "LR game names are sorted alphabetically");
     const auto& doom = *aspect::title_for_executable(L"DOOMTheDarkAges.exe");
     const auto& crimson = *aspect::title_for_executable(L"CrimsonDesert.exe");
     const auto& dead_space = *aspect::title_for_executable(L"Dead Space.exe");
@@ -875,9 +879,21 @@ void lr_resolution_widgets() {
         view.injected_snapshot = &status;
         view.draw();
         view.select_tab("LR resolution fix");
-        view.draw(true);
+        const auto select_game = [&view](const aspect::Title& title) {
+            view.widgets.lr_game = int(&title - aspect::titles.data());
+            view.widgets.lr_refresh_at = 0;
+            view.draw(true);
+        };
+        select_game(crimson);
+        require(view.rendered_text.find("Launch Crimson Desert at least once in VR with SteamVR") != std::string::npos &&
+            view.rendered_text.find("resolution to enter in the XML") != std::string::npos &&
+            view.rendered_text.find("_viewportSize") == std::string::npos &&
+            view.rendered_text.find("Enable") == std::string::npos,
+            "Crimson prompts for a first run before showing the manual edit with no switch");
+        select_game(doom);
         require(view.rendered_text.find(aspect::supported_release) != std::string::npos &&
-            view.rendered_text.find("Launch this game in VR once") != std::string::npos,
+            view.rendered_text.find("Launch this game in VR once") != std::string::npos &&
+            view.rendered_text.find("Enable") != std::string::npos,
             "Basic tray and headset have the LR resolution fix and first-run instructions");
         view.activate("/LRResolution_", "LR resolution enable");
         view.draw(); view.draw();
@@ -928,17 +944,17 @@ void lr_resolution_widgets() {
         require(!realvr_resolution_enabled(doom.executable), "release mismatch also disables the control");
 
         require(lr::save(crimson, report), "fixture publishes Crimson geometry");
-        view.widgets.lr_game = int(&crimson - aspect::titles.data());
-        view.widgets.lr_refresh_at = 0;
-        view.draw(true);
+        select_game(crimson);
         require(view.rendered_text.find("user_engine_option_save.xml") != std::string::npos &&
-            view.rendered_text.find("_viewportSize") != std::string::npos,
+            view.rendered_text.find("<OptionInt2Vector Name=\"_viewportSize\" _value=\"3000 2400\"/>") != std::string::npos &&
+            view.rendered_text.find("Enable") == std::string::npos,
             "Crimson shows the XML location and the equivalent value");
-        view.widgets.lr_game = int(&dead_space - aspect::titles.data());
-        view.widgets.lr_refresh_at = 0;
-        view.draw(true);
-        require(view.rendered_text.find("resolution fix is unnecessary") != std::string::npos,
-            "Dead Space is listed with the native aspect explanation");
+        require(lr::save(dead_space, report), "fixture publishes Dead Space geometry");
+        select_game(dead_space);
+        require(view.rendered_text.find("resolution fix is unnecessary") != std::string::npos &&
+            view.rendered_text.find("In-game resolution") != std::string::npos &&
+            view.rendered_text.find("Enable") == std::string::npos,
+            "Dead Space shows the native aspect explanation and measurements with no switch");
     }
 }
 
