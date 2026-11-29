@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1147.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1148.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1852,6 +1852,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_independent_layer_aer xrfg_independent_layer_aer_alternate PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_independent_layer_d12 COMMAND xrfg_private_runtime_layer_tests independent-fidelity)
         add_test(NAME xrfg_independent_layer_d11 COMMAND xrfg_private_runtime_layer_tests independent-d11-fidelity)
+        add_test(NAME xrfg_outlaws_multiplier_transition COMMAND xrfg_private_runtime_layer_tests independent-outlaws-budget)
+        set_tests_properties(xrfg_outlaws_multiplier_transition PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         set_tests_properties(xrfg_independent_layer_d12 xrfg_independent_layer_d11 PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_ordinary_swapchain_inventory COMMAND xrfg_private_runtime_layer_tests ordinary-swapchain-inventory)
         add_test(NAME xrfg_overlay_image_identity COMMAND xrfg_private_runtime_layer_tests overlay-image-identity)

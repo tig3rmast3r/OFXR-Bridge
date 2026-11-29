@@ -1838,8 +1838,8 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
             check(chain->frame_generation && chain->d3d12_history && !state->generation_budget_exhausted,
                 "Outlaws eager startup exhausted16 native chains and discarded already-ready eyes");
         }
-        const auto expected_native=source_count*(unshared_budget?6U:2U);
-        check(f.chains.size()==expected_native,"startup flag preserves old native allocation or opts into one sink per source");
+        const auto expected_native=source_count*(unshared_budget?6U:independent?3U:2U);
+        check(f.chains.size()==expected_native,"startup output allocation matches the selected native sinks per source");
         state->next_swapchain_inventory_ms=0;
         const auto budget=session_swapchain_inventory(state,nullptr);
         check(budget.total==f.chains.size() && budget.application==source_count &&
@@ -1879,7 +1879,45 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                     "valid warmed Outlaws eyes remain trapped in pending generation");
                 check(f.chains.size()==expected_native,"control sequence allocated or destroyed native publication sinks");
             }
+            if(independent) {
+                check(!state->luke_outlaws_context_recovered && state->luke_outlaws_frame_started &&
+                    rife_multiframe_capable(*state),"warm Outlaws fixture needs a sealed owner with multiframe support");
+                ProjectionSnapshot snapshot{};
+                check(capture_projection_snapshot(&frame,&snapshot),"warm Outlaws multiplier projection");
+                const auto mappings=build_projection_resource_mappings(snapshot);
+                check(mappings.ready(),"warm Outlaws multiplier eye mapping");
+                auto desired=xrfg::autonomous::snapshot().desired;
+                xrfg::autonomous::select_generation(desired,0,1);
+                for(int multiplier : {3,4,2}) {
+                    desired.frame_multiplier=multiplier;
+                    check(xrfg::autonomous::request(desired),"request warm Outlaws multiplier");
+                    xrfg::autonomous::apply_runtime_settings();
+                    ok(apply_embedded_control(state,false,&frame),"apply warm Outlaws multiplier");
+                    check(rife_frames(*state)==unsigned(multiplier),"warm Outlaws multiplier admitted");
+                    const bool resize=multiplier!=3;
+                    check(projection_frame_generation_pending(state,mappings.mappings)==resize,
+                        "warm Outlaws pending status must follow the actual output resize");
+                    check(ensure_projection_frame_generation(state,mappings.mappings) &&
+                        !projection_frame_generation_pending(state,mappings.mappings),
+                        "warm Outlaws projection must rearm after a multiplier change");
+                    for(unsigned eye=0;eye<2;++eye) {
+                        const auto chain=find_swapchain(app[eye]);
+                        const auto& generation=chain->frame_generation;
+                        check(generation && generation->synthetic_runtime_rings==(multiplier==4?3U:2U) &&
+                            generation->direct_extra_outputs==(multiplier>2) &&
+                            bool(generation->direct_synthetic_leases[0])==(multiplier>2),
+                            "warm Outlaws both eyes own the selected ring count and delivery leases");
+                        if(!resize)check(generation==warmed[eye],"2X to 3X retired usable Outlaws outputs");
+                    }
+                    if(!resize) {
+                        check(f.chains.size()==expected_native,"2X to 3X changed native output ownership");
+                        warmed={};
+                    }
+                }
+            }
         }
+        const auto delivery_native=f.chains.size();
+        check(delivery_native<=expected_native,"Outlaws multiplier resize increased the native sink budget");
         xr_ok(f.transport->start(),"start Outlaws native publication consumer");
         std::vector<unsigned> expected_left,expected_right;
         for(unsigned slot:{0U,1U,2U,3U,4U,0U}) {
@@ -1901,13 +1939,13 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
             f.begin_virtual();xr_ok(f.transport->end_frame(&end),"each independent warmed output reaches native XR");
         }
         f.wait_count(6);xr_ok(f.transport->drain(),"all Outlaws warmed outputs retire");
-        check(f.pixels==expected_left && f.right_pixels==expected_right && f.chains.size()==expected_native,
-            "Outlaws shared sinks overwrite another eye/frame or allocate new native handles");
+        check(f.pixels==expected_left && f.right_pixels==expected_right,"Outlaws shared sinks overwrite another eye/frame");
+        check(f.chains.size()==delivery_native,"Outlaws publication allocated new native handles");
         release_session_generation_budget(state);
         for(auto handle:app)if(handle)xr_ok(layer_destroy_swapchain_impl(handle),"Outlaws original chain cleanup");
         check(f.chains.empty(),"Outlaws pooled publications leaked after all owners retired");
         {std::scoped_lock lock(g_state_mutex);g_sessions.clear();g_instances.clear();}
-        std::puts("Outlaws actual D11/private endpoint startup under16: three app sources, six native handles, preserved independent output storage and full cleanup PASS");return 0;
+        std::puts("Outlaws actual D11/private endpoint startup, exact publication order and full cleanup PASS");return 0;
     }
     xr_ok(f.transport->start(),"start common consumer");
     if(route=="entry-gate") {

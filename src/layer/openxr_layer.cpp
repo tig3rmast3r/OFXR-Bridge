@@ -2587,6 +2587,14 @@ struct FrameGenerationSwapchainState {
     std::array<PrivateSwapchainState, 6> synthetic{};
     bool direct_extra_outputs{};
     std::array<std::shared_ptr<DirectSyntheticLease>,6> direct_synthetic_leases;
+    void reset_direct_extra_outputs(bool enabled) {
+        decltype(direct_synthetic_leases) leases{};
+        if (enabled) {
+            for (auto& lease : leases) lease = std::make_shared<DirectSyntheticLease>();
+        }
+        direct_synthetic_leases = std::move(leases);
+        direct_extra_outputs = enabled;
+    }
     std::array<std::atomic_bool,kCurrentSlotCount+1> current_publication_busy{};
     std::array<std::atomic_bool,6> synthetic_publication_busy{};
     std::uint32_t synthetic_images_per_slot{};
@@ -4510,9 +4518,8 @@ create_d3d12_frame_generation_swapchains(
             generation->synthetic_batch_width = 3U;
         } else if(generation->synthetic_runtime_rings>native_synthetic_rings(*state->session))
             generation->synthetic_batch_width=rife_frames(*state->session)-1;
-        generation->direct_extra_outputs = !generation->staged_outputs && (extra_output_capacity(*state->session) || aer_direct);
-        if(generation->direct_extra_outputs)
-            for(auto& lease:generation->direct_synthetic_leases) lease=std::make_shared<DirectSyntheticLease>();
+        generation->reset_direct_extra_outputs(
+            !generation->staged_outputs && (extra_output_capacity(*state->session) || aer_direct));
         generation->staging_stride = generation->staged_outputs && extra_output_capacity(*state->session) ? 2U : 1U;
         XrSwapchainCreateInfo private_info = state->create_info;
         private_info.next = nullptr;
@@ -4920,9 +4927,7 @@ create_d3d11_frame_generation_swapchains(
         const bool aer_direct = !state->panel_source && independent_aer_direct_4x(*session);
         generation->synthetic_runtime_rings = d3d11_synthetic_rings(*session);
         if (aer_direct) generation->synthetic_batch_width = 3U;
-        generation->direct_extra_outputs = rife_frames(*session)>2 || aer_direct;
-        if(generation->direct_extra_outputs)
-            for(auto& lease:generation->direct_synthetic_leases)lease=std::make_shared<DirectSyntheticLease>();
+        generation->reset_direct_extra_outputs(rife_frames(*session)>2 || aer_direct);
         generation->synthesizer = std::move(synthesizer);
         generation->d3d11_interop = std::move(interop);
         generation->isolated_luke_synthesis = isolated_luke;
@@ -5306,6 +5311,17 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
     }
 }
 
+// Caller holds the swapchain mutex. A D11 history exists only after successful
+// output setup for these exact application images. Independent can rebuild
+// their private outputs after a drained multiplier change.
+[[nodiscard]] bool generation_setup_allowed(const SwapchainState& chain) noexcept {
+    const auto& session = *chain.session;
+    return !session.luke_outlaws_preframe || !session.luke_outlaws_frame_started ||
+        session.luke_outlaws_context_recovered ||
+        (session.independent_pacing && session.graphics_binding == SessionGraphicsBinding::d3d11 &&
+            !session.single_threaded_d3d11 && chain.d3d12_history);
+}
+
 // False asks the caller to return the session's refused private output budget.
 [[nodiscard]] bool ensure_frame_generation(
     const std::shared_ptr<SwapchainState>& state) noexcept {
@@ -5332,9 +5348,8 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
                 state->generation_eligible_pending = false;
                 return true;
             }
+            if (!generation_setup_allowed(*state)) return true;
         }
-        if (state->session->luke_outlaws_preframe && state->session->luke_outlaws_frame_started &&
-            !state->session->luke_outlaws_context_recovered) return true;
         const auto& session=*state->session;
         if(session.independent_pacing && session.private_runtime &&
             session.graphics_binding==SessionGraphicsBinding::d3d12 &&
@@ -5583,7 +5598,7 @@ void seal_outlaws_initialization(SessionState& state) noexcept {
             std::scoped_lock call_lock(swapchain->call_mutex);
             std::scoped_lock lock(swapchain->mutex);
             swapchain->last_projection_use = now;
-            if (swapchain->generation_eligible_pending &&
+            if (swapchain->generation_eligible_pending && generation_setup_allowed(*swapchain) &&
                 (!swapchain->generation_declined || budget_refusal(swapchain->generation_refusal))) {
                 pending = true;
             }
@@ -19015,9 +19030,7 @@ HRESULT reconcile_multiplier_outputs(const std::shared_ptr<SessionState>& state)
             destroy_frame_generation_swapchains(chain);
             replace.push_back(chain);
         } else if(!generation->staged_outputs) {
-            generation->direct_extra_outputs=extra;
-            for(auto& lease:generation->direct_synthetic_leases)
-                lease=extra?std::make_shared<DirectSyntheticLease>():nullptr;
+            generation->reset_direct_extra_outputs(extra);
         }
     }
     for(const auto& chain:replace) {
@@ -19410,9 +19423,9 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         const bool auxiliary_only=(chain->diagnostic_layer_roles&3)==2;
         const bool unused_projection=submitted_sources_known && !projected &&
             (!state->luke_afw_enabled || auxiliary_only) && !chain->panel_source;
-        // Outlaws can create these on its original SINGLETHREADED owner only
-        // before the first frame. Off pauses their use; it must not retire the
-        // warmed set that the sealed initialization window cannot recreate.
+        // Keep Outlaws outputs warm across Off and ordinary control switches.
+        // The sealed startup path may refuse fresh sources or a single-threaded
+        // owner. A required resize of admitted outputs is handled below.
         const bool sealed_outlaws_output=state->luke_outlaws_preframe && state->luke_outlaws_frame_started;
         if ((explicit_revision || output_use_changed) && projected_budget_control && chain->frame_generation &&
             !sealed_outlaws_output && (unused_projection || !outputs_needed)) {
@@ -19474,9 +19487,12 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
              chain->frame_generation->direct_extra_outputs != (!staged_native_outputs(*state) && (extra_output_capacity(*state) || aer_direct_outputs)) ||
              chain->frame_generation->staging_stride != (staged_native_outputs(*state) && extra_output_capacity(*state) ? 2U : 1U))) ||
              (state->graphics_binding == SessionGraphicsBinding::d3d11 &&
-              (chain->frame_generation->synthetic_runtime_rings != d3d11_synthetic_rings(*state) ||
-               chain->frame_generation->direct_extra_outputs != (rife_frames(*state)>2 || aer_direct_outputs)))));
+              chain->frame_generation->synthetic_runtime_rings != d3d11_synthetic_rings(*state))));
         if (admitted_shape_change) {
+            if (!generation_setup_allowed(*chain)) {
+                result = E_NOTIMPL;
+                break;
+            }
             result = chain->frame_generation->synthesizer
                 ? chain->frame_generation->synthesizer->wait_for_idle() : S_OK;
             if (FAILED(result)) break;
@@ -19600,6 +19616,13 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         if (SUCCEEDED(result) && chain->d3d12_history) result = chain->d3d12_history->wait_for_idle();
         if (SUCCEEDED(result) && chain->frame_generation && chain->frame_generation->d3d11_interop)
             result = chain->frame_generation->d3d11_interop->wait_for_idle();
+        const bool d3d11_extra_outputs = rife_frames(*state) > 2 || aer_direct_outputs;
+        if (SUCCEEDED(result) && changed && chain->frame_generation && chain->frame_generation->d3d11_interop &&
+            chain->frame_generation->direct_extra_outputs != d3d11_extra_outputs) {
+            // 2X and 3X own the same two D11 synthetic rings. Reset only their
+            // delivery leases after the old route has drained.
+            chain->frame_generation->reset_direct_extra_outputs(d3d11_extra_outputs);
+        }
         if(SUCCEEDED(result) && !outputs_needed) {
             chain->last_released_capture.reset();
             chain->last_released_motion_vectors.reset();
