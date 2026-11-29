@@ -20,7 +20,12 @@ XrResult XRAPI_CALL outlaws_create(XrSession,const XrSwapchainCreateInfo* info,X
     if(r.making_application) {
         ++r.app_creates;check(info==r.expected_info,"startup retry changed original app creation arguments");
         if(XR_FAILED(r.app_refusal)){const auto result=r.app_refusal;r.app_refusal=XR_SUCCESS;return result;}
-    } else {++r.private_attempts;check(r.producer_window,"private cold creation reached the active consumer");++r.private_creates;}
+    } else {
+        ++r.private_attempts;
+        check(r.producer_window || r.state->luke_outlaws_context_recovered,
+            "private cold creation reached the active consumer without a recovered owner");
+        ++r.private_creates;
+    }
     if(r.images.size()>=r.limit)return XR_ERROR_LIMIT_REACHED;
     OutlawsStartupRuntime::Images made;made.application=r.making_application;
     D3D11_TEXTURE2D_DESC d{};d.Width=info->width;d.Height=info->height;
@@ -95,12 +100,23 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
         check(xrfg::native_ingress::query_luke_context(owner.GetAddressOf(),queue.GetAddressOf())&&
             owner==d12&&queue==producer,"startup lost exact original Execute owner");
     };
-    for(unsigned scenario=0;scenario<3;++scenario) {
-        const bool budget=scenario==1,missing=scenario==2;
+    for(unsigned scenario=0;scenario<4;++scenario) {
+        const bool budget=scenario==1,missing=scenario==2,cold=scenario==3;
         OutlawsStartupRuntime runtime;outlaws_runtime=&runtime;runtime.state=session();auto& s=runtime.state;
         s->presenter_active=false;s->three_slot_director=false;s->single_threaded_d3d11=true;
         s->luke_afw_enabled=true;s->luke_outlaws_preframe=true;s->luke_shared_swapchains=true;s->graphics_binding_capabilities=7|32;
         s->d3d11_device=d11;s->d3d11_context=c11;s->d3d12_device=d12;s->d3d12_queue=fallback;
+        if (cold) {
+            check(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,
+                s->d3d11_device.ReleaseAndGetAddressOf(),nullptr,s->d3d11_context.ReleaseAndGetAddressOf())),
+                "cold Outlaws multithreaded D11 device");
+            s->single_threaded_d3d11=false;
+            s->independent_pacing=s->dispatch->steamvr_runtime=true;
+            s->graphics_binding_capabilities=3;
+            s->d3d12_device.Reset();
+            s->d3d12_queue.Reset();
+        }
         s->dispatch->create_swapchain=outlaws_create;s->dispatch->enumerate_swapchain_images=outlaws_enumerate;
         s->dispatch->destroy_swapchain=outlaws_destroy;s->dispatch->wait_frame=outlaws_wait;
         s->dispatch->begin_frame=outlaws_begin;s->dispatch->end_frame=outlaws_end;
@@ -123,7 +139,7 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
                 }catch(...){}
             }
         } cleanup{runtime,producer.Get()};
-        if(!missing)submit_native();
+        if(!missing && !cold)submit_native();
         std::array<XrSwapchain,3> app{};
         std::array<XrSwapchainImageD3D11KHR,3> output;
         for(unsigned n=0;n<3;++n) {
@@ -147,7 +163,10 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
                 "initial original image enum");
             for(unsigned i=0;i<3;++i)check(output[i].texture==runtime.images.at(app[n]).textures[i].Get(),"eager setup replaced an original app image");
             const auto chain=find_swapchain(app[n]);
-            if(!missing&&!(budget&&n==2))check(chain->frame_generation&&chain->d3d12_history&&s->luke_afw&&
+            if(cold)check(chain->generation_eligible_pending && !chain->generation_declined &&
+                !chain->frame_generation && runtime.private_attempts==0,
+                "cold Outlaws must retain eligible eyes while waiting for the device");
+            if(!missing&&!cold&&!(budget&&n==2))check(chain->frame_generation&&chain->d3d12_history&&s->luke_afw&&
                 s->d3d12_queue!=producer&&s->d3d12_queue!=fallback,"full private setup did not complete in initial enum window");
         }
         if(budget)check(runtime.app_creates==4&&s->generation_budget_exhausted&&
@@ -162,7 +181,7 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
                 "first original Begin did not seal cold startup");
             submit_native(); // A late exact receipt must not reopen the consumer's setup window.
         }
-        runtime.expect_warm=!missing;runtime.producer_window=false;
+        runtime.expect_warm=!missing&&!cold;runtime.producer_window=false;
         const auto cold_count=runtime.private_creates;
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};XrFrameState prediction{XR_TYPE_FRAME_STATE};
         check(XR_SUCCEEDED(layer_wait_frame_impl(s->handle,&wait,&prediction)),"original first Wait");
@@ -182,6 +201,28 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
         end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=1;end.layers=&base;
         check(XR_SUCCEEDED(layer_end_frame_impl(s->handle,&end))&&runtime.end_calls==1&&
             runtime.private_creates==cold_count,"first End or late enum reopened cold private setup");
+        if (cold) {
+            submit_native();
+            runtime.expect_warm=true;
+            check(XR_SUCCEEDED(layer_wait_frame_impl(s->handle,&wait,&prediction)),
+                "Outlaws Wait after the first native submission");
+            check(s->luke_outlaws_context_recovered && s->luke_afw && s->d3d12_device==d12 &&
+                s->d3d12_queue && s->d3d12_queue!=producer,
+                "Outlaws did not recover reconstruction on its own execution queue");
+            check(XR_SUCCEEDED(layer_begin_frame_impl(s->handle,&begin)),
+                "Outlaws Begin after recovering its native owner");
+            end.displayTime=prediction.predictedDisplayTime;
+            check(XR_SUCCEEDED(layer_end_frame_impl(s->handle,&end)) && runtime.end_calls==2,
+                "Outlaws first End after recovering its native owner");
+            for (unsigned eye=0;eye<2;++eye) {
+                const auto chain=find_swapchain(app[eye]);
+                check(chain->frame_generation && chain->d3d12_history,
+                    "Outlaws did not arm the eye after recovering its native owner");
+            }
+            check(runtime.private_creates>cold_count && !find_swapchain(app[2])->frame_generation,
+                "Outlaws late recovery should initialize only the submitted eye sources");
+            continue;
+        }
         // A new eligible chain and replacement images can become pending after
         // startup. A fresh control revision must still forward original frames
         // without the embedded-control factory reopening cold initialization.
@@ -244,5 +285,5 @@ void outlaws_startup_test(const wchar_t* marker_path,const wchar_t* provider_pat
         cleanup.done=true;
     }
     test_luke_bootstrap_provider.clear();FreeLibrary(marker);outlaws_runtime=nullptr;
-    std::cout<<"Outlaws startup: exact native Execute, SINGLETHREADED initial enum/all three colors, app-priority budget retry, missing/late context, late eligible/replaced images and original Wait/Begin/End PASS\n";
+    std::cout<<"Outlaws startup: exact native Execute, SINGLETHREADED initial enum/all three colors, app-priority budget retry, late context recovery after a failed multithreaded bridge, late eligible/replaced images and original Wait/Begin/End PASS\n";
 }

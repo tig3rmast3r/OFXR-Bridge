@@ -71,6 +71,8 @@ struct D3D11PublicationTargets {
 [[nodiscard]] HRESULT wait_for_d3d11_publication(
     const D3D11PublicationReceipt& receipt) noexcept;
 
+[[nodiscard]] HRESULT d3d11_adapter_luid(ID3D11Device* device, LUID* luid) noexcept;
+
 // Creates a private D3D12 device and direct queue on the adapter that owns the
 // supplied D3D11 OpenXR device. The caller retains both returned objects.
 [[nodiscard]] HRESULT create_d3d12_device_for_d3d11(

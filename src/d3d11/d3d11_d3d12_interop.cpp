@@ -62,30 +62,6 @@ struct UniqueHandle {
     return result;
 }
 
-[[nodiscard]] HRESULT d3d11_adapter_luid(
-    ID3D11Device* device,
-    LUID* luid) noexcept {
-    if (device == nullptr || luid == nullptr) {
-        return E_POINTER;
-    }
-    ComPtr<IDXGIDevice> dxgi_device;
-    HRESULT result = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
-    if (FAILED(result)) {
-        return result;
-    }
-    ComPtr<IDXGIAdapter> adapter;
-    result = dxgi_device->GetAdapter(adapter.GetAddressOf());
-    if (FAILED(result)) {
-        return result;
-    }
-    DXGI_ADAPTER_DESC description{};
-    result = adapter->GetDesc(&description);
-    if (SUCCEEDED(result)) {
-        *luid = description.AdapterLuid;
-    }
-    return result;
-}
-
 enum class CopyFormatGroup {
     none,
     rgba8,
@@ -182,6 +158,28 @@ void copy_mip_zero(
 }
 
 }  // namespace
+
+HRESULT d3d11_adapter_luid(ID3D11Device* device, LUID* luid) noexcept {
+    if (device == nullptr || luid == nullptr) {
+        return E_POINTER;
+    }
+    ComPtr<IDXGIDevice> dxgi_device;
+    HRESULT result = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
+    if (FAILED(result)) {
+        return result;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    result = dxgi_device->GetAdapter(adapter.GetAddressOf());
+    if (FAILED(result)) {
+        return result;
+    }
+    DXGI_ADAPTER_DESC description{};
+    result = adapter->GetDesc(&description);
+    if (SUCCEEDED(result)) {
+        *luid = description.AdapterLuid;
+    }
+    return result;
+}
 
 HRESULT create_d3d12_device_for_d3d11(
     ID3D11Device* d3d11_device,

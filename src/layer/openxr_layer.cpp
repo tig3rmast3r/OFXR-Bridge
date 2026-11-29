@@ -1085,6 +1085,7 @@ struct SessionState {
     bool luke_outlaws_preframe{};
     bool luke_outlaws_frame_started{}; // frame_call_mutex
     bool luke_outlaws_eager_budget{}; // frame_call_mutex
+    bool luke_outlaws_context_recovered{}; // frame_call_mutex
     // Physical separation from ONE runtime pair, not cross-time AER poses.
     std::optional<float> luke_xr_eye_baseline; // mutex
     std::optional<bool> luke_afw_previous_selected; // frame_call_mutex
@@ -5029,16 +5030,28 @@ void initialize_late_luke_context(const std::shared_ptr<SessionState>& session) 
     const bool native_ready=(session->graphics_binding_capabilities&8ULL)!=0;
     const bool afw_needed=selected_afw_mode()!=0;
     if(native_ready && (!afw_needed || session->luke_afw))return;
-    // A sealed Outlaws session cannot discover a different owner or allocate
-    // new XR outputs. A provider retired while OFF may resume on the already
-    // verified owner and execution queue without changing those warm images.
-    if(session->luke_outlaws_preframe&&session->luke_outlaws_frame_started&&!native_ready)return;
+    const bool cold_outlaws = session->luke_outlaws_preframe &&
+        session->luke_outlaws_frame_started && !native_ready;
+    // A multithreaded SteamVR session whose startup bridge failed can use its
+    // first submitted native owner. Keep the pre-frame seal for single-threaded
+    // D3D11 and for sessions with an existing D3D12 allocation domain.
+    if (cold_outlaws && (!session->independent_pacing || !session->dispatch->steamvr_runtime ||
+            session->single_threaded_d3d11 || session->d3d12_device || session->d3d12_queue)) return;
     try {
         if(!session->luke_vulkan_device)
             session->luke_vulkan_device=xrfg::native_vulkan::configure_luke_owner(session->d3d12_device.Get(),session->d3d12_queue.Get());
         Microsoft::WRL::ComPtr<ID3D12Device> device;
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-        if(!query_luke_ross_d3d12_context(device.GetAddressOf(),queue.GetAddressOf()))return;
+        const bool found = cold_outlaws
+            ? xrfg::native_ingress::query_luke_context(device.GetAddressOf(), queue.GetAddressOf())
+            : query_luke_ross_d3d12_context(device.GetAddressOf(), queue.GetAddressOf());
+        if (!found) return;
+        if (cold_outlaws) {
+            LUID xr_adapter{};
+            const auto native_adapter = device->GetAdapterLuid();
+            if (FAILED(xrfg::d3d11_adapter_luid(session->d3d11_device.Get(), &xr_adapter)) ||
+                xr_adapter.HighPart != native_adapter.HighPart || xr_adapter.LowPart != native_adapter.LowPart) return;
+        }
         if(native_ready && (!d3d_owner::same(device.Get(),session->d3d12_device.Get()) ||
             !session->d3d12_queue))return;
         if(session->luke_context_failed_queue==queue.Get())return;
@@ -5051,7 +5064,7 @@ void initialize_late_luke_context(const std::shared_ptr<SessionState>& session) 
         // Existing OFXR histories retain their owner. AFW can join that queue
         // only on the exact same native device; its guide carries the producer
         // fence. A different device cannot steal active OFXR resources.
-        if(active_history && !d3d_owner::same(device.Get(),session->d3d12_device.Get()))return;
+        if(active_history && (cold_outlaws || !d3d_owner::same(device.Get(),session->d3d12_device.Get())))return;
         auto execution_queue=session->d3d12_queue;
         if (!active_history && !native_ready) {
             Microsoft::WRL::ComPtr<ID3D12Device> native_device;
@@ -5108,6 +5121,7 @@ void initialize_late_luke_context(const std::shared_ptr<SessionState>& session) 
             session->gpu_crash_monitors.push_back(std::move(monitor));
         session->luke_afw=std::move(afw);
         session->graphics_binding_capabilities=(session->graphics_binding_capabilities&~4ULL)|8ULL;
+        if (cold_outlaws) session->luke_outlaws_context_recovered = true;
         initialize_luke_synthesis_queue(*session);
         refresh_native_generation_capacity(*session);
         if(previous_queue.Get()!=session->d3d12_queue.Get())xrfg::stop_ngx_guide_capture(previous_queue.Get());
@@ -5304,6 +5318,8 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
         if(finish_generation_creation(state,false) && budget_refusal(state->generation_refusal))return false;
         if(generation_creation_pending(state))return true;
         if(state->generation_declined && budget_refusal(state->generation_refusal))return false;
+        if (state->session->luke_outlaws_preframe &&
+            (!state->session->d3d12_device || !state->session->d3d12_queue)) return true;
         if(state->session->luke_afw_enabled && state->session->graphics_binding==SessionGraphicsBinding::d3d11 &&
             (state->session->graphics_binding_capabilities&8ULL)==0 &&
             !luke_color_only_ofxr(*state->session))return true;
@@ -5317,8 +5333,8 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
                 return true;
             }
         }
-        if(state->session->luke_outlaws_preframe&&state->session->luke_outlaws_frame_started)
-            return true; // Missing startup preparation remains original real-frame bypass.
+        if (state->session->luke_outlaws_preframe && state->session->luke_outlaws_frame_started &&
+            !state->session->luke_outlaws_context_recovered) return true;
         const auto& session=*state->session;
         if(session.independent_pacing && session.private_runtime &&
             session.graphics_binding==SessionGraphicsBinding::d3d12 &&
@@ -7590,9 +7606,9 @@ XrResult layer_create_session_impl(
     // Query the physical adapter once, never from submission or telemetry.
     if(state->d3d12_device)xrfg::set_rendering_gpu_luid(state->d3d12_device->GetAdapterLuid());
     else if(state->d3d11_device) {
-        Microsoft::WRL::ComPtr<IDXGIDevice> device;Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;DXGI_ADAPTER_DESC desc{};
-        if(SUCCEEDED(state->d3d11_device.As(&device))&&SUCCEEDED(device->GetAdapter(&adapter))&&SUCCEEDED(adapter->GetDesc(&desc)))
-            xrfg::set_rendering_gpu_luid(desc.AdapterLuid);
+        LUID adapter{};
+        if (SUCCEEDED(xrfg::d3d11_adapter_luid(state->d3d11_device.Get(), &adapter)))
+            xrfg::set_rendering_gpu_luid(adapter);
     }
     if(auto monitor=xrfg::neural_rendering::observe_device_removal(state->d3d12_device.Get()))
         state->gpu_crash_monitors.push_back(std::move(monitor));
