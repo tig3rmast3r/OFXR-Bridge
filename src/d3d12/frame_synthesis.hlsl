@@ -1976,7 +1976,9 @@ float4 synthesize_midpoint(
                         hud_color = saturate(previous_sample.color);
                     }
                 }
-                if (endpoints_valid) {
+                    bool run_splat_query = false;
+                    float splat_ref_near = 0.0;
+                    if (endpoints_valid) {
                     if (previous_sample.valid >= 0.5 && current_sample.valid >= 0.5) {
                     float4 flow_midpoint = lerp(
                         previous_sample.color, current_sample.color, synthesis_fraction());
@@ -2014,10 +2016,17 @@ float4 synthesize_midpoint(
                     if (hybrid_layout) {
 #endif
                         float4 a_low = 0.0, b_low = 0.0;
+                        MappedCoordinate mapped_a = map_target_to_source(a_coordinate, PreviousMappings[ViewIndex]);
+                        float2 src_min = PreviousMappings[ViewIndex].SourceRect.xy;
+                        float2 src_max = src_min + PreviousMappings[ViewIndex].SourceRect.zw - 1.0;
+                        float2 tgt_min = PreviousMappings[ViewIndex].TargetRect.xy;
+                        float2 tgt_max = tgt_min + PreviousMappings[ViewIndex].TargetRect.zw - 1.0;
                         [unroll] for (uint k = 0; k < 4; ++k) {
                             float2 o = float2((k & 1) != 0 ? 0.5 : -0.5, (k & 2) != 0 ? 0.5 : -0.5);
-                            a_low += sample_previous_target(a_coordinate + o, Slice, ViewIndex).color;
-                            b_low += sample_current_target(b_coordinate + o, Slice, ViewIndex).color;
+                            a_low += mapped_a.valid >= 0.5
+                                ? bilinear_previous_source(clamp(mapped_a.coordinate + o, src_min, src_max), Slice)
+                                : float4(0.0, 0.0, 0.0, 1.0);
+                            b_low += bilinear_current_source(clamp(b_coordinate + o, tgt_min, tgt_max), Slice);
                         }
                         compared = rgb_error(a_low, b_low) * 0.25;
                     }
@@ -2245,17 +2254,9 @@ float4 synthesize_midpoint(
                         // the answer by the margin, one solve from where it is
                         // in B, held to its own agreement.
                         if (splat_active) {
-                            float4 splat_color;
-                            float ref_nearness = (!camera_explains && solve_residual >= 0.5)
+                            run_splat_query = true;
+                            splat_ref_near = (!camera_explains && solve_residual >= 0.5)
                                 ? covered_nearness : b_near;
-                            if (try_depth_splat_surface(pixel, ref_nearness, splat_color)) {
-                                output_color = splat_color;
-                                // Verified by depth and its own samples, so the
-                                // hybrid keeps it: the flow, following the
-                                // background, would take the bar back. 0.2 asked
-                                // the flow only past 62/255, this limit's size.
-                                last_disagreement = 0.0;
-                            }
                         }
                     }
                     } else if (((use_game_motion_pipeline && length(raw_backward) > 0.1) ||
@@ -2279,12 +2280,24 @@ float4 synthesize_midpoint(
                             last_disagreement = 0.0;
                         }
                     }
-                } else if (use_game_motion_pipeline && hybrid_layout &&
-                           game_depth_available() && depth_splat_available() &&
-                           repeated_capture_flag() == 0) {
+                } else if (use_game_motion_pipeline && hybrid_layout) {
+                    // Signal direct optical-flow fallback (without blending) if
+                    // the depth-splat rescue below does not find a valid nearer
+                    // surface.
+                    last_disagreement = 2.0;
+                    if (game_depth_available() && depth_splat_available() &&
+                        repeated_capture_flag() == 0) {
+                        run_splat_query = true;
+                        splat_ref_near = game_nearness(pixel);
+                    }
+                }
+                [branch] if (run_splat_query) {
                     float4 splat_color;
-                    if (try_depth_splat_surface(pixel, game_nearness(pixel), splat_color)) {
+                    if (try_depth_splat_surface(pixel, splat_ref_near, splat_color)) {
                         output_color = splat_color;
+                        // Verified by depth and its own samples, so the hybrid
+                        // keeps it: the flow, following the background, would
+                        // take the bar back.
                         last_disagreement = 0.0;
                     }
                 }
@@ -2306,58 +2319,24 @@ float4 SynthesizeGameMotionMidpointPS(FullscreenVertex input) : SV_Target {
     return synthesize_midpoint(input, 1.0, false, false, false, true, false);
 }
 
-// When composed AER guides mark disoccluded background as NaN at `pixel`, a
-// moving nearer surface whose own composed vectors are valid can still sit at
-// `pixel` at the generated instant. Query the depth splat before falling back
-// to pure optical flow.
-bool try_invalid_motion_depth_splat(FullscreenVertex input, out float4 color) {
-    color = float4(0.0, 0.0, 0.0, 1.0);
-    bool found = false;
-    if (game_depth_available() && depth_splat_available() && repeated_capture_flag() == 0) {
-        uint2 integer_pixel = uint2(input.position.xy);
-        if (integer_pixel.x < Width && integer_pixel.y < Height && Slice < ArraySize) {
-            OutputSource source = output_source(float2(integer_pixel));
-            if (!source.from_previous) {
-                float2 pixel = source.current;
-                MappedCoordinate previous_coverage = map_target_to_source(pixel, PreviousMappings[ViewIndex]);
-                bool allow = previous_coverage.valid >= 0.5;
-                [branch] if (allow && hud_fix_enabled()) {
-                    if (!still_mask_available()) {
-                        allow = false;
-                    } else {
-                        float2 hud_source = helmet_hud_source(float2(integer_pixel), pixel);
-                        if (((still_mask_word(hud_source, true) | still_mask_word(pixel, true)) & 128u) != 0u) {
-                            allow = false;
-                        }
-                    }
-                }
-                if (allow) {
-                    found = try_depth_splat_surface(pixel, game_nearness(pixel), color);
-                }
-            }
-        }
-    }
-    return found;
-}
-
 // The game's vectors and FidelityFX's optical flow both: per pixel, whichever
 // explains both frames better. Content the vectors do not describe - a
 // shadow, a reflection - moves as the image does, which the flow follows.
-// The vectors keep a tie.
+// The vectors keep a tie. Invalid (NaN) AER guide pixels fall out of the
+// single game-motion pass with last_disagreement == 2.0 (after checking the
+// depth splat once) and take optical flow directly without inlining a second
+// flow/splat copy.
 float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
     hybrid_layout = true;
     init_hybrid_frame_sizes();
-    if (hybrid_motion_invalid_at(input.position.xy - .5)) {
-        float4 splat_color;
-        if (try_invalid_motion_depth_splat(input, splat_color)) return splat_color;
-        return synthesize_midpoint(input, 1.0, false, false, false, false, false);
-    }
     float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
     float vectors_disagreement = last_disagreement;
     // Where the vectors explain both frames, the flow need not be asked.
     [branch] if (vectors_disagreement < kHybridAgreeThreshold) return vectors;
     float4 flow = synthesize_midpoint(input, 1.0, false, false, false, false, false);
-    return lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
+    return vectors_disagreement > 1.5
+        ? flow
+        : lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
 }
 
 // The same composition with NVIDIA's optical flow, under the flow settings of
@@ -2365,25 +2344,16 @@ float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
 float4 synthesize_hybrid_nvidia(FullscreenVertex input, bool bidirectional, bool fast) {
     hybrid_layout = true;
     init_hybrid_frame_sizes();
-    float4 result = float4(0.0, 0.0, 0.0, 1.0);
-    [branch] if (hybrid_motion_invalid_at(input.position.xy - .5)) {
-        float4 splat_color;
-        if (try_invalid_motion_depth_splat(input, splat_color)) {
-            result = splat_color;
-        } else {
-            result = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
-                (SynthesisFlags & 4u) != 0u);
-        }
-    } else {
-        float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
-        float vectors_disagreement = last_disagreement;
-        result = vectors;
-        // Where the vectors explain both frames, the flow need not be asked.
-        [branch] if (vectors_disagreement >= kHybridAgreeThreshold) {
-            float4 flow = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
-                (SynthesisFlags & 4u) != 0u);
-            result = lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
-        }
+    float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
+    float vectors_disagreement = last_disagreement;
+    float4 result = vectors;
+    // Where the vectors explain both frames, the flow need not be asked.
+    [branch] if (vectors_disagreement >= kHybridAgreeThreshold) {
+        float4 flow = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
+            (SynthesisFlags & 4u) != 0u);
+        result = vectors_disagreement > 1.5
+            ? flow
+            : lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
     }
     return result;
 }

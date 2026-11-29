@@ -3758,6 +3758,158 @@ struct D3D12FrameSynthesizer::Impl {
         else parameters.synthesis_flags &= ~kFoveatedInsetFlag;
     }
 
+    // Split a Hybrid draw into non-overlapping periphery strips (running the
+    // lighter non-foveated PSO) and a single expanded inset scissor rect
+    // (running the foveated PSO). When synthetic_camera_turned[output] is true,
+    // project the expanded Frame-B inset box into Camera C via the inverse
+    // quaternion so the split stays active during head rotation too.
+    void draw_hybrid_view_with_foveated_scissor(
+        ID3D12GraphicsCommandList* draw_commands,
+        ID3D12PipelineState*& active_pipeline,
+        ID3D12PipelineState* periph_pipeline,
+        ID3D12PipelineState* fov_pipeline,
+        const DlssMotionVectorFrame* guide,
+        const D3D12ReprojectionView& target_view,
+        UINT output,
+        UINT view_index) const noexcept {
+        const auto bind_pso = [&](ID3D12PipelineState* pso) noexcept {
+            if (pso && pso != active_pipeline) {
+                draw_commands->SetPipelineState(pso);
+                active_pipeline = pso;
+            }
+        };
+        const UINT tex_w = static_cast<UINT>(image_description.Width);
+        const UINT tex_h = image_description.Height;
+        const D3D12ImageRect eye = resolved_rect(target_view.image_rect, tex_w, tex_h);
+        const D3D12_VIEWPORT viewport{
+            static_cast<float>(eye.offset_x),
+            static_cast<float>(eye.offset_y),
+            static_cast<float>(eye.width),
+            static_cast<float>(eye.height),
+            0.0F,
+            1.0F,
+        };
+        const D3D12_RECT eye_scissor{
+            static_cast<LONG>(eye.offset_x),
+            static_cast<LONG>(eye.offset_y),
+            static_cast<LONG>(eye.offset_x + eye.width),
+            static_cast<LONG>(eye.offset_y + eye.height),
+        };
+        draw_commands->RSSetViewports(1, &viewport);
+
+        const bool has_inset = guide && usable_foveated_inset(*guide);
+        if (!has_inset || !periph_pipeline || !fov_pipeline || periph_pipeline == fov_pipeline) {
+            bind_pso(has_inset ? fov_pipeline : periph_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+
+        const float min_dim = static_cast<float>(std::min(eye.width, eye.height));
+        const float margin = std::min(64.0F, min_dim * 0.125F);
+        const float ex0 = static_cast<float>(eye.offset_x);
+        const float ey0 = static_cast<float>(eye.offset_y);
+        const float ex1 = static_cast<float>(eye.offset_x + eye.width);
+        const float ey1 = static_cast<float>(eye.offset_y + eye.height);
+        const auto& r = guide->foveated_inset_output_rect;
+        const float bx0 = std::clamp(std::floor(r[0] - margin), ex0, ex1);
+        const float by0 = std::clamp(std::floor(r[1] - margin), ey0, ey1);
+        const float bx1 = std::clamp(std::ceil(r[0] + r[2] + margin), ex0, ex1);
+        const float by1 = std::clamp(std::ceil(r[1] + r[3] + margin), ey0, ey1);
+
+        D3D12_RECT fov_scissor = eye_scissor;
+        if (!synthetic_camera_turned[output]) {
+            fov_scissor = D3D12_RECT{
+                static_cast<LONG>(bx0),
+                static_cast<LONG>(by0),
+                static_cast<LONG>(bx1),
+                static_cast<LONG>(by1),
+            };
+        } else {
+            const auto& q = synthetic_camera_rotations[output][std::min(view_index, kMaxReprojectionViews - 1U)];
+            const Quaternion q_fwd{q[0], q[1], q[2], q[3]};
+            const Quaternion q_inv{-q[0], -q[1], -q[2], q[3]};
+            const auto tangents = fov_tangents(target_view.fov);
+            const float tan_w = tangents[1] - tangents[0];
+            const float tan_h = tangents[3] - tangents[2];
+            bool ok = std::fabs(tan_w) > 1.0e-7F && std::fabs(tan_h) > 1.0e-7F &&
+                eye.width > 0 && eye.height > 0;
+            float min_cx = ex1, min_cy = ey1, max_cx = ex0, max_cy = ey0;
+            const float xs[3] = {bx0, 0.5F * (bx0 + bx1), bx1};
+            const float ys[3] = {by0, 0.5F * (by0 + by1), by1};
+            for (int iy = 0; iy < 3 && ok; ++iy) {
+                for (int ix = 0; ix < 3 && ok; ++ix) {
+                    const float uvx = (xs[ix] - ex0 + 0.5F) / static_cast<float>(eye.width);
+                    const float uvy = (ys[iy] - ey0 + 0.5F) / static_cast<float>(eye.height);
+                    const Quaternion ray{
+                        tangents[0] + uvx * tan_w,
+                        tangents[2] + uvy * tan_h,
+                        -1.0F,
+                        0.0F,
+                    };
+                    const Quaternion turned = multiply(multiply(q_inv, ray), q_fwd);
+                    if (turned.z >= -1.0e-5F) {
+                        ok = false;
+                        break;
+                    }
+                    const float inv_z = 1.0F / (-turned.z);
+                    const float cu = (turned.x * inv_z - tangents[0]) / tan_w;
+                    const float cv = (turned.y * inv_z - tangents[2]) / tan_h;
+                    const float cx = ex0 + cu * static_cast<float>(eye.width) - 0.5F;
+                    const float cy = ey0 + cv * static_cast<float>(eye.height) - 0.5F;
+                    min_cx = std::min(min_cx, cx);
+                    min_cy = std::min(min_cy, cy);
+                    max_cx = std::max(max_cx, cx);
+                    max_cy = std::max(max_cy, cy);
+                }
+            }
+            if (ok) {
+                fov_scissor = D3D12_RECT{
+                    static_cast<LONG>(std::clamp(std::floor(min_cx - 2.0F), ex0, ex1)),
+                    static_cast<LONG>(std::clamp(std::floor(min_cy - 2.0F), ey0, ey1)),
+                    static_cast<LONG>(std::clamp(std::ceil(max_cx + 2.0F), ex0, ex1)),
+                    static_cast<LONG>(std::clamp(std::ceil(max_cy + 2.0F), ey0, ey1)),
+                };
+            }
+        }
+
+        const bool has_fov = fov_scissor.left < fov_scissor.right &&
+            fov_scissor.top < fov_scissor.bottom;
+        const bool fov_covers_eye = has_fov &&
+            fov_scissor.left <= eye_scissor.left && fov_scissor.top <= eye_scissor.top &&
+            fov_scissor.right >= eye_scissor.right && fov_scissor.bottom >= eye_scissor.bottom;
+        if (fov_covers_eye) {
+            bind_pso(fov_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+        if (!has_fov) {
+            bind_pso(periph_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+
+        const std::array<D3D12_RECT, 4> strips{{
+            {eye_scissor.left, eye_scissor.top, eye_scissor.right, fov_scissor.top},
+            {eye_scissor.left, fov_scissor.bottom, eye_scissor.right, eye_scissor.bottom},
+            {eye_scissor.left, fov_scissor.top, fov_scissor.left, fov_scissor.bottom},
+            {fov_scissor.right, fov_scissor.top, eye_scissor.right, fov_scissor.bottom},
+        }};
+        bind_pso(periph_pipeline);
+        for (const D3D12_RECT& strip : strips) {
+            if (strip.left < strip.right && strip.top < strip.bottom) {
+                draw_commands->RSSetScissorRects(1, &strip);
+                draw_commands->DrawInstanced(3, 1, 0, 0);
+            }
+        }
+        bind_pso(fov_pipeline);
+        draw_commands->RSSetScissorRects(1, &fov_scissor);
+        draw_commands->DrawInstanced(3, 1, 0, 0);
+        draw_commands->RSSetScissorRects(1, &eye_scissor);
+    }
+
     // The guide eye a view's composition reads.
     [[nodiscard]] UINT hybrid_guide_eye(const DlssMotionVectorSet& guides, UINT view_index,
         UINT slice, std::size_t view_count) const noexcept {
@@ -6145,29 +6297,29 @@ struct D3D12FrameSynthesizer::Impl {
         const bool eye_order = guides && record_eye_order(slot, synthesis, *guides, parameters,
             previous_resource, current_resource);
         static_cast<void>(eye_order);
-        bool any_foveated_inset = false;
-        if (guides) {
-            for (UINT eye = 0; eye < guides->eye_count; ++eye) {
-                if (guides->eyes[eye] && usable_foveated_inset(*guides->eyes[eye])) {
-                    any_foveated_inset = true;
-                    break;
-                }
-            }
-        }
         const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
             [](UINT f) { return f != 0U; });
-        ID3D12PipelineState* const nvidia_draw_pipeline = guides
+        ID3D12PipelineState* const nvidia_periph_nods_pipeline = guides
             ? (nvidia_options.bidirectional
-                   ? (any_foveated_inset ? hybrid_nvidia_bidirectional_foveated_graphics_pipeline.Get()
-                      : any_depth_splat  ? hybrid_nvidia_bidirectional_depth_graphics_pipeline.Get()
-                                         : hybrid_nvidia_bidirectional_graphics_pipeline.Get())
-                   : (any_foveated_inset ? hybrid_nvidia_foveated_graphics_pipeline.Get()
-                      : any_depth_splat  ? hybrid_nvidia_depth_graphics_pipeline.Get()
-                                         : hybrid_nvidia_graphics_pipeline.Get()))
+                   ? hybrid_nvidia_bidirectional_graphics_pipeline.Get()
+                   : hybrid_nvidia_graphics_pipeline.Get())
             : (nvidia_options.bidirectional
                    ? nvidia_bidirectional_graphics_pipeline.Get()
                    : nvidia_graphics_pipeline.Get());
-        synthesis->SetPipelineState(nvidia_draw_pipeline);
+        ID3D12PipelineState* const nvidia_periph_depth_pipeline = guides
+            ? (nvidia_options.bidirectional
+                   ? hybrid_nvidia_bidirectional_depth_graphics_pipeline.Get()
+                   : hybrid_nvidia_depth_graphics_pipeline.Get())
+            : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* const nvidia_fov_pipeline = guides
+            ? (nvidia_options.bidirectional
+                   ? hybrid_nvidia_bidirectional_foveated_graphics_pipeline.Get()
+                   : hybrid_nvidia_foveated_graphics_pipeline.Get())
+            : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* const nvidia_initial_pipeline =
+            any_depth_splat ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* active_pipeline = nvidia_initial_pipeline;
+        synthesis->SetPipelineState(active_pipeline);
         dred_marker(synthesis, "OFXR NVIDIA composition draw");
         synthesis->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -6186,7 +6338,8 @@ struct D3D12FrameSynthesizer::Impl {
                 if (depth_search) guide_depth_barriers(draw_commands, *guides, true);
                 draw_commands->SetDescriptorHeaps(1, heaps);
                 draw_commands->SetGraphicsRootSignature(root_signature.Get());
-                draw_commands->SetPipelineState(nvidia_draw_pipeline);
+                active_pipeline = nvidia_initial_pipeline;
+                draw_commands->SetPipelineState(active_pipeline);
                 draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
@@ -6211,13 +6364,18 @@ struct D3D12FrameSynthesizer::Impl {
                 parameters.previous_mappings = view_mappings;
                 apply_synthetic_camera(parameters, output, view_index);
                 const UINT descriptor_block = guides ? guide_eye(view_index, slice) : slice;
+                const DlssMotionVectorFrame* view_guide = nullptr;
+                ID3D12PipelineState* view_periph_pso = nvidia_periph_nods_pipeline;
                 if (guides) {
                     // As the FidelityFX hybrid.
-                    apply_hybrid_guide_constants(parameters, *guides->eyes[descriptor_block]);
+                    view_guide = guides->eyes[descriptor_block].get();
+                    apply_hybrid_guide_constants(parameters, *view_guide);
+                    const UINT eye_splat = descriptor_block < kMaxReprojectionViews ? depth_splat[descriptor_block] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
-                        (descriptor_block < kMaxReprojectionViews ? depth_splat[descriptor_block] : 0U) |
+                        eye_splat |
                         (output << kDepthSplatOutputShift);
+                    view_periph_pso = eye_splat != 0U ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
                 }
                 const D3D12_GPU_DESCRIPTOR_HANDLE block = offset_gpu_handle(
                     gpu_start,
@@ -6240,12 +6398,15 @@ struct D3D12FrameSynthesizer::Impl {
                     first_rtv + slice,
                     rtv_increment);
                 draw_commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                set_viewport_and_scissor(
+                draw_hybrid_view_with_foveated_scissor(
                     draw_commands,
-                    target_views[view_index].image_rect,
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height);
-                draw_commands->DrawInstanced(3, 1, 0, 0);
+                    active_pipeline,
+                    view_periph_pso,
+                    nvidia_fov_pipeline,
+                    view_guide,
+                    target_views[view_index],
+                    output,
+                    view_index);
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
@@ -6789,23 +6950,21 @@ struct D3D12FrameSynthesizer::Impl {
         const bool eye_order = guides && record_eye_order(slot, slot.command_list.Get(), *guides, parameters,
             previous_resource, current_resource);
         static_cast<void>(eye_order);
-        bool any_foveated_inset = false;
-        if (guides) {
-            for (UINT eye = 0; eye < guides->eye_count; ++eye) {
-                if (guides->eyes[eye] && usable_foveated_inset(*guides->eyes[eye])) {
-                    any_foveated_inset = true;
-                    break;
-                }
-            }
-        }
         const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
             [](UINT f) { return f != 0U; });
-        ID3D12PipelineState* const ffx_draw_pipeline = guides
-            ? (any_foveated_inset ? hybrid_foveated_graphics_pipeline.Get()
-               : any_depth_splat  ? hybrid_depth_graphics_pipeline.Get()
-                                  : hybrid_graphics_pipeline.Get())
+        ID3D12PipelineState* const ffx_periph_nods_pipeline = guides
+            ? hybrid_graphics_pipeline.Get()
             : graphics_pipeline.Get();
-        slot.command_list->SetPipelineState(ffx_draw_pipeline);
+        ID3D12PipelineState* const ffx_periph_depth_pipeline = guides
+            ? hybrid_depth_graphics_pipeline.Get()
+            : graphics_pipeline.Get();
+        ID3D12PipelineState* const ffx_fov_pipeline = guides
+            ? hybrid_foveated_graphics_pipeline.Get()
+            : graphics_pipeline.Get();
+        ID3D12PipelineState* const ffx_initial_pipeline =
+            any_depth_splat ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+        ID3D12PipelineState* active_pipeline = ffx_initial_pipeline;
+        slot.command_list->SetPipelineState(active_pipeline);
         slot.command_list->IASetPrimitiveTopology(
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
@@ -6828,7 +6987,8 @@ struct D3D12FrameSynthesizer::Impl {
                 draw_commands->SetGraphicsRootDescriptorTable(0,gpu_start);
                 draw_commands->SetGraphicsRootDescriptorTable(1,
                     offset_gpu_handle(gpu_start,kSrvDescriptorCount,descriptor_increment));
-                draw_commands->SetPipelineState(ffx_draw_pipeline);
+                active_pipeline = ffx_initial_pipeline;
+                draw_commands->SetPipelineState(active_pipeline);
                 draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
@@ -6849,6 +7009,8 @@ struct D3D12FrameSynthesizer::Impl {
                 parameters.view_index = view_index;
                 parameters.previous_mappings = view_mappings;
                 apply_synthetic_camera(parameters, output, view_index);
+                const DlssMotionVectorFrame* view_guide = nullptr;
+                ID3D12PipelineState* view_periph_pso = ffx_periph_nods_pipeline;
                 if (guides) {
                     // As record_game_motion_pair, but with the output
                     // rectangle packed 16 bits a value: the flow keeps its
@@ -6856,14 +7018,17 @@ struct D3D12FrameSynthesizer::Impl {
                     const UINT eye = hybrid_guide_eye(*guides, view_index, slice, target_views.size());
                     if (eye >= guides->eye_count) return E_INVALIDARG;
                     const auto& guide = guides->eyes[eye];
+                    view_guide = guide.get();
                     const UINT descriptor_base = eye * kDescriptorBlockSize;
                     draw_commands->SetGraphicsRootDescriptorTable(0,
                         offset_gpu_handle(gpu_start, descriptor_base, descriptor_increment));
                     apply_hybrid_guide_constants(parameters, *guide);
+                    const UINT eye_splat = eye < kMaxReprojectionViews ? depth_splat[eye] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
-                        (eye < kMaxReprojectionViews ? depth_splat[eye] : 0U) |
+                        eye_splat |
                         (output << kDepthSplatOutputShift);
+                    view_periph_pso = eye_splat != 0U ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
                 }
                 draw_commands->SetGraphicsRoot32BitConstants(
                     2,
@@ -6875,12 +7040,15 @@ struct D3D12FrameSynthesizer::Impl {
                     first_rtv + slice,
                     rtv_increment);
                 draw_commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                set_viewport_and_scissor(
+                draw_hybrid_view_with_foveated_scissor(
                     draw_commands,
-                    target_views[view_index].image_rect,
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height);
-                draw_commands->DrawInstanced(3, 1, 0, 0);
+                    active_pipeline,
+                    view_periph_pso,
+                    ffx_fov_pipeline,
+                    view_guide,
+                    target_views[view_index],
+                    output,
+                    view_index);
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
