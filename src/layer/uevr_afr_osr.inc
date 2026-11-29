@@ -456,6 +456,12 @@ float uevr_angle_degrees(const XrQuaternionf& a, const XrQuaternionf& b) noexcep
     return 2.0F * std::acos(std::min(1.0F, dot)) * 57.29578F;
 }
 
+bool uevr_afr_uses_direct_content_time(SessionState& session) noexcept {
+    if (!session.private_runtime || session.menu_enabled) return false;
+    std::scoped_lock presenter_lock(session.presenter_mutex);
+    return !(session.presenter_active && !session.presenter_stop_requested);
+}
+
 // Called with UEVR's xrEndFrame before the layer handles it. Records the
 // composition and decides whether OSR runs. When a frame was inserted for the
 // pair's first eye, this frame carries the display time of the frame begun for
@@ -596,9 +602,12 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
     } else {
         afr->layout = false;
     }
-    // UEVR's frame: the runtime reprojects it from the pose its second eye
-    // was relocated for (set before the layer forwards this End).
-    if (wanted && second_pose && second_time && session.private_runtime)
+    // UEVR's frame: in OSR-only direct submission the runtime reprojects from
+    // the pose its second eye was relocated for. When frame generation's
+    // presenter is active, xrEndFrame queues a synthesis job instead of calling
+    // private_runtime->end_frame() directly; setting next_content_time here
+    // would be stolen by an unrelated worker packet and trigger stale_pose drops.
+    if (wanted && second_pose && second_time && uevr_afr_uses_direct_content_time(session))
         session.private_runtime->set_next_end_content_time(second_time);
     // 1416: a frame without the two-eye AFR layout while OSR ran: result =
     // layer count; b = type of each of the first four layers (16 bits each);
@@ -1274,8 +1283,10 @@ void uevr_afr_insert_frame(SessionState& session, UevrAfrOsrState& afr) {
     {std::scoped_lock presenter_lock(session.presenter_mutex);
      presenter_was_active = session.presenter_active && !session.presenter_stop_requested;}
     std::optional<UevrInsideScope> inside(std::in_place, afr.inside);
-    // The runtime reprojects the frame from the pose it was relocated for.
-    if (session.private_runtime && afr.frame_time) session.private_runtime->set_next_end_content_time(afr.frame_time);
+    // In OSR-only direct submission the runtime reprojects from the relocated
+    // pose; skip when frame generation's presenter submits asynchronously.
+    if (afr.frame_time && uevr_afr_uses_direct_content_time(session))
+        session.private_runtime->set_next_end_content_time(afr.frame_time);
     const XrResult ended = layer_end_frame_impl(session.handle, &end);
     XrResult waited = XR_ERROR_CALL_ORDER_INVALID, begun = XR_ERROR_CALL_ORDER_INVALID;
     XrFrameState state{XR_TYPE_FRAME_STATE};
