@@ -1543,3 +1543,325 @@ void test_hybrid_double_occlusion_and_silhouette_graze(D3D12WarpFixture& fixture
     require(max_strut_err <= 4,
         "real strut was damaged (err=" + std::to_string(max_strut_err) + ")");
 }
+
+void test_hybrid_skyrim_and_viewmodel_repro(D3D12WarpFixture& fixture) {
+    constexpr DXGI_FORMAT kSrgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+
+    // -------------------------------------------------------------------------
+    // Case 1: Skyrim VR 4X mismatched depth (full-res, non-inverted) vs coarse
+    // motion (1.724x coarser), diagonal dark roof moving up-left across bright
+    // blue sky with a 1-px DLSS AA fringe outside Frame B's roof depth edge.
+    // -------------------------------------------------------------------------
+    {
+        constexpr UINT W = 256, H = 128;
+        constexpr UINT MW = 148, MH = 74; // exact 1.729x coarser like 4816/2793
+        constexpr float rx = 24.0F, ry = 6.0F; // B->A roof shift
+        auto roof_dist = [](float x, float y) {
+            return x - (140.0F - 2.0F * (y - 64.0F));
+        };
+        auto make_skyrim = [&](bool frame_b) {
+            StereoPattern p{};
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                p[eye].resize(static_cast<std::size_t>(W) * H * kBytesPerPixel);
+                for (UINT y = 0; y < H; ++y) {
+                    for (UINT x = 0; x < W; ++x) {
+                        const float fx = frame_b ? static_cast<float>(x) : static_cast<float>(x) - rx;
+                        const float fy = frame_b ? static_cast<float>(y) : static_cast<float>(y) - ry;
+                        const float d = roof_dist(fx, fy);
+                        RgbaBytes c{132, 143, 181, 255}; // blue sky
+                        if (d >= 0.0F) {
+                            c = {30, 24, 22, 255}; // dark roof
+                        } else if (frame_b && d >= -1.5F) {
+                            c = {68, 66, 78, 255}; // 1-px DLSS AA fringe on B
+                        }
+                        const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                        std::copy(c.begin(), c.end(), p[eye].begin() + off);
+                    }
+                }
+            }
+            return p;
+        };
+        const StereoPattern frame_a = make_skyrim(false);
+        const StereoPattern frame_b = make_skyrim(true);
+        const auto mv_tex = create_and_upload_game_motion_field(
+            fixture, MW, MH, [&](UINT, UINT tx, UINT ty) {
+                const float px = (static_cast<float>(tx) + 0.5F) / MW * W - 0.5F;
+                const float py = (static_cast<float>(ty) + 0.5F) / MH * H - 0.5F;
+                if (roof_dist(px, py) >= 0.0F) {
+                    return std::array<float, 2>{rx * (static_cast<float>(MW) / W),
+                                                ry * (static_cast<float>(MH) / H)};
+                }
+                return std::array<float, 2>{0.0F, 0.0F};
+            });
+        const auto depth_tex = create_and_upload_game_depth_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                return roof_dist(static_cast<float>(x), static_cast<float>(y)) >= 0.0F ? 0.90F : 1.0F;
+            });
+
+        std::array<ComPtr<ID3D12Resource>, 2> sources{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 2> current_dests{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 3> synth_dests{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        upload_pattern(fixture, sources[0].Get(), frame_a);
+        upload_pattern(fixture, sources[1].Get(), frame_b);
+        std::array<ID3D12Resource*, 2> src_ptrs{sources[0].Get(), sources[1].Get()};
+        std::array<ID3D12Resource*, 2> cur_ptrs{current_dests[0].Get(), current_dests[1].Get()};
+        std::array<ID3D12Resource*, 3> syn_ptrs{synth_dests[0].Get(), synth_dests[1].Get(), synth_dests[2].Get()};
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                    src_ptrs, D3D12_RESOURCE_STATE_RENDER_TARGET)), "skyrim repro history init failed");
+        xrfg::D3D12NvidiaOpticalFlowOptions options{};
+        options.hybrid = true;
+        options.input_scale = xrfg::D3D12NvidiaInputScale::quarter;
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+                    history, cur_ptrs, syn_ptrs, kSrgb, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    xrfg::D3D12OpticalFlowBackend::fidelity_fx, options)), "skyrim repro synth init failed");
+        const auto guides = [&](std::uint64_t serial) {
+            auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+            set->eye_count = kEyeCount;
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                auto f = std::make_shared<xrfg::DlssMotionVectorFrame>();
+                f->stream = 800 + eye; f->epoch = 1; f->serial = serial; f->previous_serial = serial - 1;
+                f->motion_vectors = mv_tex; f->depth = depth_tex; f->depth_inverted = false;
+                f->producer_queue = fixture.queue();
+                f->output_width = W; f->output_height = H;
+                f->motion_width = MW; f->motion_height = MH;
+                f->depth_width = W; f->depth_height = H;
+                f->motion_slice = f->output_slice = eye;
+                f->resource_state = f->depth_resource_state =
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                set->eyes[eye] = std::move(f);
+            }
+            return set;
+        };
+        const bool saved = xrfg::hybrid_depth_search_enabled();
+        xrfg::set_hybrid_depth_search(true);
+        const ReprojectionViews views = make_reprojection_views();
+        xrfg::D3D12HistoryCaptureTicket cap_a{}, cap_b{};
+        require(operation_succeeded(history->capture(0, &cap_a)) && operation_succeeded(history->commit(cap_a)), "skyrim cap A");
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(synth.submit_prime(cap_a, views, 0, &prime, guides(1))), "skyrim prime");
+        require_frame_start_gate(synth, "skyrim gate");
+        require(operation_succeeded(history->capture(1, &cap_b)) && operation_succeeded(history->commit(cap_b)), "skyrim cap B");
+        const auto extra4x = std::make_optional(xrfg::D3D12ExtraSynthetic{1U, 0.5F, {}, 2U, 0.75F});
+        require(operation_succeeded(synth.submit_pair(cap_b, views, views, 0, 1, &pair, std::nullopt, guides(2), false, 0.25F, {}, extra4x)), "skyrim pair");
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+        for (UINT s = 0; s < 3; ++s) {
+            const float t = static_cast<float>(s + 1) / 4.0F;
+            const StereoPattern actual = readback_pattern(fixture, synth_dests[s].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+            int dark_dots = 0, max_err = 0, printed = 0;
+            for (UINT y = 30; y < 98; ++y) {
+                for (UINT x = 30; x < 226; ++x) {
+                    const float d_b = roof_dist(static_cast<float>(x), static_cast<float>(y));
+                    const float d_t = roof_dist(static_cast<float>(x) - (1.0F - t) * rx,
+                                                static_cast<float>(y) - (1.0F - t) * ry);
+                    // Region strictly in the sky at time t (at least 3 px ahead of moved roof),
+                    // right around Frame B's roof edge (d_b in [-3, +4]).
+                    if (d_t < -3.0F && d_b >= -3.0F && d_b <= 4.0F) {
+                        const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                        const int err = std::max({std::abs(int(actual[0][off]) - 132),
+                                                  std::abs(int(actual[0][off+1]) - 143),
+                                                  std::abs(int(actual[0][off+2]) - 181)});
+                        if (err > 20) {
+                            ++dark_dots;
+                            if (printed < 6) {
+                                std::cout << "  M" << s << " dot (" << x << "," << y << ") d_b=" << d_b
+                                          << " B=[" << int(frame_b[0][off]) << "," << int(frame_b[0][off+1]) << "," << int(frame_b[0][off+2]) << "]"
+                                          << " M=[" << int(actual[0][off]) << "," << int(actual[0][off+1]) << "," << int(actual[0][off+2]) << "]\n";
+                                ++printed;
+                            }
+                        }
+                        max_err = std::max(max_err, err);
+                    }
+                }
+            }
+            std::cout << "SKYRIM_REPRO M" << s << " (t=" << t << "): dark_dots_at_B_edge=" << dark_dots
+                      << " max_err=" << max_err << "\n";
+            require(dark_dots == 0 && max_err <= 4,
+                "Skyrim mismatched-grid leading edge left dark dots at Frame B edge (dots=" +
+                    std::to_string(dark_dots) + ", max_err=" + std::to_string(max_err) + ")");
+        }
+        require(operation_succeeded(synth.wait_for_idle()), "skyrim drain");
+        require(operation_succeeded(history->invalidate()), "skyrim inv");
+        xrfg::set_hybrid_depth_search(saved);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: RoN + DI2 first-person dark glove + blade near border with tiny
+    // realistic 2px sway (B-A = (-2, +1) like RoN's (-2, +2)) and HUGE bogus
+    // UE4 motion vectors (-76..-90 px) over strafing textured background (-16 px),
+    // tested with DS ON, DS OFF, and OFXR-only.
+    // -------------------------------------------------------------------------
+    auto run_viewmodel = [&](const char* label, bool hybrid, bool depth_search, bool quarter) {
+        constexpr UINT W = 256, H = 128;
+        constexpr int bg_shift = 16; // background moves right 16 px (B->A = -16)
+        constexpr int vm_dx = -2, vm_dy = 1; // realistic 2px hand sway (B-A)
+        auto on_glove = [](int x, int y, int dx, int dy) {
+            const int lx = x - dx, ly = y - dy;
+            return lx >= 88 && lx < 152 && ly >= 32 && ly < 96;
+        };
+        auto on_blade = [](int x, int y, int dx, int dy) {
+            const int lx = x - dx, ly = y - dy;
+            return lx >= 224 && lx < 252 && ly >= 24 && ly < 96;
+        };
+        auto make_vm = [&](int shift, int vdx, int vdy) {
+            StereoPattern p{};
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                p[eye].resize(static_cast<std::size_t>(W) * H * kBytesPerPixel);
+                for (UINT y = 0; y < H; ++y) {
+                    for (UINT x = 0; x < W; ++x) {
+                        RgbaBytes c{};
+                        if (on_glove(int(x), int(y), vdx, vdy)) {
+                            const int lx = int(x) - vdx, ly = int(y) - vdy;
+                            // Dark textured tactical glove like RoN (RGB 26..52)
+                            const int rib = ((lx / 4 + ly / 6) % 2) ? 48 : 26;
+                            c = {static_cast<std::uint8_t>(rib),
+                                 static_cast<std::uint8_t>(rib + 4),
+                                 static_cast<std::uint8_t>(rib + 3), 255};
+                        } else if (on_blade(int(x), int(y), vdx, vdy)) {
+                            const int lx = int(x) - vdx, ly = int(y) - vdy;
+                            const int stripe = ((lx + ly) % 8 < 2) ? 85 : 26;
+                            c = {static_cast<std::uint8_t>(stripe),
+                                 static_cast<std::uint8_t>(stripe + 10),
+                                 static_cast<std::uint8_t>(stripe + 22), 255};
+                        } else {
+                            const int bx = int(x) - shift + 128;
+                            if (x >= 180) {
+                                c = {160, 192, 226, 255}; // blue sky
+                            } else if ((bx / 12) % 2 == 0) {
+                                c = {135, 140, 122, 255}; // bright sign
+                            } else {
+                                c = {62, 74, 68, 255}; // metal wall
+                            }
+                        }
+                        const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                        std::copy(c.begin(), c.end(), p[eye].begin() + off);
+                    }
+                }
+            }
+            return p;
+        };
+        const StereoPattern frame_a = make_vm(0, 0, 0);
+        const StereoPattern frame_b = make_vm(bg_shift, vm_dx, vm_dy);
+        const StereoPattern expected_mid = make_vm(bg_shift / 2, vm_dx / 2, vm_dy / 2);
+        const auto mv_tex = create_and_upload_game_motion_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                if (on_glove(int(x), int(y), vm_dx, vm_dy)) {
+                    return std::array<float, 2>{-76.0F - 0.15F * float(int(x) - 88), -8.0F};
+                }
+                if (on_blade(int(x), int(y), vm_dx, vm_dy)) {
+                    return std::array<float, 2>{-70.0F, 6.0F};
+                }
+                return std::array<float, 2>{static_cast<float>(-bg_shift), 0.0F};
+            });
+        const auto depth_tex = create_and_upload_game_depth_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                if (on_glove(int(x), int(y), vm_dx, vm_dy)) return 0.35F + 0.002F * float(int(x) - 88);
+                if (on_blade(int(x), int(y), vm_dx, vm_dy)) return 0.25F;
+                return x >= 180 ? 0.0001F : 0.03F;
+            });
+
+        std::array<ComPtr<ID3D12Resource>, 2> sources{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 2> current_dests{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 1> synth_dests{
+            create_source_texture(fixture, W, H, kSrgb)};
+        upload_pattern(fixture, sources[0].Get(), frame_a);
+        upload_pattern(fixture, sources[1].Get(), frame_b);
+        std::array<ID3D12Resource*, 2> src_ptrs{sources[0].Get(), sources[1].Get()};
+        std::array<ID3D12Resource*, 2> cur_ptrs{current_dests[0].Get(), current_dests[1].Get()};
+        std::array<ID3D12Resource*, 1> syn_ptrs{synth_dests[0].Get()};
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                    src_ptrs, D3D12_RESOURCE_STATE_RENDER_TARGET)), "vm history init");
+        xrfg::D3D12NvidiaOpticalFlowOptions options{};
+        options.hybrid = hybrid;
+        options.input_scale = quarter ? xrfg::D3D12NvidiaInputScale::quarter : xrfg::D3D12NvidiaInputScale::half;
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+                    history, cur_ptrs, syn_ptrs, kSrgb, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    xrfg::D3D12OpticalFlowBackend::fidelity_fx, options)), "vm synth init");
+        const auto guides = [&](std::uint64_t serial) {
+            if (!hybrid) return std::shared_ptr<xrfg::DlssMotionVectorSet>{};
+            auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+            set->eye_count = kEyeCount;
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                auto f = std::make_shared<xrfg::DlssMotionVectorFrame>();
+                f->stream = 810 + eye; f->epoch = 1; f->serial = serial; f->previous_serial = serial - 1;
+                f->motion_vectors = mv_tex; f->depth = depth_tex; f->depth_inverted = true;
+                f->producer_queue = fixture.queue();
+                f->output_width = f->motion_width = f->depth_width = W;
+                f->output_height = f->motion_height = f->depth_height = H;
+                f->motion_slice = f->output_slice = eye;
+                f->resource_state = f->depth_resource_state =
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                set->eyes[eye] = std::move(f);
+            }
+            return set;
+        };
+        const bool saved = xrfg::hybrid_depth_search_enabled();
+        xrfg::set_hybrid_depth_search(depth_search);
+        const ReprojectionViews views = make_reprojection_views();
+        xrfg::D3D12HistoryCaptureTicket cap_a{}, cap_b{};
+        require(operation_succeeded(history->capture(0, &cap_a)) && operation_succeeded(history->commit(cap_a)), "vm cap A");
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(synth.submit_prime(cap_a, views, 0, &prime, guides(1))), "vm prime");
+        require_frame_start_gate(synth, "vm gate");
+        require(operation_succeeded(history->capture(1, &cap_b)) && operation_succeeded(history->commit(cap_b)), "vm cap B");
+        require(operation_succeeded(synth.submit_pair(cap_b, views, views, 0, 1, &pair, std::nullopt, guides(2))), "vm pair");
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+        const StereoPattern actual = readback_pattern(fixture, synth_dests[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        require(operation_succeeded(synth.wait_for_idle()), "vm drain");
+        require(operation_succeeded(history->invalidate()), "vm inv");
+        xrfg::set_hybrid_depth_search(saved);
+
+        int glove_bad = 0, glove_max = 0, blade_bad = 0, blade_max = 0, ghost_splat_bad = 0;
+        double glove_sum = 0.0; int glove_n = 0;
+        for (UINT y = 0; y < H; ++y) {
+            for (UINT x = 0; x < W; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                const int err = std::max({std::abs(int(actual[0][off]) - int(expected_mid[0][off])),
+                                          std::abs(int(actual[0][off+1]) - int(expected_mid[0][off+1])),
+                                          std::abs(int(actual[0][off+2]) - int(expected_mid[0][off+2]))});
+                if (x >= 92 && x < 148 && y >= 36 && y < 92) {
+                    glove_sum += err; ++glove_n;
+                    if (err > 15) ++glove_bad;
+                    glove_max = std::max(glove_max, err);
+                } else if (x >= 226 && x < 248 && y >= 28 && y < 92) {
+                    if (err > 15) ++blade_bad;
+                    blade_max = std::max(blade_max, err);
+                } else if (x >= 50 && x < 84 && y >= 36 && y < 92) {
+                    const int bx = int(x) - bg_shift / 2 + 128;
+                    const int exp_g = ((bx / 12) % 2 == 0) ? 140 : 74;
+                    if (std::abs(int(actual[0][off+1]) - exp_g) > 25) ++ghost_splat_bad;
+                }
+            }
+        }
+        std::cout << "VM_REPRO [" << label << "]: glove_bad=" << glove_bad << "/" << glove_n
+                  << " glove_mae=" << (glove_sum / std::max(glove_n, 1)) << " glove_max=" << glove_max
+                  << " | blade_bad=" << blade_bad << " blade_max=" << blade_max
+                  << " | ghost_splat_bad=" << ghost_splat_bad << "\n";
+        if (hybrid) {
+            require(glove_bad <= 240 && glove_max <= 40,
+                std::string(label) + ": bogus viewmodel motion corrupted glove");
+            require(blade_max <= 70,
+                std::string(label) + ": departing-border fallback stamped sky over blade");
+            require(ghost_splat_bad <= 400,
+                std::string(label) + ": bogus viewmodel splatted ghost onto background");
+        }
+    };
+
+    run_viewmodel("Hybrid_DS_ON_quarter", true, true, true);
+    run_viewmodel("Hybrid_DS_OFF_quarter", true, false, true);
+    run_viewmodel("OFXR_only_half", false, false, false);
+}

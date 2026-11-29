@@ -7490,6 +7490,12 @@ int main(int argc, char** argv) {
             fixture.require_no_debug_errors();
             return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "hybrid-repro") {
+            D3D12WarpFixture fixture;
+            test_hybrid_skyrim_and_viewmodel_repro(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        }
         if (argc > 1 && std::string_view(argv[1]) == "aligned-packed-guides") {
             D3D12WarpFixture fixture;
             test_aligned_packed_dlss_guides(fixture);
