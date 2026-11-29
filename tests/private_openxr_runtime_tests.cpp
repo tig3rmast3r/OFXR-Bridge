@@ -38,6 +38,7 @@ bool independent_fixture_mode{};
 bool independent_fixture_d11_delivery{};
 bool independent_fixture_binding_queue_handoff{};
 bool independent_fixture_late_readiness{};
+bool share_source_native_sink_fixture_mode{};
 std::atomic_uint independent_fixture_buffer{};
 std::atomic_bool independent_fixture_auto{};
 std::atomic<std::int64_t> independent_fixture_begin_work{};
@@ -181,6 +182,7 @@ struct Fixture {
         options.native_frame_contract=native_contract_fixture_mode;
         options.native_adaptive_wait_lookahead=native_adaptive_wait_fixture_mode;
         options.native_director_only=native_director_only_fixture_mode;
+        options.share_source_native_sink=share_source_native_sink_fixture_mode;
         if(physical_clock) {
             physical_origin=ns();
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
@@ -370,11 +372,11 @@ struct Fixture {
         const bool depth=(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)!=0;
         chain.state=depth?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_RENDER_TARGET;
         for(unsigned i=0;i<f.native_image_count;++i)if(f.native12) {
-            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=info->width;desc.Height=info->height;desc.DepthOrArraySize=static_cast<UINT16>(info->arraySize);desc.MipLevels=1;desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Flags=depth?D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            D3D12_RESOURCE_DESC desc{};desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;desc.Width=info->width;desc.Height=info->height;desc.DepthOrArraySize=static_cast<UINT16>(info->arraySize);desc.MipLevels=static_cast<UINT16>(std::max(1u,info->mipCount));desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Flags=depth?D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;ComPtr<ID3D12Resource> texture;
             ok(f.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain.state,nullptr,IID_PPV_ARGS(&texture)),"fake runtime real D12 image");chain.d12.push_back(std::move(texture));
         } else {
-            D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.ArraySize=info->arraySize;desc.MipLevels=1;desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;ComPtr<ID3D11Texture2D> texture;ok(f.device11->CreateTexture2D(&desc,nullptr,&texture),"fake runtime real D11 image");chain.d11.push_back(std::move(texture));
+            D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.ArraySize=info->arraySize;desc.MipLevels=std::max(1u,info->mipCount);desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;ComPtr<ID3D11Texture2D> texture;ok(f.device11->CreateTexture2D(&desc,nullptr,&texture),"fake runtime real D11 image");chain.d11.push_back(std::move(texture));
         }
         return XR_SUCCESS;
     }
@@ -1291,6 +1293,100 @@ void pooled_publication(bool reuse=false,bool d12=true) {
     f.begin_virtual();xr_ok(f.submit(rebuilt,10),"retained pool after session restart");f.wait_count(9);xr_ok(f.transport->drain(),"restarted pool drain");check(f.pixels.back()==101,"restart retains correct publication ownership");
     xr_ok(f.transport->destroy_swapchain(rebuilt),"rebuilt pool cleanup");check(f.chains.empty(),"no native sink leak");
     std::puts("Pooled native publication: eight private rings/two real sinks, exact stereo FIFO pixels, backpressure, stable cadence, destruction and rebuild PASS");
+}
+void app_sink_pool_test(bool d12,bool independent) {
+    struct Scope {
+        bool old_ind,old_share;
+        ~Scope(){independent_fixture_mode=old_ind;share_source_native_sink_fixture_mode=old_share;}
+    } scope{independent_fixture_mode,share_source_native_sink_fixture_mode};
+    independent_fixture_mode=independent;share_source_native_sink_fixture_mode=true;
+    Fixture f(d12);f.expected_views=2;f.native_chain_limit=2;f.throttled=false;f.unblock();
+    std::array<XrSwapchain,2> app{};
+    XrSwapchainCreateInfo app_info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    app_info.format=DXGI_FORMAT_R8G8B8A8_UNORM;app_info.width=app_info.height=4;app_info.arraySize=app_info.faceCount=app_info.sampleCount=1;app_info.mipCount=3;
+    app_info.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    for(unsigned eye=0;eye<2;++eye)
+        xr_ok(f.transport->create_swapchain(&app_info,&app[eye]),"create app stereo swapchain");
+    check(f.chains.size()==2,"app stereo swapchains create two native sinks");
+    XrSwapchainCreateInfo gen_info=app_info;
+    gen_info.mipCount=1;
+    gen_info.usageFlags|=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    const auto gen_state=d12?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_RENDER_TARGET;
+    std::array<std::array<XrSwapchain,6>,2> outputs{};
+    for(unsigned eye=0;eye<2;++eye)for(unsigned slot=0;slot<6;++slot)
+        xr_ok(f.transport->create_swapchain(&gen_info,&outputs[eye][slot],gen_state,1,app[eye],nullptr,slot<2?0U:1U),
+            "generated rings reuse app native sink across lanes, states and mipCount=1->3");
+    check(f.chains.size()==2,"twelve generated rings add zero native swapchains");
+    {
+        unsigned count{};
+        if(d12) {
+            XrSwapchainImageD3D12KHR img{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+            xr_ok(f.transport->enumerate_images(outputs[0][0],1,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(&img)),"enum private D12 mip");
+            check(count==1 && img.texture->GetDesc().MipLevels==1,"private D12 ring keeps mipCount=1 even when sharing mipCount=3 app sink");
+        } else {
+            XrSwapchainImageD3D11KHR img{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
+            xr_ok(f.transport->enumerate_images(outputs[0][0],1,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(&img)),"enum private D11 mip");
+            D3D11_TEXTURE2D_DESC d{};img.texture->GetDesc(&d);
+            check(count==1 && d.MipLevels==1,"private D11 ring keeps mipCount=1 even when sharing mipCount=3 app sink");
+        }
+    }
+    auto mappings=f.transport->native_swapchain_mapping();
+    for(unsigned retry=0;!mappings && retry<1000;++retry){std::this_thread::yield();mappings=f.transport->native_swapchain_mapping();}
+    check(mappings && mappings->size()==14,"inventory tracks 2 app + 12 generated chains");
+    for(const auto& m:*mappings)check(m.native==app[0] || m.native==app[1],"every chain resolves to an app native sink");
+    XrSwapchain incompatible{};gen_info.width=2;
+    check(f.transport->create_swapchain(&gen_info,&incompatible,gen_state,1,app[0],nullptr,0)==XR_ERROR_LIMIT_REACHED,"incompatible extent never aliases app sink");
+    gen_info.width=4;
+    auto submit_pair=[&](XrSwapchain left,XrSwapchain right,unsigned id) {
+        std::array<XrCompositionLayerProjectionView,2> views;
+        std::array<XrSwapchain,2> handles{left,right};
+        for(unsigned eye=0;eye<2;++eye) {
+            views[eye]={XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};views[eye].pose.orientation.w=1;
+            views[eye].pose.position.x=float(id);views[eye].subImage.swapchain=handles[eye];views[eye].subImage.imageRect.extent={1,1};
+        }
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};projection.space=reinterpret_cast<XrSpace>(9);projection.viewCount=2;projection.views=views.data();
+        auto* layer=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=epoch+ns();end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=1;end.layers=&layer;
+        f.begin_virtual();return f.transport->end_frame(&end);
+    };
+    f.write(app[0],15);f.write(app[1],115);
+    xr_ok(submit_pair(app[0],app[1],1),"warmup app frame accepted");
+    f.wait_count(1);xr_ok(f.transport->drain(),"warmup app drain");
+    std::atomic_uint early_releases{},pre_end_acquires{},left_waits{},right_waits{};
+    f.diagnostic_work=[&](int stage,std::uint64_t,std::int64_t){if(stage==73)++early_releases;};
+    f.image_wait_callback=[&](XrSwapchain handle,unsigned) {
+        if(handle!=app[0] && handle!=app[1])return;
+        // After the warmup frame (real_ends==1), each burst frame k (1..4) may
+        // acquire only after frame k-1's real.end() has returned (real_ends>=k).
+        const auto n=(handle==app[0]?++left_waits:++right_waits);
+        if(n>f.real_ends.load())++pre_end_acquires;
+    };
+    f.end_work_us=[](unsigned){return 2000u;};
+    for(unsigned slot=0;slot<4;++slot){f.write(outputs[0][slot],35+slot*20);f.write(outputs[1][slot],135+slot*20);}
+    for(unsigned slot=0;slot<4;++slot)
+        xr_ok(submit_pair(outputs[0][slot],outputs[1][slot],2+slot),"burst generated frame on shared app sink");
+    f.wait_count(5);xr_ok(f.transport->drain(),"burst generated drain");
+    f.end_work_us={};f.image_wait_callback={};f.diagnostic_work={};
+    check(early_releases==0,"shared app sink never early-releases before EndFrame");
+    check(pre_end_acquires==0,"shared app sink never acquires next frame before prior EndFrame completes");
+    check(f.pixels==std::vector<unsigned>({15,35,55,75,95}),"left eye exact pixels across app and generated rings");
+    check(f.right_pixels==std::vector<unsigned>({115,135,155,175,195}),"right eye exact pixels across app and generated rings");
+    for(const auto& pair:f.stereo_handles)check(pair[0]==app[0] && pair[1]==app[1],"native delivery uses app handles only");
+    for(unsigned eye=0;eye<2;++eye)for(auto handle:outputs[eye])xr_ok(f.transport->destroy_swapchain(handle),"destroy generated rings");
+    check(f.chains.size()==2,"destroying all generated rings preserves app native sinks");
+    std::array<XrSwapchain,2> rebuilt{};
+    for(unsigned eye=0;eye<2;++eye)
+        xr_ok(f.transport->create_swapchain(&gen_info,&rebuilt[eye],gen_state,1,app[eye],nullptr,1),"rebuild rings on preserved app sink");
+    check(f.chains.size()==2,"rebuilt rings still add zero native swapchains");
+    f.write(rebuilt[0],205);f.write(rebuilt[1],215);
+    xr_ok(submit_pair(rebuilt[0],rebuilt[1],6),"rebuilt generated frame");
+    f.wait_count(6);xr_ok(f.transport->drain(),"rebuilt drain");
+    check(f.pixels.back()==205 && f.right_pixels.back()==215,"rebuilt pixels delivered through app sink");
+    for(unsigned eye=0;eye<2;++eye)xr_ok(f.transport->destroy_swapchain(rebuilt[eye]),"destroy rebuilt rings");
+    check(f.chains.size()==2,"app native sinks stay alive until app destroys them");
+    for(unsigned eye=0;eye<2;++eye)xr_ok(f.transport->destroy_swapchain(app[eye]),"destroy app swapchains");
+    check(f.chains.empty(),"app swapchain destruction releases native sinks cleanly");
+    std::printf("%s %s shared app native sink: 0 extra sinks across 12 rings and rebuild PASS\n",d12?"D3D12":"D3D11",independent?"Independent":"Director");
 }
 #include "private_vram_pool_tests.inc"
 #include "owned_d11_output_tests.inc"
@@ -2518,4 +2614,4 @@ if(argc>1 && std::string_view(argv[1])=="native-contract"){native_contract_refer
 if(argc>1 && std::string_view(argv[1])=="native-adaptive-wait"){native_refresh_policy_checks();native_adaptive_transitions(false);native_adaptive_transitions(true);return 0;}
 if(argc>1 && std::string_view(argv[1])=="native-controls"){native_controls(false);native_controls(true);return 0;}
 if(argc>1 && std::string_view(argv[1])=="native-nondraining-controls"){native_nondraining_controls(false);native_nondraining_controls(true);return 0;}
-if(argc>1 && std::string_view(argv[1])=="buffer-release-early"){for(bool d:{false,true}){for(bool enabled:{false,true})for(bool alias:{false,true})buffer_release_before_begin(d,enabled,alias);buffer_early_release_cancel(d,false);buffer_early_release_cancel(d,true);}return 0;}if(argc>1 && std::string_view(argv[1])=="buffer-cold-quiet"){buffer_cold_start_logging_off(false);buffer_cold_start_logging_off(true);return 0;}if(argc>1 && std::string_view(argv[1])=="buffer-metadata"){buffer_early_metadata(true);buffer_early_metadata(false);return 0;}if(argc>1 && (std::string_view(argv[1])=="buffer-framework" || std::string_view(argv[1])=="buffer-director")){const bool d=std::string_view(argv[1])=="buffer-director";adaptive_buffer_test(d,true);adaptive_buffer_test(d,false);return 0;}if(argc>1 && std::string_view(argv[1])=="bypass-expired"){stale_native_clock(true,false);stale_native_clock(false,false);return 0;}std::setvbuf(stdout,nullptr,_IONBF,0);if(argc>1){if(std::string_view(argv[1])=="vram-hdr"){vram_hdr_publication_tests();return 0;}if(std::string_view(argv[1])=="owned-d11-alias"){owned_d11_output_alias_tests();return 0;}if(std::string_view(argv[1])=="independent-early-stop-d12" || std::string_view(argv[1])=="independent-early-stop-d11"){independent_early_release_test(std::string_view(argv[1]).ends_with("d12"),true);return 0;}if(std::string_view(argv[1])=="independent-early-release-d12" || std::string_view(argv[1])=="independent-early-release-d11"){independent_early_release_test(std::string_view(argv[1]).ends_with("d12"));return 0;}if(std::string_view(argv[1])=="independent-ready-queue"){independent_ready_queue_learning_test();return 0;}if(std::string_view(argv[1])=="owned-completed"){owned_d11_output_case(true,true);owned_d11_output_case(false,true);return 0;}if(std::string_view(argv[1])=="owned-d11"){owned_d11_output_tests();return 0;}if(std::string_view(argv[1])=="vram"){vram_publication_tests();return 0;}if(std::string_view(argv[1])=="bypass"){fixture_gpu_completion_proof();live_framework_bypass(true);live_framework_bypass(false);bypass_policy_drain();}else if(std::string_view(argv[1])=="metrics"){native_delivery_receipts(true);native_delivery_receipts(false);}else if(std::string_view(argv[1])=="pool"){pooled_publication();pooled_publication(true);pooled_publication(false,false);pooled_publication(true,false);}else if(std::string_view(argv[1])=="luke"){luke_acquire_ahead(true);luke_acquire_ahead(false);acquired_capacity(true);acquired_capacity(false);}else if(std::string_view(argv[1])=="advance"){native_end_advance(true);native_end_advance(false);}else if(std::string_view(argv[1])=="source"){copied_source_reuse(true);copied_source_reuse(false);}else if(std::string_view(argv[1])=="clock"){stale_native_clock(true);stale_native_clock(false);native_renewal_failure();nonrenderable_native_clock();bounded_native_window(true);bounded_native_window(false);quiet_native_clock(true);quiet_native_clock(false);}else if(std::string_view(argv[1])=="phase"){physical_clock_pipeline(true);physical_clock_pipeline(false);late_physical_clock();}else if(std::string_view(argv[1])=="margin"){native_margin_scope(true);native_margin_scope(false);}else if(std::string_view(argv[1])=="pipeline"){overlapped_native_wait(false);overlapped_native_wait(true);overlapped_wait_failure();}else if(std::string_view(argv[1])=="fresh"){fresh_runtime_window(true);fresh_runtime_window(false);fresh_runtime_window(true,5);fresh_runtime_window(false,5);}else{cadence_precision(true);cadence_precision(false);}return 0;}stale_native_clock(true);stale_native_clock(false);native_renewal_failure();nonrenderable_native_clock();bounded_native_window(true);bounded_native_window(false);queue_priority_policy();ownership(true);ownership(false);stop_wakeup();failure_wakeup();pending_gpu();preparation_overlap(true);preparation_overlap(false);future_work_dependency(false);future_work_dependency(true);cadence_precision(true);cadence_precision(false);preparation_independence(true);preparation_independence(false);stalled_preparer();unchanged_overlay();same_chain_lookahead(true);same_chain_lookahead(false);changing_overlay_lookahead();stop_prepared_target();reused_real_index(false);reused_real_index(true);static_image_repeat();stop_first_static_target();overlapped_native_wait(false);overlapped_native_wait(true);overlapped_wait_failure();physical_clock_pipeline(true);physical_clock_pipeline(false);late_physical_clock();native_margin_scope(true);native_margin_scope(false);rising_native_wait();fresh_runtime_window(true);fresh_runtime_window(false);fresh_runtime_window(true,5);fresh_runtime_window(false,5);adaptive_source_refill(true);adaptive_source_refill(false);adaptive_source_refill(true,2);adaptive_source_refill(false,2);quiet_native_clock(true);quiet_native_clock(false);copied_source_reuse(true);copied_source_reuse(false);native_end_advance(true);native_end_advance(false);luke_acquire_ahead(true);luke_acquire_ahead(false);acquired_capacity(true);acquired_capacity(false);return 0;}
+if(argc>1 && std::string_view(argv[1])=="buffer-release-early"){for(bool d:{false,true}){for(bool enabled:{false,true})for(bool alias:{false,true})buffer_release_before_begin(d,enabled,alias);buffer_early_release_cancel(d,false);buffer_early_release_cancel(d,true);}return 0;}if(argc>1 && std::string_view(argv[1])=="buffer-cold-quiet"){buffer_cold_start_logging_off(false);buffer_cold_start_logging_off(true);return 0;}if(argc>1 && std::string_view(argv[1])=="buffer-metadata"){buffer_early_metadata(true);buffer_early_metadata(false);return 0;}if(argc>1 && (std::string_view(argv[1])=="buffer-framework" || std::string_view(argv[1])=="buffer-director")){const bool d=std::string_view(argv[1])=="buffer-director";adaptive_buffer_test(d,true);adaptive_buffer_test(d,false);return 0;}if(argc>1 && std::string_view(argv[1])=="bypass-expired"){stale_native_clock(true,false);stale_native_clock(false,false);return 0;}std::setvbuf(stdout,nullptr,_IONBF,0);if(argc>1){if(std::string_view(argv[1])=="vram-hdr"){vram_hdr_publication_tests();return 0;}if(std::string_view(argv[1])=="owned-d11-alias"){owned_d11_output_alias_tests();return 0;}if(std::string_view(argv[1])=="independent-early-stop-d12" || std::string_view(argv[1])=="independent-early-stop-d11"){independent_early_release_test(std::string_view(argv[1]).ends_with("d12"),true);return 0;}if(std::string_view(argv[1])=="independent-early-release-d12" || std::string_view(argv[1])=="independent-early-release-d11"){independent_early_release_test(std::string_view(argv[1]).ends_with("d12"));return 0;}if(std::string_view(argv[1])=="independent-ready-queue"){independent_ready_queue_learning_test();return 0;}if(std::string_view(argv[1])=="owned-completed"){owned_d11_output_case(true,true);owned_d11_output_case(false,true);return 0;}if(std::string_view(argv[1])=="owned-d11"){owned_d11_output_tests();return 0;}if(std::string_view(argv[1])=="vram"){vram_publication_tests();return 0;}if(std::string_view(argv[1])=="bypass"){fixture_gpu_completion_proof();live_framework_bypass(true);live_framework_bypass(false);bypass_policy_drain();}else if(std::string_view(argv[1])=="metrics"){native_delivery_receipts(true);native_delivery_receipts(false);}else if(std::string_view(argv[1])=="pool"){pooled_publication();pooled_publication(true);pooled_publication(false,false);pooled_publication(true,false);}else if(std::string_view(argv[1])=="app-sink-pool"){app_sink_pool_test(true,false);app_sink_pool_test(true,true);app_sink_pool_test(false,false);app_sink_pool_test(false,true);}else if(std::string_view(argv[1])=="luke"){luke_acquire_ahead(true);luke_acquire_ahead(false);acquired_capacity(true);acquired_capacity(false);}else if(std::string_view(argv[1])=="advance"){native_end_advance(true);native_end_advance(false);}else if(std::string_view(argv[1])=="source"){copied_source_reuse(true);copied_source_reuse(false);}else if(std::string_view(argv[1])=="clock"){stale_native_clock(true);stale_native_clock(false);native_renewal_failure();nonrenderable_native_clock();bounded_native_window(true);bounded_native_window(false);quiet_native_clock(true);quiet_native_clock(false);}else if(std::string_view(argv[1])=="phase"){physical_clock_pipeline(true);physical_clock_pipeline(false);late_physical_clock();}else if(std::string_view(argv[1])=="margin"){native_margin_scope(true);native_margin_scope(false);}else if(std::string_view(argv[1])=="pipeline"){overlapped_native_wait(false);overlapped_native_wait(true);overlapped_wait_failure();}else if(std::string_view(argv[1])=="fresh"){fresh_runtime_window(true);fresh_runtime_window(false);fresh_runtime_window(true,5);fresh_runtime_window(false,5);}else{cadence_precision(true);cadence_precision(false);}return 0;}stale_native_clock(true);stale_native_clock(false);native_renewal_failure();nonrenderable_native_clock();bounded_native_window(true);bounded_native_window(false);queue_priority_policy();ownership(true);ownership(false);stop_wakeup();failure_wakeup();pending_gpu();preparation_overlap(true);preparation_overlap(false);future_work_dependency(false);future_work_dependency(true);cadence_precision(true);cadence_precision(false);preparation_independence(true);preparation_independence(false);stalled_preparer();unchanged_overlay();same_chain_lookahead(true);same_chain_lookahead(false);changing_overlay_lookahead();stop_prepared_target();reused_real_index(false);reused_real_index(true);static_image_repeat();stop_first_static_target();overlapped_native_wait(false);overlapped_native_wait(true);overlapped_wait_failure();physical_clock_pipeline(true);physical_clock_pipeline(false);late_physical_clock();native_margin_scope(true);native_margin_scope(false);rising_native_wait();fresh_runtime_window(true);fresh_runtime_window(false);fresh_runtime_window(true,5);fresh_runtime_window(false,5);adaptive_source_refill(true);adaptive_source_refill(false);adaptive_source_refill(true,2);adaptive_source_refill(false,2);quiet_native_clock(true);quiet_native_clock(false);copied_source_reuse(true);copied_source_reuse(false);native_end_advance(true);native_end_advance(false);luke_acquire_ahead(true);luke_acquire_ahead(false);acquired_capacity(true);acquired_capacity(false);return 0;}

@@ -421,6 +421,7 @@ struct Dispatch {
     PFN_xrPollEvent poll_event{};
     bool steamvr_runtime{};
     bool virtual_desktop_runtime{};
+    bool pimax_runtime{};
     bool inline_unless_pipelined{};
     XrVersion runtime_version{};
     std::string runtime_name;
@@ -4229,7 +4230,7 @@ void destroy_frame_generation_swapchains(
 // The first coherent AER endpoint can be delivered before its peer is ready;
 // this is the fixed policy for both stereo and AER, not a saved game setting.
 bool separate_native_publications(const SessionState& session) noexcept {
-    return session.independent_pacing;
+    return session.independent_pacing && !(session.dispatch && session.dispatch->pimax_runtime);
 }
 
 struct CreatedPrivateSwapchain {
@@ -4263,7 +4264,8 @@ struct CreatedPrivateSwapchain {
     // Other Luke games opt into generation-output sharing at session startup;
     // Luke auxiliary outputs keep their existing publication contract.
     const bool luke_publication=state->session->private_runtime && state->session->luke_afw_enabled &&
-        state->session->luke_shared_swapchains && (state->session->luke_outlaws_preframe || generation_output) &&
+        (state->session->luke_shared_swapchains || state->session->dispatch->pimax_runtime) &&
+        (state->session->luke_outlaws_preframe || generation_output) &&
         !create_info.next && !create_info.createFlags && create_info.arraySize==1 && create_info.faceCount==1 &&
         (create_info.usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
         !(create_info.usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
@@ -6939,8 +6941,8 @@ XrResult layer_create_api_layer_instance_impl(
             dispatch->runtime_version = properties.runtimeVersion;
             dispatch->runtime_name = properties.runtimeName;
             dispatch->virtual_desktop_runtime = dispatch->runtime_name.find("VirtualDesktopXR") != std::string::npos;
-            dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime ||
-                dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
+            dispatch->pimax_runtime = dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
+            dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime || dispatch->pimax_runtime;
             dispatch->steamvr_runtime =
                 std::string_view(dispatch->runtime_name).find("SteamVR") !=
                 std::string_view::npos;
