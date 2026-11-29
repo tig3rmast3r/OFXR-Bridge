@@ -427,6 +427,7 @@ struct Dispatch {
     PFN_xrPollEvent poll_event{};
     bool steamvr_runtime{};
     bool virtual_desktop_runtime{};
+    bool pimax_runtime{};
     bool inline_unless_pipelined{};
     XrVersion runtime_version{};
     std::string runtime_name;
@@ -4247,7 +4248,7 @@ void destroy_frame_generation_swapchains(
 // The first coherent AER endpoint can be delivered before its peer is ready;
 // this is the fixed policy for both stereo and AER, not a saved game setting.
 bool separate_native_publications(const SessionState& session) noexcept {
-    return session.independent_pacing;
+    return session.independent_pacing && !(session.dispatch && session.dispatch->pimax_runtime);
 }
 
 struct CreatedPrivateSwapchain {
@@ -4281,7 +4282,8 @@ struct CreatedPrivateSwapchain {
     // Other Luke games opt into generation-output sharing at session startup;
     // Luke auxiliary outputs keep their existing publication contract.
     const bool luke_publication=state->session->private_runtime && state->session->luke_afw_enabled &&
-        state->session->luke_shared_swapchains && (state->session->luke_outlaws_preframe || generation_output) &&
+        (state->session->luke_shared_swapchains || state->session->dispatch->pimax_runtime) &&
+        (state->session->luke_outlaws_preframe || generation_output) &&
         !create_info.next && !create_info.createFlags && create_info.arraySize==1 && create_info.faceCount==1 &&
         (create_info.usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
         !(create_info.usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
@@ -7055,8 +7057,8 @@ XrResult layer_create_api_layer_instance_impl(
             dispatch->runtime_version = properties.runtimeVersion;
             dispatch->runtime_name = properties.runtimeName;
             dispatch->virtual_desktop_runtime = dispatch->runtime_name.find("VirtualDesktopXR") != std::string::npos;
-            dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime ||
-                dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
+            dispatch->pimax_runtime = dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
+            dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime || dispatch->pimax_runtime;
             dispatch->steamvr_runtime =
                 std::string_view(dispatch->runtime_name).find("SteamVR") !=
                 std::string_view::npos;
@@ -16014,6 +16016,39 @@ void prime_worker_source(SynthesisJob& job) noexcept {
     job.current->previous_sequence = 0;
 }
 
+[[nodiscard]] bool independent_source_has_capture_gap(
+    const SessionState& state, const SynthesisJob& job) noexcept {
+    for (const auto& mapping : job.mappings) {
+        const auto chain = find_swapchain(mapping.application_swapchain);
+        if (!chain) continue;
+        if ((!chain->presentation_transform_known && job.presentation_transform.active) ||
+            (chain->presentation_transform_known && chain->presentation_transform_active != job.presentation_transform.active))
+            return true;
+        const auto src = std::find_if(job.sources.begin(), job.sources.end(),
+            [&](const auto& input) { return input && input->source.swapchain == mapping.application_swapchain; });
+        if (src == job.sources.end() || !(*src)->generation) continue;
+        const auto& generation = (*src)->generation;
+        if (!job.post_afw_frame) {
+            if (generation->synthesizer && generation->synthesizer->has_capture_gap((*src)->capture))
+                return true;
+            if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3 &&
+                generation->synthesizer &&
+                !generation->synthesizer->can_pair_fsr((*src)->motion_vectors)) {
+                xrfg::report_fsr_frame_generation_status(xrfg::FsrFrameGenerationStatus::waiting_for_guides);
+                return true;
+            }
+        } else {
+            const auto& inputs = job.post_afw_frame->inputs;
+            const auto found = std::find_if(inputs.begin(), inputs.end(),
+                [&](const auto& input) { return input.application_swapchain == mapping.application_swapchain; });
+            if (found == inputs.end() || !generation->afw_temporal_synthesizer ||
+                generation->afw_temporal_synthesizer->has_capture_gap(found->capture))
+                return true;
+        }
+    }
+    return false;
+}
+
 void log_skipped_stale_worker_source(const SynthesisJob& job, const PreparedProjectionFrame& prepared) noexcept {
     auto& logger = xrfg::bridge_flight_logger();
     logger.event(xrfg::BridgeFlightOperation::generation_prepare,
@@ -16075,6 +16110,20 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     (unsigned(job->recovery_source_overlap_only)<<1),
                 std::chrono::duration_cast<std::chrono::nanoseconds>(work_started-job->current->queued_at).count());
             if (std::exchange(prime_after_stale, false)) prime_worker_source(*job);
+            // Extra releases between EndFrames (e.g. UEVR AFR OSR activating on
+            // the second eye after the first eye already captured) can advance
+            // one eye's history serial by >1. Preflight here on the submission
+            // worker—where synthesizer->previous reflects all prior jobs—and
+            // prime both eyes instead of failing submit_pair with E_INVALIDARG.
+            if (state->independent_pacing && job->pair && independent_source_has_capture_gap(*state, *job)) {
+                xrfg::bridge_flight_logger().event(
+                    xrfg::BridgeFlightOperation::continuity_reset, 2,
+                    handle_value(state->handle),
+                    job->current->source_sequence,
+                    job->current->previous_sequence);
+                prime_worker_source(*job);
+                audit = {1, 0, job->current->source_sequence, 0};
+            }
             worker_token = xrfg::bridge_flight_logger().begin(
                 xrfg::BridgeFlightOperation::timing_worker_run,
                 job->current->source_sequence, job->current->previous_sequence);
@@ -17508,14 +17557,22 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
             input->source_pin=true;input->pinned=true;job->sources.push_back(std::move(input));
         }
         job->panels=freeze_panel_inputs(*state,job->snapshot,mappings);
+        const bool claim_batch_deadlines=job->stereo_recovery ||
+            ((state->nvidia_options.ofr || state->luke_afw_enabled) && state->nvidia_options.rife_model<0);
         {std::scoped_lock lock(state->presenter_mutex);
          if(state->presenter_stop_requested)return XR_ERROR_SESSION_NOT_RUNNING;
          if(XR_FAILED(state->presenter_failure))return state->presenter_failure;
          job->pair=metadata_pairable && state->director_anchor_sequence!=0;
          job->triple=job->pair && (native_frame_multiplier(*state)>=3 || job->aer_direct_4x);
          job->quad=job->pair && (native_frame_multiplier(*state)>=4 || job->aer_direct_4x);
-         if(job->stereo_recovery)job->independent_first_due_ns=state->independent_batch_deadlines.claim(
-             job->independent_first_due_ns,job->independent_period_ns,job->pair?native_frame_multiplier(*state):1U);
+         if(claim_batch_deadlines) {
+             const unsigned batch_outputs=!job->pair?1U:state->nvidia_options.ofr
+                 ? (job->aer_direct_4x?4U:(job->snapshot.aer_fresh_mask==3?2U:1U)*
+                     (job->aer_double && !state->independent_aer_double_unavailable?2U:1U))
+                 : native_frame_multiplier(*state);
+             job->independent_first_due_ns=state->independent_batch_deadlines.claim(
+                 job->independent_first_due_ns,job->independent_period_ns,batch_outputs);
+         }
          job->current->source_sequence=state->next_source_sequence++;
          job->current->previous_sequence=job->pair?state->director_anchor_sequence:0;
          state->director_anchor_sequence=job->current->source_sequence;
@@ -17523,7 +17580,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
          if(source_credit)source_credit->release_locked(*state,1);}
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             98610,job->current->source_sequence,job->current->previous_sequence,job->sources.size());
-        if(job->stereo_recovery)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+        if(claim_batch_deadlines)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             113503,job->current->source_sequence,
             xrfg::independent_first_deadline(job->independent_source_ns,timing.period,timing.cycle_ns),job->independent_first_due_ns);
         if(job->stereo_recovery)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,

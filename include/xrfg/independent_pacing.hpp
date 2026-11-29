@@ -372,6 +372,18 @@ inline bool independent_expired(std::int64_t due,std::int64_t now,std::int64_t a
 inline std::int64_t independent_readiness_deadline(std::int64_t window,bool guided) noexcept {
     return window-(guided?300'000:1'250'000);
 }
+// When phase-locked to a physical VSync anchor (e.g. SteamVR, target ~
+// vsync - 2ms), waiting until window - 1.25ms (+7.6ms after VSync) pushes an
+// empty-queue heartbeat replay past compositor_render_start (+6.7ms) and past
+// the next cycle's P/2 + lead floor, halving replay cadence and triggering
+// multi-frame reprojection. Bound the empty-queue wait inside both margins.
+inline std::int64_t independent_physical_replay_cutoff(std::int64_t granted,
+    std::int64_t target,std::int64_t physical,std::int64_t lead,
+    std::int64_t cutoff) noexcept {
+    if(physical<2'000'000 || target<=0)return cutoff;
+    const auto safe=target+physical/2-lead-500'000;
+    return std::min(cutoff,std::max(granted,safe));
+}
 inline std::int64_t independent_window_end(std::int64_t returned,std::int64_t predicted,std::int64_t period) noexcept {
     // Some runtimes predict several periods ahead. Never turn that pose
     // horizon into additional buffering; use at most the current refresh.

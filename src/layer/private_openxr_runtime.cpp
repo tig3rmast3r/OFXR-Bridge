@@ -188,13 +188,22 @@ struct PrivateOpenXrRuntime::Impl {
             ?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_RENDER_TARGET;
     }
     static bool compatible(const Chain& chain,const XrSwapchainCreateInfo& info,
-                           D3D12_RESOURCE_STATES state,XrSwapchain source,unsigned lane=0) noexcept {
+                           D3D12_RESOURCE_STATES state,XrSwapchain source,unsigned lane=0,
+                           bool allow_app_sink=false) noexcept {
         const auto& a=chain.info;
-        return chain.publication_source==source && chain.publication_lane==lane && chain.image_state==state &&
-            a.createFlags==info.createFlags && a.usageFlags==info.usageFlags &&
+        const bool state_ok=allow_app_sink || chain.image_state==state;
+        const bool usage_ok=a.usageFlags==info.usageFlags ||
+            (allow_app_sink &&
+             (a.usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+             !(a.usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+             info.usageFlags==(a.usageFlags|XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT));
+        const bool mip_ok=a.mipCount==info.mipCount ||
+            (allow_app_sink && a.mipCount>1 && info.mipCount==1);
+        return chain.publication_source==source && chain.publication_lane==lane && state_ok &&
+            a.createFlags==info.createFlags && usage_ok && mip_ok &&
             a.format==info.format && a.sampleCount==info.sampleCount &&
             a.width==info.width && a.height==info.height && a.faceCount==info.faceCount &&
-            a.arraySize==info.arraySize && a.mipCount==info.mipCount;
+            a.arraySize==info.arraySize;
     }
     std::unique_ptr<PrivateOutputFifo<std::shared_ptr<Packet>>> fifo;
     std::thread consumer,preparer,waiter,copy_completer;
@@ -463,10 +472,17 @@ struct PrivateOpenXrRuntime::Impl {
          }
          for(auto& target:packet->targets) {
              if(target->users)--target->users;
-             if(!target->users && !target->acquired)if(auto chain=target->chain.lock()) {
+             if(!target->users)if(auto chain=target->chain.lock()) {
                  auto& endpoint=destination(*chain);
-                 if(endpoint.pending_target==target)endpoint.pending_target.reset();
-                 if(endpoint.latest_target==target)endpoint.latest_target.reset();
+                 if(!target->acquired) {
+                     if(endpoint.pending_target==target)endpoint.pending_target.reset();
+                     if(endpoint.latest_target==target)endpoint.latest_target.reset();
+                 } else if(options.share_source_native_sink && target->released) {
+                     // Shared-sink runtimes (Pimax OpenXR) recycle the just-released
+                     // image index if Acquire runs before EndFrame consumes it. Hold
+                     // pending_target until this packet retires after real.end().
+                     if(endpoint.pending_target==target)endpoint.pending_target.reset();
+                 }
              }
          }
          if(pending)--pending;}
@@ -788,7 +804,25 @@ struct PrivateOpenXrRuntime::Impl {
                     for(auto& b:barriers){b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
                     barriers[0].Transition.pResource=image.d12.Get();barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
                     barriers[1].Transition.pResource=endpoint.real12[target->index].Get();barriers[1].Transition.StateBefore=native_state;barriers[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
-                    commands->ResourceBarrier(2,barriers);commands->CopyResource(endpoint.real12[target->index].Get(),image.d12.Get());
+                    commands->ResourceBarrier(2,barriers);
+                    const UINT dst_mips=endpoint.real12[target->index]->GetDesc().MipLevels;
+                    const UINT src_mips=image.d12->GetDesc().MipLevels;
+                    if(dst_mips==src_mips) {
+                        commands->CopyResource(endpoint.real12[target->index].Get(),image.d12.Get());
+                    } else {
+                        const UINT slices=std::max(1U,chain.info.arraySize);
+                        for(UINT slice=0;slice<slices;++slice) {
+                            D3D12_TEXTURE_COPY_LOCATION dst{};
+                            dst.pResource=endpoint.real12[target->index].Get();
+                            dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            dst.SubresourceIndex=slice*dst_mips;
+                            D3D12_TEXTURE_COPY_LOCATION src{};
+                            src.pResource=image.d12.Get();
+                            src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            src.SubresourceIndex=slice*src_mips;
+                            commands->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+                        }
+                    }
                     for(auto& b:barriers)std::swap(b.Transition.StateBefore,b.Transition.StateAfter);commands->ResourceBarrier(2,barriers);
                 }
                 if(SUCCEEDED(copied))capture_views(packet,commands.Get());
@@ -830,8 +864,24 @@ struct PrivateOpenXrRuntime::Impl {
                         copied=open_d11_delivery_image(image.d11.Get(),delivery_device11.Get(),&image.delivery11,chain.d11_output_owner.Get());
                         if(FAILED(copied))break;
                     }
-                    delivery_context11->CopyResource(endpoint.real11[target->index].Get(),
-                        image.delivery11?image.delivery11.Get():image.d11.Get());
+                    auto* const src11=image.delivery11?image.delivery11.Get():image.d11.Get();
+                    D3D11_TEXTURE2D_DESC dst_desc{},src_desc{};
+                    endpoint.real11[target->index]->GetDesc(&dst_desc);
+                    src11->GetDesc(&src_desc);
+                    if(dst_desc.MipLevels==src_desc.MipLevels) {
+                        delivery_context11->CopyResource(endpoint.real11[target->index].Get(),src11);
+                    } else {
+                        const UINT slices=std::max(1U,chain.info.arraySize);
+                        for(UINT slice=0;slice<slices;++slice) {
+                            delivery_context11->CopySubresourceRegion(
+                                endpoint.real11[target->index].Get(),
+                                D3D11CalcSubresource(0,slice,dst_desc.MipLevels),
+                                0,0,0,
+                                src11,
+                                D3D11CalcSubresource(0,slice,src_desc.MipLevels),
+                                nullptr);
+                        }
+                    }
                 }
                 if(SUCCEEDED(copied))capture_views(packet,nullptr); // F8 only, on this existing D11 copy owner thread
                 if(SUCCEEDED(copied)){copied=delivery_context11->Signal(copy11.Get(),copy_serial+1);if(SUCCEEDED(copied))++copy_serial;}
@@ -860,7 +910,7 @@ struct PrivateOpenXrRuntime::Impl {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             const auto result=options.real.release(endpoint.handle,&release);if(XR_FAILED(result))return result;
             {std::scoped_lock lock(mutex);target->released=true;++endpoint.release_serial;
-             if(endpoint.pending_target==target)endpoint.pending_target.reset();}
+             if(!options.share_source_native_sink && endpoint.pending_target==target)endpoint.pending_target.reset();}
             changed.notify_all();
         }
         return XR_SUCCESS;
@@ -1285,6 +1335,7 @@ struct PrivateOpenXrRuntime::Impl {
     // this head waits for its physical End slot. Keep it in the FIFO: no later
     // packet may replace the last-released native image before its own turn.
     bool release_independent_head_before(std::int64_t boundary,std::int64_t begin_lead,bool& early_begin) {
+        if(options.share_source_native_sink)return sleep_until(boundary,1'250'000);
         while(!stopping) {
             std::shared_ptr<Packet> head;
             {std::scoped_lock lock(mutex);
@@ -1412,7 +1463,9 @@ struct PrivateOpenXrRuntime::Impl {
                 // Native timing runs concurrently with generation/preparation.
                 // A Wait grants a delivery window. Prepared images wake this
                 // consumer immediately within it; Wait return is not a cutoff.
+                bool has_physical_clock=false;
                 if(options.physical_clock)if(const auto phys=options.physical_clock()) {
+                    has_physical_clock=true;
                     const auto step=cadence.sync_physical_clock(phys->at,
                         phys->period?phys->period:last_period);
                     if(step && tracing())options.trace(107,0,step,cadence.target());
@@ -1450,8 +1503,7 @@ struct PrivateOpenXrRuntime::Impl {
                 independent_cycle_at=cadence.target();
                 const auto cutoff=window-1'250'000; // wake before the final native-entry guard
                 const auto entry_deadline=window-250'000;
-                const auto readiness_deadline=independent_readiness_deadline(window,
-                    options.late_guided_readiness && options.late_guided_readiness());
+                const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
                 // Blocking Wait supplies runtime pacing, but a prefetched
                 // prediction does not guarantee spacing after a late End.
                 // Protected optical outputs retain that actual-handoff floor.
@@ -1468,6 +1520,12 @@ struct PrivateOpenXrRuntime::Impl {
                     if(tracing())options.trace(98,0,granted,cutoff);
                     cycle.advance=false;continue;
                 }
+                const auto replay_cutoff=has_physical_clock && cadence.delivered() && !guided_late
+                    ? independent_physical_replay_cutoff(granted,cadence.target(),physical,cadence.lead(),cutoff)
+                    : cutoff;
+                const auto readiness_deadline=guided_late
+                    ? independent_readiness_deadline(window,true)
+                    : replay_cutoff;
                 if(!sleep_until(granted,500'000))break;
                 const auto cap=options.independent_buffer?std::min(kIndependentMaximumReserveFrames,options.independent_buffer()):kIndependentMaximumReserveFrames;
                 if(options.release_on_d11_binding_submit && independent_interrupted_before.load())
@@ -1588,7 +1646,7 @@ struct PrivateOpenXrRuntime::Impl {
                     // replay. Pins prevent concurrent overwrite/destruction.
                     // The extended guided window is for a fresh image only.
                     // A heartbeat must retain its original setup budget.
-                    const bool replay_budget=readiness_deadline==cutoff || clock_ns()<cutoff;
+                    const bool replay_budget=readiness_deadline==replay_cutoff || clock_ns()<replay_cutoff;
                     if(replay_budget && prediction.shouldRender && clock_ns()<entry_deadline && pin_held()) {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
@@ -2671,7 +2729,11 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     const bool was_running=s.running;
     const auto stop_epoch=s.stop_epoch;
     if(off_map)*output=XR_NULL_HANDLE;
-    publication_lane=s.options.independent_pacing?std::min(publication_lane,1U):0;
+    publication_lane=(s.options.independent_pacing && !s.options.share_source_native_sink)?std::min(publication_lane,1U):0;
+    const bool app_sink_pool=s.options.share_source_native_sink && !pooled && !optional && !background &&
+        !info->next && !info->createFlags && info->arraySize && info->faceCount==1 &&
+        (info->usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+        !(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     auto chain=std::make_shared<Impl::Chain>();chain->info=*info;chain->info.next=nullptr;
     chain->optional_ui=optional && s.options.independent_pacing && s.d12();
     chain->d11_output_owner=d11_output_owner;
@@ -2679,13 +2741,17 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     if(pooled) {
         std::erase_if(s.publication_pools,[](auto& weak){return weak.expired();});
         for(auto& weak:s.publication_pools)if(auto candidate=weak.lock();candidate && candidate->publication_owners &&
-            Impl::compatible(*candidate,*info,chain->image_state,publication_source,publication_lane)){chain->publication=candidate;break;}
+            Impl::compatible(*candidate,*info,chain->image_state,publication_source,publication_lane,s.options.share_source_native_sink)){chain->publication=candidate;break;}
         if(!chain->publication) {
             chain->publication=std::make_shared<Impl::Chain>();chain->publication->info=chain->info;
             chain->publication->image_state=chain->image_state;
             chain->publication->publication_source=publication_source;
             chain->publication->publication_lane=publication_lane;
         }
+    } else if(app_sink_pool) {
+        chain->publication=std::make_shared<Impl::Chain>();chain->publication->info=chain->info;
+        chain->publication->image_state=chain->image_state;
+        chain->publication->publication_lane=0;
     }
     auto& endpoint=Impl::destination(*chain);
     const bool created=endpoint.handle==XR_NULL_HANDLE;
@@ -2740,12 +2806,20 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     chain->images.resize(private_count);HRESULT made=S_OK;
     if(s.d12()) {
         auto desc=endpoint.real12.front()->GetDesc();D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        if(s.options.share_source_native_sink && pooled && !created &&
+           info->mipCount && info->mipCount<desc.MipLevels)
+            desc.MipLevels=static_cast<UINT16>(info->mipCount);
         for(auto& image:chain->images) {
             made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
             image.d12->SetName(L"OFXR private distributor image");
         }
     } else {
         D3D11_TEXTURE2D_DESC desc{};endpoint.real11.front()->GetDesc(&desc);
+        if(s.options.share_source_native_sink && pooled && !created &&
+           info->mipCount && info->mipCount<desc.MipLevels) {
+            desc.MipLevels=info->mipCount;
+            desc.MiscFlags&=~D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        }
         if(s.delivery_device11.Get()!=s.device11.Get()) {
             desc.MiscFlags&=~(D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
             desc.MiscFlags|=D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
@@ -2781,6 +2855,12 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
         if(s.chains.contains(chain->handle))return abandon(XR_ERROR_RUNTIME_FAILURE);
         if(!reserved_owner)++endpoint.publication_owners;
         if(created)s.publication_pools.push_back(chain->publication);
+    } else if(app_sink_pool) {
+        chain->handle=endpoint.handle;
+        if(s.chains.contains(chain->handle))return abandon(XR_ERROR_RUNTIME_FAILURE);
+        endpoint.publication_source=chain->handle;
+        endpoint.publication_owners=1;
+        s.publication_pools.push_back(chain->publication);
     }
     s.chains.emplace(chain->handle,chain);*output=chain->handle;
     // Allocation-only F9 witness: source, virtual buffer, actual XR sink.

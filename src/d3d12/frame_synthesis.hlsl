@@ -263,6 +263,52 @@ MappedCoordinate map_source_to_target(
     return output;
 }
 
+// Same projection as map_source_to_target, but keeps valid=1 when the mapped
+// Frame-A coordinate lies outside the viewport rectangle (e.g. a fast stick
+// turn where Frame B reveals scenery that was off-screen in Frame A). The
+// caller checks sample_previous_target().valid / sample_current_target().valid
+// to decide between two-endpoint blending and single-endpoint border warping.
+MappedCoordinate map_source_to_target_unbounded(
+    float2 source_coordinate,
+    CameraMapping mapping) {
+    MappedCoordinate output;
+    output.coordinate = float2(0.0, 0.0);
+    output.valid = 0.0;
+    output.padding = 0.0;
+    float2 source_minimum = mapping.SourceRect.xy;
+    float2 source_extent = mapping.SourceRect.zw;
+    float2 source_uv =
+        (source_coordinate - source_minimum + 0.5) / source_extent;
+    float2 source_tangent = float2(
+        lerp(mapping.SourceTangents.x, mapping.SourceTangents.y, source_uv.x),
+        lerp(mapping.SourceTangents.z, mapping.SourceTangents.w, source_uv.y));
+    float3 source_ray = float3(source_tangent, -1.0);
+    float4 source_to_target_rotation = float4(
+        -mapping.TargetToSourceRotation.xyz,
+        mapping.TargetToSourceRotation.w);
+    float3 target_ray = rotate_by_quaternion(
+        source_to_target_rotation,
+        source_ray);
+    bool target_in_front = target_ray.z < -1.0e-5;
+    float inverse_depth = 1.0 / max(-target_ray.z, 1.0e-5);
+    float2 target_tangent = target_ray.xy * inverse_depth;
+    float target_width = mapping.TargetTangents.y - mapping.TargetTangents.x;
+    float target_height = mapping.TargetTangents.w - mapping.TargetTangents.z;
+    bool valid_fov = target_width > 1.0e-7 && abs(target_height) > 1.0e-7;
+    target_width = max(target_width, 1.0e-7);
+    target_height = target_height < 0.0
+                        ? min(target_height, -1.0e-7)
+                        : max(target_height, 1.0e-7);
+    float2 target_uv = float2(
+        (target_tangent.x - mapping.TargetTangents.x) / target_width,
+        (target_tangent.y - mapping.TargetTangents.z) / target_height);
+    float2 target_minimum = mapping.TargetRect.xy;
+    float2 target_extent = mapping.TargetRect.zw;
+    output.coordinate = target_minimum + target_uv * target_extent - 0.5;
+    output.valid = target_in_front && valid_fov ? 1.0 : 0.0;
+    return output;
+}
+
 float4 bilinear_previous_source(float2 coordinate, uint slice) {
     float2 bounded = clamp(
         coordinate,
@@ -756,7 +802,7 @@ float2 flow_for_pixel(
     // Flow measured on a reduced input has proportionally smaller vectors.
     result /= max(flow_input_scale(), float2(1.0e-6, 1.0e-6));
     float magnitude = length(result);
-    return magnitude > 512.0 ? result * (512.0 / magnitude) : result;
+    return magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
 }
 
 float2 forward_flow_for_pixel(
@@ -806,7 +852,7 @@ float2 forward_flow_for_pixel(
     float2 result = lerp(top, bottom, fraction.y) * value_scale /
         max(input_scale, float2(1.0e-6, 1.0e-6));
     float magnitude = length(result);
-    return magnitude > 512.0 ? result * (512.0 / magnitude) : result;
+    return magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
 }
 
 // The hybrid composition runs both the game-motion and the optical-flow
@@ -873,7 +919,7 @@ float2 inset_motion_for_uv(float2 iuv, out bool valid) {
     float2 ed = inset_extra().xy;
     float2 result = raw * so.xy + so.zw + iuv * ed;
     float magnitude = length(result);
-    return magnitude > 512.0 ? result * (512.0 / magnitude) : result;
+    return magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
 }
 
 float2 game_motion_for_pixel(float2 pixel, uint slice, uint view_index) {
@@ -934,7 +980,7 @@ float2 game_motion_for_pixel(float2 pixel, uint slice, uint view_index) {
         raw=hybrid_layout && !all(isfinite(raw))?float2(0,0):raw;
         result = raw * GameMotionScale + GameMotionJitterDelta;
         float magnitude = length(result);
-        result = magnitude > 512.0 ? result * (512.0 / magnitude) : result;
+        result = magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
     }
     return result;
 }
@@ -971,7 +1017,7 @@ float2 game_motion_for_pixel_checked(float2 pixel, uint slice, uint view_index, 
         raw = valid ? raw : float2(0.0, 0.0);
         result = raw * GameMotionScale + GameMotionJitterDelta;
         float magnitude = length(result);
-        result = magnitude > 512.0 ? result * (512.0 / magnitude) : result;
+        result = magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
     }
     return result;
 }
@@ -1103,19 +1149,19 @@ int2 coverage_mask_texel(float2 coordinate) {
 // A splat word: bits 24-31 how near by the game's depth, on a log scale - 8
 // steps a doubling of distance over 32 doublings from the near plane (V544:
 // as it comes, a building and the terrain behind it tied) - and bits 0-23
-// the displacement in quarter pixels, 12 bits an axis from -512 to +512. The
+// the displacement in half pixels, 12 bits an axis from -1024 to +1024. The
 // largest word wins a texel; 0 is an empty one.
 float coverage_mask_depth_priority(float nearness) {
     return saturate(1.0 + log2(max(nearness, 2.3283064e-10)) / 32.0);
 }
 
 uint coverage_mask_word(float2 motion, float priority) {
-    uint2 quarter = uint2(clamp(round(motion * 4.0) + 2048.0, 0.0, 4095.0));
-    return (uint(saturate(priority) * 255.0) << 24) | (quarter.x << 12) | quarter.y;
+    uint2 half_px = uint2(clamp(round(motion * 2.0) + 2048.0, 0.0, 4095.0));
+    return (uint(saturate(priority) * 255.0) << 24) | (half_px.x << 12) | half_px.y;
 }
 
 float2 coverage_mask_motion(uint word) {
-    return (float2(float((word >> 12) & 4095u), float(word & 4095u)) - 2048.0) / 4.0;
+    return (float2(float((word >> 12) & 4095u), float(word & 4095u)) - 2048.0) / 2.0;
 }
 
 bool coordinate_inside_rect(float2 coordinate, float4 rect) {
@@ -1817,7 +1863,7 @@ float4 synthesize_midpoint(
                                 : game_motion_for_pixel(
                                     current_endpoint, Slice, ViewIndex);
                         }
-                        previous_endpoint = map_source_to_target(
+                        previous_endpoint = map_source_to_target_unbounded(
                             current_endpoint + raw_backward,
                             PreviousMappings[ViewIndex]);
                         if (previous_endpoint.valid < 0.5) {
@@ -1853,7 +1899,7 @@ float4 synthesize_midpoint(
                         }
                     }
                     if (endpoints_valid) {
-                        previous_endpoint = map_source_to_target(
+                        previous_endpoint = map_source_to_target_unbounded(
                             current_endpoint + raw_backward,
                             PreviousMappings[ViewIndex]);
                         endpoints_valid = previous_endpoint.valid >= 0.5;
@@ -1930,7 +1976,9 @@ float4 synthesize_midpoint(
                         hud_color = saturate(previous_sample.color);
                     }
                 }
-                if (endpoints_valid) {
+                    bool run_splat_query = false;
+                    float splat_ref_near = 0.0;
+                    if (endpoints_valid) {
                     if (previous_sample.valid >= 0.5 && current_sample.valid >= 0.5) {
                     float4 flow_midpoint = lerp(
                         previous_sample.color, current_sample.color, synthesis_fraction());
@@ -1968,10 +2016,17 @@ float4 synthesize_midpoint(
                     if (hybrid_layout) {
 #endif
                         float4 a_low = 0.0, b_low = 0.0;
+                        MappedCoordinate mapped_a = map_target_to_source(a_coordinate, PreviousMappings[ViewIndex]);
+                        float2 src_min = PreviousMappings[ViewIndex].SourceRect.xy;
+                        float2 src_max = src_min + PreviousMappings[ViewIndex].SourceRect.zw - 1.0;
+                        float2 tgt_min = PreviousMappings[ViewIndex].TargetRect.xy;
+                        float2 tgt_max = tgt_min + PreviousMappings[ViewIndex].TargetRect.zw - 1.0;
                         [unroll] for (uint k = 0; k < 4; ++k) {
                             float2 o = float2((k & 1) != 0 ? 0.5 : -0.5, (k & 2) != 0 ? 0.5 : -0.5);
-                            a_low += sample_previous_target(a_coordinate + o, Slice, ViewIndex).color;
-                            b_low += sample_current_target(b_coordinate + o, Slice, ViewIndex).color;
+                            a_low += mapped_a.valid >= 0.5
+                                ? bilinear_previous_source(clamp(mapped_a.coordinate + o, src_min, src_max), Slice)
+                                : float4(0.0, 0.0, 0.0, 1.0);
+                            b_low += bilinear_current_source(clamp(b_coordinate + o, tgt_min, tgt_max), Slice);
                         }
                         compared = rgb_error(a_low, b_low) * 0.25;
                     }
@@ -2199,26 +2254,50 @@ float4 synthesize_midpoint(
                         // the answer by the margin, one solve from where it is
                         // in B, held to its own agreement.
                         if (splat_active) {
-                            float4 splat_color;
-                            float ref_nearness = (!camera_explains && solve_residual >= 0.5)
+                            run_splat_query = true;
+                            splat_ref_near = (!camera_explains && solve_residual >= 0.5)
                                 ? covered_nearness : b_near;
-                            if (try_depth_splat_surface(pixel, ref_nearness, splat_color)) {
-                                output_color = splat_color;
-                                // Verified by depth and its own samples, so the
-                                // hybrid keeps it: the flow, following the
-                                // background, would take the bar back. 0.2 asked
-                                // the flow only past 62/255, this limit's size.
-                                last_disagreement = 0.0;
-                            }
                         }
                     }
+                    } else if (((use_game_motion_pipeline && length(raw_backward) > 0.1) ||
+                                (!use_game_motion_pipeline && input_pose_compensated && length(raw_backward) > 16.0)) &&
+                               current_sample.valid >= 0.5) {
+                        // Newly revealed viewport border (off-screen in Frame A,
+                        // valid warped endpoint in Frame B): warp Frame B cleanly
+                        // to the synthetic instant instead of snapping to unwarped
+                        // Frame B or handing off to optical flow.
+                        output_color = saturate(current_sample.color);
+                        if (use_game_motion_pipeline) {
+                            last_disagreement = 0.0;
+                        }
+                    } else if (((use_game_motion_pipeline && length(raw_backward) > 0.1) ||
+                                (!use_game_motion_pipeline && input_pose_compensated && length(raw_backward) > 16.0)) &&
+                               previous_sample.valid >= 0.5) {
+                        // Departing viewport border (scrolled off Frame B, valid
+                        // warped endpoint in Frame A): keep warped Frame A.
+                        output_color = saturate(previous_sample.color);
+                        if (use_game_motion_pipeline) {
+                            last_disagreement = 0.0;
+                        }
                     }
-                } else if (use_game_motion_pipeline && hybrid_layout &&
-                           game_depth_available() && depth_splat_available() &&
-                           repeated_capture_flag() == 0) {
+                } else if (use_game_motion_pipeline && hybrid_layout) {
+                    // Signal direct optical-flow fallback (without blending) if
+                    // the depth-splat rescue below does not find a valid nearer
+                    // surface.
+                    last_disagreement = 2.0;
+                    if (game_depth_available() && depth_splat_available() &&
+                        repeated_capture_flag() == 0) {
+                        run_splat_query = true;
+                        splat_ref_near = game_nearness(pixel);
+                    }
+                }
+                [branch] if (run_splat_query) {
                     float4 splat_color;
-                    if (try_depth_splat_surface(pixel, game_nearness(pixel), splat_color)) {
+                    if (try_depth_splat_surface(pixel, splat_ref_near, splat_color)) {
                         output_color = splat_color;
+                        // Verified by depth and its own samples, so the hybrid
+                        // keeps it: the flow, following the background, would
+                        // take the bar back.
                         last_disagreement = 0.0;
                     }
                 }
@@ -2240,58 +2319,24 @@ float4 SynthesizeGameMotionMidpointPS(FullscreenVertex input) : SV_Target {
     return synthesize_midpoint(input, 1.0, false, false, false, true, false);
 }
 
-// When composed AER guides mark disoccluded background as NaN at `pixel`, a
-// moving nearer surface whose own composed vectors are valid can still sit at
-// `pixel` at the generated instant. Query the depth splat before falling back
-// to pure optical flow.
-bool try_invalid_motion_depth_splat(FullscreenVertex input, out float4 color) {
-    color = float4(0.0, 0.0, 0.0, 1.0);
-    bool found = false;
-    if (game_depth_available() && depth_splat_available() && repeated_capture_flag() == 0) {
-        uint2 integer_pixel = uint2(input.position.xy);
-        if (integer_pixel.x < Width && integer_pixel.y < Height && Slice < ArraySize) {
-            OutputSource source = output_source(float2(integer_pixel));
-            if (!source.from_previous) {
-                float2 pixel = source.current;
-                MappedCoordinate previous_coverage = map_target_to_source(pixel, PreviousMappings[ViewIndex]);
-                bool allow = previous_coverage.valid >= 0.5;
-                [branch] if (allow && hud_fix_enabled()) {
-                    if (!still_mask_available()) {
-                        allow = false;
-                    } else {
-                        float2 hud_source = helmet_hud_source(float2(integer_pixel), pixel);
-                        if (((still_mask_word(hud_source, true) | still_mask_word(pixel, true)) & 128u) != 0u) {
-                            allow = false;
-                        }
-                    }
-                }
-                if (allow) {
-                    found = try_depth_splat_surface(pixel, game_nearness(pixel), color);
-                }
-            }
-        }
-    }
-    return found;
-}
-
 // The game's vectors and FidelityFX's optical flow both: per pixel, whichever
 // explains both frames better. Content the vectors do not describe - a
 // shadow, a reflection - moves as the image does, which the flow follows.
-// The vectors keep a tie.
+// The vectors keep a tie. Invalid (NaN) AER guide pixels fall out of the
+// single game-motion pass with last_disagreement == 2.0 (after checking the
+// depth splat once) and take optical flow directly without inlining a second
+// flow/splat copy.
 float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
     hybrid_layout = true;
     init_hybrid_frame_sizes();
-    if (hybrid_motion_invalid_at(input.position.xy - .5)) {
-        float4 splat_color;
-        if (try_invalid_motion_depth_splat(input, splat_color)) return splat_color;
-        return synthesize_midpoint(input, 1.0, false, false, false, false, false);
-    }
     float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
     float vectors_disagreement = last_disagreement;
     // Where the vectors explain both frames, the flow need not be asked.
     [branch] if (vectors_disagreement < kHybridAgreeThreshold) return vectors;
     float4 flow = synthesize_midpoint(input, 1.0, false, false, false, false, false);
-    return lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
+    return vectors_disagreement > 1.5
+        ? flow
+        : lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
 }
 
 // The same composition with NVIDIA's optical flow, under the flow settings of
@@ -2299,25 +2344,16 @@ float4 SynthesizeHybridMidpointPS(FullscreenVertex input) : SV_Target {
 float4 synthesize_hybrid_nvidia(FullscreenVertex input, bool bidirectional, bool fast) {
     hybrid_layout = true;
     init_hybrid_frame_sizes();
-    float4 result = float4(0.0, 0.0, 0.0, 1.0);
-    [branch] if (hybrid_motion_invalid_at(input.position.xy - .5)) {
-        float4 splat_color;
-        if (try_invalid_motion_depth_splat(input, splat_color)) {
-            result = splat_color;
-        } else {
-            result = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
-                (SynthesisFlags & 4u) != 0u);
-        }
-    } else {
-        float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
-        float vectors_disagreement = last_disagreement;
-        result = vectors;
-        // Where the vectors explain both frames, the flow need not be asked.
-        [branch] if (vectors_disagreement >= kHybridAgreeThreshold) {
-            float4 flow = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
-                (SynthesisFlags & 4u) != 0u);
-            result = lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
-        }
+    float4 vectors = synthesize_midpoint(input, 1.0, false, false, false, true, false);
+    float vectors_disagreement = last_disagreement;
+    float4 result = vectors;
+    // Where the vectors explain both frames, the flow need not be asked.
+    [branch] if (vectors_disagreement >= kHybridAgreeThreshold) {
+        float4 flow = synthesize_midpoint(input, 1.0 / 32.0, true, bidirectional, fast, false,
+            (SynthesisFlags & 4u) != 0u);
+        result = vectors_disagreement > 1.5
+            ? flow
+            : lerp(flow, vectors, saturate(1.0 + (last_disagreement - vectors_disagreement) * 8.0));
     }
     return result;
 }
@@ -2524,7 +2560,7 @@ void BuildDepthSplat(
         motion = game_motion_for_pixel(pixel, Slice, ViewIndex);
         if (hybrid_motion_invalid_at(pixel)) return;
     }
-    MappedCoordinate previous = map_source_to_target(pixel + motion, PreviousMappings[ViewIndex]);
+    MappedCoordinate previous = map_source_to_target_unbounded(pixel + motion, PreviousMappings[ViewIndex]);
     if (previous.valid < 0.5) return;
     float2 displacement = previous.coordinate - pixel;
     uint word = coverage_mask_word(displacement,
