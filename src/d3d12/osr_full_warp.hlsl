@@ -530,6 +530,35 @@ float4 sample_nearest(Texture2D<float4> tex, float2 uv) {
     return tex.Load(int3(i, 0));
 }
 
+// Keep the nearest texel's finest detail, and move its blurred component to
+// the fractional sample position. Four bilinear quadrant means average to
+// the separable [1 2 1]/4 blur at the nearest texel. At its centre the
+// correction is zero. Clamp to the original footprint on both sides.
+float4 sample_surface_detail(Texture2D<float4> tex, float2 uv) {
+    const float2 size = float2(ColorSize);
+    const float2 pixel = uv * size;
+    const int2 nearest = int2(floor(pixel));
+    const int2 base = int2(floor(pixel - 0.5));
+    const int2 limit = int2(ColorSize) - 1;
+    const int2 lo = clamp(base, int2(0,0), limit);
+    const int2 hi = clamp(base + 1, int2(0,0), limit);
+    const float4 a = tex.Load(int3(lo, 0));
+    const float4 b = tex.Load(int3(hi.x, lo.y, 0));
+    const float4 c = tex.Load(int3(lo.x, hi.y, 0));
+    const float4 d = tex.Load(int3(hi, 0));
+    const float4 raw = nearest.y == base.y
+        ? (nearest.x == base.x ? a : b) : (nearest.x == base.x ? c : d);
+    const float2 corner = float2(nearest) / size;
+    const float4 q00 = tex.SampleLevel(LinearClamp, corner, 0);
+    const float4 q10 = tex.SampleLevel(LinearClamp, corner, 0, int2(1,0));
+    const float4 q01 = tex.SampleLevel(LinearClamp, corner, 0, int2(0,1));
+    const float4 q11 = tex.SampleLevel(LinearClamp, corner, 0, int2(1,1));
+    const float2 f = pixel - float2(nearest);
+    const float4 low = lerp(lerp(q00, q10, f.x), lerp(q01, q11, f.x), f.y);
+    const float4 detail = raw + (low - 0.25 * (q00 + q10 + q01 + q11));
+    return clamp(detail, min(min(a,b), min(c,d)), max(max(a,b), max(c,d)));
+}
+
 // Does the image hold, around continuous texel position p, a surface at the
 // expected reversed depth? The 2x2 texels under the bilinear footprint are
 // tried so a depth gradient inside one texel does not reject its own surface.
@@ -585,13 +614,17 @@ bool fetch(Texture2D<float> depth, Texture2D<float4> color, float4x4 backward,
         float expected = max(q.z / q.w, 0.0); // at or beyond a finite far plane is far
         if (all(isfinite(p)) && all(p >= 0.0) && all(p < float2(DepthSize)) &&
             surface_agrees(depth, p, expected, dejitter)) {
-            // UEVR alternates this eye's relocated render with its own history.
-            // Both should retain fine texture at the same strength. Keep the
-            // subpixel edge filter wherever the footprint crosses surfaces.
-            bool keep_texel = nearest_pixel;
-            [branch] if (!nearest_pixel && (Flags & 524288u) != 0)
-                keep_texel = surface_quad_agrees(depth, p, expected, dejitter);
-            result = keep_texel ? sample_nearest(color, p / float2(DepthSize)) : sample_sharp(color, p / float2(DepthSize));
+            const float2 uv = p / float2(DepthSize);
+            // The fresh UEVR eye is warped without history. Missing-eye
+            // arbitration keeps its original source colour until a surface wins.
+            if (nearest_pixel) result = sample_nearest(color, uv);
+            else {
+                bool continuous = false;
+                [branch] if ((Flags & (524288u | 2u)) == 524288u)
+                    continuous = surface_quad_agrees(depth, p, expected, dejitter);
+                [branch] if (continuous) result = sample_surface_detail(color, uv);
+                else result = sample_sharp(color, uv);
+            }
             g_fetch_position = p; g_fetch_depth = expected;
             found = true;
         }
@@ -912,6 +945,22 @@ static uint g_pick = 0;
 static uint g_pick_word = 0;
 static uint g_pick_tag = 0;
 static float2 g_pick_at = 0;
+static bool g_subpixel_history = false;
+static bool g_blended_history = false;
+
+// UEVR relocates even the game's fresh eye. Sample the accepted history at
+// its fractional position with that same kernel on continuous surfaces.
+// The original history lookup still decides visibility and motion.
+float4 sample_subpixel_history(float2 at) {
+    const int2 t = clamp(int2(floor(at - HistoryDejitter)), int2(0,0), int2(DepthSize)-1);
+    const float z = HistoryDepth.Load(int3(t, 0));
+    const float2 uv = at / float2(DepthSize);
+    float4 color = 0;
+    [branch] if (surface_quad_agrees(HistoryDepth, at, z, HistoryDejitter))
+        color = sample_surface_detail(HistoryColor, uv);
+    else color = sample_nearest(HistoryColor, uv);
+    return color;
+}
 // A CURRENT same-eye vector points two publications back. Reconstruct both
 // endpoints in the peer history camera and interpolate their 3D positions at
 // the intervening publication. The old extrapolation instead used the field
@@ -1135,8 +1184,10 @@ bool cabin_background_history(int2 c,float2 ndc,out float4 color,out uint word,o
     return found;
 }
 
-void resolve_pixel(uint3 id) {
+void resolve_pixel(uint3 id, bool map_only = false) {
     g_pick = 0;
+    g_subpixel_history = false;
+    g_blended_history = false;
     if (any(id.xy >= ColorSize)) return;
     float2 pixel = float2(id.xy) + 0.5;
     float2 ndc = float2(pixel.x / ColorSize.x * 2.0 - 1.0, 1.0 - pixel.y / ColorSize.y * 2.0);
@@ -1229,6 +1280,7 @@ void resolve_pixel(uint3 id) {
                     // camera-only previous frame differ, the other eye's warp,
                     // which shows this very instant, decides which is right.
                     float2 picked_history_at = g_history_position;
+                    float history_weight = 1.0;
                     float4 still = 0; uint still_word = 0;
                     if ((previous_word & HistoryLockedBit) == 0 && HistoryOffset.Load(int3(c, 0)) != 0 &&
                         resolve_history(c, depth_pixel, ndc, false, still, still_word)) {
@@ -1244,6 +1296,7 @@ void resolve_pixel(uint3 id) {
                             // a tie, fall back continuously to the current
                             // stereo surface, not a blend of two old positions.
                             const float confidence = saturate(abs(moved_error - still_error) / gap);
+                            history_weight = confidence;
                             if (still_error < moved_error) {
                                 previous = still; previous_word = still_word;
                                 picked_history_at = g_history_position;
@@ -1299,6 +1352,12 @@ void resolve_pixel(uint3 id) {
                     // neighbours than they are from each other.
                     if (warp_attached || (same && !near_attached) || nearer_unseen || (fringe && !attached)) {
                         g_pick=2;g_pick_at=picked_history_at;g_pick_word=previous_word;g_pick_tag=TagStereo;
+                        g_subpixel_history = (Flags & 524288u) != 0 && !fringe && same && !near_attached && !nearer_unseen;
+                        g_blended_history = g_subpixel_history && history_weight < 1;
+                        [branch] if (g_subpixel_history && !map_only) {
+                            previous = sample_subpixel_history(picked_history_at);
+                            previous.rgb = lerp(color.rgb, previous.rgb, history_weight);
+                        }
                         WarpedOut[id.xy] = previous;
                         ResolvedOut[id.xy] = (previous_word & ~3u) | TagStereo;
                         return;
@@ -1363,8 +1422,8 @@ float2 lower_project(float2 pixel,float z,bool history) {
 [numthreads(8,8,1)]
 void OsrFullResolveMap(uint3 id:SV_DispatchThreadID) {
     uint2 base=id.xy*2;if(any(base>=ColorSize))return;
-    resolve_pixel(uint3(base,0));
-    uint metadata=g_pick+4*g_pick_tag;
+    resolve_pixel(uint3(base,0), true);
+    uint metadata=g_pick+4*g_pick_tag+(g_subpixel_history?16u:0u)+(g_blended_history?32u:0u);
     LowerMapOut[id.xy]=float4(g_pick_at,asfloat(g_pick_word),float(metadata));
 }
 [numthreads(8,8,1)]
@@ -1380,6 +1439,9 @@ void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
     else at+=lower_project(float2(id.xy)+.5,asfloat(word&~3u),pick==2)-lower_project(float2(base)+.5,asfloat(word&~3u),pick==2);
     if(!all(isfinite(at)) || any(at<0) || any(at>=float2(DepthSize))){WarpedOut[id.xy]=0;ResolvedOut[id.xy]=0;return;}
 
+    // Two colour positions are needed when arbitration blends sources. The
+    // reduced map holds one, so retain the full decision on those blocks.
+    bool full_decision=(metadata&32u)!=0;
     [branch] if(pick==2 && (Flags&4096u)!=0) {
         // A shared 2x2 lookup can step from clean background into the old edge
         // on its second colour pixel. Re-evaluate only mixed-depth history
@@ -1389,9 +1451,11 @@ void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
             const float z=HistoryDepth.Load(int3(clamp(t+int2(x,y),int2(0,0),int2(DepthSize)-1),0));
             near=max(near,z);farthest=min(farthest,z);
         }
-        [branch] if(near>farthest*EdgeRatio+FarDepth){resolve_pixel(id);return;}
+        full_decision = full_decision || near>farthest*EdgeRatio+FarDepth;
     }
-    [branch] if(pick==2)WarpedOut[id.xy]=sample_nearest(HistoryColor,at/float2(DepthSize));
+    [branch] if(full_decision){resolve_pixel(id);return;}
+    [branch] if(pick==2 && (metadata&16u)!=0)WarpedOut[id.xy]=sample_subpixel_history(at);
+    else if(pick==2)WarpedOut[id.xy]=sample_nearest(HistoryColor,at/float2(DepthSize));
     else WarpedOut[id.xy]=sample_sharp(SourceColor,at/float2(DepthSize));
     ResolvedOut[id.xy]=(word&~3u)|((metadata>>2)&3);
 }

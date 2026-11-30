@@ -76,6 +76,13 @@ struct UevrOsrResult {
     std::array<std::uint32_t, 6> gpu_us{};
 };
 
+// The renderer owns this native history image. A diagnostic read must be queued
+// on the same command queue before the next reconstruction can overwrite it.
+struct UevrOsrNativeReference {
+    ID3D12Resource* image{};
+    std::uint64_t stream{}, publication{};
+};
+
 class UevrOsrRenderer {
 public:
     UevrOsrRenderer() noexcept;
@@ -109,6 +116,8 @@ public:
     [[nodiscard]] ID3D12Resource* source_image(unsigned eye) const noexcept;
     [[nodiscard]] ID3D12Resource* output() const noexcept;
     [[nodiscard]] ID3D12Resource* same_output() const noexcept;
+    [[nodiscard]] UevrOsrNativeReference previous_native_peer(unsigned current_eye,
+        std::uint64_t current_publication) const noexcept;
 
 private:
     struct Impl;

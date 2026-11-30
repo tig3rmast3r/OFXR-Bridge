@@ -105,10 +105,14 @@ void selected_origin_visibility(unsigned eye) {
     auto field=f.texture(DXGI_FORMAT_R16G16_FLOAT);
     seed_history(f,eye,previous,depths,motion,field.Get());
     std::fill(depths.begin(),depths.end(),.2F); auto current=solid(grey(200));
-    const auto output=render(f,eye,current,depths);
-    for(UINT y=24;y<48;++y) for(UINT x:{65u,66u}) {
-        check(output[y*width+x]==current[y*width+x],
-            "visibility tests the selected moving origin, not camera-only fallback");
+    auto in = inputs(f, eye);
+    for (bool subpixel : {false, true}) {
+        in.subpixel_eye_detail = subpixel;
+        const auto output = render_with_inputs(f, in, current, depths);
+        for (UINT y = 24; y < 48; ++y) for (UINT x : {65u, 66u}) {
+            check(output[y * width + x] == current[y * width + x],
+                "visibility tests the selected moving origin before accepting its colour");
+        }
     }
     std::printf("history selection eye=%u selected-origin visibility PASS\n",eye);
 }
@@ -143,57 +147,139 @@ void screen_locked_surface(unsigned eye,float history_depth,float current_depth,
         eye,history_depth,current_depth,retain_history);
 }
 
-void same_eye_relocation_detail(unsigned eye) {
+// Four output texels per period keeps the texture's phase and contrast
+// independently measurable after a known fractional translation.
+struct TexturePhase {
+    double offset;
+    double amplitude;
+};
+
+TexturePhase read_texture_phase(const std::vector<UINT>& pixels) {
+    double cosine = 0, sine = 0;
+    unsigned periods = 0;
+    for (UINT y = 16; y < height / 2 - 4; ++y) {
+        for (UINT x = 12; x < width / 2 - 8; x += 4) {
+            const auto* row = pixels.data() + y * width + x;
+            cosine += int(row[0] & 255) - int(row[2] & 255);
+            sine += int(row[1] & 255) - int(row[3] & 255);
+            ++periods;
+        }
+    }
+    const double radians_per_texel = std::acos(-1.0) / 2;
+    return {std::atan2(sine, cosine) / radians_per_texel, std::hypot(sine, cosine) / (2 * periods)};
+}
+
+double fine_amplitude(const std::vector<UINT>& pixels) {
+    double sum = 0;
+    unsigned pairs = 0;
+    for (UINT y = height / 2 + 4; y < height - 16; ++y) {
+        for (UINT x = 12; x < width / 2 - 8; x += 2) {
+            const auto* row = pixels.data() + y * width + x;
+            sum += int(row[0] & 255) - int(row[1] & 255);
+            ++pairs;
+        }
+    }
+    return sum / (2 * pairs);
+}
+
+void subpixel_texture_phase(unsigned eye, bool history, bool lower) {
     Fixture f;
+    constexpr int cosine[] = {1, 0, -1, 0};
     std::vector<UINT> texture(width * height);
     std::vector<float> depth(width * height);
     for (UINT y = 0; y < height; ++y) {
         for (UINT x = 0; x < width; ++x) {
-            texture[y * width + x] = grey((x & 1) ? 224 : 32);
+            int wave = y < height / 2 ? cosine[x % 4] : ((x & 1) ? -1 : 1);
+            if (x >= width / 2 + 8) wave = cosine[x % 4] * cosine[y % 4];
+            texture[y * width + x] = grey(128 + 56 * wave);
             depth[y * width + x] = x < width / 2 ? .2F : .4F;
         }
     }
     warm(f, texture);
-    auto history = inputs(f, eye);
-    // Both eyes see the stripe pattern. A 3/8-texel shift in the current
-    // view puts its samples between stripes, while zero-motion history
-    // still names exact source pixels on the left-hand surface.
-    history.forward_stereo[12] = .75F / width;
-    history.backward_source[12] = -.75F / width;
-    const auto reference = render_with_inputs(f, history, texture, depth);
+    auto current = texture;
+    if (history) {
+        auto field = f.texture(DXGI_FORMAT_R16G16_FLOAT);
+        seed_history(f, eye, texture, depth, std::vector<UINT>(width * height, 0), field.Get());
+        // Remove all source contrast in the measured region. Only the
+        // accepted own-eye history can reproduce the sinusoid here.
+        for (UINT y = 12; y < height - 12; ++y)
+            std::fill_n(current.begin() + y * width + 8, width / 2 - 12, grey(128));
+    }
 
-    auto same = history;
-    same.use_history = same.use_history_motion = false;
-    same.reset_history = true;
-    const auto filtered = render_with_inputs(f, same, texture, depth);
-    same.match_history_detail = true;
-    const auto matched = render_with_inputs(f, same, texture, depth);
-    const auto contrast = [&](const std::vector<UINT>& pixels) {
-        int sum = 0, pairs = 0;
-        for (UINT y = 8; y < height - 8; ++y) {
-            for (UINT x = 8; x < width / 2 - 4; x += 2) {
-                const auto at = y * width + x;
-                sum += int(pixels[at + 1] & 255) - int(pixels[at] & 255);
-                ++pairs;
+    auto in = inputs(f, eye);
+    in.use_history = history;
+    in.use_history_motion = false;
+    in.lower_quality = lower;
+    double previous_phase = 0;
+    for (float shift : {.375F, .625F}) {
+        in.forward_stereo[12] = in.forward_history[12] = 2 * shift / width;
+        in.backward_source[12] = in.backward_history[12] = -2 * shift / width;
+        // A quarter output pixel down also exercises the two-axis footprint.
+        in.forward_stereo[13] = in.forward_history[13] = -.5F / height;
+        in.backward_source[13] = in.backward_history[13] = .5F / height;
+        in.subpixel_eye_detail = false;
+        const auto legacy = render_with_inputs(f, in, current, depth);
+        in.subpixel_eye_detail = true;
+        const auto output = render_with_inputs(f, in, current, depth);
+        check(f.warp.lower_quality_active() == lower, "requested OSR resolve path executed");
+        const auto old = read_texture_phase(legacy);
+        const auto phase = read_texture_phase(output);
+        const double fine = fine_amplitude(output);
+        std::printf("eye=%u history=%u lower=%u shift=%.3f legacy=%.3f phase=%.3f mid=%.1f fine=%.1f\n",
+            eye, history, lower, shift, old.offset, phase.offset, phase.amplitude, fine);
+
+        // Along one axis, subtracting the mean of the four half-texel
+        // samples gives f * (right - left) / 2 around the nearest texel.
+        // At 3/8 px the four outputs are 184, 149, 72, 107. Their cosine
+        // and sine coefficients are 56 and 21. At 5/8 px they swap.
+        const double expected_phase = shift < .5F ? .2284 : .7716;
+        check(std::abs(phase.offset - expected_phase) < .02,
+            "mid-frequency phase advances partway between consecutive native texels");
+        check(std::abs(phase.amplitude - 59.81) < 1,
+            "mid-frequency contrast matches the bounded reconstruction through both shifts");
+        if (shift > .5F)
+            check(phase.offset - previous_phase > .50 && phase.offset - previous_phase < .59,
+                "mid-frequency sampling reduces the one-texel jump across the nearest-pixel threshold");
+        previous_phase = phase.offset;
+
+        // The binomial low pass rejects the Nyquist stripe entirely. Its
+        // amplitude must therefore remain equal on both views and shifts,
+        // with the residual's expected one-texel sign change at the threshold.
+        const double expected_fine = shift < .5F ? 56 : -56;
+        check(std::abs(fine - expected_fine) <= 1, "both phases preserve the Nyquist stripe contrast");
+
+        // For the 2-D cosine product, the mixed derivative contributes
+        // 56 * (3/8) * (1/4) = 5.25 levels at the zero crossing. Swapping
+        // the nearest x changes which of the adjacent pixels has that term.
+        const int expected_2d[] = {shift < .5F ? 135 : 133, shift < .5F ? 133 : 135};
+        for (UINT y = 17; y < height - 16; y += 4) {
+            for (UINT x = width / 2 + 12; x < width - 8; x += 4) {
+                for (unsigned j = 0; j < 2; ++j)
+                    check(std::abs(int(output[y * width + x + j] & 255) - expected_2d[j]) <= 1,
+                        "four-quadrant reconstruction tracks a diagonal surface translation");
             }
         }
-        return double(sum) / pairs;
-    };
-    const auto before = contrast(filtered), after = contrast(matched), own = contrast(reference);
-    std::printf("Same-eye detail eye=%u own=%.1f filtered=%.1f matched=%.1f\n", eye, own, before, after);
-    check(own >= 190 && before > 0 && before < own - 48, "fractional relocation reproduces contrast loss against own-eye history");
-    check(after > before && std::abs(own - after) < .5 * (own - before),
-          "depth-consistent source texture approaches the accepted own-eye contrast");
-    for (UINT y = 8; y < height - 8; ++y) {
-        const auto boundary = y * width + width / 2;
-        check(filtered[boundary] != texture[boundary] && matched[boundary] == filtered[boundary],
-              "mixed-depth footprint at silhouette keeps the original filtered colour");
+
+        if (history) {
+            const double nearest = shift < .5F ? 0 : 1;
+            check(std::abs(old.offset - nearest) < .01 && std::abs(old.amplitude - 56) < .5,
+                "legacy accepted history still samples the exact nearest texel");
+        } else {
+            check(std::abs(old.offset - shift) < .09 && std::abs(old.amplitude - 50) < 2,
+                "legacy source still uses bounded fractional reconstruction");
+        }
+        for (UINT y = 16; y < height - 16; ++y) {
+            const auto edge = y * width + width / 2;
+            check(output[edge] == legacy[edge], "mixed-depth silhouette retains legacy sampling");
+        }
     }
 }
 }
 int main() {
     for(unsigned eye:{0u,1u}) {
-        same_eye_relocation_detail(eye);
+        subpixel_texture_phase(eye, false, false);
+        subpixel_texture_phase(eye, true, false);
+        subpixel_texture_phase(eye, true, true);
         stable_overlap(eye,false); stable_overlap(eye,true); selected_origin_visibility(eye);
         screen_locked_surface(eye,.04F,.04F,true);
         screen_locked_surface(eye,.4F,.4F,true);

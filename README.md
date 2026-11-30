@@ -126,8 +126,8 @@ compatible D3D12 games, set up OptiScaler first.
 
 1. Install the complete OptiScaler package in the game folder. The setup was
    tested with the [OptiScaler build from November 12](https://github.com/optiscaler/OptiScaler-nightly/releases/tag/nightly-20261112).
-   Use an available loader filename such as `winmm.dll` if the VR mod already
-   uses the default filename.
+   Use an available loader filename, use `winmm.dll` if `dxgi.dll` is already
+   in use (eg: Luke Ross), else use `dxgi.dll`.
 2. Back up your current `OptiScaler.ini`, then copy the one supplied with OFXR
    into the game folder.
 3. Enable OFXR in the tray and launch the game. Select **DLSS** in the game

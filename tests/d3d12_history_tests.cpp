@@ -683,6 +683,16 @@ void test_uevr_osr_inflight(D3D12WarpFixture& fixture) {
                 "depth extraction or shown guide read another publication's bindings");
         }
     }
+    // The F8 native reference must be the last successful reconstruction's
+    // input, even if a newer application release has already reused its eye.
+    require(!renderer.previous_native_peer(0, 3).image && !renderer.previous_native_peer(1, 4).image,
+        "diagnostics returned a different eye or an unmatched native publication");
+    require_hresult(capture(0, green.Get()), "recapture without reconstructing the eye");
+    const auto previous = renderer.previous_native_peer(1, 3);
+    require(previous.image && previous.stream == guides[0].stream && previous.publication == 2,
+        "missing exact previous native identity");
+    require(pixel(readback_single_slice(fixture, previous.image, D3D12_RESOURCE_STATE_COMMON)) == RgbaBytes{255, 0, 0, 255},
+        "historical native reference followed a reused incoming eye texture");
     // A cross-queue producer can recycle its pool independently. A protected
     // snapshot must remain pinned through this command-list slot's fence.
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -708,6 +718,22 @@ void test_uevr_osr_inflight(D3D12WarpFixture& fixture) {
     fixture.execute_and_wait([](auto*) {});
     for (unsigned i = 0; i < 3; ++i) require_hresult(capture(1, green.Get()), "recycle recording slot");
     require(lifetime.expired(), "retired consumer still pins the native guide pool");
+    renderer.reset_history();
+    require(!renderer.previous_native_peer(1, 3).image, "diagnostics reused native colour across a source reset");
+
+    // One extra native image per full capture, independent of eye count.
+    auto& recorder = xrfg::manager();
+    require(!xrfg::two_frame_capture_claim_uevr_history(), "idle capture claimed native history");
+    for (unsigned session = 0; session < 2; ++session) {
+        recorder.session = std::make_shared<xrfg::Session>();
+        recorder.active_frame = 1;
+        require(xrfg::two_frame_capture_claim_uevr_history(), "first native reference rejected");
+        recorder.active_frame = 2;
+        require(!xrfg::two_frame_capture_claim_uevr_history(), "duplicate native reference accepted");
+        recorder.active_frame = 0;
+        recorder.session.reset();
+    }
+
 
 }
 

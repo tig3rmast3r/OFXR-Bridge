@@ -424,6 +424,17 @@ ID3D12Resource* UevrOsrRenderer::same_output() const noexcept {
     return impl_ ? impl_->osr_same.output() : nullptr;
 }
 
+UevrOsrNativeReference UevrOsrRenderer::previous_native_peer(unsigned current_eye,
+    std::uint64_t current_publication) const noexcept {
+    if (!impl_ || current_eye > 1 || current_publication < 2 ||
+        impl_->previous_publication[current_eye] != current_publication) return {};
+    const unsigned peer = 1 - current_eye;
+    const auto& history = impl_->osr.history(peer);
+    if (!history.stream || history.publication != current_publication - 1 ||
+        impl_->previous_publication[peer] != history.publication) return {};
+    return {impl_->osr.history_color(peer), history.stream, history.publication};
+}
+
 void UevrOsrRenderer::reset_history() noexcept {
     if (!impl_) return;
     impl_->previous_publication = {};
@@ -576,6 +587,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         in.source_motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         in.source_eye = source_eye;
         in.use_history = history_usable;
+        in.subpixel_eye_detail = history_usable && relocate;
         in.reset_history = frame.reset;
         in.use_history_motion = history_usable && frame.history_motion && history.has_motion &&
             history.previous_publication != 0 && history.previous_publication + 2 == history.publication;
@@ -719,7 +731,6 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         if (relocate) {
             OsrFullWarp::Inputs same = in;
             same.source_eye = 1 - source_eye; // the instance's output index is this eye
-            same.match_history_detail = history_usable;
             same.use_history = false;
             same.use_history_motion = false;
             same.reset_history = true;

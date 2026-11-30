@@ -207,7 +207,7 @@ constexpr std::uint32_t kOsrFullFlagLockedFollows = 64u;
 // head and ghosted (Dead Island 2, 2026-11-02; the UEVR fork, on V766, did not).
 constexpr std::uint32_t kOsrFullFlagWarpKeepsAttached = 128u;
 constexpr std::uint32_t kOsrFullFlagColorAlignedN1 = 262144u;
-constexpr std::uint32_t kOsrFullFlagMatchHistoryDetail = 524288u;
+constexpr std::uint32_t kOsrFullFlagSubpixelEyeDetail = 524288u;
 
 inline std::uint32_t osr_full_flags(bool debug, bool history, bool history_first = true) noexcept {
     return (debug ? kOsrFullFlagDebug : 0u) | (history ? kOsrFullFlagHistory : 0u) |

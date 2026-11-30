@@ -1299,13 +1299,14 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, same_image, D3D12_RESOURCE_STATE_RENDER_TARGET);
         // F8: the same stage names as Luke Ross OSR, so the same tools read them.
         if (SUCCEEDED(result.result) && xrfg::two_frame_capture_images_active()) {
-            const auto capture = [&](const char* stage, ID3D12Resource* resource, unsigned eye) {
+            xrfg::TwoFrameImageInfo publication{};
+            publication.stream = guide->stream;
+            publication.capture_serial = guide->publication;
+            publication.display_time = static_cast<std::uint64_t>(afr.application_display_time);
+            const auto capture = [&](const char* stage, ID3D12Resource* resource, unsigned eye,
+                xrfg::TwoFrameImageInfo info) {
                 if (!resource) return;
-                xrfg::TwoFrameImageInfo info{};
                 info.stage = stage;
-                info.stream = guide->stream;
-                info.capture_serial = guide->publication;
-                info.display_time = static_cast<std::uint64_t>(afr.application_display_time);
                 info.eye = static_cast<std::int32_t>(eye);
                 const auto desc = resource->GetDesc();
                 info.width = static_cast<std::uint32_t>(desc.Width);
@@ -1313,9 +1314,16 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
                 static_cast<void>(xrfg::two_frame_capture_record_queue(info, session.d3d12_device.Get(),
                     session.d3d12_queue.Get(), resource, D3D12_RESOURCE_STATE_COMMON));
             };
-            capture("afw_source_color", afr.renderer.source_image(source_eye), source_eye);
-            capture("afw_generated_eye", afr.renderer.output(), destination_eye);
-            if (result.same_rendered) capture("osr_relocated_eye", afr.renderer.same_output(), source_eye);
+            capture("afw_source_color", afr.renderer.source_image(source_eye), source_eye, publication);
+            capture("afw_generated_eye", afr.renderer.output(), destination_eye, publication);
+            if (result.same_rendered) capture("osr_relocated_eye", afr.renderer.same_output(), source_eye, publication);
+            const auto prior = afr.renderer.previous_native_peer(source_eye, guide->publication);
+            if (prior.image && xrfg::two_frame_capture_claim_uevr_history()) {
+                xrfg::TwoFrameImageInfo reference{};
+                reference.stream = prior.stream;
+                reference.capture_serial = prior.publication;
+                capture("osr_previous_native_eye", prior.image, destination_eye, reference);
+            }
         }
     }
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};

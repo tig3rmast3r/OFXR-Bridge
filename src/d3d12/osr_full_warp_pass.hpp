@@ -296,7 +296,7 @@ public:
         // keep their screen place.
         bool locked_follows{};
         bool warp_keeps_attached{}; // kOsrFullFlagWarpKeepsAttached
-        bool match_history_detail{}; // Same-eye relocation paired with a history reconstruction.
+        bool subpixel_eye_detail{}; // Both UEVR views are reprojected to their display slot.
         float forward_history_locked[16]{};
         float backward_source[16]{};
         float backward_history[16]{};
@@ -384,7 +384,7 @@ public:
         if(in.background_history_only)constants.flags|=8192u;
         constants.flags |= (source_eye << 4) | ((!scene_initialized_ || in.reset_history) ? 8u : 0u);
         if (in.warp_keeps_attached) constants.flags |= kOsrFullFlagWarpKeepsAttached;
-        if (in.match_history_detail) constants.flags |= kOsrFullFlagMatchHistoryDetail;
+        if (in.subpixel_eye_detail) constants.flags |= kOsrFullFlagSubpixelEyeDetail;
         std::memcpy(constants.forward, in.forward_stereo, sizeof(constants.forward));
         std::memcpy(constants.backward_source, in.backward_source, sizeof(constants.backward_source));
         std::memcpy(constants.backward_history, in.backward_history, sizeof(constants.backward_history));

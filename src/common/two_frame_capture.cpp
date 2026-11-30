@@ -92,6 +92,7 @@ struct Session {
     std::vector<TwoFrameDelivery> deliveries;
     std::vector<TwoFrameDeliveryView> delivery_views;
     bool want_deliveries{},accept_deliveries{true};
+    bool uevr_history_claimed{};
     ComPtr<ID3D12Device> footprint_device; // CPU staging layout only; never a native binding
     std::vector<std::shared_ptr<Shot>> shots;
     std::vector<ContractShot> contracts;
@@ -665,6 +666,7 @@ void write_session(const std::shared_ptr<Session>& session) {
         session->directory.string() + "\n";
     std::ofstream summary(session->directory / L"README.txt", std::ios::binary);
     summary << "V23286 AFW/OFXR frame-slot and projection-pose audit.\n"
+        << "osr_previous_native_eye is the preceding native publication of the reconstructed eye, copied from committed history. Its stream, serial and eye belong to that native frame. Compare it with the next afw_source_color for the same eye.\n"
         << "Trigger: " << (session->automatic_origin_loss ? "automatic GTA origin loss (F9)" : "F8")
         << "; capture ends after two AFW evaluations or eight XR frames.\n"
         << "NGX source, AFW inputs, OpenXR eyes, camera matrices and xr-timeline.tsv.\n"
@@ -978,6 +980,19 @@ void two_frame_capture_nr_evaluation(const TwoFrameNrEvaluation& info) noexcept 
         if(s.sealed || s.nr_evaluations.size()>=8)return;
         auto value=info;value.frame=state.active_frame;s.nr_evaluations.push_back(value);
     }catch(...){}
+}
+
+bool two_frame_capture_claim_uevr_history() noexcept {
+    if (!two_frame_capture_images_active()) return false;
+    try {
+        auto& state = manager();
+        std::scoped_lock lock(state.mutex);
+        if (!state.session || !state.active_frame) return false;
+        std::scoped_lock session_lock(state.session->mutex);
+        if (state.session->sealed || state.session->automatic_origin_loss || state.session->uevr_history_claimed) return false;
+        state.session->uevr_history_claimed = true;
+        return true;
+    } catch (...) { return false; }
 }
 
 bool two_frame_capture_claim_application(std::uint64_t swapchain) noexcept {

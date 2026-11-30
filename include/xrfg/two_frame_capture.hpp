@@ -28,6 +28,8 @@ void two_frame_capture_mark_afw_evaluation() noexcept;
 [[nodiscard]] bool two_frame_capture_images_active() noexcept;
 // Full F8 only, one native pair per stream and at most two streams.
 [[nodiscard]] bool two_frame_capture_claim_dlssg_pair(std::uint64_t stream) noexcept;
+// One earlier native reference brackets the first reconstructed eye with the next native release.
+[[nodiscard]] bool two_frame_capture_claim_uevr_history() noexcept;
 // At most one original image per application swapchain in a full F8 session.
 [[nodiscard]] bool two_frame_capture_claim_application(std::uint64_t swapchain) noexcept;
 void two_frame_capture_timeline(
