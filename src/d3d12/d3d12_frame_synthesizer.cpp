@@ -37,6 +37,8 @@
 #include "depth_splat_build_shader.hpp"
 #include "still_mask_build_shader.hpp"
 #include "still_mask_dilate_shader.hpp"
+#include "still_mask_coarse_shader.hpp"
+#include "still_mask_global_shader.hpp"
 #include "eye_order_clear_shader.hpp"
 #include "eye_order_measure_shader.hpp"
 #include "hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
@@ -1182,6 +1184,8 @@ struct D3D12FrameSynthesizer::Impl {
     ComPtr<ID3D12Resource> eye_order_verdict;
     ComPtr<ID3D12PipelineState> still_mask_build_pipeline;
     ComPtr<ID3D12PipelineState> still_mask_dilate_pipeline;
+    ComPtr<ID3D12PipelineState> still_mask_coarse_pipeline;
+    ComPtr<ID3D12PipelineState> still_mask_global_pipeline;
     int still_mask_supported{-1};
     std::atomic<std::uint64_t> still_mask_recorded{};
     // The still mask itself, one for the synthesizer rather than per slot: a
@@ -1757,6 +1761,16 @@ struct D3D12FrameSynthesizer::Impl {
                 sizeof(g_xrfg_still_mask_dilate_shader)};
             result = device->CreateComputePipelineState(&still_description,
                 IID_PPV_ARGS(still_mask_dilate_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            still_description.CS = {g_xrfg_still_mask_coarse_shader,
+                sizeof(g_xrfg_still_mask_coarse_shader)};
+            result = device->CreateComputePipelineState(&still_description,
+                IID_PPV_ARGS(still_mask_coarse_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            still_description.CS = {g_xrfg_still_mask_global_shader,
+                sizeof(g_xrfg_still_mask_global_shader)};
+            result = device->CreateComputePipelineState(&still_description,
+                IID_PPV_ARGS(still_mask_global_pipeline.GetAddressOf()));
             if (FAILED(result)) return result;
             graphics_description.PS = {
                 g_xrfg_hybrid_synthesize_midpoint_pixel_shader,
@@ -4477,6 +4491,7 @@ struct D3D12FrameSynthesizer::Impl {
         // The harness compares the composition with and without it.
         if (GetEnvironmentVariableW(L"XRFG_DISABLE_STILL_MASK", nullptr, 0) != 0 ||
             !still_mask_build_pipeline || !still_mask_dilate_pipeline ||
+            !still_mask_coarse_pipeline || !still_mask_global_pipeline ||
             target_views.empty() || target_views.size() > kMaxReprojectionViews ||
             image_description.DepthOrArraySize > kMaxReprojectionViews) {
             return hud;
@@ -4506,15 +4521,18 @@ struct D3D12FrameSynthesizer::Impl {
         const UINT height = (image_description.Height + 1U) / 2U;
         const UINT slices = kStillMaskSlicesPerImageSlice * image_description.DepthOrArraySize;
         if (width == 0 || height == 0) return hud;
-        if (!still_mask || still_mask_width < width ||
-            still_mask_height < height || still_mask_slices < slices) {
+        constexpr UINT kStillMaskMipLevels = 5U;
+        const UINT padded_width = std::max(16U, (width + 15U) & ~15U);
+        const UINT padded_height = std::max(16U, (height + 15U) & ~15U);
+        if (!still_mask || still_mask_width < padded_width ||
+            still_mask_height < padded_height || still_mask_slices < slices) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
             D3D12_RESOURCE_DESC texture{};
             texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texture.Width = std::max(width, still_mask_width);
-            texture.Height = std::max(height, still_mask_height);
+            texture.Width = std::max(padded_width, still_mask_width);
+            texture.Height = std::max(padded_height, still_mask_height);
             texture.DepthOrArraySize = static_cast<UINT16>(std::max(slices, still_mask_slices));
-            texture.MipLevels = 1;
+            texture.MipLevels = kStillMaskMipLevels;
             texture.Format = DXGI_FORMAT_R8_UINT;
             texture.SampleDesc.Count = 1;
             texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -4534,12 +4552,13 @@ struct D3D12FrameSynthesizer::Impl {
 
         const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
         const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start = slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
-        // The whole array in every block: the draw addresses the slice.
+        // The whole array and mip pyramid in every block: the draw reads Mip 0
+        // and the coarse Mip-4 summary via the same t10 SRV.
         D3D12_SHADER_RESOURCE_VIEW_DESC array_view{};
         array_view.Format = DXGI_FORMAT_R8_UINT;
         array_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         array_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        array_view.Texture2DArray.MipLevels = 1;
+        array_view.Texture2DArray.MipLevels = kStillMaskMipLevels;
         array_view.Texture2DArray.ArraySize = still_mask_slices;
         for (UINT block = 0; block < kMaxReprojectionViews; ++block) {
             device->CreateShaderResourceView(still_mask.Get(), &array_view,
@@ -4549,8 +4568,15 @@ struct D3D12FrameSynthesizer::Impl {
         uav.Format = DXGI_FORMAT_R8_UINT;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         uav.Texture2DArray.ArraySize = still_mask_slices;
+        uav.Texture2DArray.MipSlice = 0;
         device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
             offset_cpu_handle(cpu_start, kStillMaskDescriptorBase, descriptor_increment));
+        uav.Texture2DArray.MipSlice = 3;
+        device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
+            offset_cpu_handle(cpu_start, kStillMaskDescriptorBase + 1U, descriptor_increment));
+        uav.Texture2DArray.MipSlice = 4;
+        device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
+            offset_cpu_handle(cpu_start, kStillMaskDescriptorBase + 2U, descriptor_increment));
 
         dred_marker(list, "OFXR still mask begin");
         if (still_mask_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -4581,16 +4607,52 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetPipelineState(still_mask_build_pipeline.Get());
         for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
             bind(view_index);
-            list->Dispatch((width + 7U) / 8U, (height + 7U) / 8U, 1);
+            const auto& rect = target_views[view_index].image_rect;
+            const UINT rx0 = (rect.width > 0 ? rect.offset_x : 0U) / 2U;
+            const UINT ry0 = (rect.height > 0 ? rect.offset_y : 0U) / 2U;
+            const UINT rx1 = ((rect.width > 0 ? (rect.offset_x + rect.width) : static_cast<UINT>(image_description.Width)) + 1U) / 2U;
+            const UINT ry1 = ((rect.height > 0 ? (rect.offset_y + rect.height) : image_description.Height) + 1U) / 2U;
+            if (rx1 > rx0 && ry1 > ry0) {
+                list->Dispatch((rx1 - rx0 + 7U) / 8U, (ry1 - ry0 + 7U) / 8U, 1);
+            }
         }
         D3D12_RESOURCE_BARRIER built{};
         built.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         built.UAV.pResource = still_mask.Get();
         list->ResourceBarrier(1, &built);
         list->SetPipelineState(still_mask_dilate_pipeline.Get());
+        UINT seen_slices = 0U;
         for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
             bind(view_index);
             list->Dispatch((width + 7U) / 8U, (height + 7U) / 8U, 1);
+        }
+        list->ResourceBarrier(1, &built);
+        list->SetPipelineState(still_mask_coarse_pipeline.Get());
+        const UINT m4_width = (width + 15U) / 16U;
+        const UINT m4_height = (height + 15U) / 16U;
+        seen_slices = 0U;
+        for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
+            bind(view_index);
+            list->Dispatch((m4_width + 7U) / 8U, (m4_height + 7U) / 8U, 1);
+        }
+        list->ResourceBarrier(1, &built);
+        list->SetPipelineState(still_mask_global_pipeline.Get());
+        seen_slices = 0U;
+        for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
+            bind(view_index);
+            list->Dispatch(1, 1, 1);
         }
         const auto readable = transition_barrier(still_mask.Get(),
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
