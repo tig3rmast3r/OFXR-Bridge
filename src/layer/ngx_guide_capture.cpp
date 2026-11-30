@@ -28,6 +28,7 @@
 #include "xrfg/optiscaler_module.hpp"
 #include <ffx_upscale.h>
 #include <windows.h>
+#include <intrin.h>
 #include <wrl/client.h>
 #include <nvsdk_ngx_params.h>
 #include <safetyhook.hpp>
@@ -2097,8 +2098,14 @@ struct Discovery {
 Discovery& discovery() { static auto* d=new Discovery; return *d; }
 struct DiscoveryInfo {
     std::unique_ptr<NgxFeaturePaths> paths;
-    const NVSDK_NGX_FeatureCommonInfo* with_directory(const NVSDK_NGX_FeatureCommonInfo* given) {
-        paths=std::make_unique<NgxFeaturePaths>(given,discovery().directory);
+    const NVSDK_NGX_FeatureCommonInfo* with_directory(const NVSDK_NGX_FeatureCommonInfo* given,
+        const void* return_address=nullptr) {
+        auto extra=ngx_loaded_feature_directories();
+        if(auto caller_dir=ngx_address_module_directory(
+                return_address,GetModuleHandleW(L"_nvngx.dll"));!caller_dir.empty())
+            extra.push_back(std::move(caller_dir));
+        paths=std::make_unique<NgxFeaturePaths>(
+            given,discovery().directory,ngx_application_directory(),std::move(extra));
         log("ngx_discovery_paths",paths->get()->PathListInfo.Length);
         return paths->changed()?paths->get():given;
     }
@@ -2106,7 +2113,7 @@ struct DiscoveryInfo {
 NVSDK_NGX_Result init_ext(unsigned long long id,const wchar_t* data,ID3D12Device* device,
     NVSDK_NGX_Version version,const NVSDK_NGX_FeatureCommonInfo* given) {
     DiscoveryInfo extended; const NVSDK_NGX_FeatureCommonInfo* info=given;
-    try { info=extended.with_directory(given); } catch(...) {}
+    try { info=extended.with_directory(given,_ReturnAddress()); } catch(...) {}
     native_ingress::install_device(device);
     install_feature_hooks();
     const auto result=discovery().ext(id,data,device,version,info);
@@ -2118,7 +2125,7 @@ NVSDK_NGX_Result init_project(const char* project,NVSDK_NGX_EngineType engine,
     const char* engine_version,const wchar_t* data,ID3D12Device* device,
     NVSDK_NGX_Version version,const NVSDK_NGX_FeatureCommonInfo* given) {
     DiscoveryInfo extended; const NVSDK_NGX_FeatureCommonInfo* info=given;
-    try { info=extended.with_directory(given); } catch(...) {}
+    try { info=extended.with_directory(given,_ReturnAddress()); } catch(...) {}
     native_ingress::install_device(device);
     install_feature_hooks();
     const auto result=discovery().project(project,engine,engine_version,data,device,version,info);
