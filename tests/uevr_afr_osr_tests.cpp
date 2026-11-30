@@ -16,10 +16,159 @@ std::array<float, 4> transform(const xrfg::UevrMatrix& m, std::array<float, 4> v
         for (int k = 0; k < 4; ++k) r[j] += v[k] * m[k * 4 + j];
     return r;
 }
+
+struct OrbitSequence {
+    xrfg::UevrHeldCamera held;
+    std::uint64_t frame{};
+    std::int64_t pair_time{};
+    xrfg::UevrEyeCamera second{};
+    xrfg::UevrXrPose slot{};
+
+    // The UE camera is already at its *current* point on an orbit. On the
+    // second render UEVR can still supply the first render's base rotation.
+    // The large world coordinates also exercise a game using a floating origin.
+    static constexpr std::array<double, 3> subject{480100.0, -315200.0, 9160.0};
+
+    xrfg::UevrEyeCamera sample(bool first, double actual_pitch, double actual_yaw,
+        double held_pitch, double held_yaw, bool rotation, bool target) {
+        xrfg::UevrEyeCamera c{};
+        c.game_frame = c.sequence = ++frame;
+        if (first) pair_time += 22'222'222;
+        c.ticks = 1000 + frame * 11;
+        c.xr_time = pair_time;
+        c.world_to_meters = 100;
+        c.xr_valid = true;
+        c.game_camera = 71;
+        c.game_rotation_valid = rotation;
+        c.game_yaw_valid = rotation;
+        c.game_yaw = actual_yaw;
+        c.game_rotation = {actual_pitch, actual_yaw, 0};
+        c.orbit_target_valid = target;
+        c.orbit_target_id = 89;
+        c.orbit_target = subject;
+        c.base_rotation = {held_pitch, held_yaw, 0};
+        c.rotation = c.base_rotation;
+        std::array<double,3> forward{}, right{}, up{};
+        xrfg::uevr_rotator_axes({actual_pitch, actual_yaw, 0}, forward, right, up);
+        for (int j = 0; j < 3; ++j) {
+            c.base_location[j] = subject[j] - 225 * forward[j] + 38 * right[j] + 24 * up[j];
+            c.location[j] = c.base_location[j] + (first ? -3.2 : 3.2) * right[j];
+        }
+        c.xr_eyes[0].position = {-.032F, 1.65F, .03F};
+        c.xr_eyes[1].position = {.032F, 1.65F, .03F};
+        slot = c.xr_eyes[first ? 0 : 1];
+        return c;
+    }
+
+    auto pair(double pitch, double yaw, double dp, double dy, bool rotation, bool target) {
+        const auto first = sample(true, pitch, yaw, pitch, yaw, rotation, target);
+        check(!held.observe(first, true, true, slot), "first eye retains the game view");
+        second = sample(false, pitch + dp, yaw + dy, pitch, yaw, rotation, target);
+        return held.observe(second, false, true, slot);
+    }
+};
+
+void held_orbit_test(bool use_rotation, bool use_target, double pitch_step, double yaw_step) {
+    OrbitSequence seq;
+    for (int i = 0; i < 6; ++i)
+        seq.pair(2 * i * pitch_step, 2 * i * yaw_step, pitch_step, yaw_step, use_rotation, use_target);
+    auto check_turn = [&](double pitch, double yaw, double dp, double dy) {
+        const auto correction = seq.pair(pitch, yaw, dp, dy, use_rotation, use_target);
+        check(correction.has_value(), "validated moving source supplies a held-eye correction");
+        if (!correction) return;
+        check(near(correction->pitch, dp, .06) && near(correction->yaw, dy, .06),
+            "held-eye correction matches current motion including a stop or reversal");
+        check(correction->source == (use_rotation ? 1u : 2u), "held-eye correction identifies the verified source");
+
+        // Add independent head translation and rotation before correction.
+        // The analytic camera carries the same local tracking into its true
+        // engine basis; neither eye may add the orbit translation a second time.
+        const auto engine = xrfg::uevr_engine_to_world(seq.second, OrbitSequence::subject);
+        auto actual_camera = seq.second; actual_camera.base_rotation = {pitch + dp, yaw + dy, 0};
+        const auto actual_engine = xrfg::uevr_engine_to_world(actual_camera, OrbitSequence::subject);
+        const auto projection = xrfg::uevr_projection(-.765135F,.765135F,.686595F,-.686595F,10);
+        xrfg::UevrXrPose tracking{}; tracking.orientation = {0, .04361939F, 0, .99904822F};
+        for (float eye : {-.032F,.032F}) {
+            tracking.position = {eye + .09F, .04F, -.07F};
+            const auto eye_local = xrfg::uevr_eye_to_eye({}, tracking, 100);
+            const auto view = xrfg::uevr_multiply(eye_local, engine);
+            const auto expected = xrfg::uevr_multiply(eye_local, actual_engine);
+            const auto composed = xrfg::uevr_apply_game_turn(view, engine, correction->pitch, correction->yaw,
+                seq.second.base_rotation);
+            for (const auto& point : std::array<std::array<float,4>,2>{{{0,0,0,1},{250,40,65,1}}}) {
+                const auto clip = transform(projection, transform(xrfg::uevr_rigid_inverse(composed), point));
+                const auto ref = transform(projection, transform(xrfg::uevr_rigid_inverse(expected), point));
+                check(std::abs(clip[0]/clip[3]-ref[0]/ref[3])*1598 < 1 &&
+                      std::abs(clip[1]/clip[3]-ref[1]/ref[3])*1364 < 1,
+                    "stationary pawn and environment project within one pixel with tracked stereo eyes");
+            }
+        }
+    };
+    check_turn(12*pitch_step,12*yaw_step,pitch_step,yaw_step);
+    check_turn(14*pitch_step,14*yaw_step,-pitch_step,-yaw_step);
+    check_turn(12*pitch_step,12*yaw_step,0,0);
+}
+
+void held_orbit_rejections() {
+    OrbitSequence seq;
+    for (int i=0;i<6;++i) seq.pair(0,4*i,0,2,true,true);
+    const auto first = seq.sample(true,0,24,0,24,true,true);
+    seq.held.observe(first,true,true,seq.slot);
+    const auto second = seq.sample(false,0,26,0,24,true,true);
+    auto rejects = [&](xrfg::UevrEyeCamera other, bool relocated) {
+        auto held = seq.held;
+        return !held.observe(other,false,relocated,seq.slot);
+    };
+    xrfg::UevrHeldCamera unpaired;
+    check(!unpaired.observe(second,false,true,seq.slot), "an isolated second view cannot supply an orbit anchor");
+    auto moved_head = seq.slot;
+    moved_head.orientation = {0, .04361939F, 0, .99904822F};
+    auto isolated = seq.held;
+    check(!isolated.observe(second,false,true,moved_head), "live head turning cannot be consumed as stick movement");
+    auto stale = second; stale.game_frame = first.game_frame;
+    check(rejects(stale,true), "duplicate game frame cannot supply fresh held-eye movement");
+    auto old = second; old.ticks = first.ticks + 200;
+    check(rejects(old,true), "an old camera sample is not reused across a delayed view");
+    auto missing_view = second; ++missing_view.sequence;
+    check(rejects(missing_view,true), "a missed view cannot reuse an unrelated first camera");
+    auto wrong_pair = second; ++wrong_pair.xr_time;
+    check(rejects(wrong_pair,true), "different XR pair cannot validate held-eye movement");
+    auto missing = second; missing.game_rotation_valid = missing.orbit_target_valid = false;
+    check(rejects(missing,true), "missing camera and target preserve the existing fallback");
+    auto changed = second; ++changed.game_camera; ++changed.orbit_target_id;
+    check(rejects(changed,true), "switching camera and actor invalidates prior qualification");
+    check(rejects(second,false), "a view without relocation leaves fallback in control");
+}
+
+
+void held_mixed_axes_test() {
+    OrbitSequence seq;
+    auto pair = [&](double pitch, double yaw, double dp, double dy) {
+        const auto first = seq.sample(true, pitch, yaw, pitch, yaw, true, true);
+        seq.held.observe(first, true, true, seq.slot);
+        auto second = seq.sample(false, pitch + dp, yaw + dy, pitch, yaw, true, true);
+        // This camera manager exposes live yaw and pair-held pitch. The
+        // independent shoulder-orbit sample is needed only for pitch.
+        second.game_rotation[0] = pitch;
+        return seq.held.observe(second, false, true, seq.slot);
+    };
+    for (int i = 0; i < 6; ++i) pair(2*i,4*i,1,2);
+    const auto both = pair(12,24,-1,-2);
+    check(both && both->source == 3 && both->axes == 3 &&
+        near(both->pitch,-1,.06) && near(both->yaw,-2,.06),
+        "independent axes use live yaw and orbit pitch in the same reversal");
+}
+
 }
 
 int main() {
     using namespace xrfg;
+    held_orbit_test(true,false,0,3.0);
+    held_orbit_test(false,true,0,-3.0);
+    held_orbit_test(true,false,1.5,0);
+    held_orbit_test(false,true,-1.5,0);
+    held_orbit_rejections();
+    held_mixed_axes_test();
     // FRotator axes: yaw 90 looks along +Y, right is -X; pitch 90 looks up.
     {
         std::array<double, 3> f{}, r{}, u{};

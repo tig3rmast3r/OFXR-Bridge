@@ -50,9 +50,16 @@ UevrCameraFeed& uevr_camera_feed() {
 thread_local std::array<double, 3> t_uevr_base_location{};
 thread_local std::array<double, 3> t_uevr_base_rotation{};
 thread_local bool t_uevr_base_valid{};
-struct UevrGameYaw { double yaw{}; std::uintptr_t camera{}; std::uint64_t frame{}; ULONGLONG ticks{}; bool valid{}; };
+struct UevrGameYaw {
+    std::array<double, 3> rotation{}, orbit_target{};
+    double yaw{};
+    std::uintptr_t camera{}, orbit_target_id{};
+    std::uint64_t frame{};
+    ULONGLONG ticks{};
+    bool valid{}, rotation_valid{}, orbit_target_valid{};
+};
 thread_local UevrGameYaw t_uevr_game_yaw{};
-struct UevrGameFrame { std::uint64_t serial{}; ULONGLONG ticks{}; };
+struct UevrGameFrame { std::uint64_t serial{}; ULONGLONG ticks{}; bool sample_orbit_target{}; };
 thread_local UevrGameFrame t_uevr_game_frame{};
 thread_local std::chrono::steady_clock::time_point t_uevr_draw_started{};
 thread_local std::chrono::steady_clock::time_point t_uevr_post_wake_time{};
@@ -100,46 +107,74 @@ const UEVR_PluginInitializeParam* uevr_api() noexcept {
 
 #include "uevr_stock_bootstrap.inc"
 
-// A const Unreal getter inside the game-thread viewport draw. Reflect and
-// validate the return layout rather than assuming UE4 floats or UE5 doubles.
-// No game/UEVR value is changed and no UObject is retained across callbacks.
-UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api) noexcept {
+// Both const Unreal getters return one POD triple: pitch/yaw/roll or X/Y/Z.
+// Validate the function's entire parameter buffer before invoking it. A getter
+// that leaves its output untouched must not become a valid origin or angle.
+std::optional<std::array<double, 3>> uevr_read_triple(const UEVR_SDKData& sdk,
+    UEVR_UObjectHandle object, const wchar_t* name) {
+    if (!object) return {};
+    const auto klass = sdk.uobject->get_class(object);
+    if (!klass) return {};
+    const auto function = sdk.ustruct->find_function(reinterpret_cast<UEVR_UStructHandle>(klass), name);
+    if (!function) return {};
+    const auto type = reinterpret_cast<UEVR_UStructHandle>(function);
+    const auto result = sdk.ustruct->find_property(type, L"ReturnValue");
+    const auto bytes = sdk.ustruct->get_properties_size(type);
+    using Floats = std::array<float, 3>;
+    using Doubles = std::array<double, 3>;
+    static_assert(sizeof(Floats) == sizeof(UEVR_Rotatorf) && sizeof(Floats) == sizeof(UEVR_Vector3f));
+    static_assert(sizeof(Doubles) == sizeof(UEVR_Rotatord) && sizeof(Doubles) == sizeof(UEVR_Vector3d));
+    if (!result || !sdk.fproperty->is_return_param(result) || sdk.fproperty->get_offset(result) != 0 ||
+        (bytes != sizeof(Floats) && bytes != sizeof(Doubles))) return {};
+    alignas(16) std::array<std::byte, sizeof(Doubles)> parameters;
+    parameters.fill(std::byte{0xff}); // NaN for both float and double.
+    sdk.uobject->process_event(object, function, parameters.data());
+    if (bytes == sizeof(Doubles)) {
+        Doubles values{};
+        std::memcpy(values.data(), parameters.data(), sizeof(values));
+        return values;
+    }
+    Floats values{};
+    std::memcpy(values.data(), parameters.data(), sizeof(values));
+    return Doubles{values[0], values[1], values[2]};
+}
+
+UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api, bool sample_orbit_target = false) noexcept {
     UevrGameYaw out{};
     if (!api || !api->sdk) return out;
     const auto* sdk = api->sdk;
-    if (!sdk->functions || !sdk->functions->get_player_controller || !sdk->uobject ||
-        !sdk->uobject->get_property_data || !sdk->uobject->get_class || !sdk->uobject->process_event ||
+    if (!sdk->functions || !sdk->uobject || !sdk->uobject->get_class || !sdk->uobject->process_event ||
         !sdk->ustruct || !sdk->ustruct->find_function || !sdk->ustruct->find_property ||
         !sdk->ustruct->get_properties_size || !sdk->fproperty || !sdk->fproperty->get_offset ||
         !sdk->fproperty->is_return_param) return out;
     try {
-        const auto player = sdk->functions->get_player_controller(0);
-        if (!player) return out;
-        const auto* property = sdk->uobject->get_property_data(player, L"PlayerCameraManager");
-        if (!property) return out;
-        UEVR_UObjectHandle manager{}; std::memcpy(&manager, property, sizeof(manager));
-        if (!manager) return out;
-        const auto klass = sdk->uobject->get_class(manager);
-        if (!klass) return out;
-        const auto function = sdk->ustruct->find_function(reinterpret_cast<UEVR_UStructHandle>(klass), L"GetCameraRotation");
-        if (!function) return out;
-        const auto function_struct = reinterpret_cast<UEVR_UStructHandle>(function);
-        const auto result = sdk->ustruct->find_property(function_struct, L"ReturnValue");
-        const int bytes = sdk->ustruct->get_properties_size(function_struct);
-        if (!result || !sdk->fproperty->is_return_param(result) || sdk->fproperty->get_offset(result) != 0 ||
-            (bytes != sizeof(UEVR_Rotatorf) && bytes != sizeof(UEVR_Rotatord))) return out;
-        alignas(16) std::array<std::byte, sizeof(UEVR_Rotatord)> parameters{};
-        sdk->uobject->process_event(manager, function, parameters.data());
-        if (bytes == sizeof(UEVR_Rotatord)) {
-            UEVR_Rotatord rotation{}; std::memcpy(&rotation, parameters.data(), sizeof(rotation));
-            out.yaw = rotation.yaw;
-        } else {
-            UEVR_Rotatorf rotation{}; std::memcpy(&rotation, parameters.data(), sizeof(rotation));
-            out.yaw = rotation.yaw;
+        if (sdk->functions->get_player_controller && sdk->uobject->get_property_data) {
+            const auto player = sdk->functions->get_player_controller(0);
+            const auto property = player ? sdk->uobject->get_property_data(player, L"PlayerCameraManager") : nullptr;
+            UEVR_UObjectHandle manager{};
+            if (property) std::memcpy(&manager, property, sizeof(manager));
+            if (const auto rotation = uevr_read_triple(*sdk, manager, L"GetCameraRotation")) {
+                const auto angle = [](double value) { return std::isfinite(value) && std::abs(value) <= 36'000; };
+                out.rotation = *rotation;
+                out.rotation_valid = std::all_of(rotation->begin(), rotation->end(), angle);
+                out.yaw = (*rotation)[1];
+                out.valid = angle(out.yaw);
+                out.camera = reinterpret_cast<std::uintptr_t>(manager);
+            }
         }
-        out.valid = std::isfinite(out.yaw) && std::abs(out.yaw) <= 36'000;
-        out.camera = reinterpret_cast<std::uintptr_t>(manager);
-    } catch (...) { out = {}; }
+    } catch (...) {}
+    if (sample_orbit_target && sdk->functions->get_local_pawn) {
+        try {
+            const auto pawn = sdk->functions->get_local_pawn(0);
+            if (const auto location = uevr_read_triple(*sdk, pawn, L"K2_GetActorLocation")) {
+                if (std::all_of(location->begin(), location->end(), [](double value) { return std::isfinite(value); })) {
+                    out.orbit_target = *location;
+                    out.orbit_target_id = reinterpret_cast<std::uintptr_t>(pawn);
+                    out.orbit_target_valid = true;
+                }
+            }
+        } catch (...) {}
+    }
     return out;
 }
 
@@ -164,13 +199,16 @@ void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewp
     const bool aer_yaw_active = uevr_camera_feed().aer_yaw_active.load(std::memory_order_relaxed);
     if (!osr_active && !aer_yaw_active) return;
     const auto control = xrfg::embedded::snapshot();
-    if (!control.desired.enabled || (!aer_yaw_active && !control.desired.hybrid)) return;
-    t_uevr_game_frame = {++next_frame, GetTickCount64()};
+    const bool standalone_osr = osr_active && !control.desired.enabled;
+    if (!standalone_osr && (!control.desired.enabled || (!aer_yaw_active && !control.desired.hybrid))) return;
+    t_uevr_game_frame = {++next_frame, GetTickCount64(), standalone_osr};
 }
 
 void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle fviewport, UEVR_FCanvasHandle canvas) {
     const bool bootstrap_pulsed = uevr_stock_bootstrap::draw.pulse;
     uevr_stock_bootstrap::after_draw(viewport, fviewport, canvas);
+    t_uevr_game_frame = {};
+    t_uevr_game_yaw = {};
     if (!bootstrap_pulsed && t_uevr_draw_is_eye0 &&
         !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
         t_uevr_draw_is_eye0 = false;
@@ -198,12 +236,15 @@ void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FView
 }
 
 void uevr_sample_game_yaw(const UEVR_PluginInitializeParam* api) noexcept {
-    t_uevr_game_yaw = {};
     const auto now = GetTickCount64();
     if (!t_uevr_game_frame.serial || now < t_uevr_game_frame.ticks ||
-        now - t_uevr_game_frame.ticks > 200) return;
+        now - t_uevr_game_frame.ticks > 200) {
+        t_uevr_game_yaw = {};
+        return;
+    }
+    if (t_uevr_game_yaw.frame == t_uevr_game_frame.serial) return;
     const auto started = std::chrono::steady_clock::now();
-    t_uevr_game_yaw = uevr_read_game_yaw(api);
+    t_uevr_game_yaw = uevr_read_game_yaw(api, t_uevr_game_frame.sample_orbit_target);
     t_uevr_game_yaw.frame = t_uevr_game_frame.serial;
     t_uevr_game_yaw.ticks = now;
     // 1423: getter availability, its CPU microseconds and viewport serial.
@@ -294,12 +335,17 @@ void uevr_post_view_offset(UEVR_StereoRenderingDeviceHandle, int, float world_to
         }
         camera.world_to_meters = world_to_meters;
         camera.ticks = GetTickCount64();
-        if (t_uevr_game_yaw.valid && camera.ticks >= t_uevr_game_yaw.ticks &&
+        if (t_uevr_game_yaw.frame && camera.ticks >= t_uevr_game_yaw.ticks &&
             camera.ticks - t_uevr_game_yaw.ticks <= 200) {
             camera.game_yaw = t_uevr_game_yaw.yaw;
             camera.game_camera = t_uevr_game_yaw.camera;
             camera.game_frame = t_uevr_game_yaw.frame;
-            camera.game_yaw_valid = true;
+            camera.game_yaw_valid = t_uevr_game_yaw.valid;
+            camera.game_rotation = t_uevr_game_yaw.rotation;
+            camera.game_rotation_valid = t_uevr_game_yaw.rotation_valid;
+            camera.orbit_target = t_uevr_game_yaw.orbit_target;
+            camera.orbit_target_id = t_uevr_game_yaw.orbit_target_id;
+            camera.orbit_target_valid = t_uevr_game_yaw.orbit_target_valid;
         }
         for (const double v : camera.location) if (!std::isfinite(v)) return;
         for (const double v : camera.rotation) if (!std::isfinite(v)) return;
@@ -482,6 +528,7 @@ struct UevrAfrOsrState {
     std::uint64_t pair_game_frame{};
     unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_status{};
     bool pair_game_valid{};
+    xrfg::UevrHeldCamera held_camera;
     // The pair's first frame: its camera and the head pose it was rendered
     // for, which the second frame must agree with.
     xrfg::UevrMatrix pair_view{};
@@ -532,6 +579,7 @@ void uevr_afr_source_gap(UevrAfrOsrState& afr) noexcept {
     afr.pair_view_valid = afr.pair_yaw_valid = afr.pair_head_valid = false;
     afr.pair_game_valid = false;
     afr.game_yaw_matches = afr.game_yaw_motion_checks = 0;
+    afr.held_camera = {};
 }
 
 void uevr_afr_reset_sources(UevrAfrOsrState& afr) {
@@ -1211,11 +1259,16 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     // Head relocation and pair-world alignment remain independent of stick prediction.
     double extra_yaw = 0;
     double carried = 0;
+    if (frame.reset || !camera || session.menu_enabled) afr.held_camera = {};
     if (camera) {
         const double base_yaw = camera->base_rotation[1];
         extra_yaw = uevr_afr_stick_yaw(session, afr, *camera, relocated, carried,
             xrfg::uevr_xr_yaw_degrees(uevr_xr_pose(slot[0]).orientation));
-        if (extra_yaw != 0) {
+        std::optional<xrfg::UevrHeldCamera::Correction> measured;
+        if (!session.menu_enabled && !frame.reset)
+            measured = afr.held_camera.observe(*camera, afr.eye_releases == 0, frame.relocate_same,
+                uevr_xr_pose(slot[0]));
+        if (!measured && extra_yaw != 0) {
             frame.destination_view_to_world = xrfg::uevr_yaw_about_up(frame.destination_view_to_world, extra_yaw);
             frame.same_view_to_world = xrfg::uevr_yaw_about_up(frame.same_view_to_world, extra_yaw);
             frame.destination_engine_to_world = xrfg::uevr_yaw_about_up(frame.destination_engine_to_world, extra_yaw);
@@ -1260,6 +1313,41 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
         // c = float bits of the share of the engine's step the head carried
         // (pair's first frame, else 0) << 32 | float bits of this view's engine yaw.
         const auto bits = [](float v) { std::uint32_t b{}; std::memcpy(&b, &v, sizeof(b)); return static_cast<std::uint64_t>(b); };
+        if (measured) {
+            if (measured->axes & 2u) extra_yaw = measured->yaw;
+            const auto turn = [&](const xrfg::UevrMatrix& view) {
+                return xrfg::uevr_apply_game_turn(view, frame.source_engine_to_world,
+                    measured->pitch, extra_yaw, camera->base_rotation);
+            };
+            // Correct the common display view after pair alignment. The input
+            // camera continues to describe exactly what the game rendered.
+            frame.destination_view_to_world = turn(frame.destination_view_to_world);
+            frame.same_view_to_world = turn(frame.same_view_to_world);
+            frame.destination_engine_to_world = turn(frame.destination_engine_to_world);
+        }
+        // 1426: source mask and axes, applied UE pitch/yaw, viewport frame.
+        if (!session.menu_enabled) {
+            const auto code = measured ? (measured->source | (measured->axes << 4)) : 0;
+            const auto applied = (bits(static_cast<float>(measured ? measured->pitch : 0)) << 32) |
+                bits(static_cast<float>(extra_yaw));
+            if (afr.eye_releases != 0)
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+                    code, 1426, applied, camera->game_frame);
+            if (xrfg::two_frame_capture_images_active()) {
+                const auto time = static_cast<std::uint64_t>(afr.application_display_time);
+                xrfg::two_frame_capture_timeline("uevr_held_camera", code | (afr.eye_releases != 0 ? 256u : 0u),
+                    guide->publication, time, applied);
+                xrfg::two_frame_capture_timeline("uevr_game_rotation", camera->game_rotation_valid,
+                    camera->game_frame, time, (bits(static_cast<float>(camera->game_rotation[0])) << 32) |
+                    bits(static_cast<float>(camera->game_rotation[1])));
+                if (camera->orbit_target_valid) {
+                    const auto relative = [&](unsigned i) { return bits(static_cast<float>(
+                        camera->orbit_target[i] - camera->base_location[i])); };
+                    xrfg::two_frame_capture_timeline("uevr_camera_to_pawn", relative(2), camera->game_frame,
+                        time, (relative(0) << 32) | relative(1));
+                }
+            }
+        }
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1413,
             (bits(static_cast<float>(afr.pair_yaw_step)) << 32) | bits(static_cast<float>(extra_yaw)),
             (bits(static_cast<float>(carried)) << 32) | bits(static_cast<float>(base_yaw)));

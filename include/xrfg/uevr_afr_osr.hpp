@@ -170,6 +170,9 @@ struct UevrEyeCamera {
     std::uintptr_t game_camera{};
     std::uint64_t game_frame{};
     bool game_yaw_valid{};
+    std::array<double, 3> game_rotation{}, orbit_target{};
+    std::uintptr_t orbit_target_id{};
+    bool game_rotation_valid{}, orbit_target_valid{};
 };
 
 // FRotationMatrix axes: X forward, Y right, Z up, in world space.
@@ -211,6 +214,127 @@ inline UevrMatrix uevr_engine_to_world(const UevrEyeCamera& camera,
     engine.rotation = camera.base_rotation;
     return uevr_view_to_world(engine, origin);
 }
+
+// Both output eyes share the current gameplay camera's pivot. The game has
+// already moved that pivot on this tick, even when UEVR held its rotation.
+inline UevrMatrix uevr_apply_game_turn(const UevrMatrix& view, const UevrMatrix& engine,
+    double pitch, double yaw, const std::array<double, 3>& base_rotation) noexcept {
+    UevrEyeCamera target{};
+    target.rotation = {base_rotation[0] + pitch, base_rotation[1] + yaw, base_rotation[2]};
+    const auto turn = uevr_turn_between(engine, uevr_view_to_world(target, {}));
+    auto out = uevr_turn_in_place(view, turn);
+    for (int j = 0; j < 3; ++j) {
+        out[12+j] = engine[12+j];
+        for (int i = 0; i < 3; ++i) out[12+j] += (view[12+i] - engine[12+i]) * turn[3*i+j];
+    }
+    return out;
+}
+
+class UevrHeldCamera {
+    using Angles = std::array<double, 2>; // pitch, yaw
+    UevrEyeCamera first_{};
+    UevrXrPose slot_{};
+    std::array<unsigned, 2> orbit_matches_{}, rotation_matches_{}, advancing_{};
+
+    // Keep the pawn at its measured camera-local bearing. A shoulder camera
+    // can put it to one side and below centre. Resolve pitch before yaw so
+    // vertical orbits do not add a spurious turn toward a side-offset pawn.
+    static std::optional<Angles> orbit(const UevrEyeCamera& a, const UevrEyeCamera& b) noexcept {
+        if (!a.orbit_target_valid || !b.orbit_target_valid || !a.orbit_target_id ||
+            a.orbit_target_id != b.orbit_target_id || !(a.world_to_meters > 0) ||
+            a.world_to_meters != b.world_to_meters) return {};
+        std::array<double, 3> prev{}, now{};
+        for (unsigned i = 0; i < 3; ++i) {
+            prev[i] = a.orbit_target[i] - a.base_location[i];
+            now[i] = b.orbit_target[i] - b.base_location[i];
+        }
+        const double r = std::hypot(prev[0], prev[1], prev[2]), s = std::hypot(now[0], now[1], now[2]);
+        const double unit = a.world_to_meters;
+        if (!(r > .65 * unit && r < 15 * unit && s > .85 * r && s < 1.15 * r &&
+            std::hypot(prev[0],prev[1]) > .45 * unit)) return {};
+        constexpr double rad = 3.14159265358979323846 / 180;
+        const double yaw = a.base_rotation[1] * rad;
+        const double forward = (prev[0]*std::cos(yaw) + prev[1]*std::sin(yaw)) / r;
+        const double side = (-prev[0]*std::sin(yaw) + prev[1]*std::cos(yaw)) / r;
+        const double z = prev[2] / r;
+        const double sin_pitch = now[2] / (s * std::hypot(forward, z));
+        if (!(forward > .25 && std::abs(sin_pitch) < .99)) return {};
+        const double pitch = std::asin(sin_pitch) - std::atan2(z, forward);
+        const double new_yaw = std::atan2(now[1], now[0]) - std::atan2(side, forward*std::cos(pitch) - z*std::sin(pitch));
+        return Angles{pitch/rad, uevr_wrap_degrees((new_yaw - yaw)/rad)};
+    }
+    static bool valid_rotation(const UevrEyeCamera& c) noexcept {
+        return c.game_camera && c.game_rotation_valid && std::isfinite(c.game_rotation[0]) &&
+            std::isfinite(c.game_rotation[1]) && std::abs(c.game_rotation[0]) < 36000 && std::abs(c.game_rotation[1]) < 36000;
+    }
+    static bool quiet_head(const UevrXrPose& a, const UevrXrPose& b) noexcept {
+        double dot = 0, aa = 0, bb = 0;
+        for (int i=0; i<4; ++i) {
+            dot += double(a.orientation[i])*b.orientation[i];
+            aa += double(a.orientation[i])*a.orientation[i]; bb += double(b.orientation[i])*b.orientation[i];
+        }
+        return aa>0 && bb>0 && dot*dot >= .99999067*aa*bb; // at most .35 degrees
+    }
+    static void qualify(unsigned& matches, double estimate, double actual) noexcept {
+        if (!std::isfinite(estimate) || std::abs(actual) >= 20 ||
+            std::abs(estimate-actual) > .35 + .20*std::abs(actual)) matches = 0;
+        else if (std::abs(actual) > .25) matches = std::min(3u, matches+1);
+    }
+public:
+    struct Correction { double pitch{}, yaw{}; unsigned source{}, axes{}; };
+    std::optional<Correction> observe(const UevrEyeCamera& c, bool first_eye, bool relocated,
+        const UevrXrPose& slot) noexcept {
+        if (!relocated || !c.xr_valid || !c.xr_time || !c.game_frame || !c.sequence ||
+            !(std::abs(c.base_rotation[0]) <= 36000 && std::abs(c.base_rotation[1]) <= 36000 &&
+              std::abs(c.base_rotation[2]) <= 36000)) {
+            *this = {}; return {};
+        }
+        const bool same_manager = c.game_camera == first_.game_camera && (c.game_camera ||
+            (c.orbit_target_id && c.orbit_target_id == first_.orbit_target_id));
+        const bool linked = first_.game_frame && c.ticks >= first_.ticks && c.ticks-first_.ticks <= 150 &&
+            c.game_frame > first_.game_frame && c.game_frame-first_.game_frame == (first_eye ? 2u : 1u) &&
+            c.sequence > first_.sequence && c.sequence-first_.sequence == (first_eye ? 2u : 1u);
+        if (first_eye) {
+            if (!linked || !same_manager) { orbit_matches_ = {}; rotation_matches_ = {}; advancing_ = {}; }
+            else {
+                const auto angle = orbit(first_, c);
+                for (unsigned axis=0; axis<2; ++axis) {
+                    const double actual = uevr_wrap_degrees(c.base_rotation[axis] - first_.base_rotation[axis]);
+                    if (angle) qualify(orbit_matches_[axis], (*angle)[axis], actual);
+                    else orbit_matches_[axis] = 0;
+                    if (valid_rotation(c) && valid_rotation(first_))
+                        qualify(rotation_matches_[axis], uevr_wrap_degrees(c.game_rotation[axis]-first_.game_rotation[axis]), actual);
+                    else rotation_matches_[axis] = 0;
+                    if (!rotation_matches_[axis]) advancing_[axis] = 0;
+                }
+            }
+            first_ = c; slot_ = slot; return {};
+        }
+        if (!linked || !same_manager || first_.xr_time != c.xr_time || !quiet_head(slot_,slot)) return {};
+        const auto angle = orbit(first_, c);
+        Correction out{};
+        for (unsigned axis=0; axis<2; ++axis) {
+            if (std::abs(uevr_wrap_degrees(c.base_rotation[axis]-first_.base_rotation[axis])) > .02) continue;
+            const bool can_orbit = angle && orbit_matches_[axis] >= 2 && std::abs((*angle)[axis]) < 20;
+            double observed = 0;
+            bool can_measure = valid_rotation(c) && valid_rotation(first_) && rotation_matches_[axis] >= 2;
+            if (can_measure) {
+                observed = uevr_wrap_degrees(c.game_rotation[axis]-first_.game_rotation[axis]);
+                if (std::abs(observed) >= 20) advancing_[axis] = 0;
+                else if (std::abs(observed) > .1) advancing_[axis] = std::min(2u,advancing_[axis]+1);
+                can_measure = advancing_[axis] >= 2;
+            }
+            // Some camera managers publish the pair-held rotation too. An
+            // independently validated orbit still follows the current tick.
+            if (can_orbit && std::abs(observed)<.05 && std::abs((*angle)[axis])>.5) can_measure = false;
+            if (!can_measure && !can_orbit) continue;
+            const double degrees = can_measure ? observed : (*angle)[axis];
+            (axis == 0 ? out.pitch : out.yaw) = degrees;
+            out.axes |= 1u << axis; out.source |= can_measure ? 1u : 2u;
+        }
+        return out.axes ? std::optional<Correction>{out} : std::nullopt;
+    }
+};
 
 // Reversed infinite projection of a field given by the tangents of its edges.
 inline UevrMatrix uevr_projection_tangents(float l, float r, float u, float d, float near_plane) noexcept {

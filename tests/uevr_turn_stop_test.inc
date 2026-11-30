@@ -1,5 +1,8 @@
 namespace uevr_turn_stop_fixture {
 static double getter_yaw;
+static bool pawn_available = true;
+static int target_calls;
+static UEVR_UObjectHandle pawn = reinterpret_cast<UEVR_UObjectHandle>(0x66);
 static int getter_bytes=sizeof(UEVR_Rotatord), getter_calls;
 static UEVR_UObjectHandle manager=reinterpret_cast<UEVR_UObjectHandle>(0x22);
 }
@@ -11,16 +14,32 @@ static int uevr_turn_stop_test() {
     UEVR_SDKData sdk{}; UEVR_PluginInitializeParam api{};
     sdk.functions=&functions; sdk.uobject=&object; sdk.ustruct=&structure; sdk.fproperty=&property; api.sdk=&sdk;
     functions.get_player_controller=+[](int)->UEVR_UObjectHandle { return reinterpret_cast<UEVR_UObjectHandle>(0x11); };
+    functions.get_local_pawn = +[](int index) -> UEVR_UObjectHandle {
+        return index == 0 && pawn_available ? pawn : nullptr;
+    };
     object.get_property_data=+[](UEVR_UObjectHandle,const wchar_t* name)->void* {
         return std::wcscmp(name,L"PlayerCameraManager")==0?&manager:nullptr;
     };
     object.get_class=+[](UEVR_UObjectHandle)->UEVR_UClassHandle { return reinterpret_cast<UEVR_UClassHandle>(0x33); };
-    object.process_event=+[](UEVR_UObjectHandle,UEVR_UFunctionHandle,void* parameters) {
+    object.process_event=+[](UEVR_UObjectHandle object,UEVR_UFunctionHandle method,void* parameters) {
+        if (object == pawn && method == reinterpret_cast<UEVR_UFunctionHandle>(0x67)) {
+            ++target_calls;
+            if (getter_bytes == sizeof(UEVR_Vector3d)) {
+                const UEVR_Vector3d position{483.25, -77.5, 216.75};
+                std::memcpy(parameters, &position, sizeof(position));
+            } else {
+                const UEVR_Vector3f position{483.25F, -77.5F, 216.75F};
+                std::memcpy(parameters, &position, sizeof(position));
+            }
+            return;
+        }
         ++getter_calls;
-        if(getter_bytes==sizeof(UEVR_Rotatord)) {const UEVR_Rotatord value{0,getter_yaw,0};std::memcpy(parameters,&value,sizeof(value));}
-        else {const UEVR_Rotatorf value{0,float(getter_yaw),0};std::memcpy(parameters,&value,sizeof(value));}
+        if(getter_bytes==sizeof(UEVR_Rotatord)) {const UEVR_Rotatord value{12.5,getter_yaw,-3.25};std::memcpy(parameters,&value,sizeof(value));}
+        else {const UEVR_Rotatorf value{12.5F,float(getter_yaw),-3.25F};std::memcpy(parameters,&value,sizeof(value));}
     };
     structure.find_function=+[](UEVR_UStructHandle,const wchar_t* name)->UEVR_UFunctionHandle {
+        if (std::wcscmp(name, L"K2_GetActorLocation") == 0)
+            return reinterpret_cast<UEVR_UFunctionHandle>(0x67);
         return std::wcscmp(name,L"GetCameraRotation")==0?reinterpret_cast<UEVR_UFunctionHandle>(0x44):nullptr;
     };
     structure.find_property=+[](UEVR_UStructHandle,const wchar_t* name)->UEVR_FPropertyHandle {
@@ -31,9 +50,28 @@ static int uevr_turn_stop_test() {
     property.get_offset=+[](UEVR_FPropertyHandle)->int {return 0;};
     for(int size:{int(sizeof(UEVR_Rotatorf)),int(sizeof(UEVR_Rotatord))}) {
         getter_bytes=size;getter_yaw=-174.25;
+        const int before = target_calls;
         const auto read=uevr_read_game_yaw(&api);
         check(read.valid && read.yaw==getter_yaw && read.camera==0x22,"reflected game-camera getter lost float/double yaw");
+        check(target_calls == before, "legacy yaw read does not call the pawn");
+        const auto full = uevr_read_game_yaw(&api, true);
+        check(full.rotation_valid && full.rotation == std::array<double, 3>{12.5, getter_yaw, -3.25},
+            "reflected UE4/UE5 game camera retains pitch, yaw and roll");
+        check(full.orbit_target_valid && full.orbit_target_id == reinterpret_cast<std::uintptr_t>(pawn) &&
+            full.orbit_target == std::array<double, 3>{483.25, -77.5, 216.75} && target_calls == before + 1,
+            "reflected UE4/UE5 local pawn location keeps its own identity and world position");
+        pawn_available = false;
+        const auto no_pawn = uevr_read_game_yaw(&api, true);
+        check(no_pawn.rotation_valid && !no_pawn.orbit_target_valid && target_calls == before + 1,
+            "an unavailable pawn cannot validate an orbit target or discard a good camera");
+        pawn_available = true;
     }
+    const auto original_manager = manager;
+    manager = nullptr;
+    const auto no_manager = uevr_read_game_yaw(&api, true);
+    check(!no_manager.rotation_valid && no_manager.orbit_target_valid,
+        "an unavailable game camera does not invalidate the independently sampled pawn");
+    manager = original_manager;
     const auto calls=getter_calls;getter_bytes=16;
     check(!uevr_read_game_yaw(&api).valid && getter_calls==calls,"unrecognized getter layout must bypass without calling game code");
     getter_bytes=sizeof(UEVR_Rotatord);getter_yaw=std::numeric_limits<double>::quiet_NaN();
@@ -41,6 +79,36 @@ static int uevr_turn_stop_test() {
     getter_yaw=std::numeric_limits<double>::max();
     check(!uevr_read_game_yaw(&api).valid,"out-of-range return must not enter angle wrapping");
     check(!uevr_read_game_yaw(nullptr).valid,"missing API must preserve prediction");
+
+    {
+        const auto previous = xrfg::embedded::snapshot().desired;
+        auto standalone = previous;
+        standalone.enabled = false;
+        standalone.hybrid = false;
+        check(xrfg::embedded::request(standalone), "disable frame generation in the private fixture");
+        auto& attached = xrfg::autonomous::uevr_osr_attached;
+        auto& aer_yaw = uevr_camera_feed().aer_yaw_active;
+        const auto previous_attachment = attached.exchange(true);
+        const auto previous_aer = aer_yaw.exchange(false);
+        getter_yaw = 23;
+        uevr_pre_viewport_draw(nullptr, nullptr, nullptr);
+        check(t_uevr_game_frame.serial && t_uevr_game_frame.sample_orbit_target,
+            "standalone OSR opens a fresh camera and pawn sample on viewport Draw");
+        uevr_sample_game_yaw(&api);
+        check(t_uevr_game_yaw.frame == t_uevr_game_frame.serial &&
+            t_uevr_game_yaw.rotation_valid && t_uevr_game_yaw.orbit_target_valid,
+            "standalone OSR binds both reflected samples to the viewport Draw");
+        uevr_post_viewport_draw(nullptr, nullptr, nullptr);
+        check(!t_uevr_game_frame.serial && !t_uevr_game_yaw.frame, "post Draw expires the samples");
+        attached.store(false);
+        uevr_pre_viewport_draw(nullptr, nullptr, nullptr);
+        check(!t_uevr_game_frame.serial && !t_uevr_game_frame.sample_orbit_target,
+            "a detached viewport with generation disabled leaves sampling inactive");
+        uevr_post_viewport_draw(nullptr, nullptr, nullptr);
+        aer_yaw.store(previous_aer);
+        attached.store(previous_attachment);
+        check(xrfg::embedded::request(previous), "restore the private fixture settings");
+    }
 
     // Emulate UEVR having replaced the incoming view with its held yaw:
     // the independent game-camera sample must stay bound to this one view.
@@ -57,6 +125,19 @@ static int uevr_turn_stop_test() {
         "a later viewport overwrote the frozen source's game camera");
     const auto sampled_calls=getter_calls;t_uevr_game_frame={101,0};uevr_sample_game_yaw(&api);
     check(!t_uevr_game_yaw.valid && getter_calls==sampled_calls,"stale Draw stamp queried game objects outside its frame");
+    getter_yaw = 35; t_uevr_game_frame = {102, GetTickCount64(), true};
+    uevr_sample_game_yaw(&api);
+    const auto rotation_calls = getter_calls, pawn_calls = target_calls;
+    getter_yaw = 42; uevr_sample_game_yaw(&api);
+    check(t_uevr_game_yaw.frame == 102 && t_uevr_game_yaw.rotation_valid &&
+        t_uevr_game_yaw.rotation[1] == 35 && t_uevr_game_yaw.orbit_target_valid &&
+        getter_calls == rotation_calls && target_calls == pawn_calls,
+        "multiple views of the same Draw reuse the original camera and pawn observations");
+    t_uevr_game_frame = {103, 0, true};
+    uevr_sample_game_yaw(&api);
+    check(!t_uevr_game_yaw.rotation_valid && !t_uevr_game_yaw.orbit_target_valid &&
+        getter_calls == rotation_calls && target_calls == pawn_calls,
+        "a stale Draw cannot query or inherit either camera observation");
     feed.queue.clear();t_uevr_game_yaw={};t_uevr_game_frame={};
 
     auto session=std::make_shared<SessionState>(std::make_shared<Dispatch>());
