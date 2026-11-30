@@ -41,8 +41,11 @@ constexpr Palette kDesktopPalette{rgb(0x0e121c),rgb(0x161c2a),rgb(0x1c2433),rgb(
     rgb(0xeef1f7),rgb(0x949eb2),rgb(0x70caff),rgb(0x0b1220),rgb(0x1b3a52),rgb(0x5ce08e),rgb(0xffc048),rgb(0xff6262),rgb(0x3a2f18),rgb(0x3f1f24)};
 struct Metrics {float metric,value,title,body,label,control,border,gap;};
 constexpr Metrics kHeadsetMetrics{40,22,24,18,16,44,2,8};
-constexpr Metrics kDesktopMetrics{34,19,20,15,13,36,1,6};
-constexpr float kRailWidth=188,kRailNarrow=64,kStatusWidth=232,kHeaderHeight=52,kFooterHeight=40;
+constexpr Metrics kDesktopMetrics{38,21,23,17,15,40,1,7};
+constexpr Metrics scaled_metrics(const Metrics& b,float s) {
+    return {b.metric*s,b.value*s,b.title*s,b.body*s,b.label*s,b.control*s,b.border,b.gap*s};
+}
+constexpr float kRailWidth=188,kRailWidthDesktop=212,kRailNarrow=64,kStatusWidth=232,kStatusWidthDesktop=256,kHeaderHeight=52,kHeaderHeightDesktop=64,kFooterHeight=44;
 constexpr float kNarrowWindow=860,kPad=16,kSwitchWidth=52,kSwitchHeight=28,kCardRadius=6;
 
 enum Face {face_sans,face_semibold,face_mono};
@@ -118,6 +121,7 @@ struct Panel {
     bool compact;
     const Palette& c;
     const Metrics& m;
+    float scale{1.F};
 };
 void offer_help(Panel& p,Help help) {
     p.ui.help_title=help.title;p.ui.help_body=help.body;
@@ -174,15 +178,16 @@ void group_title(const Panel& p,const char* text) {
 }
 void notice(const Panel& p,Tone tone,const char* text) {
     FaceScope scope(face_sans,p.m.label);
-    const float width=ImGui::GetContentRegionAvail().x,inner=width-48;
-    const auto height=ImGui::CalcTextSize(text,nullptr,false,inner).y+16;
+    const float icon=20.F*p.scale,pad=8.F*p.scale,left=38.F*p.scale;
+    const float width=ImGui::GetContentRegionAvail().x,inner=std::max(40.F,width-left-10.F*p.scale);
+    const auto height=ImGui::CalcTextSize(text,nullptr,false,inner).y+pad*2.F;
     const auto position=ImGui::GetCursorScreenPos();
     const auto color=tone==Tone::warn ? p.c.warn : tone==Tone::danger ? p.c.danger : tone==Tone::ok ? p.c.ok : p.c.ink;
     const auto fill=tone==Tone::warn ? p.c.warn_soft : tone==Tone::danger ? p.c.danger_soft : p.c.raised;
     auto* list=ImGui::GetWindowDrawList();
     list->AddRectFilled(position,{position.x+width,position.y+height},fill,kCardRadius);
-    draw_icon(list,{position.x+10,position.y+8},20,color,tone==Tone::idle ? Icon::help : tone_icon(tone));
-    ImGui::SetCursorScreenPos({position.x+38,position.y+8});
+    draw_icon(list,{position.x+10.F*p.scale,position.y+pad},icon,color,tone==Tone::idle ? Icon::help : tone_icon(tone));
+    ImGui::SetCursorScreenPos({position.x+left,position.y+pad});
     ImGui::PushStyleColor(ImGuiCol_Text,color);
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+inner);
     ImGui::TextUnformatted(text);
@@ -194,13 +199,13 @@ void notice(const Panel& p,Tone tone,const char* text) {
 void badge(const Panel& p,const char* text,ImVec2 position) {
     FaceScope scope(face_sans,p.m.label);
     const auto size=ImGui::CalcTextSize(text);
-    const float height=24,icon=14,width=size.x+icon+20;
+    const float icon=14.F*p.scale,height=std::max(24.F*p.scale,size.y+8.F*p.scale),width=size.x+icon+20.F*p.scale;
     position.y-=height*.5F;
     auto* list=ImGui::GetWindowDrawList();
     list->AddRectFilled(position,{position.x+width,position.y+height},p.c.warn_soft,4);
-    draw_icon(list,{position.x+7,position.y+5},icon,p.c.warn,Icon::restart);
+    draw_icon(list,{position.x+7.F*p.scale,position.y+(height-icon)*.5F},icon,p.c.warn,Icon::restart);
     ImGui::PushStyleColor(ImGuiCol_Text,p.c.warn);
-    ImGui::RenderText({position.x+icon+12,position.y+(height-size.y)*.5F},text);
+    ImGui::RenderText({position.x+icon+12.F*p.scale,position.y+(height-size.y)*.5F},text);
     ImGui::PopStyleColor();
 }
 // Left-hand label of a row, then the cursor placed for a right-aligned control.
@@ -424,17 +429,29 @@ void title(const Panel& p,const char* text) {
     ImGui::TextUnformatted(text);
 }
 // Right-aligned state with its icon, on the current line. right is in window coordinates.
-void state_pill(const Panel& p,Tone tone,const char* text,float right) {
-    FaceScope scope(face_semibold,p.m.body);
+void state_pill(const Panel& p,Tone tone,const char* text,float right,bool capsule=false) {
+    FaceScope scope(face_semibold,capsule?15.5F*p.scale:p.m.body);
     const auto size=ImGui::CalcTextSize(text);
-    constexpr float icon=20;
-    const float x=right-size.x-icon-6;
+    const float icon=capsule?18.F*p.scale:20.F;
+    const float gap=capsule?7.F*p.scale:6.F;
+    const float pad_x=capsule?13.F*p.scale:0.F;
+    const float pill_w=size.x+icon+gap+pad_x*2.F;
+    const float x=right-pill_w;
     ImGui::SameLine();
     ImGui::SetCursorPosX(x);
     const auto position=ImGui::GetCursorScreenPos();
     const float height=ImGui::GetFrameHeight();
-    draw_icon(ImGui::GetWindowDrawList(),{position.x,position.y+(height-icon)*.5F},icon,tone_color(p,tone),tone_icon(tone));
-    ImGui::SetCursorPosX(x+icon+6);
+    if(capsule) {
+        const float pill_h=34.F*p.scale;
+        const float top=position.y+(height-pill_h)*.5F;
+        const ImU32 bg=tone==Tone::ok?rgb(0x112a21):tone==Tone::warn?rgb(0x2d2412):tone==Tone::danger?rgb(0x3a1c22):rgb(0x161c2a);
+        const ImU32 border=tone==Tone::ok?rgb(0x2c6b47):tone==Tone::warn?rgb(0xb88628):tone==Tone::danger?rgb(0xff6262):rgb(0x2a344a);
+        auto* list=ImGui::GetWindowDrawList();
+        list->AddRectFilled({position.x,top},{position.x+pill_w,top+pill_h},bg,pill_h*.5F);
+        list->AddRect({position.x,top},{position.x+pill_w,top+pill_h},border,pill_h*.5F,0,1.F);
+    }
+    draw_icon(ImGui::GetWindowDrawList(),{position.x+pad_x,position.y+(height-icon)*.5F},icon,tone_color(p,tone),tone_icon(tone));
+    ImGui::SetCursorPosX(x+pad_x+icon+gap);
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text,tone_color(p,tone));
     ImGui::TextUnformatted(text);
@@ -459,9 +476,9 @@ constexpr Help kHelpDepth{"Depth search","Uses the game's depth to keep thin nea
 constexpr Help kHelpHud{"HUD fix","Keeps a HUD and cockpit instruments steady in generated frames, instead of smearing or doubling with the scene when you turn. The effect depends on the game: designed first for Star Citizen, and most useful at 3X and 4X. Uses additional GPU time."};
 constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full quality. If the driver rejects C, OFXR tries A. A saved request does not verify the model loaded by NVIDIA; global overrides may still apply."};
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
-constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
-constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross and Mutar mods, and may also work with other games that use alternate-eye rendering. These games render one eye at a time. AER Frame Gen uses frame generation to create the missing eye's image, giving you a view in both eyes with quality approaching full stereo rendering."};
+constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
+constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
+constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other games that use alternate-eye rendering. These games render one eye at a time. AER Frame Gen uses frame generation to create the missing eye's image, giving you a view in both eyes with quality approaching full stereo rendering."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -647,7 +664,7 @@ bool generation(Panel& p) {
     const auto saved=draft;
     ImGui::BeginDisabled(!controls_enabled);
     bool aer=controls_enabled && draft.ofr_enabled;
-    if(toggle_row(p,"AER Frame Gen (Luke Ross, Mutar...)","AER framegen",aer,kHelpOfr)) {
+    if(toggle_row(p,"AER Frame Gen (Luke Ross, UEVR, Mutar...)","AER framegen",aer,kHelpOfr)) {
         draft.ofr_enabled=aer;changed=true;
     }
     if(draft.advanced_mode) {
@@ -937,7 +954,7 @@ bool framewarp(Panel& p) {
     const bool osr=draft.luke_osr==2;
     const bool aer=draft.ofr_enabled && draft.enabled;
     const char* source=!state.connected ? "No active game" : r.luke_detected ? "Luke Ross detected" :
-        "No compatible Luke Ross game detected";
+        r.uevr_osr ? "UEVR Alternating/AFR detected" : "No compatible Luke Ross or UEVR AFR game detected";
     const bool active=!aer && state.connected && fresh && draft.afw_mode!=0 && r.afw_running && !r.afw_flat_scene;
     const char* activity=aer ? "Off (AER Frame Gen)" : draft.afw_mode==0 ? "Off" : active ? "Active" :
         state.connected&&fresh&&r.afw_flat_scene ? "2D scene (no stereo source)" : reconstruction_source(r)?"Waiting":"N/A";
@@ -968,6 +985,11 @@ bool framewarp(Panel& p) {
     reconstruction_setup(p,"Setup: Luke Ross",r.luke_detected,{
         "In the mod menu, set the render mode to Legacy AER.",
         "Turn off Camera rotation compensation where offered. With it on, turns in vehicles happen in steps."});
+    reconstruction_setup(p,"Setup: UEVR",r.uevr_osr,{
+        "Use the latest UEVR nightly with OpenXR selected.",
+        "Set Rendering Method to Alternating / AFR and keep Synchronization on Very Late (default).",
+        "Enable Ghosting Fix, and leave SplitScreen / SceneView compatibility fixes off.",
+        "Run the game on D3D12 with DLSS enabled (required for OSR depth and motion vectors; FSR/XeSS not supported)."});
     // Advanced is for tuning and debugging, shown only with AdvancedMode=1 in the
     // ini. There is no switch for that in the panel, on purpose.
     if(draft.afw_mode!=0 && draft.advanced_mode) {
@@ -1431,8 +1453,8 @@ Tone status_tone(std::string_view text) {
 // One status line with its icon; long text wraps inside the pane.
 void status_line(const Panel& p,Tone tone,std::string_view text) {
     const auto position=ImGui::GetCursorScreenPos();
-    draw_icon(ImGui::GetWindowDrawList(),{position.x,position.y+2},16,tone_color(p,tone),tone_icon(tone));
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+22);
+    draw_icon(ImGui::GetWindowDrawList(),{position.x,position.y+2.F*p.scale},16.F*p.scale,tone_color(p,tone),tone_icon(tone));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+22.F*p.scale);
     ImGui::TextUnformatted(text.data(),text.data()+text.size());
 }
 
@@ -1463,7 +1485,7 @@ void resource_bar(const Panel& p,const char* label,const std::string& text,doubl
     const auto space=text.find(' ');
     const auto value=space==std::string::npos ? text : text.substr(space+1);
     FaceScope scope(face_sans,p.m.label);
-    const float label_width=48,value_width=48,height=p.m.label*1.3F;
+    const float label_width=48.F*p.scale,value_width=48.F*p.scale,height=p.m.label*1.3F;
     ImGui::PushStyleColor(ImGuiCol_Text,p.c.muted);
     ImGui::RenderText(position,label);
     ImGui::PopStyleColor();
@@ -1471,8 +1493,10 @@ void resource_bar(const Panel& p,const char* label,const std::string& text,doubl
     ImGui::RenderText({position.x+width-size.x,position.y},value.c_str());
     auto* list=ImGui::GetWindowDrawList();
     const ImVec2 a{position.x+label_width,position.y+height*.5F-5},b{position.x+width-value_width-6,position.y+height*.5F+5};
-    list->AddRectFilled(a,b,p.c.control,5);
-    if(value!="N/A")list->AddRectFilled(a,{a.x+float((b.x-a.x)*std::clamp(percent,0.0,100.0)/100.0),b.y},p.c.accent,5);
+    if(b.x>a.x) {
+        list->AddRectFilled(a,b,p.c.control,5);
+        if(value!="N/A")list->AddRectFilled(a,{a.x+float((b.x-a.x)*std::clamp(percent,0.0,100.0)/100.0),b.y},p.c.accent,5);
+    }
 }
 
 void status_pane(Panel& p) {
@@ -1482,7 +1506,8 @@ void status_pane(Panel& p) {
     const auto now=GetTickCount64();
     const bool current=state.connected && m.updated_ms && now>=m.updated_ms && now-m.updated_ms<2000;
     const auto rates = displayed_fps_rates({m.output_fps, m.game_fps, m.generated_fps}, m.display_hz, m.aer_all_mixed);
-    const float left=kPad,width=kStatusWidth-kPad*2,cell=width*.5F,label=p.m.label*1.3F;
+    const float pane_w=ImGui::GetWindowWidth();
+    const float left=kPad,width=pane_w-kPad*2,cell=width*.5F,label=p.m.label*1.3F;
     const auto base=ImGui::GetWindowPos();
     float y=12;
     ImGui::SetCursorPos({left,y});
@@ -1531,13 +1556,13 @@ void status_pane(Panel& p) {
     constexpr Help resources{"GPU, CPU and VRAM","CPU: total system processor time across all processes and logical processors, sampled about once per second. GPU: busiest physical engine on the rendering adapter, across all processes, sampled about once per second. VRAM: dedicated memory against the DXGI budget, shared imports counted once."};
     label_help(p,resources,{base.x+left,base.y+y},{base.x+left+width,base.y+y+label*3+8});
     y+=label*3+20;
-    ImGui::GetWindowDrawList()->AddLine({base.x,base.y+y},{base.x+kStatusWidth,base.y+y},p.c.soft,p.m.border);
+    ImGui::GetWindowDrawList()->AddLine({base.x,base.y+y},{base.x+pane_w,base.y+y},p.c.soft,p.m.border);
     y+=12;
 
     ImGui::Indent(left);
     ImGui::SetCursorPosY(y);
     FaceScope scope(face_sans,p.m.label);
-    ImGui::PushTextWrapPos(kStatusWidth-kPad);
+    ImGui::PushTextWrapPos(pane_w-kPad);
     const auto heading=[&](const char* text) {
         FaceScope semibold(face_semibold,p.m.body);
         ImGui::TextUnformatted(text);
@@ -1623,10 +1648,10 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
     }
 }
 
-void rail(Panel& p,float width) {
+void rail(Panel& p,float width,float full_width) {
     auto& ui=p.ui;
-    const bool narrow=width<kRailWidth;
-    const float pad=8,height=p.compact?60.F:54.F,item=width-pad*2;
+    const bool narrow=width<full_width;
+    const float pad=8,height=p.compact?60.F:std::round(58.F*p.scale),item=width-pad*2;
     auto* list=ImGui::GetWindowDrawList();
     ImGui::SetCursorPosY(pad);
     for(int i=0;i<int(kSections.size());++i) {
@@ -1642,10 +1667,10 @@ void rail(Panel& p,float width) {
             list->AddRectFilled(min,max,p.c.accent_soft,kCardRadius);
             list->AddRect(min,max,p.c.accent,kCardRadius,0,p.m.border);
         } else if(ImGui::IsItemHovered())list->AddRectFilled(min,max,p.c.hover,kCardRadius);
-        constexpr float icon=24;
-        draw_icon(list,{narrow ? min.x+(item-icon)*.5F : min.x+10,min.y+(height-icon)*.5F},icon,alert ? p.c.danger : p.c.ink,section.icon);
+        const float icon=p.compact?24.F:std::round(24.F*p.scale);
+        draw_icon(list,{narrow ? min.x+(item-icon)*.5F : min.x+10.F*p.scale,min.y+(height-icon)*.5F},icon,alert ? p.c.danger : p.c.ink,section.icon);
         if(!narrow) {
-            const float line=p.m.label*1.25F,x=min.x+44,top=min.y+(height-line*2)*.5F;
+            const float line=p.m.label*1.25F,x=min.x+(p.compact?44.F:std::round(44.F*p.scale)),top=min.y+(height-line*2)*.5F;
             {
                 FaceScope scope(face_semibold,p.m.label);
                 list->AddText({x,top},p.c.ink,section.name);
@@ -1663,13 +1688,13 @@ Tone state_tone(const Snapshot& state,std::string_view text) {
     return text=="Fallback" || text=="Applying settings" ? Tone::warn : Tone::idle;
 }
 
-void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& selected,const Snapshot& state) {
+void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& selected,const Snapshot& state,float rail_width) {
     auto& ui=p.ui;
     const float height=ImGui::GetWindowHeight();
     const float line=ImGui::GetFrameHeight();
     ImGui::SetCursorPos({kPad,(height-line)*.5F});
     {
-        FaceScope scope(face_semibold,p.m.body);
+        FaceScope scope(face_semibold,p.compact?p.m.body:20.F*p.scale);
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("OFXR");
     }
@@ -1680,11 +1705,14 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
         ImGui::TextDisabled("0.4.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
     }
     ImGui::SameLine();
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+8,kRailWidth+kPad));
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+10.F*p.scale,rail_width+kPad));
     if(!p.compact && options.desktop_profile_header) {
+        const float picker_h=std::round(46.F*p.scale);
+        ImGui::SetCursorPosY((height-picker_h)*.5F);
         if(options.desktop_profile_header(ui)) {
             selected=snapshot();synchronize_settings_widgets(ui,*selected);
         }
+        ImGui::SetCursorPosY((height-line)*.5F);
     } else {
         const auto profile=configuration_path();
         const auto text=profile==global_configuration_path() ? std::string("Global defaults") : utf8(profile.filename().wstring());
@@ -1695,8 +1723,9 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
         ImGui::TextUnformatted(text.c_str());
     }
     const auto text=interface_state_text(state);
-    const std::string label(text);
-    state_pill(p,state_tone(state,text),label.c_str(),ImGui::GetWindowWidth()-kPad);
+    std::string label(text);
+    if(!p.compact && !state.connected && label=="Waiting")label="Waiting for game";
+    state_pill(p,state_tone(state,text),label.c_str(),ImGui::GetWindowWidth()-kPad,!p.compact);
 }
 } // namespace
 
@@ -1777,40 +1806,54 @@ bool render_settings_widgets(SettingsWidgetState& ui, const Snapshot& initial,
     ui.scale_editing = false;
     ui.help_title=ui.footer_help_title;ui.help_body=ui.footer_help_body;
     ui.footer_help_title=ui.footer_help_body=nullptr;
-    Panel panel{ui,initial,options.compact,options.compact?kHeadsetPalette:kDesktopPalette,options.compact?kHeadsetMetrics:kDesktopMetrics};
+    const float s = options.compact ? 1.F : std::clamp(options.desktop_font_scale, 0.85F, 1.5F);
+    const Metrics metrics = options.compact ? kHeadsetMetrics : scaled_metrics(kDesktopMetrics, s);
+    Panel panel{ui,initial,options.compact,options.compact?kHeadsetPalette:kDesktopPalette,metrics,s};
     const auto& m=panel.m;
     const auto& c=panel.c;
     ImGui::PushID("OFXRBridgeSettings");
     FaceScope body(face_sans,m.body);
     const float font=ImGui::GetFontSize();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(12,std::max(2.F,(m.control-font)*.5F)));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8,m.gap));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(12.F*s,std::max(2.F,(m.control-font)*.5F)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(8.F*s,m.gap));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,m.border);
     constexpr auto fixed=ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse;
     const auto origin=ImGui::GetCursorScreenPos();
     const auto region=ImGui::GetContentRegionAvail();
-    const float footer=options.compact?0:kFooterHeight;
-    const float content=std::max(120.F,region.y-kHeaderHeight-footer);
+    const float col_scale=1.F+(s-1.F)*.65F;
+    const float header_h=options.compact?kHeaderHeight:std::round(kHeaderHeightDesktop*s);
+    const float footer=options.compact?0.F:std::round(kFooterHeight*s);
+    const float rail_full=options.compact?kRailWidth:std::round(kRailWidthDesktop*col_scale);
+    const float status_w=options.compact?kStatusWidth:std::round(kStatusWidthDesktop*col_scale);
+    const float rail_width=region.x<kNarrowWindow ? kRailNarrow : rail_full;
 
     std::optional<Snapshot> selected;
-    ImGui::BeginChild("Header",ImVec2(region.x,kHeaderHeight),ImGuiChildFlags_None,fixed);
-    header(panel,options,selected,initial);
+    ImGui::BeginChild("Header",ImVec2(region.x,header_h),ImGuiChildFlags_None,fixed);
+    header(panel,options,selected,initial,rail_width);
     ImGui::EndChild();
+
+    float banner_h=0.F;
+    if(!options.compact && options.desktop_profile_banner) {
+        const auto& after_header=selected?*selected:initial;
+        ImGui::SetCursorScreenPos({origin.x,origin.y+header_h});
+        options.desktop_profile_banner(after_header,region.x,banner_h);
+    }
     const auto& state=selected?*selected:initial;
-    Panel current{ui,state,options.compact,c,m};
+    Panel current{ui,state,options.compact,c,m,s};
+    const float body_top=origin.y+header_h+banner_h;
+    const float content=std::max(120.F,region.y-header_h-banner_h-footer);
 
     bool changed{};
     if(!ui.draft.advanced_mode && ui.section==kTestsSection)ui.section=0;
-    const float rail_width=region.x<kNarrowWindow ? kRailNarrow : kRailWidth;
-    const float main_width=std::max(120.F,region.x-rail_width-kStatusWidth);
-    ImGui::SetCursorScreenPos({origin.x,origin.y+kHeaderHeight});
+    const float main_width=std::max(120.F,region.x-rail_width-status_w);
+    ImGui::SetCursorScreenPos({origin.x,body_top});
     ImGui::PushStyleColor(ImGuiCol_ChildBg,c.raised);
     ImGui::BeginChild("Rail",ImVec2(rail_width,content),ImGuiChildFlags_None,fixed);
     ImGui::PopStyleColor();
-    rail(current,rail_width);
+    rail(current,rail_width,rail_full);
     ImGui::EndChild();
 
-    ImGui::SetCursorScreenPos({origin.x+rail_width,origin.y+kHeaderHeight});
+    ImGui::SetCursorScreenPos({origin.x+rail_width,body_top});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(kPad,12));
     ui.section=std::clamp(ui.section,0,int(kSections.size())-1);
     ImGui::BeginChild(kSections[ui.section].child,ImVec2(main_width,content),ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -1829,28 +1872,85 @@ bool render_settings_widgets(SettingsWidgetState& ui, const Snapshot& initial,
     }
     ImGui::EndChild();
 
-    ImGui::SetCursorScreenPos({origin.x+rail_width+main_width,origin.y+kHeaderHeight});
+    ImGui::SetCursorScreenPos({origin.x+rail_width+main_width,body_top});
     ImGui::PushStyleColor(ImGuiCol_ChildBg,c.raised);
-    ImGui::BeginChild("Status",ImVec2(kStatusWidth,content),ImGuiChildFlags_None,fixed);
+    ImGui::BeginChild("Status",ImVec2(status_w,content),ImGuiChildFlags_None,fixed);
     ImGui::PopStyleColor();
     status_pane(current);
     ImGui::EndChild();
 
     auto* list=ImGui::GetWindowDrawList();
-    const float top=origin.y+kHeaderHeight,bottom=top+content,divider=m.border;
-    list->AddLine({origin.x,top},{origin.x+region.x,top},c.soft,divider);
-    list->AddLine({origin.x+rail_width,top},{origin.x+rail_width,bottom},c.soft,divider);
-    list->AddLine({origin.x+rail_width+main_width,top},{origin.x+rail_width+main_width,bottom},c.soft,divider);
+    const float header_line=origin.y+header_h,bottom=body_top+content,divider=m.border;
+    list->AddLine({origin.x,header_line},{origin.x+region.x,header_line},c.soft,divider);
+    list->AddLine({origin.x+rail_width,body_top},{origin.x+rail_width,bottom},c.soft,divider);
+    list->AddLine({origin.x+rail_width+main_width,body_top},{origin.x+rail_width+main_width,bottom},c.soft,divider);
     ui.dirty |= changed;
     if(footer>0) {
         list->AddLine({origin.x,bottom},{origin.x+region.x,bottom},c.soft,divider);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(10,5));
+        const float pad_x=std::round(10.F*s);
+        const float pad_y=std::round(5.F*s);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(pad_x,pad_y));
         FaceScope scope(face_sans,m.label);
-        const float width=ImGui::CalcTextSize("Click again to reset").x+20;
-        ImGui::SetCursorScreenPos({origin.x+12,bottom+6});
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Changes apply as you make them");
-        ImGui::SetCursorScreenPos({origin.x+region.x-width-12,bottom+6});
+        const float control_h=ImGui::GetFrameHeight();
+        const float row_y=bottom+std::max(2.F,(footer-control_h)*.5F);
+        const float reset_w=ImGui::CalcTextSize("Click again to reset").x+pad_x*2.F;
+        const float margin=std::round(12.F*s);
+        const float reset_x=origin.x+region.x-reset_w-margin;
+        float right_controls_left=reset_x;
+
+        if(options.on_desktop_font_scale) {
+            constexpr std::array<int,5> kScales{85,100,115,130,150};
+            const int current_pct=int(std::lround(s*100.F));
+            int current_idx=1;
+            int best_diff=1000;
+            for(int i=0;i<int(kScales.size());++i) {
+                const int diff=std::abs(kScales[i]-current_pct);
+                if(diff<best_diff){best_diff=diff;current_idx=i;}
+            }
+            char preview[16];
+            std::snprintf(preview,sizeof(preview),"%d%%",kScales[current_idx]);
+            const char* font_label="Font size";
+            const float label_w=ImGui::CalcTextSize(font_label).x;
+            const float combo_w=ImGui::CalcTextSize("150%").x+pad_x*2.F+control_h+6.F*s;
+            const float label_gap=std::round(8.F*s);
+            const float group_gap=std::round(12.F*s);
+            const float combo_x=reset_x-group_gap-combo_w;
+            const float label_x=combo_x-label_gap-label_w;
+            right_controls_left=label_x;
+
+            ImGui::SetCursorScreenPos({label_x,row_y});
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s",font_label);
+
+            ImGui::SetCursorScreenPos({combo_x,row_y});
+            ImGui::SetNextItemWidth(combo_w);
+            if(ImGui::BeginCombo("##DesktopFontSize",preview,ImGuiComboFlags_HeightRegular)) {
+                for(int i=0;i<int(kScales.size());++i) {
+                    char item[16];
+                    std::snprintf(item,sizeof(item),"%d%%",kScales[i]);
+                    const bool is_selected=(i==current_idx);
+                    if(ImGui::Selectable(item,is_selected)) {
+                        options.on_desktop_font_scale(float(kScales[i])/100.F);
+                    }
+                    if(is_selected)ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            if(ImGui::IsItemHovered()) {
+                show_settings_help(ui,"Font size",
+                    "Scales text and controls in this desktop window live. Does not affect the in-headset overlay.");
+            }
+        }
+
+        const char* hint="Changes apply as you make them";
+        const float hint_w=ImGui::CalcTextSize(hint).x;
+        if(origin.x+margin+hint_w+margin<=right_controls_left) {
+            ImGui::SetCursorScreenPos({origin.x+margin,row_y});
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s",hint);
+        }
+
+        ImGui::SetCursorScreenPos({reset_x,row_y});
         render_reset_defaults(ui);
         ImGui::PopStyleVar();
     }

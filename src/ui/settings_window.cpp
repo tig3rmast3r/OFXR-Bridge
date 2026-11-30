@@ -9,6 +9,8 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <fstream>
 #include <vector>
@@ -34,6 +36,8 @@ struct Window {
     bool dx11_ready{};
     SettingsWidgetState widgets{};
     bool headset_preview{};
+    double last_profile_refresh{};
+    int desktop_font_percent{100};
 
     ~Window() {
         set_interface_visible(InterfaceSurface::desktop, false);
@@ -70,6 +74,10 @@ struct Window {
         ImGui::GetIO().IniFilename = nullptr;
         ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         apply_settings_style();
+        profiles.refresh();
+        desktop_font_percent = std::clamp(
+            int(GetPrivateProfileIntW(L"tray", L"desktop_font_scale", 100, global_configuration_path().c_str())),
+            85, 150);
         win32_ready = ImGui_ImplWin32_Init(handle);
         dx11_ready = win32_ready && ImGui_ImplDX11_Init(device.Get(), context.Get());
         return dx11_ready;
@@ -102,10 +110,27 @@ struct Window {
             set_interface_visible(InterfaceSurface::desktop,false);
         }
         ScopedConfigurationSelection selection(profiles.selected());
+        const auto current_snapshot = snapshot();
+        const double now = ImGui::GetTime();
+        if (!current_snapshot.connected && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+            (last_profile_refresh <= 0. || now - last_profile_refresh >= 2.)) {
+            profiles.refresh();
+            last_profile_refresh = now;
+        }
+        const float desktop_scale = headset_preview ? 1.F : float(desktop_font_percent) / 100.F;
         SettingsWidgetOptions options;
         options.compact=headset_preview;
-        options.desktop_profile_header=[&](SettingsWidgetState& ui){return render_desktop_profile_picker(profiles,ui,selection);};
-        render_settings_widgets(widgets,snapshot(),std::move(options));
+        options.desktop_font_scale=desktop_scale;
+        options.on_desktop_font_scale=[&](float next_scale){
+            const int pct = std::clamp(int(std::lround(next_scale * 100.F)), 85, 150);
+            if (pct == desktop_font_percent) return;
+            desktop_font_percent = pct;
+            const auto text = std::to_wstring(pct);
+            WritePrivateProfileStringW(L"tray", L"desktop_font_scale", text.c_str(), global_configuration_path().c_str());
+        };
+        options.desktop_profile_header=[&](SettingsWidgetState& ui){return render_desktop_profile_picker(profiles,ui,selection,current_snapshot.connected,desktop_scale);};
+        options.desktop_profile_banner=[&](const Snapshot& st,float width,float& height){render_desktop_profile_banner(profiles,st.connected,width,height,desktop_scale);};
+        render_settings_widgets(widgets,current_snapshot,std::move(options));
         ImGui::End();
         ImGui::Render();
         const float clear[]{.06F, .07F, .09F, 1};
@@ -212,8 +237,7 @@ bool show_settings_window(HWND owner) noexcept {
             if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
             auto candidate = std::make_unique<Window>();
             const auto title=L"OFXR-BRIDGE 0.4.0 (v"+std::to_wstring(XRFG_IMPLEMENTATION_VERSION)+L") - Settings";
-            // The same 1024 x 768 layout as the headset menu.
-            RECT frame{0, 0, 1024, 768};
+            RECT frame{0, 0, 1160, 840};
             AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
             const HWND handle = CreateWindowExW(WS_EX_APPWINDOW, kClassName,
                 title.c_str(), WS_OVERLAPPEDWINDOW,
@@ -246,6 +270,10 @@ bool save_settings_preview(const std::filesystem::path& output, int section, boo
         if (!window) return false;
         window->widgets.section = section;
         if (headset) {
+            RECT frame{0, 0, 1024, 768};
+            AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
+            SetWindowPos(window->handle, nullptr, 0, 0, frame.right - frame.left, frame.bottom - frame.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             ImGui::SetCurrentContext(window->imgui);
             window->headset_preview = true;
             apply_settings_style(true);

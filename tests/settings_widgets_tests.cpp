@@ -29,6 +29,8 @@ struct Context {
     bool compact{};
     std::string rendered_text;
     std::function<bool(SettingsWidgetState&)> profile_header;
+    float desktop_font_scale{1.F};
+    std::function<void(float)> on_desktop_font_scale;
     const Snapshot* injected_snapshot{};
     explicit Context(ImVec2 dimensions, bool small) : size(dimensions), compact(small) {
         context = ImGui::CreateContext();
@@ -58,7 +60,10 @@ struct Context {
             ImGuiWindowFlags_NoSavedSettings);
         if(capture_text)ImGui::LogToBuffer();
         render_settings_widgets(widgets, injected_snapshot?*injected_snapshot:snapshot(),
-            {.compact = compact, .defer_publication = defer_publication, .desktop_profile_header = profile_header});
+            {.compact = compact, .defer_publication = defer_publication,
+             .desktop_font_scale = desktop_font_scale,
+             .on_desktop_font_scale = on_desktop_font_scale,
+             .desktop_profile_header = profile_header});
         if(capture_text){rendered_text=GImGui->LogBuffer.c_str();ImGui::LogFinish();}
         ImGui::End();
         ImGui::Render();
@@ -320,8 +325,8 @@ void release_controls() {
     require(snapshot().desired.luke_osr==2 && desktop.rendered_text.find("OSR quality")!=std::string::npos,
         "reset selects OSR in the actual desktop Reconstruction control");
     require(desktop.rendered_text.find("Setup: Luke Ross")!=std::string::npos &&
-        desktop.rendered_text.find("UEVR")==std::string::npos &&
-        desktop.rendered_text.find("Source")!=std::string::npos,"Frame Reconstruction documents only the supported Luke Ross source");
+        desktop.rendered_text.find("Setup: UEVR")!=std::string::npos &&
+        desktop.rendered_text.find("Source")!=std::string::npos,"Frame Reconstruction documents Luke Ross and UEVR setup");
     desktop.choose("Reconstruction",2,"AFW","/Framewarp_");
     require(snapshot().desired.luke_osr==0,"second reconstruction choice selects legacy AFW");
     desktop.choose("Reconstruction",1,"OSR","/Framewarp_");
@@ -713,10 +718,35 @@ void gpu_telemetry_and_quality() {
 
 void desktop_header_is_not_a_headset_control() {
     int called{};
-    Context headset({1024,768},true);headset.profile_header=[&](auto&){++called;return false;};headset.draw();
+    float picked_scale{1.F};
+    Context headset({1024,768},true);
+    headset.profile_header=[&](auto&){++called;return false;};
+    headset.on_desktop_font_scale=[&](float next){picked_scale=next;};
+    headset.draw(true);
     require(called==0,"headset never invokes the desktop profile picker");
-    Context desktop({690,900},false);desktop.profile_header=[&](auto&){++called;return false;};desktop.draw();
+    require(headset.rendered_text.find("Font size")==std::string::npos,"headset never renders desktop font size dropdown");
+    Context desktop({1160,840},false);
+    desktop.profile_header=[&](auto&){++called;return false;};
+    desktop.on_desktop_font_scale=[&](float next){picked_scale=next;desktop.desktop_font_scale=next;};
+    desktop.draw(true);
     require(called==1,"desktop may render its profile header");
+    require(desktop.rendered_text.find("Font size")!=std::string::npos &&
+        desktop.rendered_text.find("100%")!=std::string::npos,
+        "desktop footer renders live font size selector");
+    ImGui::SetCurrentContext(desktop.context);
+    auto* root=ImGui::FindWindowByName("Settings");
+    root->IDStack.push_back(root->GetID("OFXRBridgeSettings"));
+    ImGui::ActivateItemByID(root->GetID("##DesktopFontSize"));
+    root->IDStack.pop_back();
+    desktop.draw();desktop.draw();
+    ImGuiWindow* popup{};
+    for(auto* w:desktop.context->Windows)
+        if(w->Active && (w->Flags&ImGuiWindowFlags_Popup) && std::strstr(w->Name,"##Combo")) popup=w;
+    require(popup!=nullptr,"desktop font size dropdown opens");
+    ImGui::ActivateItemByID(popup->GetID("130%"));
+    desktop.draw();desktop.draw(true);
+    require(std::abs(picked_scale-1.3F)<0.01F && desktop.rendered_text.find("130%")!=std::string::npos,
+        "selecting 130% updates desktop font scale live");
 }
 
 void independent_benchmark_widgets() {
@@ -995,7 +1025,7 @@ void aer_framegen_widgets() {
     for(bool compact:{false,true}) {
         Context view(compact?ImVec2(1024,768):ImVec2(690,1000),compact);
         view.draw();view.draw(true);
-        require(view.rendered_text.find("AER Frame Gen (Luke Ross, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"Basic shows AER and hides only Swap on desktop and VR");
+        require(view.rendered_text.find("AER Frame Gen (Luke Ross, UEVR, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"Basic shows AER and hides only Swap on desktop and VR");
         view.activate("/Generation_","AER framegen");view.draw();view.draw();
         require(snapshot().desired.ofr_enabled && snapshot().desired.frame_generation==4,"Basic AER toggle works and preserves selected RIFE method");
         view.draw(true);
@@ -1004,7 +1034,7 @@ void aer_framegen_widgets() {
 
         settings=snapshot().desired;
         settings.advanced_mode=true;settings.ofr_swap=false;require(request(settings),"AER Advanced setup");view.draw();view.draw(true);
-        require(view.rendered_text.find("AER Frame Gen (Luke Ross, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")!=std::string::npos,"Advanced shows both AER flags");
+        require(view.rendered_text.find("AER Frame Gen (Luke Ross, UEVR, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")!=std::string::npos,"Advanced shows both AER flags");
         require(view.rendered_text.find("Separate AER swapchains")==std::string::npos,
             "retired AER publication test switch is absent in Advanced too");
         view.activate("/Generation_","AER Swap");view.draw();view.draw();
@@ -1012,7 +1042,7 @@ void aer_framegen_widgets() {
         auto basic=snapshot().desired;basic.advanced_mode=false;
         require(request(basic),"return enabled AER and Swap to Basic");view.draw();view.draw(true);
         require(snapshot().desired.ofr_enabled && !snapshot().desired.ofr_swap,"returning to Basic preserves AER and clears Advanced-only Swap");
-        require(view.rendered_text.find("AER Frame Gen (Luke Ross, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"returning to Basic keeps AER visible and hides Swap");
+        require(view.rendered_text.find("AER Frame Gen (Luke Ross, UEVR, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"returning to Basic keeps AER visible and hides Swap");
         settings=snapshot().desired;settings.advanced_mode=true;settings.independent_pacing=false;
         require(request(settings),"restore Advanced legacy for disabled-control coverage");view.draw();view.draw();
         const auto multiplier=snapshot().desired.rife_multiplier;
