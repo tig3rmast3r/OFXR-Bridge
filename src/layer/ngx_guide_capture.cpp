@@ -4,6 +4,7 @@
 #ifdef XRFG_NATIVE_DLSSG
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "xrfg/third_party/uevr_api.h"
+#include "xrfg/uevr_osr.hpp"
 #include "xrfg/native_ingress.hpp"
 #include "xrfg/native_ingress/streamline_camera.hpp"
 #include "xrfg/native_ingress/DeadSpaceCameraSource.h"
@@ -1348,6 +1349,9 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
             rw?rw:UINT(mv.Width),rh?rh:mv.Height,exact_camera);
     }
     if(!scoped_camera)exact_camera=native_ingress::apply_camera(g,cmd.Get());
+    // OSR may consume this DLSS submission on a different D3D12 queue.
+    if (uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire))
+        g.direct_output_receipt = true;
     g.native_production_sequence=production_sequence;
     if(exact_camera)g.depth=depth.Get();
     if(luke && exact_camera && g.camera_matrices_valid && g.camera_view_to_clip[0]<0) {

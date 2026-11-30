@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -10,6 +11,10 @@
 #include "xrfg/uevr_afr_osr.hpp"
 
 namespace xrfg {
+namespace autonomous {
+// UEVR AFR is currently supplying real eyes and native guides to OSR.
+inline std::atomic_bool uevr_osr_attached{};
+}
 // Identifies one completed capture, not merely the reusable per-eye texture.
 struct UevrOsrSource {
     Microsoft::WRL::ComPtr<ID3D12Resource> image;

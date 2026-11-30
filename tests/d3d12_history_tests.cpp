@@ -1,6 +1,7 @@
 #include "xrfg/fsr_guide_geometry.hpp"
 #include "xrfg/luke_aer_guide_geometry.hpp"
 #include "xrfg/uevr_aer_guide_geometry.hpp"
+#include "xrfg/uevr_osr.hpp"
 #include "xrfg/luke_execution_owner.hpp"
 #include "xrfg/luke_producer_probe.hpp"
 #include "xrfg/d3d12_history.hpp"
@@ -587,6 +588,127 @@ void clear_double_wide_pattern(
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     return output;
+}
+
+// Two real UEVR releases can be recorded before the first reconstruction executes.
+// The first record must keep its own source eye, input depth and output guides.
+void test_uevr_osr_inflight(D3D12WarpFixture& fixture) {
+    constexpr UINT extent = 32;
+    constexpr auto state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto texture = [&](DXGI_FORMAT format, const std::array<float, 4>& color) {
+        auto desc = stereo_texture_description(extent, extent);
+        desc.DepthOrArraySize = 1;
+        desc.Format = format;
+        const auto props = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> resource;
+        require_hresult(fixture.device()->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE,
+            &desc, state, nullptr, IID_PPV_ARGS(&resource)), "OSR input texture");
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap_desc.NumDescriptors = 1;
+        ComPtr<ID3D12DescriptorHeap> heap;
+        require_hresult(fixture.device()->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)), "OSR input RTV");
+        const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+        fixture.device()->CreateRenderTargetView(resource.Get(), nullptr, rtv);
+        fixture.execute_and_wait([&](auto* list) { list->ClearRenderTargetView(rtv, color.data(), 0, nullptr); });
+        return resource;
+    };
+    auto red = texture(kFormat, {1, 0, 0, 1}), green = texture(kFormat, {0, 1, 0, 1});
+    auto old_blue = texture(kFormat, {0, 0, 1, 1});
+    std::array<ComPtr<ID3D12Resource>, 2> same, peer;
+    std::array<xrfg::DlssMotionVectorFrame, 2> guides{};
+    std::array<xrfg::UevrOsrFrame, 2> frames{};
+    auto motion = texture(DXGI_FORMAT_R16G16_FLOAT, {});
+    for (UINT eye = 0; eye < 2; ++eye) {
+        same[eye] = create_single_slice_texture(fixture, extent, extent);
+        peer[eye] = create_single_slice_texture(fixture, extent, extent);
+        auto& guide = guides[eye];
+        guide.depth = texture(DXGI_FORMAT_R32_FLOAT, {eye ? .25F : .125F, 0, 0, 0});
+        guide.motion_vectors = motion;
+        guide.stream = eye + 1; guide.epoch = 1;
+        guide.publication = eye + 2;
+        guide.depth_width = guide.depth_height = guide.motion_width = guide.motion_height = extent;
+        guide.depth_resource_state = guide.resource_state = state;
+        guide.depth_inverted = true;
+        auto& frame = frames[eye];
+        frame.source_eye = eye; frame.guide = &guide; frame.mode = 1;
+        frame.relocate_same = frame.cameras_valid = true;
+        frame.source_view_to_world = frame.same_view_to_world = frame.destination_view_to_world = xrfg::uevr_identity();
+        frame.source_view_to_clip = frame.destination_view_to_clip = xrfg::uevr_projection_tangents(-1, 1, 1, -1, .1F);
+    }
+    xrfg::UevrOsrRenderer renderer;
+    const auto capture = [&](UINT eye, ID3D12Resource* resource) {
+        return renderer.capture_source(fixture.device(), fixture.queue(), resource, state, eye, &frames[eye].source);
+    };
+    const auto render = [&](UINT eye) {
+        return renderer.render(fixture.device(), fixture.queue(), frames[eye], peer[eye].Get(), state, same[eye].Get(), state);
+    };
+    // Seed the opposite eye exactly as it existed BEFORE its next native copy.
+    require_hresult(capture(1, old_blue.Get()), "previous opposite eye");
+    require_hresult(render(1).result, "serial control");
+    const auto pixel = [](const std::vector<std::uint8_t>& image) {
+        RgbaBytes center{};
+        std::memcpy(center.data(), image.data() + (extent * (extent / 2) + extent / 2) * 4, 4);
+        return center;
+    };
+    require(pixel(readback_single_slice(fixture, same[1].Get(), state)) == RgbaBytes{0, 0, 255, 255},
+        "serial control lost the original opposite eye");
+    require_hresult(capture(0, red.Get()), "first real eye");
+    fixture.execute_and_wait([](auto*) {});
+    ComPtr<ID3D12Fence> gate;
+    require_hresult(fixture.device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "queue gate");
+    require_hresult(fixture.queue()->Wait(gate.Get(), 1), "hold both command lists");
+    const auto first = render(0);
+    const auto second_capture = capture(1, green.Get());
+    const auto second = render(1);
+    require_hresult(gate->Signal(1), "run both recorded frames");
+    require_hresult(first.result, "first held render");
+    require_hresult(second_capture, "second held capture");
+    require_hresult(second.result, "second held render");
+    for (UINT eye = 0; eye < 2; ++eye) {
+        const auto expected = eye ? RgbaBytes{0, 255, 0, 255} : RgbaBytes{255, 0, 0, 255};
+        const auto color = pixel(readback_single_slice(fixture, same[eye].Get(), state));
+        std::cout << "held source " << eye << " relocated RGB " << +color[0] << ',' << +color[1] << ',' << +color[2] << '\n';
+        require(color == expected, "relocated eye read another publication's colour");
+        require(pixel(readback_single_slice(fixture, peer[eye].Get(), state)) == expected,
+            "stereo-only missing eye read another publication's colour");
+        const auto& result = eye ? second : first;
+        for (const auto& set : result.guides) {
+            require(set && set->eyes[0], "missing shown-eye guide");
+            const auto bytes = pixel(readback_single_slice(fixture, set->eyes[0]->depth.Get(),
+                set->eyes[0]->depth_resource_state));
+            float depth{};
+            std::memcpy(&depth, bytes.data(), sizeof(depth));
+            require(std::abs(depth - (eye ? .25F : .125F)) < 1e-5F,
+                "depth extraction or shown guide read another publication's bindings");
+        }
+    }
+    // A cross-queue producer can recycle its pool independently. A protected
+    // snapshot must remain pinned through this command-list slot's fence.
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> producer;
+    require_hresult(fixture.device()->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&producer)), "independent producer");
+    auto& guide = guides[0];
+    guide.producer_queue = producer;
+    const auto unprotected = render(0);
+    require(FAILED(unprotected.result) && unprotected.reason == 21, "unprotected cross-queue snapshot accepted");
+    guide.motion_retention = std::make_shared<xrfg::DlssSnapshotRetention>();
+    guide.depth_retention = std::make_shared<xrfg::DlssSnapshotRetention>();
+    std::weak_ptr<xrfg::DlssSnapshotRetention> lifetime = guide.depth_retention;
+    require_hresult(fixture.queue()->Wait(gate.Get(), 2), "hold cross-queue snapshot");
+    const auto pinned = render(0);
+    guide.motion_retention.reset();
+    guide.depth_retention.reset();
+    const bool retained_while_queued = !lifetime.expired();
+    require_hresult(gate->Signal(2), "release cross-queue snapshot");
+    require_hresult(pinned.result, "protected cross-queue snapshot refused");
+    require(retained_while_queued, "native depth pool lost its consumer before the GPU read");
+    // All three allocator slots have now retired. Reuse each once.
+    fixture.execute_and_wait([](auto*) {});
+    for (unsigned i = 0; i < 3; ++i) require_hresult(capture(1, green.Get()), "recycle recording slot");
+    require(lifetime.expired(), "retired consumer still pins the native guide pool");
+
 }
 
 [[nodiscard]] ComPtr<ID3D12Resource> create_depth_source_texture(
@@ -6893,6 +7015,14 @@ int main(int argc, char** argv) {
     if(argc>1&&std::string_view(argv[1])=="aer-native-compose") {
         try {D3D12WarpFixture fixture;test_guide_composer(fixture);fixture.require_no_debug_errors();return 0;}
         catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "uevr-osr-inflight") {
+        try {
+            D3D12WarpFixture fixture;
+            test_uevr_osr_inflight(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     }
     if(argc>1&&(std::string_view(argv[1])=="uevr-aer-crop-hybrid" ||
         std::string_view(argv[1])=="uevr-aer-crop-fsr")) {

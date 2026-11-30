@@ -585,7 +585,13 @@ bool fetch(Texture2D<float> depth, Texture2D<float4> color, float4x4 backward,
         float expected = max(q.z / q.w, 0.0); // at or beyond a finite far plane is far
         if (all(isfinite(p)) && all(p >= 0.0) && all(p < float2(DepthSize)) &&
             surface_agrees(depth, p, expected, dejitter)) {
-            result = nearest_pixel ? sample_nearest(color, p / float2(DepthSize)) : sample_sharp(color, p / float2(DepthSize));
+            // UEVR alternates this eye's relocated render with its own history.
+            // Both should retain fine texture at the same strength. Keep the
+            // subpixel edge filter wherever the footprint crosses surfaces.
+            bool keep_texel = nearest_pixel;
+            [branch] if (!nearest_pixel && (Flags & 524288u) != 0)
+                keep_texel = surface_quad_agrees(depth, p, expected, dejitter);
+            result = keep_texel ? sample_nearest(color, p / float2(DepthSize)) : sample_sharp(color, p / float2(DepthSize));
             g_fetch_position = p; g_fetch_depth = expected;
             found = true;
         }

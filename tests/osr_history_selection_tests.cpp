@@ -142,9 +142,58 @@ void screen_locked_surface(unsigned eye,float history_depth,float current_depth,
     std::printf("history selection eye=%u screen-locked old_z=%.3f fresh_z=%.3f keep=%u PASS\n",
         eye,history_depth,current_depth,retain_history);
 }
+
+void same_eye_relocation_detail(unsigned eye) {
+    Fixture f;
+    std::vector<UINT> texture(width * height);
+    std::vector<float> depth(width * height);
+    for (UINT y = 0; y < height; ++y) {
+        for (UINT x = 0; x < width; ++x) {
+            texture[y * width + x] = grey((x & 1) ? 224 : 32);
+            depth[y * width + x] = x < width / 2 ? .2F : .4F;
+        }
+    }
+    warm(f, texture);
+    auto history = inputs(f, eye);
+    // Both eyes see the stripe pattern. A 3/8-texel shift in the current
+    // view puts its samples between stripes, while zero-motion history
+    // still names exact source pixels on the left-hand surface.
+    history.forward_stereo[12] = .75F / width;
+    history.backward_source[12] = -.75F / width;
+    const auto reference = render_with_inputs(f, history, texture, depth);
+
+    auto same = history;
+    same.use_history = same.use_history_motion = false;
+    same.reset_history = true;
+    const auto filtered = render_with_inputs(f, same, texture, depth);
+    same.match_history_detail = true;
+    const auto matched = render_with_inputs(f, same, texture, depth);
+    const auto contrast = [&](const std::vector<UINT>& pixels) {
+        int sum = 0, pairs = 0;
+        for (UINT y = 8; y < height - 8; ++y) {
+            for (UINT x = 8; x < width / 2 - 4; x += 2) {
+                const auto at = y * width + x;
+                sum += int(pixels[at + 1] & 255) - int(pixels[at] & 255);
+                ++pairs;
+            }
+        }
+        return double(sum) / pairs;
+    };
+    const auto before = contrast(filtered), after = contrast(matched), own = contrast(reference);
+    std::printf("Same-eye detail eye=%u own=%.1f filtered=%.1f matched=%.1f\n", eye, own, before, after);
+    check(own >= 190 && before > 0 && before < own - 48, "fractional relocation reproduces contrast loss against own-eye history");
+    check(after > before && std::abs(own - after) < .5 * (own - before),
+          "depth-consistent source texture approaches the accepted own-eye contrast");
+    for (UINT y = 8; y < height - 8; ++y) {
+        const auto boundary = y * width + width / 2;
+        check(filtered[boundary] != texture[boundary] && matched[boundary] == filtered[boundary],
+              "mixed-depth footprint at silhouette keeps the original filtered colour");
+    }
+}
 }
 int main() {
     for(unsigned eye:{0u,1u}) {
+        same_eye_relocation_detail(eye);
         stable_overlap(eye,false); stable_overlap(eye,true); selected_origin_visibility(eye);
         screen_locked_surface(eye,.04F,.04F,true);
         screen_locked_surface(eye,.4F,.4F,true);

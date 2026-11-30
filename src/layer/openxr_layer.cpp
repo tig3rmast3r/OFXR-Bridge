@@ -20851,16 +20851,16 @@ XrResult layer_end_frame_impl(
             XrFrameEndInfo physical_slot{};
             const auto* physical_end=use_continuous_presenter?end_info:
                 blackbar_inline_submission(*state,end_info,physical_slot);
-            // UEVR AFR with OSR reaches here with one eye reconstructed in
-            // every frame: the counter shows it as Luke Ross OSR is shown.
-            const bool uevr_osr = state->uevr_afr && uevr_afr_osr_overlay_active(*state);
-            if (state->uevr_afr && state->fps_overlay) state->fps_overlay->set_afw_active(uevr_osr);
+            // OSR fills the other eye of a source frame. Its delivery is the
+            // reference for this cycle, including the first-eye inserted End.
+            if (state->uevr_afr && state->fps_overlay)
+                state->fps_overlay->set_afw_active(uevr_afr_osr_overlay_active(*state));
             const XrResult end_result = use_continuous_presenter
                 ? submit_borrowed_to_presenter()
                 : with_runtime_entry(state, [&] {
                       join_runtime_queue_to_application(state.get(), state->app_end_frame_release_value);
                       return state->fps_overlay
-                          ? state->fps_overlay->end_frame(physical_end, uevr_osr, true, {}, 0, interface_stamp)
+                          ? state->fps_overlay->end_frame(physical_end, false, true, {}, 0, interface_stamp)
                           : content_end_frame(session, physical_end);
                   });
             xrfg::bridge_flight_logger().end(

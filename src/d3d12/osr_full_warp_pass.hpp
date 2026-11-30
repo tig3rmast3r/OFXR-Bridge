@@ -72,8 +72,10 @@ class OsrFullWarp {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> clear_, splat_, splat_history_, splat_offset_, resolve_, resolve_lower_, resolve_map_, inpaint_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Tracked stereo_, history_splat_, history_offset_, warped_, resolved_, output_, scene_state_, lower_map_;
-    // One serialized AFW recording at a time, like the descriptor blocks.
-    // Uniform matrices only: no new image, dispatch, wait or readback.
+    // CPU-written bindings stay private to their fenced command recording.
+    const UINT recording_slots_;
+    UINT recording_slot_{};
+    static constexpr UINT kHistoryVectors = 21;
     Microsoft::WRL::ComPtr<ID3D12Resource> current_history_data_;
     void* current_history_mapped_{};
     bool scene_initialized_{};
@@ -134,13 +136,13 @@ class OsrFullWarp {
         if (FAILED(result)) return result;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = block_count * kDescriptorsPerBlock;
+        hd.NumDescriptors = recording_slots_ * block_count * kDescriptorsPerBlock;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         result = device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_));
         if (FAILED(result)) return result;
         D3D12_HEAP_PROPERTIES upload{}; upload.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC data{}; data.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        data.Width = 336; data.Height = 1; data.DepthOrArraySize = 1; data.MipLevels = 1;
+        data.Width = UINT64(recording_slots_) * kHistoryVectors * 4 * sizeof(float); data.Height = 1; data.DepthOrArraySize = 1; data.MipLevels = 1;
         data.SampleDesc.Count = 1; data.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         result = device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &data,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&current_history_data_));
@@ -198,6 +200,7 @@ class OsrFullWarp {
         const std::array<ID3D12Resource*, kSrvCount>& srvs,
         const std::array<ID3D12Resource*, kUavCount>& uavs,
         DXGI_FORMAT adjacent_format=kMotionFormat) {
+        block += recording_slot_ * block_count;
         auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
         cpu.ptr += SIZE_T(block) * kDescriptorsPerBlock * increment_;
         auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
@@ -222,7 +225,8 @@ class OsrFullWarp {
             srv.Texture2D = {}; srv.Texture2D.MipLevels = 1;
             if (i == 11) {
                 srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                srv.Buffer = {}; srv.Buffer.NumElements = 21;
+                srv.Buffer = {}; srv.Buffer.NumElements = kHistoryVectors;
+                if (srvs[i]) srv.Buffer.FirstElement = recording_slot_ * kHistoryVectors;
             }
             device->CreateShaderResourceView(srvs[i], &srv, cpu); // null view when absent
             cpu.ptr += increment_;
@@ -249,6 +253,8 @@ class OsrFullWarp {
     }
 
 public:
+    explicit OsrFullWarp(UINT recording_slots = 1) noexcept : recording_slots_(recording_slots) {}
+
     // Inputs of one reconstruction. Borrowed resources are returned to their
     // incoming states before record() returns.
     struct Inputs {
@@ -259,6 +265,7 @@ public:
         ID3D12Resource* source_motion{}; // composed same-eye motion, depth resolution, kMotionFormat
         D3D12_RESOURCE_STATES source_motion_state{D3D12_RESOURCE_STATE_COMMON};
         unsigned source_eye{};
+        UINT recording_slot{}; // caller has retired its previous fence before recording
         bool use_history{};
         bool reset_history{};
         bool use_history_motion{};
@@ -289,6 +296,7 @@ public:
         // keep their screen place.
         bool locked_follows{};
         bool warp_keeps_attached{}; // kOsrFullFlagWarpKeepsAttached
+        bool match_history_detail{}; // Same-eye relocation paired with a history reconstruction.
         float forward_history_locked[16]{};
         float backward_source[16]{};
         float backward_history[16]{};
@@ -352,7 +360,10 @@ public:
     // depth and colour return to their incoming states.
     void record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Inputs& in,ID3D12QueryHeap* timing=nullptr,UINT query_base=0) {
         const auto mark=[&](UINT index){if(timing)list->EndQuery(timing,D3D12_QUERY_TYPE_TIMESTAMP,query_base+index);};
-        if(!in.lower_quality){lower_map_.resource.Reset();lower_map_.state=D3D12_RESOURCE_STATE_COMMON;}
+        recording_slot_ = in.recording_slot;
+        if (!in.lower_quality && recording_slots_ == 1) {
+            lower_map_.resource.Reset(); lower_map_.state = D3D12_RESOURCE_STATE_COMMON;
+        }
         bool lower=in.lower_quality && in.use_history;
         if(lower && (!resolve_lower_ || !resolve_map_)){
             D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};ps.pRootSignature=root_.Get();
@@ -373,6 +384,7 @@ public:
         if(in.background_history_only)constants.flags|=8192u;
         constants.flags |= (source_eye << 4) | ((!scene_initialized_ || in.reset_history) ? 8u : 0u);
         if (in.warp_keeps_attached) constants.flags |= kOsrFullFlagWarpKeepsAttached;
+        if (in.match_history_detail) constants.flags |= kOsrFullFlagMatchHistoryDetail;
         std::memcpy(constants.forward, in.forward_stereo, sizeof(constants.forward));
         std::memcpy(constants.backward_source, in.backward_source, sizeof(constants.backward_source));
         std::memcpy(constants.backward_history, in.backward_history, sizeof(constants.backward_history));
@@ -393,8 +405,8 @@ public:
         if(detect_interval)constants.flags|=32768u;
         if(classified_history)constants.flags|=65536u;
         if (current_motion || classified_history) {
-            std::memcpy(current_history_mapped_, in.current_history_data, sizeof(in.current_history_data));
-            auto* timing_data=static_cast<float*>(current_history_mapped_);
+            auto* timing_data = static_cast<float*>(current_history_mapped_) + recording_slot_ * kHistoryVectors * 4;
+            std::memcpy(timing_data, in.current_history_data, sizeof(in.current_history_data));
             timing_data[80]=std::isfinite(in.current_motion_fraction)&&in.current_motion_fraction>=.15F&&in.current_motion_fraction<=.85F?in.current_motion_fraction:.5F;
             timing_data[81]=std::isfinite(in.history_advance_fraction)&&in.history_advance_fraction>=.1F&&in.history_advance_fraction<=1.F?in.history_advance_fraction:.5F;
         }

@@ -1370,6 +1370,8 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     afr.reset_pending = false;
     afr.reconstructed_at = now;
     ++afr.reconstructions;
+    if (xrfg::two_frame_capture_images_active())
+        xrfg::two_frame_capture_mark_afw_evaluation();
     // The tray and the headset meter show OSR running as for Luke Ross.
     xrfg::embedded::report_osr_configuration(2, result.lower_quality);
     xrfg::embedded::report_afw_evaluation(guide->publication, source_eye, guide->motion_width,

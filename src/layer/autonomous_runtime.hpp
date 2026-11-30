@@ -1,5 +1,6 @@
 #pragma once
 #include "xrfg/autonomous_control.hpp"
+#include "xrfg/uevr_osr.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/neural_rendering.hpp"
 #include <mutex>
@@ -17,8 +18,6 @@
 #include "xrfg/d3d12_frame_synthesizer.hpp"
 
 namespace xrfg::autonomous {
-// UEVR's Alternating/AFR is attached as OSR's eye source (uevr_afr_osr.inc).
-inline std::atomic_bool uevr_osr_attached{};
 inline std::atomic_uint64_t applied_runtime_revision{};
 inline std::atomic_bool r19_camera_enabled{};
 inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed) {
