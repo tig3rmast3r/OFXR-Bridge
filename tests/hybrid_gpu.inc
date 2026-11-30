@@ -1864,4 +1864,297 @@ void test_hybrid_skyrim_and_viewmodel_repro(D3D12WarpFixture& fixture) {
     run_viewmodel("Hybrid_DS_ON_quarter", true, true, true);
     run_viewmodel("Hybrid_DS_OFF_quarter", true, false, true);
     run_viewmodel("OFXR_only_half", false, false, false);
+
+    // -------------------------------------------------------------------------
+    // Case 3: RDR2 fast camera orbit around a stationary foreground head over
+    // bright cloudy sky (same-resolution depth & motion, inverted depth):
+    //   (a) Perspective yaw curvature shifts sky motion by >4 px across the
+    //       trailing-edge disocclusion warp; `jumped_surface` must NOT reject
+    //       the Depth-Search-protected sky to optical flow (head smudge).
+    //   (b) Foreground hair rim pixels (near depth, foreground motion) whose
+    //       Frame A pixel was bright sky must NOT trigger `leading_fg_rim` and
+    //       stamp bright sky speckles onto the hair.
+    // -------------------------------------------------------------------------
+    {
+        constexpr UINT W = 256, H = 128;
+        auto on_head = [](int x, int y) {
+            return x >= 112 && x < 144 && y >= 32 && y < 96;
+        };
+        auto sky_vx = [](float x) {
+            // Smooth perspective yaw curvature: 32 px at center, +0.16 px/px slope
+            // (~6.4 px delta across a 40 px warp, > 4.0*res_scale, ~17% relative).
+            return 32.0F + 0.16F * (x - 128.0F);
+        };
+        auto sky_color = [](float x, float y) -> RgbaBytes {
+            const float g = std::clamp(220.0F + 0.04F * (x - 128.0F) + 0.03F * (y - 64.0F), 205.0F, 235.0F);
+            const auto b = static_cast<std::uint8_t>(std::lround(g));
+            return {b, static_cast<std::uint8_t>(b - 2), static_cast<std::uint8_t>(b - 5), 255};
+        };
+        auto make_orbit_frame = [&](bool frame_b) {
+            StereoPattern p{};
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                p[eye].resize(static_cast<std::size_t>(W) * H * kBytesPerPixel);
+                for (UINT y = 0; y < H; ++y) {
+                    for (UINT x = 0; x < W; ++x) {
+                        const int ix = static_cast<int>(x);
+                        const int iy = static_cast<int>(y);
+                        RgbaBytes c = sky_color(
+                            frame_b ? static_cast<float>(x) : static_cast<float>(x) - sky_vx(static_cast<float>(x)),
+                            static_cast<float>(y));
+                        if (on_head(ix, iy)) {
+                            const bool hair_rim = (ix == 112 || ix == 143 || iy == 32);
+                            if (!frame_b && hair_rim) {
+                                // Alpha-dithered hair strand: Frame A showed sky behind strand.
+                            } else {
+                                c = hair_rim ? RgbaBytes{95, 85, 45, 255} : RgbaBytes{52, 40, 32, 255};
+                            }
+                        }
+                        const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                        std::copy(c.begin(), c.end(), p[eye].begin() + off);
+                    }
+                }
+            }
+            return p;
+        };
+        const StereoPattern frame_a = make_orbit_frame(false);
+        const StereoPattern frame_b = make_orbit_frame(true);
+        const auto mv_tex = create_and_upload_game_motion_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                if (on_head(static_cast<int>(x), static_cast<int>(y))) {
+                    return std::array<float, 2>{0.0F, 0.0F};
+                }
+                // B -> A displacement (+vx means sky moved left on screen from A to B).
+                return std::array<float, 2>{sky_vx(static_cast<float>(x)), 0.0F};
+            });
+        const auto depth_tex = create_and_upload_game_depth_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                return on_head(static_cast<int>(x), static_cast<int>(y)) ? 0.12F : 0.0001F;
+            });
+
+        std::array<ComPtr<ID3D12Resource>, 2> sources{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 2> current_dests{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 1> synth_dests{
+            create_source_texture(fixture, W, H, kSrgb)};
+        upload_pattern(fixture, sources[0].Get(), frame_a);
+        upload_pattern(fixture, sources[1].Get(), frame_b);
+        std::array<ID3D12Resource*, 2> src_ptrs{sources[0].Get(), sources[1].Get()};
+        std::array<ID3D12Resource*, 2> cur_ptrs{current_dests[0].Get(), current_dests[1].Get()};
+        std::array<ID3D12Resource*, 1> syn_ptrs{synth_dests[0].Get()};
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                    src_ptrs, D3D12_RESOURCE_STATE_RENDER_TARGET)), "orbit repro history init failed");
+        xrfg::D3D12NvidiaOpticalFlowOptions options{};
+        options.hybrid = true;
+        options.input_scale = xrfg::D3D12NvidiaInputScale::quarter;
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+                    history, cur_ptrs, syn_ptrs, kSrgb, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    xrfg::D3D12OpticalFlowBackend::fidelity_fx, options)), "orbit repro synth init failed");
+        const auto guides = [&](std::uint64_t serial) {
+            auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+            set->eye_count = kEyeCount;
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                auto f = std::make_shared<xrfg::DlssMotionVectorFrame>();
+                f->stream = 820 + eye; f->epoch = 1; f->serial = serial; f->previous_serial = serial - 1;
+                f->motion_vectors = mv_tex; f->depth = depth_tex; f->depth_inverted = true;
+                f->producer_queue = fixture.queue();
+                f->output_width = f->motion_width = f->depth_width = W;
+                f->output_height = f->motion_height = f->depth_height = H;
+                f->motion_slice = f->output_slice = eye;
+                f->resource_state = f->depth_resource_state =
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                set->eyes[eye] = std::move(f);
+            }
+            return set;
+        };
+        const bool saved = xrfg::hybrid_depth_search_enabled();
+        xrfg::set_hybrid_depth_search(true);
+        const ReprojectionViews views = make_reprojection_views();
+        xrfg::D3D12HistoryCaptureTicket cap_a{}, cap_b{};
+        require(operation_succeeded(history->capture(0, &cap_a)) && operation_succeeded(history->commit(cap_a)), "orbit cap A");
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(synth.submit_prime(cap_a, views, 0, &prime, guides(1))), "orbit prime");
+        require_frame_start_gate(synth, "orbit gate");
+        require(operation_succeeded(history->capture(1, &cap_b)) && operation_succeeded(history->commit(cap_b)), "orbit cap B");
+        require(operation_succeeded(synth.submit_pair(cap_b, views, views, 0, 1, &pair, std::nullopt, guides(2))), "orbit pair");
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+        const StereoPattern actual = readback_pattern(fixture, synth_dests[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        require(operation_succeeded(synth.wait_for_idle()), "orbit drain");
+        require(operation_succeeded(history->invalidate()), "orbit inv");
+        xrfg::set_hybrid_depth_search(saved);
+
+        int sky_smudge_px = 0, sky_max_err = 0;
+        int hair_speckle_px = 0, hair_max_luma = 0;
+        for (UINT y = 38; y < 90; ++y) {
+            // Trailing-edge disoccluded sky left of head (occluded in A by head,
+            // uncovered in B, with >4 px perspective yaw curvature across warp).
+            for (UINT x = 96; x < 111; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                const RgbaBytes exp = sky_color(static_cast<float>(x) - 0.5F * sky_vx(static_cast<float>(x)),
+                                                static_cast<float>(y));
+                const int err = std::max({std::abs(int(actual[0][off]) - int(exp[0])),
+                                          std::abs(int(actual[0][off+1]) - int(exp[1])),
+                                          std::abs(int(actual[0][off+2]) - int(exp[2]))});
+                if (err > 15) ++sky_smudge_px;
+                sky_max_err = std::max(sky_max_err, err);
+            }
+            // Foreground hair rim pixels (must keep hair, not stamp bright A sky).
+            for (UINT x : {112U, 143U}) {
+                const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                const int luma = (int(actual[0][off]) + int(actual[0][off+1]) + int(actual[0][off+2])) / 3;
+                if (luma > 180) ++hair_speckle_px;
+                hair_max_luma = std::max(hair_max_luma, luma);
+            }
+        }
+        std::cout << "ORBIT_REPRO: sky_smudge_px=" << sky_smudge_px << " sky_max_err=" << sky_max_err
+                  << " | hair_speckle_px=" << hair_speckle_px << " hair_max_luma=" << hair_max_luma << "\n";
+        require(sky_smudge_px == 0 && sky_max_err <= 12,
+            "Fast yaw curvature triggered jumped_surface smudge in trailing-edge sky (px=" +
+                std::to_string(sky_smudge_px) + ", max_err=" + std::to_string(sky_max_err) + ")");
+        require(hair_speckle_px == 0 && hair_max_luma <= 180,
+            "Foreground hair rim triggered leading_fg_rim sky speckle (px=" +
+                std::to_string(hair_speckle_px) + ", max_luma=" + std::to_string(hair_max_luma) + ")");
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 4: RDR2 moving foreground horse leg at 1.45x depth ratio over grass
+    // (d_leg = 0.01015, d_grass = 0.00700 -> ratio 1.45 < 1.50, where 8-bit
+    // depth_priority_rank quantizes word_rank == rank == 202!) at t = 0.25.
+    // Depth Search must rescue the moving leg cleanly instead of failing
+    // float nearer() (1.5x) and releasing to optical flow (green grass holes).
+    // -------------------------------------------------------------------------
+    {
+        constexpr UINT W = 256, H = 128;
+        constexpr float leg_vx = -46.0F;
+        constexpr float grass_vx = -32.0F;
+        constexpr float t = 0.25F;
+        auto on_leg = [](float x, int y) {
+            // 60 px wide (> 46 px shift) so the leg overlaps itself between A
+            // and B (reproducing real horse legs & poles where end_stay_p < 0.03).
+            return x >= 150.0F && x < 210.0F && y >= 24 && y < 104;
+        };
+        auto grass_color = [](float x, int y) -> RgbaBytes {
+            const int ix = static_cast<int>(std::floor(x));
+            const int blade = ((ix * 17 + y * 31) % 7 + 7) % 7;
+            const std::uint8_t g = static_cast<std::uint8_t>(90 + blade * 11);
+            const std::uint8_t r = static_cast<std::uint8_t>(64 + blade * 9);
+            const std::uint8_t b = static_cast<std::uint8_t>(30 + blade * 5);
+            return {r, g, b, 255};
+        };
+        auto make_leg_frame = [&](bool frame_b) {
+            StereoPattern p{};
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                p[eye].resize(static_cast<std::size_t>(W) * H * kBytesPerPixel);
+                for (UINT y = 0; y < H; ++y) {
+                    for (UINT x = 0; x < W; ++x) {
+                        const float gx = frame_b ? static_cast<float>(x) : static_cast<float>(x) - grass_vx;
+                        const float lx = frame_b ? static_cast<float>(x) : static_cast<float>(x) - leg_vx;
+                        RgbaBytes c = grass_color(gx, static_cast<int>(y));
+                        if (on_leg(lx, static_cast<int>(y))) {
+                            // Subtle shading across the moving leg + slight lighting
+                            // change between A and B (like RDR2 horse leg / DI2 pole).
+                            const float u = std::clamp((lx - 150.0F) / 60.0F, 0.0F, 1.0F);
+                            const int shade = static_cast<int>(16.0F + 26.0F * u) + (frame_b ? 5 : 0);
+                            c = {static_cast<std::uint8_t>(shade + 4),
+                                 static_cast<std::uint8_t>(shade),
+                                 static_cast<std::uint8_t>(shade / 2), 255};
+                        }
+                        const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                        std::copy(c.begin(), c.end(), p[eye].begin() + off);
+                    }
+                }
+            }
+            return p;
+        };
+        const StereoPattern frame_a = make_leg_frame(false);
+        const StereoPattern frame_b = make_leg_frame(true);
+        const auto mv_tex = create_and_upload_game_motion_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                if (on_leg(static_cast<float>(x), static_cast<int>(y))) {
+                    return std::array<float, 2>{leg_vx, 0.0F};
+                }
+                return std::array<float, 2>{grass_vx, 0.0F};
+            });
+        const auto depth_tex = create_and_upload_game_depth_field(
+            fixture, W, H, [&](UINT, UINT x, UINT y) {
+                return on_leg(static_cast<float>(x), static_cast<int>(y)) ? 0.01015F : 0.00700F;
+            });
+
+        std::array<ComPtr<ID3D12Resource>, 2> sources{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 2> current_dests{
+            create_source_texture(fixture, W, H, kSrgb),
+            create_source_texture(fixture, W, H, kSrgb)};
+        std::array<ComPtr<ID3D12Resource>, 1> synth_dests{
+            create_source_texture(fixture, W, H, kSrgb)};
+        upload_pattern(fixture, sources[0].Get(), frame_a);
+        upload_pattern(fixture, sources[1].Get(), frame_b);
+        std::array<ID3D12Resource*, 2> src_ptrs{sources[0].Get(), sources[1].Get()};
+        std::array<ID3D12Resource*, 2> cur_ptrs{current_dests[0].Get(), current_dests[1].Get()};
+        std::array<ID3D12Resource*, 1> syn_ptrs{synth_dests[0].Get()};
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                    src_ptrs, D3D12_RESOURCE_STATE_RENDER_TARGET)), "leg repro history init failed");
+        xrfg::D3D12NvidiaOpticalFlowOptions options{};
+        options.hybrid = true;
+        options.input_scale = xrfg::D3D12NvidiaInputScale::quarter;
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+                    history, cur_ptrs, syn_ptrs, kSrgb, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    xrfg::D3D12OpticalFlowBackend::fidelity_fx, options)), "leg repro synth init failed");
+        const auto guides = [&](std::uint64_t serial) {
+            auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+            set->eye_count = kEyeCount;
+            for (UINT eye = 0; eye < kEyeCount; ++eye) {
+                auto f = std::make_shared<xrfg::DlssMotionVectorFrame>();
+                f->stream = 830 + eye; f->epoch = 1; f->serial = serial; f->previous_serial = serial - 1;
+                f->motion_vectors = mv_tex; f->depth = depth_tex; f->depth_inverted = true;
+                f->producer_queue = fixture.queue();
+                f->output_width = f->motion_width = f->depth_width = W;
+                f->output_height = f->motion_height = f->depth_height = H;
+                f->motion_slice = f->output_slice = eye;
+                f->resource_state = f->depth_resource_state =
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                set->eyes[eye] = std::move(f);
+            }
+            return set;
+        };
+        const bool saved = xrfg::hybrid_depth_search_enabled();
+        xrfg::set_hybrid_depth_search(true);
+        const ReprojectionViews views = make_reprojection_views();
+        xrfg::D3D12HistoryCaptureTicket cap_a{}, cap_b{};
+        require(operation_succeeded(history->capture(0, &cap_a)) && operation_succeeded(history->commit(cap_a)), "leg cap A");
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(synth.submit_prime(cap_a, views, 0, &prime, guides(1))), "leg prime");
+        require_frame_start_gate(synth, "leg gate");
+        require(operation_succeeded(history->capture(1, &cap_b)) && operation_succeeded(history->commit(cap_b)), "leg cap B");
+        require(operation_succeeded(synth.submit_pair(cap_b, views, views, 0, 1, &pair, std::nullopt, guides(2), false, t)), "leg pair");
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+        const StereoPattern actual = readback_pattern(fixture, synth_dests[0].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        require(operation_succeeded(synth.wait_for_idle()), "leg drain");
+        require(operation_succeeded(history->invalidate()), "leg inv");
+        xrfg::set_hybrid_depth_search(saved);
+
+        // At t=0.25, leg spans [150 + 0.75*(-46), 190 + 0.75*(-46)] = [115.5, 155.5].
+        // Inside [118, 148] (covered by grass in B, rescued by Depth Search!), every
+        // pixel must stay dark leg (no green grass holes from 1.5x quantization dead zone).
+        int green_holes = 0, max_g = 0;
+        for (UINT y = 30; y < 98; ++y) {
+            for (UINT x = 118; x < 148; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * W + x) * kBytesPerPixel;
+                const int g = int(actual[0][off + 1]);
+                if (g > 60) ++green_holes;
+                max_g = std::max(max_g, g);
+            }
+        }
+        std::cout << "LEG_145X_REPRO: green_holes=" << green_holes << " max_g=" << max_g << "\n";
+        require(green_holes == 0 && max_g <= 55,
+            "1.45x depth-ratio moving foreground leg had green grass holes (holes=" +
+                std::to_string(green_holes) + ", max_g=" + std::to_string(max_g) + ")");
+    }
 }

@@ -1829,10 +1829,11 @@ bool try_depth_splat_surface(
     if (word != 0u) {
         const uint word_rank = word >> 24u;
         const float2 splat_disp = coverage_mask_motion(word);
+        const float rel_motion = length(splat_disp - base_displacement);
         const bool strictly_nearer_word = word_rank >= rank;
         const bool same_depth_moving_word = !strictly_nearer_word &&
             allow_same_depth_rescue && word_rank >= self_rank &&
-            length(splat_disp - base_displacement) > 3.0;
+            rel_motion > 3.0;
         if (strictly_nearer_word || same_depth_moving_word) {
             splat_candidate_present = strictly_nearer_word;
             const float2 start = pixel - (1.0 - synthesis_fraction()) * splat_disp;
@@ -1840,83 +1841,48 @@ bool try_depth_splat_surface(
             float2 endpoint, prev_coord;
             if (game_motion_surface_at(pixel, start, near_a, near_b, endpoint, prev_coord)) {
                 const float end_near = game_nearness(endpoint);
-                const bool depth_ok = strictly_nearer_word
-                    ? nearer(end_near, reference_nearness)
-                    : (depth_priority_rank(end_near) >= self_rank);
+                const bool far_nearer = nearer(end_near, reference_nearness);
+                const bool closer_moving_ok = strictly_nearer_word && rel_motion > 3.0 &&
+                    end_near > reference_nearness * 1.12 + 1.0e-6;
+                const bool nearer_surface = far_nearer || closer_moving_ok;
+                if (!nearer_surface) {
+                    splat_candidate_present = false;
+                }
+                const bool depth_ok = nearer_surface ||
+                    (allow_same_depth_rescue && depth_priority_rank(end_near) >= self_rank &&
+                     rel_motion > 3.0);
                 const float splat_err = rgb_error(near_a, near_b);
                 const float splat_p = perceptual_error(near_a, near_b);
-                const bool agree_ok = strictly_nearer_word
+                const bool agree_ok = nearer_surface
                     ? (splat_err < kDepthAgreeLimit && splat_p < 0.20)
                     : (splat_err < kDepthAgreeLimit && splat_p < min(0.20, base_disagreement * 0.5));
                 if (depth_ok && agree_ok) {
                     bool bogus_stationary_splat = false;
                     const float splat_len = length(splat_disp);
-                    [branch] if (splat_len > 3.0) {
-                        const MappedCoordinate end_mapped = map_target_to_source(
-                            endpoint, PreviousMappings[ViewIndex]);
+                    [branch] if (splat_len > 16.0) {
                         const float3 near_b_p = perceptual_rgb(near_b);
-                        float end_stay_p = 1.0;
-                        if (end_mapped.valid >= 0.5) {
-                            end_stay_p = perceptual_diff(
-                                perceptual_rgb(bilinear_previous_source(end_mapped.coordinate, Slice)),
-                                near_b_p);
-                            // Allow micro-sway on first-person hands/arms (up to ~3 px
-                            // at 2X, up to ~9 px at 3X/4X lower game FPS) when checking
-                            // whether `endpoint` stayed near its Frame-A position while
-                            // carrying a much larger bogus UE4 viewmodel vector.
-                            end_stay_p = refine_sway_stay_error(
-                                end_mapped.coordinate, near_b_p, end_stay_p,
-                                splat_len, 0.05, 0.0, Slice, ViewIndex);
-                        }
-                        // Reject stationary/micro-swaying surfaces whose bogus motion
-                        // vectors splat them onto other geometry: if `endpoint` stayed
-                        // near its Frame-A position perceptually (`end_stay_p < 0.06`),
-                        // any real moving object covering `endpoint` in both A and B
-                        // must be wider than its displacement, so its interval at time
-                        // `t` is contained in (A union B) — meaning `pixel` must show
-                        // that surface in either Frame A or Frame B (`!missing_from_both`).
-                        [branch] if (end_stay_p < 0.06) {
-                            const float3 prev_px_p = perceptual_rgb(
-                                bilinear_previous_source(previous_coverage_coord, Slice));
-                            const float3 cur_fb_p = perceptual_rgb(current_fallback_color);
-                            const bool pixel_stationary_p =
-                                perceptual_diff(prev_px_p, cur_fb_p) < 0.04;
-                            const bool pixel_farther_in_b =
-                                nearer(end_near, game_nearness(pixel));
-                            const float miss_thresh = pixel_farther_in_b
-                                ? max(0.045, end_stay_p + 0.03) : 0.08;
-                            const bool missing_from_both =
-                                perceptual_diff(prev_px_p, near_b_p) > miss_thresh &&
-                                (pixel_farther_in_b ||
-                                 perceptual_diff(cur_fb_p, near_b_p) > 0.08);
-                            if (pixel_stationary_p || missing_from_both ||
-                                splat_p > end_stay_p + 0.03) {
-                                bogus_stationary_splat = true;
-                            } else if (splat_len > 8.0) {
-                                const MappedCoordinate prev_mapped = map_target_to_source(
-                                    prev_coord, PreviousMappings[ViewIndex]);
-                                [loop] for (uint k = 0u; k < 4u && !bogus_stationary_splat; ++k) {
-                                    const float2 off = axis_offset(k, float2(6.0, 6.0));
-                                    const float2 nbr = endpoint + off;
-                                    if (!nearer(end_near, game_nearness(nbr))) {
-                                        CameraSample nb = sample_current_target(nbr, Slice, ViewIndex);
-                                        CameraSample na = sample_previous_image(
-                                            end_mapped.coordinate + off, Slice, ViewIndex);
-                                        if (nb.valid >= 0.5 && na.valid >= 0.5) {
-                                            const float3 nb_p = perceptual_rgb(nb.color);
-                                            const float stay_k = perceptual_diff(
-                                                perceptual_rgb(na.color), nb_p);
-                                            if (stay_k < 0.06) {
-                                                CameraSample ma = sample_previous_image(
-                                                    prev_mapped.coordinate + off, Slice, ViewIndex);
-                                                const float move_k = ma.valid >= 0.5
-                                                    ? perceptual_diff(perceptual_rgb(ma.color), nb_p) : 1.0;
-                                                if (move_k > stay_k + 0.04) {
-                                                    bogus_stationary_splat = true;
-                                                }
-                                            }
-                                        }
-                                    }
+                        const float3 prev_px_p = perceptual_rgb(
+                            bilinear_previous_source(previous_coverage_coord, Slice));
+                        const float miss_a = perceptual_diff(prev_px_p, near_b_p);
+                        const bool pixel_farther_in_b =
+                            nearer(end_near, game_nearness(pixel));
+                        const bool missing_from_both =
+                            miss_a > 0.06 &&
+                            (pixel_farther_in_b ||
+                             perceptual_diff(perceptual_rgb(current_fallback_color), near_b_p) > 0.06);
+                        [branch] if (missing_from_both) {
+                            const MappedCoordinate end_mapped = map_target_to_source(
+                                endpoint, PreviousMappings[ViewIndex]);
+                            if (end_mapped.valid >= 0.5) {
+                                float end_stay_p = perceptual_diff(
+                                    perceptual_rgb(bilinear_previous_source(end_mapped.coordinate, Slice)),
+                                    near_b_p);
+                                end_stay_p = refine_sway_stay_error(
+                                    end_mapped.coordinate, near_b_p, end_stay_p,
+                                    splat_len, 0.05, 0.0, Slice, ViewIndex);
+                                if (end_stay_p < 0.06 &&
+                                    (miss_a > 0.15 || splat_p > end_stay_p + 0.04)) {
+                                    bogus_stationary_splat = true;
                                 }
                             }
                         }
@@ -2513,9 +2479,9 @@ float4 synthesize_midpoint(
                                     const float2 coarse_step =
                                         game_motion_output_rect().zw / max(depth_splat_extent(), float2(1.0, 1.0));
                                     [loop] for (uint d = 0u; d < 4u && !leading_fg_rim; ++d) {
-                                        leading_fg_rim = nearer(
-                                            b_near,
-                                            game_nearness(b_coordinate + axis_offset(d, coarse_step)));
+                                        const float2 nbr = b_coordinate + axis_offset(d, coarse_step);
+                                        leading_fg_rim = nearer(b_near, game_nearness(nbr)) &&
+                                            length(game_motion_texel(nbr) - here) < 1.5;
                                     }
                                 }
                                 if (leading_fg_rim) {
@@ -2620,11 +2586,14 @@ float4 synthesize_midpoint(
                                 const float step0_len = length(step0_displacement);
                                 const float last_len = length(last_displacement);
                                 const bool large_step0 = step0_len > 6.0 * res_scale;
-                                const bool jumped_surface = solve_residual < 0.5 &&
+                                const bool jumped_surface = !a_occluded_claimed && solve_residual < 0.5 &&
                                     last_len > 6.0 * res_scale &&
-                                    length(last_displacement - step0_displacement) > 4.0 * res_scale;
+                                    length(last_displacement - step0_displacement) >
+                                        max(4.0 * res_scale, 0.25 * max(step0_len, last_len));
                                 const float px_near = splat_active ? game_nearness(pixel) : 0.0;
                                 const bool near_escaped = splat_active && nearer(px_near, answer_near);
+                                const bool jumped_to_nearer_fg = splat_active && jumped_surface &&
+                                    answer_near > px_near * 1.12 + 1.0e-6;
                                 [branch] if (large_step0 || solve_residual >= 0.5 || near_escaped || jumped_surface) {
                                     const float3 prev_px_p = perceptual_rgb(
                                         bilinear_previous_source(previous_coverage.coordinate, Slice));
@@ -2706,7 +2675,7 @@ float4 synthesize_midpoint(
                                         // disagrees perceptually (`pair_p > 0.15`) even though linear
                                         // `rgb_error` slipped below `kHybridAgreeThreshold`.
                                         if (!a_occluded_claimed &&
-                                            ((mv_p > 0.15 && (solve_residual < 0.5 || mv_p > stay_p)) ||
+                                            ((!jumped_to_nearer_fg && mv_p > 0.15 && (solve_residual < 0.5 || mv_p > stay_p)) ||
                                              (solve_residual < 0.5 && pair_p > 0.15))) {
                                             bogus_vector = true;
                                         }
@@ -2725,7 +2694,7 @@ float4 synthesize_midpoint(
                                                 step0_len / res_scale, 0.04, 0.0, Slice, ViewIndex);
                                         }
                                         if (near_stay_p < 0.08) {
-                                            if (!large_step0 && !a_occluded_claimed) {
+                                            if (!large_step0 && !a_occluded_claimed && !jumped_to_nearer_fg) {
                                                 step0_prev_mapped = map_target_to_source(
                                                     step0_prev_coordinate, PreviousMappings[ViewIndex]);
                                                 mv_p = step0_prev_mapped.valid >= 0.5
@@ -2735,7 +2704,7 @@ float4 synthesize_midpoint(
                                                         cur_fb_p)
                                                     : 1.0;
                                             }
-                                            if (!a_occluded_claimed && mv_p > near_stay_p + 0.015) {
+                                            if (!a_occluded_claimed && !jumped_to_nearer_fg && mv_p > near_stay_p + 0.015) {
                                                 bogus_vector = true;
                                             }
                                             // Catch dark sleeve-on-sleeve warps and false self-occlusion
@@ -2760,6 +2729,7 @@ float4 synthesize_midpoint(
                                             // sky/cloud/water gradients satisfy `rep_p <= stay_p` and
                                             // skip this 16-fetch neighborhood check completely.
                                             if (!bogus_vector && large_step0 && !a_occluded_claimed &&
+                                                !jumped_to_nearer_fg &&
                                                 stay_p < 0.04 && rep_p > stay_p + 0.015 && rep_p > 0.02) {
                                                 const float2 pixel_mv = game_motion_texel(pixel);
                                                 const float fg_step = 8.0 * res_scale;
