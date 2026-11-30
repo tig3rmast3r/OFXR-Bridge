@@ -639,6 +639,115 @@ int aer_native_guide_join_test() {
         }
     }
     }
+    // Regression: an active consumer lease (ERROR_BUSY) or prior interval refusal
+    // on a held AER eye must not abort the fresh peer eye's origin read or guide
+    // resolution, or deadlock recovery across alternating eye flips.
+    {
+        snapshot.layers = {projection};
+        snapshot.layers[0].layer_index = 0;
+        for (auto& mapping : mappings) mapping.views[0].projection_index = 0;
+        xrfg::configure_dlss_motion_vector_tracking(false);
+        xrfg::retire_disabled_dlss_motion_vector_resources();
+        xrfg::configure_dlss_motion_vector_tracking(true);
+        state->aer_native_guide_cache.reset();
+        std::array<std::uint32_t, 2> expected{};
+        const auto publish_eye = [&](unsigned n, unsigned eye) {
+            ComPtr<ID3D12GraphicsCommandList> recorded;
+            f.commands([&](ID3D12GraphicsCommandList* list) {
+                recorded = list;
+                xrfg::DlssMotionVectorPublication p;
+                p.stream = 93100;
+                p.output = colors[eye].Get();
+                p.motion_vectors = motion.Get();
+                p.depth = depth.Get();
+                p.producer_queue = f.queue.Get();
+                p.producer_command_list = list;
+                p.output_width = p.motion_width = p.depth_width = width;
+                p.output_height = p.motion_height = p.depth_height = height;
+                p.resource_state = p.depth_resource_state = D3D12_RESOURCE_STATE_COMMON;
+                p.protect_snapshot_lifetime = true;
+                p.raw_motion_native_span = 2;
+                p.raw_motion_native_span_confirmed = true;
+                auto frame = xrfg::publish_dlss_motion_vectors(p);
+                check(frame && frame->color_origin_token, "busy-peer regression publication failed");
+                expected[eye] = frame->color_origin_token;
+                ok(xrfg::mark_luke_color_origin(list, colors[eye].Get(), expected[eye],
+                    D3D12_RESOURCE_STATE_COMMON, f.device12.Get()), "busy-peer regression CRC");
+            });
+            ID3D12CommandList* lists[]{recorded.Get()};
+            xrfg::report_dlss_motion_vector_submission(f.queue.Get(), 1, lists);
+            xrfg::D3D12HistoryCaptureTicket capture;
+            ok(chains[eye]->d3d12_history->capture(0, &capture), "busy-peer capture");
+            ok(chains[eye]->d3d12_history->commit(capture), "busy-peer commit");
+            chains[eye]->last_released_capture = capture;
+        };
+        for (unsigned n = 1; n <= 4; ++n) publish_eye(n, n % 2);
+        record_projection_capture_order(snapshot, mappings);
+        f.gpu_wait();
+        check(refresh_aer_native_guides(state, snapshot, mappings) == S_OK,
+            "busy-peer baseline did not attach both eyes");
+
+        // Simulate synthesis holding an active consumer lease on held eye 0 while
+        // eye 0 has no cached guides yet (e.g. after an interval refusal), and a
+        // fresh capture arrives on eye 1.
+        auto& cache = *state->aer_native_guide_cache;
+        cache.eyes[0].guides.reset();
+        cache.eyes[0].attempted = false;
+        cache.eyes[0].token = 0;
+        xrfg::D3D12HistoryConsumerLease held_lease{};
+        ComPtr<ID3D12Resource> held_color;
+        ComPtr<ID3D12Fence> held_fence;
+        ok(chains[0]->d3d12_history->acquire_consumer(*chains[0]->last_released_capture,
+            &held_lease, held_color.GetAddressOf(), held_fence.GetAddressOf()),
+            "busy-peer acquire held eye 0 lease");
+        publish_eye(5, 1);
+        record_projection_capture_order(snapshot, mappings);
+        f.gpu_wait();
+        check(refresh_aer_native_guides(state, snapshot, mappings) == S_FALSE,
+            "busy-peer refresh must return S_FALSE while held eye 0 has no guides");
+        check(!cache.pending.fence && !cache.pending.submitted,
+            "ERROR_BUSY on held eye 0 must not leave a pending read receipt");
+        check(cache.eyes[1].guides && cache.eyes[1].guides->eyes[0] &&
+            cache.eyes[1].guides->eyes[0]->color_origin_token == expected[1],
+            "ERROR_BUSY on held eye 0 aborted fresh peer eye 1 resolution");
+        check(!cache.eyes[0].attempted,
+            "ERROR_BUSY skipped eye 0 must not be marked attempted");
+
+        // Now mark eye 0 interval_refused while still held/leased and verify a
+        // subsequent fresh eye 1 capture still resolves cleanly without probing eye 0.
+        cache.eyes[0].interval_refused = true;
+        publish_eye(6, 1);
+        record_projection_capture_order(snapshot, mappings);
+        f.gpu_wait();
+        check(refresh_aer_native_guides(state, snapshot, mappings) == S_FALSE,
+            "interval_refused held eye 0 must stay unguided until a fresh capture arrives");
+        check(cache.eyes[1].guides && cache.eyes[1].guides->eyes[0] &&
+            cache.eyes[1].guides->eyes[0]->color_origin_token == expected[1],
+            "interval_refused held eye 0 blocked fresh peer eye 1");
+
+        // Flip: release eye 0's old lease, publish fresh eye 0 while synthesis holds
+        // a lease on held eye 1 (which already has cached guides). Both eyes recover.
+        chains[0]->d3d12_history->cancel_consumer(held_lease);
+        held_lease = {};
+        held_color.Reset();
+        held_fence.Reset();
+        ok(chains[1]->d3d12_history->acquire_consumer(*chains[1]->last_released_capture,
+            &held_lease, held_color.GetAddressOf(), held_fence.GetAddressOf()),
+            "busy-peer acquire held eye 1 lease");
+        publish_eye(7, 0);
+        record_projection_capture_order(snapshot, mappings);
+        f.gpu_wait();
+        check(refresh_aer_native_guides(state, snapshot, mappings) == S_OK,
+            "AER native guides did not recover on the next eye flip after ERROR_BUSY/interval_refused");
+        check(!cache.eyes[0].interval_refused,
+            "fresh eye 0 capture did not clear interval_refused");
+        for (unsigned e = 0; e < 2; ++e) {
+            auto guides = chains[e]->last_released_motion_vectors;
+            check(guides && guides->eyes[0] && guides->eyes[0]->color_origin_token == expected[e],
+                "recovered AER guide token mismatch");
+        }
+        chains[1]->d3d12_history->cancel_consumer(held_lease);
+    }
     std::puts("Native AER GPU ingress: CRC, protected histories, both eyes, N1/N2, static first/last, guide admission and stalled ingress isolation PASS");
     return 0;
 }

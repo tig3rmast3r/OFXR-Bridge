@@ -7,7 +7,7 @@ struct AerNativeGuideCache {
         xrfg::D3D12HistoryCaptureTicket capture{};
         std::uint32_t token{};
         HRESULT marker_result{E_PENDING};
-        bool attempted{}, epoch_rejected{};
+        bool attempted{}, epoch_rejected{}, interval_refused{};
         xrfg::EyeIdentitySource identity_source{};
         std::shared_ptr<const xrfg::DlssMotionVectorSet> guides;
 
@@ -19,7 +19,7 @@ struct AerNativeGuideCache {
                 capture.source_index==value.source_index)return false;
             source=chain;history=owner;capture=value;token=0;attempted=false;
             marker_result=E_PENDING;identity_source={};
-            epoch_rejected=false;guides.reset();return true;
+            epoch_rejected=false;interval_refused=false;guides.reset();return true;
         }
     };
     std::array<Eye,2> eyes;
@@ -81,11 +81,14 @@ bool aer_native_same_eye_history(const xrfg::DlssMotionVectorFrame& frame,
 HRESULT read_aer_luke_capture_origins(ID3D12CommandQueue* queue,
     const std::array<LukeOriginHistoryProbe,2>& inputs,unsigned mask,
     std::array<std::uint32_t,2>& tokens,std::array<HRESULT,2>& results,
-    xrfg::LukeColorOriginReadReceipt& receipt,bool& poisoned) noexcept {
+    xrfg::LukeColorOriginReadReceipt& receipt,bool& poisoned,
+    unsigned* acquired_out = nullptr) noexcept {
+    if(acquired_out)*acquired_out=0;
     std::array<xrfg::D3D12HistoryConsumerLease,2> leases{};
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,2> colors;
     std::array<Microsoft::WRL::ComPtr<ID3D12Fence>,2> producers;
     unsigned acquired{};
+    unsigned busy{};
     const auto cancel=[&] {
         for(unsigned eye=0;eye<2;++eye)if(acquired&(1U<<eye))
             inputs[eye].history->cancel_consumer(leases[eye]);
@@ -95,11 +98,15 @@ HRESULT read_aer_luke_capture_origins(ID3D12CommandQueue* queue,
         if(!inputs[eye].history){cancel();return E_POINTER;}
         const auto hr=inputs[eye].history->acquire_consumer(inputs[eye].capture,&leases[eye],
             colors[eye].GetAddressOf(),producers[eye].GetAddressOf());
+        // A held AER eye may already be leased by synthesis; skip it without
+        // blocking the fresh peer eye's origin read or interval observation.
+        if(hr==HRESULT_FROM_WIN32(ERROR_BUSY)){busy|=1U<<eye;continue;}
         if(FAILED(hr)){cancel();return hr;}
         acquired|=1U<<eye;
         const auto wait=queue->Wait(producers[eye].Get(),inputs[eye].capture.fence_value);
         if(FAILED(wait)){cancel();return wait;}
     }
+    if(!acquired)return busy?HRESULT_FROM_WIN32(ERROR_BUSY):S_OK;
     const auto hr=xrfg::read_luke_color_origin_pair(queue,{colors[0].Get(),colors[1].Get()},
         tokens,results,D3D12_RESOURCE_STATE_COMMON,32,nullptr,&receipt);
     if(receipt.fence && receipt.value) {
@@ -107,6 +114,7 @@ HRESULT read_aer_luke_capture_origins(ID3D12CommandQueue* queue,
             if(FAILED(inputs[eye].history->retire_consumer(leases[eye],receipt.fence.Get(),receipt.value)))poisoned=true;
     } else if(!receipt.submitted)cancel();
     else poisoned=true; // Retain the leases until teardown, never free submitted reads.
+    if(acquired_out)*acquired_out=acquired;
     return poisoned?E_FAIL:hr;
 }
 
@@ -203,7 +211,7 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
             if(item.observe(chains[eye],inputs[eye].history,inputs[eye].capture)) {
                 std::scoped_lock lock(chains[eye]->mutex);chains[eye]->last_released_motion_vectors.reset();
             }
-            if (item.guides || item.epoch_rejected || item.attempted) continue;
+            if (item.guides || item.epoch_rejected || item.interval_refused || item.attempted) continue;
             resolve_metadata(eye, EyeMetadataLookup::release_identity_only);
             if (!metadata[eye]&&!xrfg::native_ingress::daysgone_camera_process()) read_mask |= 1U << eye;
         }
@@ -211,19 +219,27 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
             std::array<std::uint32_t,2> tokens{};
             std::array<HRESULT,2> results{E_PENDING,E_PENDING};
             xrfg::LukeColorOriginReadReceipt receipt;
+            unsigned acquired_mask{};
             const auto hr=read_aer_luke_capture_origins(cache.read_queue.Get(),inputs,read_mask,
-                tokens,results,receipt,cache.poisoned);
+                tokens,results,receipt,cache.poisoned,&acquired_mask);
             if(cache.poisoned){clear();return E_FAIL;}
             if(FAILED(hr)) {
-                // Keep exact source leases retired by the submitted copy fence.
-                // Poll this exact readback on completion, never copy again
-                // and silently replace the source that timed out.
-                cache.pending=std::move(receipt);cache.pending_mask=read_mask;clear();return S_FALSE;
-            }
-            for(unsigned eye=0;eye<2;++eye)if(read_mask&(1U<<eye)) {
-                auto& item=cache.eyes[eye];item.attempted=true;
-                item.token=SUCCEEDED(results[eye])?tokens[eye]:0;
-                item.marker_result=results[eye];
+                if(receipt.submitted || (receipt.fence && receipt.value)) {
+                    // Keep exact source leases retired by the submitted copy fence.
+                    // Poll this exact readback on completion, never copy again
+                    // and silently replace the source that timed out.
+                    cache.pending=std::move(receipt);cache.pending_mask=acquired_mask;clear();return S_FALSE;
+                }
+                // No GPU readback was submitted (for example, a held eye is
+                // currently leased by synthesis and returned ERROR_BUSY). Fall
+                // through so an unleased fresh peer eye still resolves metadata
+                // and updates AerMotionInterval instead of deadlocking.
+            } else {
+                for(unsigned eye=0;eye<2;++eye)if(acquired_mask&(1U<<eye)) {
+                    auto& item=cache.eyes[eye];item.attempted=true;
+                    item.token=SUCCEEDED(results[eye])?tokens[eye]:0;
+                    item.marker_result=results[eye];
+                }
             }
         }
         bool complete=true;
@@ -237,9 +253,9 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
             }
             // Inferred render IDs can lag the pixels. Keep their guide
             // waits behind the marker copy and use them for recovery.
-            if (!item.guides && !item.epoch_rejected && !metadata[eye])
+            if (!item.guides && !item.epoch_rejected && !item.interval_refused && !metadata[eye])
                 resolve_metadata(eye, EyeMetadataLookup::any);
-            if (!item.guides && (item.token || metadata[eye] ||
+            if (!item.guides && !item.interval_refused && (item.token || metadata[eye] ||
                     item.marker_result == HRESULT_FROM_WIN32(ERROR_INVALID_DATA)) && !item.epoch_rejected) {
                 xrfg::EyeIdentitySource identity_source{};
                 auto frame = select_luke_eye_guide(*chains[eye], inputs[eye].capture, eye,
@@ -318,7 +334,10 @@ HRESULT refresh_aer_native_guides(const std::shared_ptr<SessionState>& session,
                             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
                                 interval.camera_interval,1453,frame->publication,
                                 (std::uint64_t(interval.camera_one)<<32)|interval.camera_two);
-                        if(FAILED(hr)||!interval.interval||(interval.interval==1&&interval.middle_interval!=1)){refuse();continue;}
+                        if(FAILED(hr)||!interval.interval||(interval.interval==1&&interval.middle_interval!=1)){
+                            if(SUCCEEDED(hr))item.interval_refused=true;
+                            refuse();continue;
+                        }
                         auto classified=std::make_shared<xrfg::DlssMotionVectorFrame>(*frame);
                         classified->raw_motion_native_span=interval.interval;
                         classified->raw_motion_native_span_confirmed=true;frame=std::move(classified);
