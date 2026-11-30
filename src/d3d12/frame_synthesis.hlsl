@@ -1558,7 +1558,7 @@ bool game_motion_static_overlay(float2 pixel, float4 current) {
     bool flat = true;
     [branch] if (overlay) {
         int2 limit = int2(int(Width) - 1, int(Height) - 1);
-        [unroll] for (uint i = 0; i < 4; ++i) {
+        [loop] for (uint i = 0; i < 4; ++i) {
             int2 neighbour = clamp(texel + offsets[i], int2(0, 0), limit);
             around[i] = CurrentFrame.Load(int4(neighbour, int(Slice), 0));
             overlay = overlay && rgb_error(PreviousFrame.Load(int4(neighbour, int(Slice), 0)),
@@ -1573,7 +1573,7 @@ bool game_motion_static_overlay(float2 pixel, float4 current) {
         float unexplained = rgb_error(
             sample_previous_target(moved.coordinate, Slice, ViewIndex).color, current);
         if (unexplained <= 0.1 && !flat) {
-            [unroll] for (uint i = 0; i < 4; ++i) {
+            [loop] for (uint i = 0; i < 4; ++i) {
                 unexplained = max(unexplained, rgb_error(sample_previous_target(
                     moved.coordinate + float2(offsets[i]), Slice, ViewIndex).color, around[i]));
             }
@@ -1592,7 +1592,7 @@ bool game_motion_surface_at(float2 pixel, float2 start, out float4 previous_colo
     endpoint = start;
     float2 previous_coordinate = start;
     bool found = true;
-    [unroll] for (uint step = 0; step < 3; ++step) {
+    [loop] for (uint step = 0; step < 3; ++step) {
 #ifdef XRFG_HYBRID_SINGLE_MOTION_LOAD
         float2 backward;
         if (hybrid_layout) {
@@ -1666,22 +1666,24 @@ uint load_depth_splat_word(float2 coordinate, uint slice_index, bool frame_a_sli
     return word;
 }
 
-bool a_frame_word_occludes(uint word, float b_nearness, float2 b_displacement) {
+bool a_frame_word_occludes_ranks(uint word, uint far_rank, uint self_rank, float2 b_displacement) {
     bool occluded = false;
     if (word != 0u) {
         const uint a_rank = word >> 24u;
+        if (a_rank > self_rank) {
+            const float rel_motion = length(coverage_mask_motion(word) - b_displacement);
+            occluded = (a_rank >= far_rank) ? (rel_motion > 1.5) : (rel_motion > 3.0);
+        }
+    }
+    return occluded;
+}
+
+bool a_frame_word_occludes(uint word, float b_nearness, float2 b_displacement) {
+    bool occluded = false;
+    if (word != 0u) {
         const uint far_rank = depth_priority_rank(b_nearness * kDepthNearerFactor + 1.0e-6);
         const uint self_rank = depth_priority_rank(b_nearness);
-        const float rel_motion = length(coverage_mask_motion(word) - b_displacement);
-        if (a_rank >= far_rank) {
-            // A nearer surface can only uncover `b` between Frame A and Frame B
-            // if the two surfaces actually moved relative to each other. This
-            // prevents phantom Frame-A occluders when full-res foreground depth
-            // pairs with stationary coarse background motion at silhouette rims.
-            occluded = rel_motion > 1.5;
-        } else if (a_rank > self_rank) {
-            occluded = rel_motion > 3.0;
-        }
+        occluded = a_frame_word_occludes_ranks(word, far_rank, self_rank, b_displacement);
     }
     return occluded;
 }
@@ -1701,9 +1703,12 @@ bool a_frame_occluded_graze(float2 a_coord, float b_nearness, float2 b_displacem
     const float2 step = output_rect.zw / ext;
     bool occluded = false;
     [branch] if (step.x > 1.05 || step.y > 1.05) {
+        const uint far_rank = depth_priority_rank(b_nearness * kDepthNearerFactor + 1.0e-6);
+        const uint self_rank = depth_priority_rank(b_nearness);
         [loop] for (uint d = 0u; d < 4u && !occluded; ++d) {
-            occluded = a_frame_occluded(
-                a_coord + axis_offset(d, step), b_nearness, b_displacement);
+            occluded = a_frame_word_occludes_ranks(
+                load_depth_splat_word(a_coord + axis_offset(d, step), 0u, true),
+                far_rank, self_rank, b_displacement);
         }
     }
     return occluded;
@@ -1823,73 +1828,75 @@ bool try_depth_splat_surface(
     color = float4(0.0, 0.0, 0.0, 1.0);
     bool found = false;
     splat_candidate_present = false;
-    const uint rank = depth_priority_rank(reference_nearness * kDepthNearerFactor + 1.0e-6);
-    const uint self_rank = depth_priority_rank(reference_nearness);
     const uint word = load_depth_splat_word(pixel, depth_splat_output(), false);
-    if (word != 0u) {
+    [branch] if (word != 0u) {
         const uint word_rank = word >> 24u;
-        const float2 splat_disp = coverage_mask_motion(word);
-        const float rel_motion = length(splat_disp - base_displacement);
+        const uint rank = depth_priority_rank(reference_nearness * kDepthNearerFactor + 1.0e-6);
         const bool strictly_nearer_word = word_rank >= rank;
-        const bool same_depth_moving_word = !strictly_nearer_word &&
-            allow_same_depth_rescue && word_rank >= self_rank &&
-            rel_motion > 3.0;
-        if (strictly_nearer_word || same_depth_moving_word) {
-            splat_candidate_present = strictly_nearer_word;
-            const float2 start = pixel - (1.0 - synthesis_fraction()) * splat_disp;
-            float4 near_a, near_b;
-            float2 endpoint, prev_coord;
-            if (game_motion_surface_at(pixel, start, near_a, near_b, endpoint, prev_coord)) {
-                const float end_near = game_nearness(endpoint);
-                const bool far_nearer = nearer(end_near, reference_nearness);
-                const bool closer_moving_ok = strictly_nearer_word && rel_motion > 3.0 &&
-                    end_near > reference_nearness * 1.12 + 1.0e-6;
-                const bool nearer_surface = far_nearer || closer_moving_ok;
-                if (!nearer_surface) {
-                    splat_candidate_present = false;
-                }
-                const bool depth_ok = nearer_surface ||
-                    (allow_same_depth_rescue && depth_priority_rank(end_near) >= self_rank &&
-                     rel_motion > 3.0);
-                const float splat_err = rgb_error(near_a, near_b);
-                const float splat_p = perceptual_error(near_a, near_b);
-                const bool agree_ok = nearer_surface
-                    ? (splat_err < kDepthAgreeLimit && splat_p < 0.20)
-                    : (splat_err < kDepthAgreeLimit && splat_p < min(0.20, base_disagreement * 0.5));
-                if (depth_ok && agree_ok) {
-                    bool bogus_stationary_splat = false;
-                    const float splat_len = length(splat_disp);
-                    [branch] if (splat_len > 16.0) {
-                        const float3 near_b_p = perceptual_rgb(near_b);
-                        const float3 prev_px_p = perceptual_rgb(
-                            bilinear_previous_source(previous_coverage_coord, Slice));
-                        const float miss_a = perceptual_diff(prev_px_p, near_b_p);
-                        const bool pixel_farther_in_b =
-                            nearer(end_near, game_nearness(pixel));
-                        const bool missing_from_both =
-                            miss_a > 0.06 &&
-                            (pixel_farther_in_b ||
-                             perceptual_diff(perceptual_rgb(current_fallback_color), near_b_p) > 0.06);
-                        [branch] if (missing_from_both) {
-                            const MappedCoordinate end_mapped = map_target_to_source(
-                                endpoint, PreviousMappings[ViewIndex]);
-                            if (end_mapped.valid >= 0.5) {
-                                float end_stay_p = perceptual_diff(
-                                    perceptual_rgb(bilinear_previous_source(end_mapped.coordinate, Slice)),
-                                    near_b_p);
-                                end_stay_p = refine_sway_stay_error(
-                                    end_mapped.coordinate, near_b_p, end_stay_p,
-                                    splat_len, 0.05, 0.0, Slice, ViewIndex);
-                                if (end_stay_p < 0.06 &&
-                                    (miss_a > 0.15 || splat_p > end_stay_p + 0.04)) {
-                                    bogus_stationary_splat = true;
+        [branch] if (strictly_nearer_word || allow_same_depth_rescue) {
+            const float2 splat_disp = coverage_mask_motion(word);
+            const float rel_motion = length(splat_disp - base_displacement);
+            const uint self_rank = allow_same_depth_rescue
+                ? depth_priority_rank(reference_nearness) : 0u;
+            const bool same_depth_moving_word = !strictly_nearer_word &&
+                allow_same_depth_rescue && word_rank >= self_rank && rel_motion > 3.0;
+            [branch] if (strictly_nearer_word || same_depth_moving_word) {
+                splat_candidate_present = strictly_nearer_word;
+                const float2 start = pixel - (1.0 - synthesis_fraction()) * splat_disp;
+                float4 near_a, near_b;
+                float2 endpoint, prev_coord;
+                if (game_motion_surface_at(pixel, start, near_a, near_b, endpoint, prev_coord)) {
+                    const float end_near = game_nearness(endpoint);
+                    const bool far_nearer = nearer(end_near, reference_nearness);
+                    const bool closer_moving_ok = strictly_nearer_word && rel_motion > 3.0 &&
+                        end_near > reference_nearness * 1.12 + 1.0e-6;
+                    const bool nearer_surface = far_nearer || closer_moving_ok;
+                    if (!nearer_surface) {
+                        splat_candidate_present = false;
+                    }
+                    const bool depth_ok = nearer_surface ||
+                        (allow_same_depth_rescue && depth_priority_rank(end_near) >= self_rank &&
+                         rel_motion > 3.0);
+                    const float splat_err = rgb_error(near_a, near_b);
+                    const float splat_p = perceptual_error(near_a, near_b);
+                    const bool agree_ok = nearer_surface
+                        ? (splat_err < kDepthAgreeLimit && splat_p < 0.20)
+                        : (splat_err < kDepthAgreeLimit && splat_p < min(0.20, base_disagreement * 0.5));
+                    if (depth_ok && agree_ok) {
+                        bool bogus_stationary_splat = false;
+                        const float splat_len = length(splat_disp);
+                        [branch] if (splat_len > 16.0) {
+                            const float3 near_b_p = perceptual_rgb(near_b);
+                            const float3 prev_px_p = perceptual_rgb(
+                                bilinear_previous_source(previous_coverage_coord, Slice));
+                            const float miss_a = perceptual_diff(prev_px_p, near_b_p);
+                            const bool pixel_farther_in_b =
+                                nearer(end_near, game_nearness(pixel));
+                            const bool missing_from_both =
+                                miss_a > 0.06 &&
+                                (pixel_farther_in_b ||
+                                 perceptual_diff(perceptual_rgb(current_fallback_color), near_b_p) > 0.06);
+                            [branch] if (missing_from_both) {
+                                const MappedCoordinate end_mapped = map_target_to_source(
+                                    endpoint, PreviousMappings[ViewIndex]);
+                                if (end_mapped.valid >= 0.5) {
+                                    float end_stay_p = perceptual_diff(
+                                        perceptual_rgb(bilinear_previous_source(end_mapped.coordinate, Slice)),
+                                        near_b_p);
+                                    end_stay_p = refine_sway_stay_error(
+                                        end_mapped.coordinate, near_b_p, end_stay_p,
+                                        splat_len, 0.05, 0.0, Slice, ViewIndex);
+                                    if (end_stay_p < 0.06 &&
+                                        (miss_a > 0.15 || splat_p > end_stay_p + 0.04)) {
+                                        bogus_stationary_splat = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (!bogus_stationary_splat) {
-                        color = saturate(lerp(near_a, near_b, synthesis_fraction()));
-                        found = true;
+                        if (!bogus_stationary_splat) {
+                            color = saturate(lerp(near_a, near_b, synthesis_fraction()));
+                            found = true;
+                        }
                     }
                 }
             }
@@ -2065,7 +2072,7 @@ float4 synthesize_midpoint(
                     MappedCoordinate previous_endpoint=(MappedCoordinate)0;
                     // Keep the step count odd: see the covered-background
                     // case below.
-                    [unroll] for (uint iteration = 0; iteration < 3; ++iteration) {
+                    [loop] for (uint iteration = 0; iteration < 3; ++iteration) {
 #ifdef XRFG_HYBRID_SINGLE_MOTION_LOAD
                         if (hybrid_layout) {
                             bool mv_valid = true;
@@ -2203,6 +2210,9 @@ float4 synthesize_midpoint(
                         hud_color = saturate(previous_sample.color);
                     }
                 }
+                if (hud_exclude) {
+                    output_color = hud_color;
+                } else {
                     bool run_splat_query = false;
                     float splat_ref_near = 0.0;
                     bool splat_allow_same_depth = false;
@@ -2252,7 +2262,7 @@ float4 synthesize_midpoint(
                         float2 src_max = src_min + PreviousMappings[ViewIndex].SourceRect.zw - 1.0;
                         float2 tgt_min = PreviousMappings[ViewIndex].TargetRect.xy;
                         float2 tgt_max = tgt_min + PreviousMappings[ViewIndex].TargetRect.zw - 1.0;
-                        [unroll] for (uint k = 0; k < 4; ++k) {
+                        [loop] for (uint k = 0; k < 4; ++k) {
                             float2 o = float2((k & 1) != 0 ? 0.5 : -0.5, (k & 2) != 0 ? 0.5 : -0.5);
                             a_low += mapped_a.valid >= 0.5
                                 ? bilinear_previous_source(clamp(mapped_a.coordinate + o, src_min, src_max), Slice)
@@ -2327,11 +2337,13 @@ float4 synthesize_midpoint(
                         // alternating endpoints rather than relying on step
                         // parity (which lands on the occluder when the
                         // background moves faster than the foreground).
-                        float covered_nearness = 0.0;
                         const bool splat_active = hybrid_layout && game_depth_available() &&
                             depth_splat_available() && repeated_capture_flag() == 0;
-                        const float b_near = (splat_active || (!camera_explains && solve_residual >= 0.5 &&
+                        float b_near = (splat_active || (!camera_explains && solve_residual >= 0.5 &&
                             hybrid_layout && game_depth_available())) ? game_nearness(b_coordinate) : 0.0;
+                        const float pair_p = disagreement > 0.0002
+                            ? perceptual_error(previous_sample.color, current_sample.color)
+                            : 0.0;
 #ifdef XRFG_HYBRID_NO_FOVEATED_INSET
                         const float2 hybrid_out_ext = game_motion_output_rect().zw;
                         const bool high_res_foveated_periph =
@@ -2344,17 +2356,14 @@ float4 synthesize_midpoint(
                             float2 covered_displacement = last_displacement;
                             bool covered_resolved = false;
                             if (hybrid_layout && game_depth_available()) {
-                                float curr_near = b_near;
                                 float prev_near = game_nearness(previous_step_endpoint);
-                                if (prev_near < curr_near) {
+                                if (prev_near < b_near) {
                                     covered_displacement = previous_step_displacement;
-                                    covered_nearness = prev_near;
-                                } else {
-                                    covered_nearness = curr_near;
+                                    b_near = prev_near;
                                 }
                                 float2 covered_a = pixel + synthesis_fraction() * covered_displacement;
                                 if (depth_splat_available() && repeated_capture_flag() == 0 &&
-                                    a_frame_occluded(covered_a, covered_nearness, covered_displacement)) {
+                                    a_frame_occluded(covered_a, b_near, covered_displacement)) {
                                     // A at covered_a is occluded by a nearer
                                     // surface. Prefer B at covered_b when B is
                                     // unobstructed; when BOTH A and B are
@@ -2363,7 +2372,7 @@ float4 synthesize_midpoint(
                                     // background — use an unobstructed sample
                                     // at `pixel` itself instead.
                                     float2 covered_b = pixel - (1.0 - synthesis_fraction()) * covered_displacement;
-                                    bool b_occluded = nearer(game_nearness(covered_b), covered_nearness);
+                                    bool b_occluded = nearer(game_nearness(covered_b), b_near);
                                     if (!b_occluded) {
                                         CameraSample covered_current = sample_current_target(
                                             covered_b, Slice, ViewIndex);
@@ -2376,7 +2385,7 @@ float4 synthesize_midpoint(
                                         }
                                     } else {
                                         output_color = saturate(current_fallback.color);
-                                        if (!nearer(game_nearness(pixel), covered_nearness)) {
+                                        if (!nearer(game_nearness(pixel), b_near)) {
 #ifdef XRFG_HYBRID_EXPLAINED_SCORING
                                             last_disagreement = 0.0;
 #endif
@@ -2404,11 +2413,9 @@ float4 synthesize_midpoint(
                                 if (covered.valid >= 0.5) output_color = saturate(covered.color);
 #endif
                             }
-                        } else if (!camera_explains && splat_active &&
+                        } else if (!camera_explains && splat_active && disagreement > 0.0002 &&
                                    (a_frame_occluded(a_coordinate, b_near, last_displacement) ||
-                                    ((disagreement > 0.02 ||
-                                      (disagreement > 0.0002 &&
-                                       perceptual_error(previous_sample.color, current_sample.color) > 0.12)) &&
+                                    ((disagreement > 0.02 || pair_p > 0.12) &&
                                      a_frame_occluded_graze(a_coordinate, b_near, last_displacement)))) {
                             // Trailing-edge disocclusion: a nearer surface
                             // occupied a_coordinate in Frame A, so A shows the
@@ -2431,8 +2438,7 @@ float4 synthesize_midpoint(
 #endif
                         } else if (!camera_explains && splat_active &&
                                    (disagreement > 0.02 ||
-                                    (disagreement > 0.0002 &&
-                                     perceptual_error(previous_sample.color, current_sample.color) > 0.10)) &&
+                                    (disagreement > 0.0002 && pair_p > 0.10)) &&
                                    b_frame_silhouette_graze_mask(b_coordinate)) {
                             // Leading-edge AA fringe: b_coordinate landed within
                             // one guide texel of a nearer moving silhouette in B
@@ -2445,8 +2451,7 @@ float4 synthesize_midpoint(
 #endif
                         } else if (!camera_explains &&
                                    (disagreement > 0.1 ||
-                                    (splat_active && disagreement > 0.0002 &&
-                                     perceptual_error(previous_sample.color, current_sample.color) > 0.15)) &&
+                                    (splat_active && disagreement > 0.0002 && pair_p > 0.15)) &&
                                    repeated_capture_flag() == 0) {
                             // Where the motion is not uniform - a vector 16
                             // pixels away differs by a tenth of a pixel -
@@ -2459,7 +2464,7 @@ float4 synthesize_midpoint(
                             float2 here = game_motion_texel(
                                 pixel - (1.0 - synthesis_fraction()) * last_displacement);
                             bool motion_edge = false;
-                            [unroll] for (uint probe = 0; probe < 4; ++probe) {
+                            [loop] for (uint probe = 0; probe < 4; ++probe) {
                                 float2 offset = probe == 0 ? float2(16, 0) : probe == 1 ? float2(-16, 0)
                                               : probe == 2 ? float2(0, 16) : float2(0, -16);
                                 motion_edge = motion_edge ||
@@ -2504,10 +2509,14 @@ float4 synthesize_midpoint(
                             // both frames, so in front. It is looked for from at
                             // most XRFG_HYBRID_MAX_SURFACE_SOLVES starts on
                             // another surface, nearest first.
+#ifndef XRFG_HYBRID_DEPTH_ONLY
 #if XRFG_HYBRID_MAX_SURFACE_SOLVES == 1
                             bool found_ring_start = false;
                             float2 ring_start = pixel;
-                            [branch] if (motion_edge && !high_res_foveated_periph) {
+                            // With Depth Search active, `try_depth_splat_surface`
+                            // already finds covering nearer/moving surfaces in O(1);
+                            // skip the 32-tap spiral motion search.
+                            [branch] if (motion_edge && !splat_active && !high_res_foveated_periph) {
                                 [loop] for (uint radius_index = 0; radius_index < 4 && !found_ring_start; ++radius_index) {
                                     float radius = 4.0 * float(1u << radius_index);
                                     [loop] for (uint direction = 0; direction < 8 && !found_ring_start; ++direction) {
@@ -2559,6 +2568,7 @@ float4 synthesize_midpoint(
                                 }
                             }
 #endif
+#endif
                         }
                         // Guard against bogus large motion vectors on stationary
                         // or swaying first-person viewmodels (hands/arms/guns in
@@ -2570,8 +2580,6 @@ float4 synthesize_midpoint(
                         // (within +-2 px sway) while its vector or neighborhood
                         // disagrees, reject it to optical flow so dark linear-
                         // light surfaces cannot slip under kHybridAgreeThreshold.
-                        const float answer_near = (!camera_explains && solve_residual >= 0.5)
-                            ? covered_nearness : b_near;
                         bool escaped_stationary_fg = false;
 #ifdef XRFG_HYBRID_EXPLAINED_SCORING
                         [branch] if (!camera_explains && hybrid_layout &&
@@ -2590,14 +2598,16 @@ float4 synthesize_midpoint(
                                     last_len > 6.0 * res_scale &&
                                     length(last_displacement - step0_displacement) >
                                         max(4.0 * res_scale, 0.25 * max(step0_len, last_len));
-                                const float px_near = splat_active ? game_nearness(pixel) : 0.0;
-                                const bool near_escaped = splat_active && nearer(px_near, answer_near);
-                                const bool jumped_to_nearer_fg = splat_active && jumped_surface &&
-                                    answer_near > px_near * 1.12 + 1.0e-6;
-                                [branch] if (large_step0 || solve_residual >= 0.5 || near_escaped || jumped_surface) {
+                                [branch] if (large_step0 || solve_residual >= 0.5 || jumped_surface) {
                                     const float3 prev_px_p = perceptual_rgb(
                                         bilinear_previous_source(previous_coverage.coordinate, Slice));
                                     const float stay_p = perceptual_diff(prev_px_p, cur_fb_p);
+                                    const float px_near = (splat_active && (stay_p < 0.08 || jumped_surface))
+                                        ? game_nearness(pixel) : 0.0;
+                                    const bool near_escaped = splat_active && stay_p < 0.08 &&
+                                        nearer(px_near, b_near);
+                                    const bool jumped_to_nearer_fg = splat_active && jumped_surface &&
+                                        b_near > px_near * 1.12 + 1.0e-6;
                                     bool bogus_vector = false;
                                     // 1. A foreground surface covering `pixel` in both A and B
                                     //    (`stay_p < 0.08`, without sway taps) cannot become
@@ -2646,9 +2656,6 @@ float4 synthesize_midpoint(
                                             bogus_vector = true;
                                         }
                                     }
-                                    const float pair_p = disagreement > 0.0002
-                                        ? perceptual_diff(perceptual_rgb(previous_sample.color), cur_s_p)
-                                        : 0.0;
                                     // With Depth Search active, a moving non-stationary pixel
                                     // (`stay_p >= 0.08`) whose converged A/B pair agrees and
                                     // did not escape foreground depth needs no step0_prev XR
@@ -2778,11 +2785,9 @@ float4 synthesize_midpoint(
                         // the answer by the margin, one solve from where it is
                         // in B, held to its own agreement.
                         if (splat_active && !escaped_stationary_fg) {
-                            const float splat_pair_p = disagreement > 0.03
-                                ? perceptual_error(previous_sample.color, current_sample.color)
-                                : 0.0;
+                            const float splat_pair_p = disagreement > 0.03 ? pair_p : 0.0;
                             run_splat_query = true;
-                            splat_ref_near = answer_near;
+                            splat_ref_near = b_near;
                             splat_allow_same_depth = !camera_explains &&
                                 solve_residual < 0.5 && splat_pair_p > 0.15;
                             splat_base_disagreement = splat_pair_p;
@@ -2866,11 +2871,9 @@ float4 synthesize_midpoint(
                         last_disagreement = max(last_disagreement, pre_occlusion_disagreement);
                     }
                 }
+                }
             }
         }
-    }
-    if (hud_exclude) {
-        output_color = hud_color;
     }
     return output_color;
 }
@@ -3154,14 +3157,25 @@ void BuildDepthSplat(
         }
         GrazeMaskOut[uint3(id.xy, inset_pass ? 1u : 0u)] = grazed ? 1u : 0u;
     }
+    // Far-plane / sky texels (`rank == 0`) can never occlude or rescue any
+    // surface in `a_frame_word_occludes` or `try_depth_splat_surface`. Skip
+    // their motion fetch, XR projection, and all InterlockedMax atomics.
+    const float depth_priority = coverage_mask_depth_priority(nearness);
+    if (nearness <= 1.0e-7 || uint(saturate(depth_priority) * 255.0) == 0u) return;
     float2 motion;
     if (inset_pass) {
         bool valid = true;
         motion = inset_motion_for_uv(uv, valid);
         if (!valid) return;
     } else {
+#ifdef XRFG_HYBRID_SINGLE_MOTION_LOAD
+        bool mv_valid = true;
+        motion = game_motion_for_pixel_checked(pixel, Slice, ViewIndex, mv_valid);
+        if (!mv_valid) return;
+#else
         motion = game_motion_for_pixel(pixel, Slice, ViewIndex);
         if (hybrid_motion_invalid_at(pixel)) return;
+#endif
     }
     MappedCoordinate previous = map_source_to_target_unbounded(pixel + motion, PreviousMappings[ViewIndex]);
     if (previous.valid < 0.5) return;
@@ -3172,8 +3186,7 @@ void BuildDepthSplat(
     // in InterlockedMax. Keep stationary texels in the Frame-A (t=0) slice
     // only so `a_frame_occluded` stays exact.
     bool moving = dot(displacement, displacement) > 0.25;
-    uint word = coverage_mask_word(displacement,
-        coverage_mask_depth_priority(nearness));
+    uint word = coverage_mask_word(displacement, depth_priority);
     float2 per_pixel = extent / max(output_rect.zw, float2(1.0, 1.0));
     int2 limit = int2(ceil(extent));
     uint slices_per_eye = outputs + 1u;
