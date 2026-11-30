@@ -1,11 +1,8 @@
 # RIFE frame generation
 
-RIFE uses NVIDIA CUDA/TensorRT to generate frames from colour images. It does
-not require the game's DLSS motion vectors or depth. Luke Ross **OSR/AFW** and
-**Neural Rendering** retain their own requirements when used alongside RIFE.
-
-Radeon Vulkan support is still being tested. The Radeon installer is available
-when the complete archive includes its Vulkan payload.
+RIFE generates frames from colour images. It supports NVIDIA CUDA/TensorRT
+and experimental Vulkan support for AMD Radeon. **OSR/AFW** and **Neural
+Rendering** retain their own requirements when used alongside RIFE.
 
 ## Install or check RIFE
 
@@ -13,7 +10,7 @@ when the complete archive includes its Vulkan payload.
    and `python` folders beside `OFXRBridgeTray.exe`, and close any running games.
 2. Open the tray menu and choose **RIFE > Check RIFE...**.
 3. If the runtime is missing or needs repair, confirm **Install** with
-   **NVIDIA (CUDA / TensorRT)** for NVIDIA or **AMD Radeon - Vulkan** for Radeon.
+   **NVIDIA (CUDA / TensorRT)** or **AMD Radeon - Vulkan (experimental)**.
 4. A PowerShell window shows progress. Wait for installation to finish and for
    the tray to report the result.
 5. Choose **RIFE > Check RIFE...** again. Confirm that it reports a ready runtime
@@ -24,13 +21,14 @@ when the complete archive includes its Vulkan payload.
 
 The runtime is installed in **`%LOCALAPPDATA%\ofxr-bridge\RIFE\runtime`**.
 NVIDIA RIFE uses about **8 GB** installed and needs at least **14 GB free** during
-setup. Optimization caches need additional space. Initial installation requires
-an Internet connection.
+setup. Radeon setup needs at least **2 GB free**. Allow additional space for
+game caches and connect to the Internet for initial installation.
 
-Use **RIFE > Reinstall RIFE...** if you need to reinstall the runtime. To prepare
-TensorRT engines ahead of play, first open each game once so OFXR records its
-resolution, then close the games and select **RIFE > Pre-compile TensorRT for
-found games...**.
+Use **RIFE > Reinstall RIFE...** if you need to reinstall the runtime. To
+prepare RIFE ahead of play, first open each game once so OFXR records its
+resolution, then close the games. In the tray's **RIFE** menu choose
+**Pre-compile TensorRT for found games...** on NVIDIA or **Prepare Vulkan for
+found games...** on Radeon.
 
 **Check RIFE** verifies the installation and runs a small RIFE 4.4 inference.
 If the GPU is busy, unsupported or out of memory, or the check times out, close
@@ -54,14 +52,10 @@ predicts displacement and blending fields at the chosen Quality; OFXR then
 uses them to sample the original full-resolution colour images. It does not
 enlarge a low-resolution generated RGB frame. In ordinary frame generation, real frames remain unchanged.
 
-**2X** is the default. **3X** and **4X** are supported on the native
-D3D12 route and on compatible Luke Ross routes after OSR/AFW has produced the
-stereo pair, using either Framework or Director. Other legacy/shared/interop
-routes retain 2X support. **AER framegen** uses 2X only.
-
-RIFE produces images; the selected pacing route still controls delivery.
-Its speed, artifacts and achievable headset frame rate depend on the game,
-GPU, resolution, model and other enabled features.
+**2X** is the default. Ordinary frame generation also supports **3X** and
+**4X** in compatible sessions. **AER Frame Gen** supports **2X** and, on
+compatible setups, **4X**. Speed, image quality and achievable headset frame
+rate depend on the game, GPU, resolution and other enabled features.
 
 ## TensorRT optimization and caches
 
