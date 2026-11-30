@@ -1305,6 +1305,12 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
                     std::bit_cast<std::uint32_t>(g.frame_time_delta_ms));
         }
     }
+    else if(!uevr_timing && (!(g.frame_time_delta_ms>0.F) || g.frame_time_delta_ms>1000.F)) {
+        // Match D3D11/Vulkan ingress: PureDark's UpscalerBasePlugin (PDPerfPlugin,
+        // used by REFramework's TemporalUpscaler) passes FrameTimeDeltaInMsec = 0,
+        // which the registry refuses with depth (1187 b=2 c=64).
+        g.frame_time_delta_ms=16.6667F;
+    }
     g.camera_near=get<float>(p,"DLSSG.CameraNear",camera_near);
     g.camera_far=get<float>(p,"DLSSG.CameraFar",camera_far);
     // Unknown flags defer to the camera's own depth convention.

@@ -1474,7 +1474,9 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
                 if (!valid_rect(g->depth.Get(),g->depth_x,g->depth_y,g->depth_width,g->depth_height,
                     g->depth && g->depth->GetDesc().DepthOrArraySize==1 ? 0 : g->output_slice))
                     return skip(Skip::guides,13,i);
-                if (mf!=DXGI_FORMAT_R16G16_FLOAT && mf!=DXGI_FORMAT_R32G32_FLOAT)
+                if (mf!=DXGI_FORMAT_R16G16_FLOAT && mf!=DXGI_FORMAT_R16G16_SNORM &&
+                    mf!=DXGI_FORMAT_R32G32_FLOAT && mf!=DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                    mf!=DXGI_FORMAT_R16G16B16A16_SNORM && mf!=DXGI_FORMAT_R32G32B32A32_FLOAT)
                     return skip(Skip::guides,14,i);
                 if (df!=DXGI_FORMAT_R32_FLOAT && df!=DXGI_FORMAT_R16_UNORM &&
                     df!=DXGI_FORMAT_R24_UNORM_X8_TYPELESS && df!=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
