@@ -13,14 +13,17 @@ struct Camera {
     std::array<float,16> projection{},inverse{};
     float near_z{},far_z{},fov{};
 };
-// R7 PID46076: RAGE camera after REAL VR's native main-camera callback.
-// Matrix rows are right, forward, up, position; the fourth lanes are padding
-// (including NaN in the captured packet). FOV degrees/near/far/aspect at60..6c.
-// Only the observed square source projection is established here. Cropped XR
-// eye dimensions are deliberately not used to reconstruct this projection.
+// R7 PID46076 / PID54336: RAGE camera after REAL VR's native main-camera
+// callback. Matrix rows are right, forward, up, position; the fourth lanes are
+// padding (including NaN in the captured packet). FOV degrees/near/far/aspect
+// at 60..6c. RAGE keeps the packet aspect field at 1.0 even when REAL VR
+// selects a non-square source viewport (e.g. 4192x3520 with 88.016 deg vFOV),
+// applying the exact DLSS output aspect (width / height) to horizontal scale.
 inline bool decode(const unsigned char* bytes,std::size_t size,unsigned width,
     unsigned height,bool inverted,Camera& out) noexcept {
-    out={};if(!bytes||size<112||!width||width!=height)return false;
+    out={};if(!bytes||size<112||!width||!height)return false;
+    const float viewport_aspect=static_cast<float>(width)/static_cast<float>(height);
+    if(!std::isfinite(viewport_aspect)||viewport_aspect<.25F||viewport_aspect>4.F)return false;
     const auto f=[&](unsigned offset){return real_vr_dlss_camera::read_float(bytes,offset);};
     Camera c;
     for(unsigned i=0;i<3;++i){c.right[i]=f(i*4);c.forward[i]=-f(16+i*4);
@@ -39,7 +42,7 @@ inline bool decode(const unsigned char* bytes,std::size_t size,unsigned width,
         !std::isfinite(c.near_z)||c.near_z<=0||c.near_z>10||!std::isfinite(c.far_z)||c.far_z<=c.near_z)return false;
     c.fov=degrees*.017453292519943295F;
     const auto scale=1.F/std::tan(c.fov*.5F);auto& p=c.projection;
-    p[0]=p[5]=scale;p[11]=-1;
+    p[0]=scale/viewport_aspect;p[5]=scale;p[11]=-1;
     p[10]=inverted?c.near_z/(c.far_z-c.near_z):c.far_z/(c.near_z-c.far_z);
     p[14]=inverted?c.near_z*c.far_z/(c.far_z-c.near_z):c.near_z*c.far_z/(c.near_z-c.far_z);
     if(!real_vr_dlss_camera::invert(p,c.inverse))return false;
