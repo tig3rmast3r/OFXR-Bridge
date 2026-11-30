@@ -3,6 +3,14 @@ static double getter_yaw;
 static bool pawn_available = true;
 static int target_calls;
 static UEVR_UObjectHandle pawn = reinterpret_cast<UEVR_UObjectHandle>(0x66);
+static UEVR_UObjectHandle movement = reinterpret_cast<UEVR_UObjectHandle>(0x80);
+static const auto movement_property = reinterpret_cast<UEVR_FPropertyHandle>(0x81);
+static const auto falling_function = reinterpret_cast<UEVR_UFunctionHandle>(0x82);
+static const auto falling_return = reinterpret_cast<UEVR_FPropertyHandle>(0x83);
+static const auto ground_function = reinterpret_cast<UEVR_UFunctionHandle>(0x85);
+static unsigned char falling_value = 1, ground_value = 1;
+static int falling_calls, ground_calls, falling_bytes = 1;
+static bool falling_getter = true, ground_getter = true, falling_type_is_bool = true;
 static int getter_bytes=sizeof(UEVR_Rotatord), getter_calls;
 static UEVR_UObjectHandle manager=reinterpret_cast<UEVR_UObjectHandle>(0x22);
 }
@@ -11,17 +19,43 @@ static int uevr_turn_stop_test() {
     using namespace uevr_turn_stop_fixture;
     UEVR_SDKFunctions functions{}; UEVR_UObjectFunctions object{};
     UEVR_UStructFunctions structure{}; UEVR_FPropertyFunctions property{};
+    UEVR_FFieldFunctions field{}; UEVR_FFieldClassFunctions field_class{}; UEVR_FNameFunctions names{};
     UEVR_SDKData sdk{}; UEVR_PluginInitializeParam api{};
     sdk.functions=&functions; sdk.uobject=&object; sdk.ustruct=&structure; sdk.fproperty=&property; api.sdk=&sdk;
+    sdk.ffield = &field; sdk.ffield_class = &field_class; sdk.fname = &names;
+    field.get_class = +[](UEVR_FFieldHandle p) { return reinterpret_cast<UEVR_FFieldClassHandle>(p); };
+    field_class.get_fname = +[](UEVR_FFieldClassHandle p) { return reinterpret_cast<UEVR_FNameHandle>(p); };
+    names.to_string = +[](UEVR_FNameHandle p, wchar_t* buffer, unsigned int size) -> unsigned int {
+        const wchar_t* text = reinterpret_cast<UEVR_FPropertyHandle>(p) == movement_property ? L"ObjectProperty" :
+            (falling_type_is_bool ? L"BoolProperty" : L"ByteProperty");
+        const auto count = static_cast<unsigned>(std::wcslen(text)) + 1;
+        if (count <= size) std::memcpy(buffer, text, count * sizeof(wchar_t));
+        return count;
+    };
     functions.get_player_controller=+[](int)->UEVR_UObjectHandle { return reinterpret_cast<UEVR_UObjectHandle>(0x11); };
     functions.get_local_pawn = +[](int index) -> UEVR_UObjectHandle {
         return index == 0 && pawn_available ? pawn : nullptr;
     };
-    object.get_property_data=+[](UEVR_UObjectHandle,const wchar_t* name)->void* {
+    object.get_property_data=+[](UEVR_UObjectHandle object,const wchar_t* name)->void* {
+        if (object == pawn && std::wcscmp(name, L"CharacterMovement") == 0) return &movement;
         return std::wcscmp(name,L"PlayerCameraManager")==0?&manager:nullptr;
     };
-    object.get_class=+[](UEVR_UObjectHandle)->UEVR_UClassHandle { return reinterpret_cast<UEVR_UClassHandle>(0x33); };
+    object.get_class=+[](UEVR_UObjectHandle object)->UEVR_UClassHandle {
+        return object == movement ? reinterpret_cast<UEVR_UClassHandle>(0x84) : reinterpret_cast<UEVR_UClassHandle>(0x33);
+    };
     object.process_event=+[](UEVR_UObjectHandle object,UEVR_UFunctionHandle method,void* parameters) {
+        if (method == ground_function) {
+            check(object == movement, "IsMovingOnGround queried another movement component");
+            ++ground_calls;
+            std::memcpy(parameters, &ground_value, sizeof(ground_value));
+            return;
+        }
+        if (method == falling_function) {
+            check(object == movement, "IsFalling queried a different pawn's movement component");
+            ++falling_calls;
+            std::memcpy(parameters, &falling_value, sizeof(falling_value));
+            return;
+        }
         if (object == pawn && method == reinterpret_cast<UEVR_UFunctionHandle>(0x67)) {
             ++target_calls;
             if (getter_bytes == sizeof(UEVR_Vector3d)) {
@@ -37,24 +71,39 @@ static int uevr_turn_stop_test() {
         if(getter_bytes==sizeof(UEVR_Rotatord)) {const UEVR_Rotatord value{12.5,getter_yaw,-3.25};std::memcpy(parameters,&value,sizeof(value));}
         else {const UEVR_Rotatorf value{12.5F,float(getter_yaw),-3.25F};std::memcpy(parameters,&value,sizeof(value));}
     };
-    structure.find_function=+[](UEVR_UStructHandle,const wchar_t* name)->UEVR_UFunctionHandle {
+    structure.find_function=+[](UEVR_UStructHandle type,const wchar_t* name)->UEVR_UFunctionHandle {
+        if (type == reinterpret_cast<UEVR_UStructHandle>(0x84) && std::wcscmp(name, L"IsMovingOnGround") == 0)
+            return ground_getter ? ground_function : nullptr;
+        if (type == reinterpret_cast<UEVR_UStructHandle>(0x84) && std::wcscmp(name, L"IsFalling") == 0)
+            return falling_getter ? falling_function : nullptr;
         if (std::wcscmp(name, L"K2_GetActorLocation") == 0)
             return reinterpret_cast<UEVR_UFunctionHandle>(0x67);
         return std::wcscmp(name,L"GetCameraRotation")==0?reinterpret_cast<UEVR_UFunctionHandle>(0x44):nullptr;
     };
-    structure.find_property=+[](UEVR_UStructHandle,const wchar_t* name)->UEVR_FPropertyHandle {
+    structure.find_property=+[](UEVR_UStructHandle type,const wchar_t* name)->UEVR_FPropertyHandle {
+        if (std::wcscmp(name, L"CharacterMovement") == 0) return movement_property;
+        if ((type == reinterpret_cast<UEVR_UStructHandle>(falling_function) ||
+            type == reinterpret_cast<UEVR_UStructHandle>(ground_function)) && std::wcscmp(name,L"ReturnValue")==0)
+            return falling_return;
         return std::wcscmp(name,L"ReturnValue")==0?reinterpret_cast<UEVR_FPropertyHandle>(0x55):nullptr;
     };
-    structure.get_properties_size=+[](UEVR_UStructHandle)->int {return getter_bytes;};
+    structure.get_properties_size=+[](UEVR_UStructHandle type)->int {
+        if (type == reinterpret_cast<UEVR_UStructHandle>(ground_function)) return 1;
+        return type == reinterpret_cast<UEVR_UStructHandle>(falling_function) ? falling_bytes : getter_bytes;
+    };
     property.is_return_param=+[](UEVR_FPropertyHandle)->bool {return true;};
     property.get_offset=+[](UEVR_FPropertyHandle)->int {return 0;};
     for(int size:{int(sizeof(UEVR_Rotatorf)),int(sizeof(UEVR_Rotatord))}) {
         getter_bytes=size;getter_yaw=-174.25;
-        const int before = target_calls;
+        const int before = target_calls, before_falling = falling_calls, before_ground = ground_calls;
         const auto read=uevr_read_game_yaw(&api);
         check(read.valid && read.yaw==getter_yaw && read.camera==0x22,"reflected game-camera getter lost float/double yaw");
-        check(target_calls == before, "legacy yaw read does not call the pawn");
+        check(target_calls == before && falling_calls == before_falling && ground_calls == before_ground &&
+            !read.pawn_airborne.has_value(),
+            "legacy yaw read unexpectedly queried the pawn");
         const auto full = uevr_read_game_yaw(&api, true);
+        check(full.pawn_airborne == true && falling_calls == before_falling + 1 && ground_calls == before_ground,
+            "standalone OSR lost the exact pawn's airborne state");
         check(full.rotation_valid && full.rotation == std::array<double, 3>{12.5, getter_yaw, -3.25},
             "reflected UE4/UE5 game camera retains pitch, yaw and roll");
         check(full.orbit_target_valid && full.orbit_target_id == reinterpret_cast<std::uintptr_t>(pawn) &&
@@ -62,10 +111,33 @@ static int uevr_turn_stop_test() {
             "reflected UE4/UE5 local pawn location keeps its own identity and world position");
         pawn_available = false;
         const auto no_pawn = uevr_read_game_yaw(&api, true);
+        check(!no_pawn.pawn_airborne.has_value() && falling_calls == before_falling + 1,
+            "missing pawn inherited a movement state");
         check(no_pawn.rotation_valid && !no_pawn.orbit_target_valid && target_calls == before + 1,
             "an unavailable pawn cannot validate an orbit target or discard a good camera");
         pawn_available = true;
     }
+    falling_value = 0;
+    check(uevr_read_game_yaw(&api, true).pawn_airborne == false, "grounded and unavailable were conflated");
+    ground_value = 0;
+    check(!uevr_read_game_yaw(&api, true).pawn_airborne.has_value(), "custom movement was labelled grounded");
+    ground_value = 1; ground_getter = false;
+    check(!uevr_read_game_yaw(&api, true).pawn_airborne.has_value(), "missing ground getter reported a landing");
+    ground_getter = true;
+    const int good_falling_calls = falling_calls;
+    falling_getter = false;
+    const auto unsupported_pawn = uevr_read_game_yaw(&api, true);
+    check(unsupported_pawn.orbit_target_valid && !unsupported_pawn.pawn_airborne.has_value(),
+        "missing IsFalling disabled a valid pawn observation");
+    falling_getter = true;
+    falling_type_is_bool = false;
+    check(!uevr_read_game_yaw(&api, true).pawn_airborne.has_value(), "one-byte non-bool return was accepted");
+    falling_type_is_bool = true; falling_bytes = 4;
+    check(!uevr_read_game_yaw(&api, true).pawn_airborne.has_value() && falling_calls == good_falling_calls,
+        "unsupported movement getter layout ran game code");
+    falling_bytes = 1; falling_value = 0xff;
+    check(!uevr_read_game_yaw(&api, true).pawn_airborne.has_value(), "malformed IsFalling result was accepted");
+    falling_value = 1;
     const auto original_manager = manager;
     manager = nullptr;
     const auto no_manager = uevr_read_game_yaw(&api, true);
@@ -115,30 +187,34 @@ static int uevr_turn_stop_test() {
     auto& feed=uevr_camera_feed();feed.queue.clear();
     UEVR_Vector3f position{};UEVR_Rotatorf rotation{0,20,0};
     uevr_pre_view_offset(nullptr,0,100,&position,&rotation,false);
-    getter_yaw=22;t_uevr_game_frame={100,GetTickCount64()};uevr_sample_game_yaw(&api);
+    getter_yaw=22;t_uevr_game_frame={100,GetTickCount64(),true};uevr_sample_game_yaw(&api);
     uevr_post_view_offset(nullptr,0,100,&position,&rotation,false);
     check(feed.queue.front() && feed.queue.front()->base_rotation[1]==20 &&
         feed.queue.front()->game_yaw_valid && feed.queue.front()->game_yaw==22 &&
-        feed.queue.front()->game_frame==100,"raw game yaw was replaced by UEVR's held view");
-    getter_yaw=40;t_uevr_game_frame={101,GetTickCount64()};uevr_sample_game_yaw(&api);
-    check(feed.queue.front()->game_yaw==22 && feed.queue.front()->game_frame==100,
+        feed.queue.front()->game_frame==100 && feed.queue.front()->pawn_airborne==true,
+        "the frozen view lost its own game-camera and pawn observation");
+    falling_value=0;getter_yaw=40;t_uevr_game_frame={101,GetTickCount64(),true};uevr_sample_game_yaw(&api);
+    check(t_uevr_game_yaw.pawn_airborne==false && feed.queue.front()->pawn_airborne==true &&
+        feed.queue.front()->game_yaw==22 && feed.queue.front()->game_frame==100,
         "a later viewport overwrote the frozen source's game camera");
     const auto sampled_calls=getter_calls;t_uevr_game_frame={101,0};uevr_sample_game_yaw(&api);
     check(!t_uevr_game_yaw.valid && getter_calls==sampled_calls,"stale Draw stamp queried game objects outside its frame");
     getter_yaw = 35; t_uevr_game_frame = {102, GetTickCount64(), true};
     uevr_sample_game_yaw(&api);
-    const auto rotation_calls = getter_calls, pawn_calls = target_calls;
+    const auto rotation_calls = getter_calls, pawn_calls = target_calls, movement_calls = falling_calls;
     getter_yaw = 42; uevr_sample_game_yaw(&api);
     check(t_uevr_game_yaw.frame == 102 && t_uevr_game_yaw.rotation_valid &&
         t_uevr_game_yaw.rotation[1] == 35 && t_uevr_game_yaw.orbit_target_valid &&
-        getter_calls == rotation_calls && target_calls == pawn_calls,
+        getter_calls == rotation_calls && target_calls == pawn_calls && falling_calls == movement_calls,
         "multiple views of the same Draw reuse the original camera and pawn observations");
     t_uevr_game_frame = {103, 0, true};
     uevr_sample_game_yaw(&api);
     check(!t_uevr_game_yaw.rotation_valid && !t_uevr_game_yaw.orbit_target_valid &&
-        getter_calls == rotation_calls && target_calls == pawn_calls,
+        !t_uevr_game_yaw.pawn_airborne.has_value() &&
+        getter_calls == rotation_calls && target_calls == pawn_calls && falling_calls == movement_calls,
         "a stale Draw cannot query or inherit either camera observation");
     feed.queue.clear();t_uevr_game_yaw={};t_uevr_game_frame={};
+    falling_value = 1;
 
     auto session=std::make_shared<SessionState>(std::make_shared<Dispatch>());
     session->menu_enabled=true;session->hybrid_requested=true;

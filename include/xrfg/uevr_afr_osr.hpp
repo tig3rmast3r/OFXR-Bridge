@@ -173,28 +173,58 @@ struct UevrEyeCamera {
     std::array<double, 3> game_rotation{}, orbit_target{};
     std::uintptr_t orbit_target_id{};
     bool game_rotation_valid{}, orbit_target_valid{};
+    std::optional<bool> pawn_airborne{};
 };
 
-// A pad orbit can move the camera vertically around a stationary pawn. Only
-// a third-person camera travelling with the pawn qualifies as a followed jump.
-inline bool uevr_followed_vertical_step(const UevrEyeCamera& prev, const UevrEyeCamera& now) noexcept {
-    if (!prev.orbit_target_valid || !now.orbit_target_valid || !now.orbit_target_id ||
-        now.orbit_target_id != prev.orbit_target_id || now.game_camera != prev.game_camera ||
-        !prev.game_frame || now.game_frame <= prev.game_frame || now.game_frame - prev.game_frame != 1 ||
-        !prev.sequence || now.sequence <= prev.sequence || now.sequence - prev.sequence != 1 ||
-        now.ticks < prev.ticks || now.ticks - prev.ticks > 150) return false;
-    const double units = now.world_to_meters;
-    if (!(units > 0) || units != prev.world_to_meters) return false;
-    const auto& camera = now.base_location;
-    const auto& pawn = now.orbit_target;
-    const double distance = std::hypot(pawn[0] - camera[0], pawn[1] - camera[1], pawn[2] - camera[2]);
-    const double dz = camera[2] - prev.base_location[2];
-    const double pawn_dz = pawn[2] - prev.orbit_target[2];
-    const double xy = std::hypot(camera[0] - prev.base_location[0], camera[1] - prev.base_location[1]);
-    return distance > .65 * units && distance < 15 * units &&
-        std::abs(dz) > .005 * units && std::abs(dz) < .8 * units && std::abs(dz) > xy &&
-        std::abs(dz - pawn_dz) < .5 * std::abs(dz);
-}
+class UevrFollowedJump {
+    UevrEyeCamera previous_{};
+    std::optional<std::uint64_t> last_lift_ms_{};
+
+    bool follows(const UevrEyeCamera& now) noexcept {
+        const auto& prev = previous_;
+        if (!prev.orbit_target_valid || !now.orbit_target_valid || !now.orbit_target_id ||
+            now.orbit_target_id != prev.orbit_target_id || now.game_camera != prev.game_camera ||
+            !prev.game_frame || now.game_frame <= prev.game_frame || now.game_frame - prev.game_frame != 1 ||
+            !prev.sequence || now.sequence <= prev.sequence || now.sequence - prev.sequence != 1 ||
+            now.ticks < prev.ticks || now.ticks - prev.ticks > 150) return false;
+        const double units = now.world_to_meters;
+        if (!(units > 0) || units != prev.world_to_meters) return false;
+        const auto& camera = now.base_location;
+        const auto& pawn = now.orbit_target;
+        const double distance = std::hypot(pawn[0] - camera[0], pawn[1] - camera[1], pawn[2] - camera[2]);
+        const double dx = camera[0] - prev.base_location[0], dy = camera[1] - prev.base_location[1];
+        const double dz = camera[2] - prev.base_location[2], pawn_dz = pawn[2] - prev.orbit_target[2];
+        const double xy = std::hypot(dx, dy), travel = std::hypot(xy, dz);
+        if (!(distance > .65 * units && distance < 15 * units && travel > .005 * units && travel < .8 * units))
+            return false;
+        const bool shared_z = std::abs(dz) > .005 * units && std::abs(dz - pawn_dz) < .5 * std::abs(dz);
+        const double drift = std::hypot((pawn[0] - prev.orbit_target[0]) - dx,
+            (pawn[1] - prev.orbit_target[1]) - dy, pawn_dz - dz);
+        // The standing case only needs matching height. A running jump also
+        // requires matching 3D travel so an orbit around the pawn won't qualify.
+        const bool standing_lift = shared_z && std::abs(dz) > xy;
+        if (!standing_lift && !(drift < .5 * travel)) return false;
+        // A custom movement mode can return false for IsFalling even in a
+        // jump. Measured lift is sufficient; only a level draw needs a
+        // positive movement report or recent uninterrupted lift evidence.
+        if (shared_z || now.pawn_airborne.value_or(false)) {
+            if (now.pawn_airborne.value_or(true)) last_lift_ms_ = now.ticks;
+            else last_lift_ms_.reset();
+            return true;
+        }
+        // If the game has no airborne query, a running jump still travels at
+        // its apex. Only bridge a short level segment of an observed jump.
+        return !now.pawn_airborne.has_value() && last_lift_ms_ && now.ticks - *last_lift_ms_ <= 150;
+    }
+
+public:
+    bool observe(const UevrEyeCamera& now) noexcept {
+        const bool followed = follows(now);
+        if (!followed) last_lift_ms_.reset();
+        previous_ = now;
+        return followed;
+    }
+};
 
 // FRotationMatrix axes: X forward, Y right, Z up, in world space.
 inline void uevr_rotator_axes(const std::array<double, 3>& rotation,

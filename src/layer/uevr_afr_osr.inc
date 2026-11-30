@@ -52,6 +52,7 @@ thread_local std::array<double, 3> t_uevr_base_rotation{};
 thread_local bool t_uevr_base_valid{};
 struct UevrGameYaw {
     std::array<double, 3> rotation{}, orbit_target{};
+    std::optional<bool> pawn_airborne;
     double yaw{};
     std::uintptr_t camera{}, orbit_target_id{};
     std::uint64_t frame{};
@@ -139,6 +140,51 @@ std::optional<std::array<double, 3>> uevr_read_triple(const UEVR_SDKData& sdk,
     return Doubles{values[0], values[1], values[2]};
 }
 
+bool uevr_property_has_type(const UEVR_SDKData& sdk, UEVR_FPropertyHandle property, std::wstring_view expected) {
+    if (!property) return false;
+    const auto type = sdk.ffield->get_class(reinterpret_cast<UEVR_FFieldHandle>(property));
+    const auto name = type ? sdk.ffield_class->get_fname(type) : nullptr;
+    if (!name) return false;
+    std::array<wchar_t, 32> text{};
+    sdk.fname->to_string(name, text.data(), static_cast<unsigned>(text.size() - 1));
+    return expected == text.data();
+}
+
+std::optional<bool> uevr_read_bool_getter(const UEVR_SDKData& sdk, UEVR_UObjectHandle object,
+    UEVR_UStructHandle object_type, const wchar_t* name) {
+    const auto function = sdk.ustruct->find_function(object_type, name);
+    if (!function) return {};
+    const auto type = reinterpret_cast<UEVR_UStructHandle>(function);
+    const auto result = sdk.ustruct->find_property(type, L"ReturnValue");
+    if (sdk.ustruct->get_properties_size(type) != 1 || !uevr_property_has_type(sdk, result, L"BoolProperty") ||
+        !sdk.fproperty->is_return_param(result) || sdk.fproperty->get_offset(result) != 0) return {};
+    std::uint8_t value = 0xff;
+    sdk.uobject->process_event(object, function, &value);
+    if (value > 1) return {};
+    return value != 0;
+}
+
+// Sample stock CharacterMovement on the very pawn whose position was read.
+// Flying, swimming and custom movement can report false for both getters.
+std::optional<bool> uevr_pawn_airborne(const UEVR_SDKData& sdk, UEVR_UObjectHandle pawn) {
+    if (!sdk.uobject->get_property_data || !sdk.ffield || !sdk.ffield->get_class ||
+        !sdk.ffield_class || !sdk.ffield_class->get_fname || !sdk.fname || !sdk.fname->to_string) return {};
+    const auto pawn_type = reinterpret_cast<UEVR_UStructHandle>(sdk.uobject->get_class(pawn));
+    if (!pawn_type || !uevr_property_has_type(sdk, sdk.ustruct->find_property(pawn_type, L"CharacterMovement"),
+        L"ObjectProperty")) return {};
+    const auto component_storage = sdk.uobject->get_property_data(pawn, L"CharacterMovement");
+    UEVR_UObjectHandle component{};
+    if (component_storage) std::memcpy(&component, component_storage, sizeof(component));
+    // A tagged engine object handle is not a resolved UObject pointer.
+    if (!component || reinterpret_cast<std::uintptr_t>(component) % alignof(void*) != 0) return {};
+    const auto component_type = reinterpret_cast<UEVR_UStructHandle>(sdk.uobject->get_class(component));
+    if (!component_type) return {};
+    const auto falling = uevr_read_bool_getter(sdk, component, component_type, L"IsFalling");
+    if (!falling || *falling) return falling;
+    if (uevr_read_bool_getter(sdk, component, component_type, L"IsMovingOnGround") == true) return false;
+    return {};
+}
+
 UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api, bool sample_orbit_target = false) noexcept {
     UevrGameYaw out{};
     if (!api || !api->sdk) return out;
@@ -171,6 +217,7 @@ UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api, bool sampl
                     out.orbit_target = *location;
                     out.orbit_target_id = reinterpret_cast<std::uintptr_t>(pawn);
                     out.orbit_target_valid = true;
+                    out.pawn_airborne = uevr_pawn_airborne(*sdk, pawn);
                 }
             }
         } catch (...) {}
@@ -346,6 +393,7 @@ void uevr_post_view_offset(UEVR_StereoRenderingDeviceHandle, int, float world_to
             camera.orbit_target = t_uevr_game_yaw.orbit_target;
             camera.orbit_target_id = t_uevr_game_yaw.orbit_target_id;
             camera.orbit_target_valid = t_uevr_game_yaw.orbit_target_valid;
+            camera.pawn_airborne = t_uevr_game_yaw.pawn_airborne;
         }
         for (const double v : camera.location) if (!std::isfinite(v)) return;
         for (const double v : camera.rotation) if (!std::isfinite(v)) return;
@@ -529,7 +577,7 @@ struct UevrAfrOsrState {
     unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_status{};
     bool pair_game_valid{};
     xrfg::UevrHeldCamera held_camera;
-    xrfg::UevrEyeCamera previous_follow_camera{};
+    xrfg::UevrFollowedJump followed_jump;
     // The pair's first frame: its camera and the head pose it was rendered
     // for, which the second frame must agree with.
     xrfg::UevrMatrix pair_view{};
@@ -1261,10 +1309,9 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     double extra_yaw = 0;
     double carried = 0;
     if (camera && !session.menu_enabled && !frame.reset && frame.relocate_same) {
-        frame.followed_vertical_step = xrfg::uevr_followed_vertical_step(afr.previous_follow_camera, *camera);
-        afr.previous_follow_camera = *camera;
+        frame.followed_vertical_step = afr.followed_jump.observe(*camera);
     } else {
-        afr.previous_follow_camera = {};
+        afr.followed_jump = {};
     }
     if (frame.reset || !camera || session.menu_enabled) afr.held_camera = {};
     if (camera) {
@@ -1352,6 +1399,15 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
                         camera->orbit_target[i] - camera->base_location[i])); };
                     xrfg::two_frame_capture_timeline("uevr_camera_to_pawn", relative(2), camera->game_frame,
                         time, (relative(0) << 32) | relative(1));
+                    const auto position = [&](unsigned i) { return bits(static_cast<float>(
+                        camera->base_location[i] - afr.origin[i])); };
+                    xrfg::two_frame_capture_timeline("uevr_game_camera_position", position(2), camera->game_frame,
+                        time, (position(0) << 32) | position(1));
+                    // 0 unavailable, 1 grounded, 2 falling. The position and
+                    // camera-to-pawn rows are in the same Unreal world axes.
+                    const unsigned mode = camera->pawn_airborne ? (*camera->pawn_airborne ? 2u : 1u) : 0u;
+                    xrfg::two_frame_capture_timeline("uevr_pawn_airborne", mode, camera->game_frame,
+                        time, bits(camera->world_to_meters));
                 }
             }
         }

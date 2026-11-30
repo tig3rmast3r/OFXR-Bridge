@@ -159,6 +159,97 @@ void held_mixed_axes_test() {
         "independent axes use live yaw and orbit pitch in the same reversal");
 }
 
+using Travel = std::array<double, 3>;
+
+xrfg::UevrEyeCamera next_draw(xrfg::UevrEyeCamera sample, Travel camera, Travel pawn,
+    std::optional<bool> airborne = std::nullopt) {
+    ++sample.game_frame;
+    ++sample.sequence;
+    sample.ticks += 11;
+    sample.pawn_airborne = airborne;
+    for (unsigned i = 0; i < camera.size(); ++i) {
+        sample.base_location[i] += camera[i];
+        sample.orbit_target[i] += pawn[i];
+    }
+    return sample;
+}
+
+void followed_jump_test() {
+    OrbitSequence setup;
+    const auto first = setup.sample(true, 0, 0, 0, 0, true, true);
+    const auto pair = [&](const xrfg::UevrEyeCamera& before, const xrfg::UevrEyeCamera& after) {
+        xrfg::UevrFollowedJump jump;
+        check(!jump.observe(before), "a single camera cannot establish followed translation");
+        return jump.observe(after);
+    };
+    const Travel level{15, -7, 0}, diagonal{16, 7, 6}, up{0, 0, 12}, down{0, 0, -12};
+    auto airborne = first;
+    airborne.pawn_airborne = true;
+    check(pair(airborne, next_draw(airborne, level, level, true)),
+        "a moving airborne pawn can travel horizontally with its camera");
+    check(pair(airborne, next_draw(airborne, diagonal, diagonal, true)),
+        "diagonal airborne motion qualifies even when the horizontal part is larger");
+    auto ground = first;
+    ground.pawn_airborne = false;
+    check(!pair(ground, next_draw(ground, level, level, false)),
+        "a grounded running pawn retains normal stereo history");
+    check(pair(ground, next_draw(ground, up, up, false)),
+        "the original predominantly vertical camera and pawn movement retains its accepted behavior");
+    check(pair(ground, next_draw(ground, diagonal, diagonal, false)),
+        "a custom movement mode can report IsFalling false during a measured diagonal lift");
+    check(!pair(airborne, next_draw(airborne, diagonal, {}, true)),
+        "a camera orbit around a stationary pawn cannot qualify");
+    check(!pair(airborne, next_draw(airborne, level, {-15, 7, 0}, true)),
+        "opposing pawn and camera translations do not count as a followed jump");
+    check(!pair(airborne, next_draw(airborne, {}, {}, true)), "a stationary pair retains normal history");
+
+    check(pair(first, next_draw(first, up, up)), "geometry alone retains a standing ascent");
+    check(pair(first, next_draw(first, down, down)), "geometry alone retains a standing descent");
+    xrfg::UevrFollowedJump arc;
+    arc.observe(first);
+    auto draw = next_draw(first, diagonal, diagonal);
+    check(arc.observe(draw), "a fresh diagonal ascent works when the game omits airborne state");
+    for (unsigned elapsed = 11; elapsed <= 165; elapsed += 11) {
+        draw = next_draw(draw, level, level);
+        check(arc.observe(draw) == (elapsed <= 150),
+            "an unknown horizontal apex carries at most 150 ms from the last measured lift");
+    }
+    xrfg::UevrFollowedJump landed;
+    landed.observe(first);
+    draw = next_draw(first, diagonal, diagonal, true);
+    check(landed.observe(draw), "an airborne lift primes the landing control");
+    draw = next_draw(draw, level, level, false);
+    check(!landed.observe(draw), "an explicit negative movement result cancels level carry immediately");
+    draw = next_draw(draw, level, level);
+    check(!landed.observe(draw), "a missing movement result after landing cannot resume the old jump");
+    xrfg::UevrFollowedJump running;
+    running.observe(first);
+    draw = first;
+    for (unsigned i = 0; i < 12; ++i) {
+        draw = next_draw(draw, level, level);
+        check(!running.observe(draw), "cold level travel without a movement receipt stays inactive");
+    }
+
+    const auto valid = next_draw(airborne, diagonal, diagonal, true);
+    auto changed = valid;
+    ++changed.game_frame;
+    check(!pair(airborne, changed), "a skipped game viewport invalidates followed motion");
+    changed = valid; ++changed.sequence;
+    check(!pair(airborne, changed), "a skipped camera observation invalidates followed motion");
+    changed = valid; changed.ticks += 500;
+    check(!pair(airborne, changed), "a stale draw after a pause cannot qualify");
+    changed = valid; ++changed.orbit_target_id;
+    check(!pair(airborne, changed), "a replaced pawn cannot inherit its predecessor's jump");
+    changed = valid; ++changed.game_camera;
+    check(!pair(airborne, changed), "a replaced camera cannot inherit a jump");
+    changed = valid; changed.world_to_meters *= 2;
+    check(!pair(airborne, changed), "world-scale changes invalidate measured travel");
+    changed = valid; changed.orbit_target_valid = false;
+    check(!pair(airborne, changed), "a movement flag without a measured pawn position is insufficient");
+    check(!pair(airborne, next_draw(airborne, {1800, 0, 230}, {1800, 0, 230}, true)),
+        "a camera and pawn teleport cannot activate followed motion");
+}
+
 }
 
 int main() {
@@ -393,28 +484,7 @@ int main() {
         check(same, "turned in place like a yaw about up, position kept");
         check(near(uevr_turn_degrees(uevr_turn_between(m, m)), 0.0, 0.05), "a camera onto itself: no turn");
     }
-    {
-        OrbitSequence seq;
-        const auto first = seq.sample(true, 0, 0, 0, 0, true, true);
-        auto next = seq.sample(false, 0, 0, 0, 0, true, true);
-        check(!uevr_followed_vertical_step(first, next), "stationary pawn and camera retain normal history");
-        next.base_location[2] += 12;
-        check(!uevr_followed_vertical_step(first, next), "raising the camera around a stationary pawn is not a jump");
-        next.orbit_target[2] += 12;
-        check(uevr_followed_vertical_step(first, next), "camera follows the ascending pawn");
-        next.orbit_target[2] -= 24;
-        next.base_location[2] -= 24;
-        check(uevr_followed_vertical_step(first, next), "camera follows the descending pawn");
-        auto gap = next;
-        ++gap.game_frame;
-        check(!uevr_followed_vertical_step(first, gap), "a missed game draw invalidates followed motion");
-        auto other = next;
-        ++other.orbit_target_id;
-        check(!uevr_followed_vertical_step(first, other), "changing pawns invalidates followed motion");
-        next.base_location[0] += 25;
-        next.orbit_target[0] += 25;
-        check(!uevr_followed_vertical_step(first, next), "predominantly lateral travel retains normal history");
-    }
+    followed_jump_test();
     if (failures == 0) std::printf("uevr afr osr tests passed\n");
     return failures == 0 ? 0 : 1;
 }
