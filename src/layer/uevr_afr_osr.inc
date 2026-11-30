@@ -529,6 +529,7 @@ struct UevrAfrOsrState {
     unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_status{};
     bool pair_game_valid{};
     xrfg::UevrHeldCamera held_camera;
+    xrfg::UevrEyeCamera previous_follow_camera{};
     // The pair's first frame: its camera and the head pose it was rendered
     // for, which the second frame must agree with.
     xrfg::UevrMatrix pair_view{};
@@ -1259,6 +1260,12 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     // Head relocation and pair-world alignment remain independent of stick prediction.
     double extra_yaw = 0;
     double carried = 0;
+    if (camera && !session.menu_enabled && !frame.reset && frame.relocate_same) {
+        frame.followed_vertical_step = xrfg::uevr_followed_vertical_step(afr.previous_follow_camera, *camera);
+        afr.previous_follow_camera = *camera;
+    } else {
+        afr.previous_follow_camera = {};
+    }
     if (frame.reset || !camera || session.menu_enabled) afr.held_camera = {};
     if (camera) {
         const double base_yaw = camera->base_rotation[1];
@@ -1387,6 +1394,9 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, same_image, D3D12_RESOURCE_STATE_RENDER_TARGET);
         // F8: the same stage names as Luke Ross OSR, so the same tools read them.
         if (SUCCEEDED(result.result) && xrfg::two_frame_capture_images_active()) {
+            xrfg::two_frame_capture_timeline("uevr_followed_vertical",
+                unsigned(frame.followed_vertical_step) | (unsigned(result.followed_motion_bound) << 1),
+                guide->publication, static_cast<std::uint64_t>(afr.application_display_time), guide->previous_serial);
             xrfg::TwoFrameImageInfo publication{};
             publication.stream = guide->stream;
             publication.capture_serial = guide->publication;

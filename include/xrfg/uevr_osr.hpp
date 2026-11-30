@@ -42,6 +42,7 @@ struct UevrOsrFrame {
     bool engine_valid{};
     bool cameras_valid{};  // world cameras known: the history can be reprojected
     bool history_motion{}; // the vectors point at this eye's previous frame (UEVR Ghosting Fix)
+    bool followed_vertical_step{}; // pawn and game camera moved together on this draw
     bool reset{};          // forget both eyes' history (origin moved, scene cut)
     int mode{3};           // AFW mode: 1 other eye only, 2/3 with the eye's own previous frame
     bool debug{};
@@ -54,6 +55,7 @@ struct UevrOsrResult {
     HRESULT result{E_FAIL};
     bool history_used{};
     bool history_motion_used{};
+    bool followed_motion_bound{};
     std::uint32_t reason{}; // nonzero: why the inputs were refused
     // Receipts in world units: the destination eye's offset from the source
     // eye along the source's right axis (negative when the left eye is

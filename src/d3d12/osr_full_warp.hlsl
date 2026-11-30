@@ -969,6 +969,32 @@ float4 current_history_transform(float4 p, uint first) {
     return p.x * CurrentHistoryData[first] + p.y * CurrentHistoryData[first+1] +
            p.z * CurrentHistoryData[first+2] + p.w * CurrentHistoryData[first+3];
 }
+// In a followed jump the two-eye camera interval is valid on the scenery,
+// but extrapolating the previous eye's object motion duplicates suit details.
+// Prefer the visible, current stereo surface when its native vector cancels
+// a substantial part of that camera travel. Both lengths use colour pixels.
+bool follows_current_camera(float2 at, float z) {
+    bool follows = false;
+    [unroll] do {
+        if (z <= SkyDepth || z >= LockedDepth) break;
+        const int2 t = int2(floor(at - SourceDejitter));
+        if (any(t < 0) || any(t >= int2(DepthSize))) break;
+        const float sampled_z = SourceDepth.Load(int3(t, 0));
+        if (!isfinite(sampled_z) || abs(z - sampled_z) > DepthTolerance * max(z, sampled_z) + FarDepth) break;
+        const float2 total = HistoryMotion.Load(int3(t, 0)) * CurrentHistoryData[14].xy;
+        const float4 source_clip = float4(at / float2(DepthSize) * float2(2,-2) + float2(-1,1), z, 1);
+        const float4 old = current_history_transform(source_clip, 8);
+        if (!all(isfinite(total)) || any(abs(total) > 4096) || !all(isfinite(old)) || old.w <= 1e-8) break;
+        const float2 before = (old.xy / old.w * float2(.5,-.5) + .5) * float2(DepthSize);
+        const float2 scale = float2(ColorSize) / float2(DepthSize);
+        const float2 camera = (before - at) * scale;
+        const float2 residual = camera - total * scale;
+        const float travel = dot(camera, camera), motion = dot(residual, residual);
+        const float along = dot(residual, camera);
+        follows = travel > 16 && motion > 16 && along > .25 * travel && along * along > .64 * travel * motion;
+    } while (false);
+    return follows;
+}
 // A static-world N1 correspondence can land on an old foreground occluder.
 // That foreground is not a temporal sample of the newly visible background.
 bool adjacent_history_disoccluded(float2 source_at,float source_z,float2 ndc) {
@@ -1227,7 +1253,10 @@ void resolve_pixel(uint3 id, bool map_only = false) {
         // correlation 0.95, the warped other eye 0.70; AFW's output matches
         // its previous frame exactly in fine detail. (Rounds 7-11 applied
         // this only at silhouettes, bands and sky.)
-        if (history && (Flags&8192u)==0 && !adjacent_history_disoccluded(stereo_at,stereo_depth,ndc)) {
+        bool use_peer = history && (Flags&8192u)==0;
+        [branch] if (use_peer && (Flags & 1048576u) != 0)
+            use_peer = !follows_current_camera(stereo_at, stereo_depth);
+        if (use_peer && !adjacent_history_disoccluded(stereo_at,stereo_depth,ndc)) {
             const float zs = asfloat(word & ~3u);
             const bool sky = zs <= SkyDepth;
             // A silhouette in the destination (depth contrast) or a band next

@@ -721,6 +721,46 @@ void test_uevr_osr_inflight(D3D12WarpFixture& fixture) {
     renderer.reset_history();
     require(!renderer.previous_native_peer(1, 3).image, "diagnostics reused native colour across a source reset");
 
+    // The follow decision is made by the game-thread camera policy. The renderer
+    // can use the current vectors only if their previous native source is still
+    // this eye's N-2 history and the other eye supplied the intervening frame.
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        frames[eye].mode = 3;
+        frames[eye].history_motion = true;
+        guides[eye].producer_queue.Reset();
+        guides[eye].stream = eye ? 23 : 17;
+        guides[eye].epoch = eye ? 5 : 3;
+    }
+    const auto check_followed = [&](unsigned eye, std::uint64_t publication, std::uint64_t serial,
+        std::uint64_t previous_serial, bool moving, bool expected_bound, const char* message) {
+        auto& native = guides[eye];
+        native.publication = publication;
+        native.serial = serial;
+        native.previous_serial = previous_serial;
+        frames[eye].followed_vertical_step = moving;
+        require_hresult(capture(eye, eye ? green.Get() : red.Get()), "capture native followed-motion source");
+        const auto result = render(eye);
+        require_hresult(result.result, "render native followed-motion source");
+        require(result.followed_motion_bound == expected_bound, message);
+    };
+    check_followed(0, 100, 70,  69, true,  false, "cold left eye bound current motion");
+    check_followed(1, 101, 190, 189, true,  false, "first right eye borrowed the left eye's native history");
+    check_followed(0, 102, 71,  70, true,  true,  "left eye failed to bind its exact N-2 native history");
+    check_followed(1, 103, 191, 190, true,  true,  "right eye failed to bind its own stream and epoch");
+    check_followed(0, 104, 72,  71, false, false, "stationary pawn enabled followed motion");
+    check_followed(1, 105, 192,  71, true,  false, "previous serial from another eye enabled followed motion");
+    check_followed(0, 106, 73,  72, true,  true,  "stationary frame prevented the next valid jump");
+    check_followed(1, 107, 193, 192, true,  true,  "new native receipt failed to recover the right eye");
+    ++guides[0].epoch;
+    check_followed(0, 108, 74,  73, true,  false, "producer epoch change retained old motion");
+    check_followed(1, 110, 194, 193, true,  false, "missing N-1 peer publication enabled followed motion");
+    check_followed(0, 111, 75,  74, true,  false, "missing N-2 source publication enabled followed motion");
+    check_followed(1, 112, 195, 194, true,  true,  "consecutive native frames did not recover after the gap");
+    guides[0].scale_y = 0;
+    check_followed(0, 113, 76, 75, true, false, "zero vertical motion scale classified a static surface");
+    guides[1].jittered = true;
+    check_followed(1, 114, 196, 195, true, false, "jittered vectors enabled followed motion");
+
     // One extra native image per full capture, independent of eye count.
     auto& recorder = xrfg::manager();
     require(!xrfg::two_frame_capture_claim_uevr_history(), "idle capture claimed native history");

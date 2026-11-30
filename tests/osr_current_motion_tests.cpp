@@ -733,6 +733,106 @@ void camera_classified_interval(unsigned eye, unsigned interval, bool camera_ena
     state.buffer->Unmap(0,nullptr);
 }
 
+void followed_jump(unsigned eye, bool lower) {
+    Fixture f;
+    constexpr float actor_depth = .0625F, background_depth = actor_depth / 4;
+    std::vector<float> depths(width * height);
+    std::vector<UINT> current(width * height), previous(current.size()), motion(current.size());
+    const int direction = eye ? -1 : 1;
+    const auto on_actor = [](int x, int y) {
+        return x >= 28 && x < 82 && y >= 12 && y < 59;
+    };
+    const auto material = [](int x, int y) {
+        return grey(64 + (x * 3 + (y % 7) * 17) % 147);
+    };
+    for (int y = 0; y < int(height); ++y) for (int x = 0; x < int(width); ++x) {
+        const auto i = y * width + x;
+        const bool actor = on_actor(x, y);
+        const bool near_wall = x >= 88;
+        depths[i] = actor || near_wall ? actor_depth : background_depth;
+        current[i] = material(x, y);
+        // The near wall follows the full camera displacement (24px), the far
+        // wall 6px and the followed actor 13/14px across the same two
+        // publications. Both observed jump captures retained over 50% of
+        // the camera displacement on the actor.
+        const unsigned half_y = actor ? (eye ? 0x4b00u : 0x4a80u) : (near_wall ? 0x4e00u : 0x4600u);
+        motion[i] = (half_y | (direction < 0 ? 0x8000u : 0u)) << 16;
+        // At actor depth the target eye sees the real source two pixels away.
+        // Old strips alternate between matching material and an earlier pose.
+        const int sx = std::clamp(x - 2 * direction, 0, int(width) - 1);
+        previous[i] = on_actor(sx, y)
+            ? material(sx, y + ((x / 8) % 2 ? 3 : 0))
+            : grey(30 + (3 * x + 5 * y) % 115);
+    }
+    warm(f, previous);
+    auto field = f.texture(DXGI_FORMAT_R16G16_FLOAT);
+    using Id = xrfg::OsrFullFrameIdentity;
+    const Id now{105, eye + 10, 5}, same{103, eye + 10, 5}, peer{104, 11 - eye, 7};
+    const auto seed = [&](unsigned target, Id receipt) {
+        begin(f);
+        f.upload(f.color.Get(), previous.data());
+        f.upload(f.depth.Get(), depths.data());
+        auto seed_inputs = inputs(f, target);
+        xrfg::OsrFullHistory history{};
+        history.publication = receipt.publication;
+        history.stream = receipt.stream;
+        history.epoch = receipt.epoch;
+        f.warp.record_history_update(f.list.Get(), seed_inputs, history);
+        submit(f);
+        f.warp.commit();
+    };
+    seed(eye, same);
+    seed(1 - eye, peer);
+    begin(f);
+    f.upload(field.Get(), motion.data());
+    submit(f);
+    auto in = inputs(f, eye);
+    in.lower_quality = lower;
+    in.subpixel_eye_detail = true;
+    in.use_history_motion = false;
+    in.source_motion = field.Get();
+    in.forward_stereo[8] = 4.F * direction / (float(width) * actor_depth);
+    in.backward_source[8] = -in.forward_stereo[8];
+    for (unsigned base : {0u, 16u, 32u, 64u})
+        for (unsigned row = 0; row < 4; ++row) in.current_history_data[base + row * 5] = 1.F;
+    in.current_history_data[32 + 9] = -48.F * direction / (float(height) * actor_depth);
+    in.current_history_data[50] = in.current_history_data[54] = 1.F;
+    in.current_history_data[56] = in.current_history_data[57] = 1.F;
+    const auto legacy = render_with_inputs(f, in, current, depths);
+    auto source_only = in;
+    source_only.use_history = false;
+    const auto fresh = render_with_inputs(f, source_only, current, depths);
+    const auto identity = [](const auto& h) { return Id{h.publication, h.stream, h.epoch}; };
+    const auto usable = [&](Id expected_same, bool reset) {
+        return xrfg::osr_full_current_motion_usable(now, identity(f.warp.history(1 - eye)),
+            identity(f.warp.history(eye)), peer, expected_same, 2, true, reset);
+    };
+    in.prefer_current_moving_surface = true;
+    in.use_current_history_motion = usable(same, false);
+    check(in.use_current_history_motion, "jump history identifies both physical eyes and native N-2");
+    const auto selected = render_with_inputs(f, in, current, depths);
+    unsigned stale{}, matching{}, static_witnesses{};
+    for (unsigned y = 29; y < 43; ++y) for (unsigned x = 8; x < width - 8; ++x) {
+        const auto i = y * width + x;
+        if (x >= 38 && x < 74) {
+            if (legacy[i] != fresh[i]) ++stale; else ++matching;
+            check(selected[i] == fresh[i], "fresh source covers both stale and matching strips of the moving actor");
+        } else if (x < 19 || x >= 97) {
+            static_witnesses += legacy[i] != fresh[i];
+            check(selected[i] == legacy[i], "camera-only motion preserves the prior detail at both wall depths");
+        }
+    }
+    check(stale > 100 && matching > 100 && static_witnesses > 200,
+        "scene contains different native eye detail, fresh actor strips and wrong-time actor strips");
+    auto stale_epoch = same;
+    ++stale_epoch.epoch;
+    check(!usable(stale_epoch, false) && !usable(same, true), "stale or reset associations refuse current-motion evidence");
+    in.use_current_history_motion = false;
+    check(render_with_inputs(f, in, current, depths) == legacy, "without a verified motion field the policy preserves the baseline");
+    std::printf("followed jump eye=%u lower=%u stale=%u matching=%u static=%u PASS\n",
+        eye, lower, stale, matching, static_witnesses);
+}
+
 void unclassified_history(unsigned eye,bool low) {
     Fixture f;
     std::vector<UINT> old(width*height),current(width*height),motion(width*height,eye?0xd000u:0x5000u);
@@ -769,6 +869,10 @@ void unclassified_history(unsigned eye,bool low) {
 }
 #include "rdr2_next_targets.inc"
 int main(int argc,char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "uevr-followed-jump") {
+        for (unsigned eye : {0u, 1u}) for (bool lower : {false, true}) followed_jump(eye, lower);
+        return 0;
+    }
     if(argc==2&&(std::string_view(argv[1])=="daysgone-colour-phase"||std::string_view(argv[1])=="daysgone-colour-phase-r12")) {
         for(unsigned eye:{0u,1u})for(bool low:{false,true})for(bool reverse:{false,true})
             current_vectors(eye,low,.2F,false,false,false,reverse,false,1.F,true,false,true,
@@ -816,6 +920,7 @@ int main(int argc,char** argv) {
     if(argc>2){for(unsigned eye:{0u,1u})for(bool low:{false,true})current_vectors(eye,low,.8F,false,false,true,false,false,1.F,false,true);return 0;}
     if(argc>1){for(unsigned eye:{0u,1u})for(bool low:{false,true})gap_background(eye,low,true);return 0;}
     variable_interval(0);variable_interval(1);
+    for (unsigned eye : {0u, 1u}) for (bool lower : {false, true}) followed_jump(eye, lower);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})unclassified_history(eye,low);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})verified_pair_history(eye,low);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})gap_background(eye,low);

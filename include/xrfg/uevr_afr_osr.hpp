@@ -175,6 +175,27 @@ struct UevrEyeCamera {
     bool game_rotation_valid{}, orbit_target_valid{};
 };
 
+// A pad orbit can move the camera vertically around a stationary pawn. Only
+// a third-person camera travelling with the pawn qualifies as a followed jump.
+inline bool uevr_followed_vertical_step(const UevrEyeCamera& prev, const UevrEyeCamera& now) noexcept {
+    if (!prev.orbit_target_valid || !now.orbit_target_valid || !now.orbit_target_id ||
+        now.orbit_target_id != prev.orbit_target_id || now.game_camera != prev.game_camera ||
+        !prev.game_frame || now.game_frame <= prev.game_frame || now.game_frame - prev.game_frame != 1 ||
+        !prev.sequence || now.sequence <= prev.sequence || now.sequence - prev.sequence != 1 ||
+        now.ticks < prev.ticks || now.ticks - prev.ticks > 150) return false;
+    const double units = now.world_to_meters;
+    if (!(units > 0) || units != prev.world_to_meters) return false;
+    const auto& camera = now.base_location;
+    const auto& pawn = now.orbit_target;
+    const double distance = std::hypot(pawn[0] - camera[0], pawn[1] - camera[1], pawn[2] - camera[2]);
+    const double dz = camera[2] - prev.base_location[2];
+    const double pawn_dz = pawn[2] - prev.orbit_target[2];
+    const double xy = std::hypot(camera[0] - prev.base_location[0], camera[1] - prev.base_location[1]);
+    return distance > .65 * units && distance < 15 * units &&
+        std::abs(dz) > .005 * units && std::abs(dz) < .8 * units && std::abs(dz) > xy &&
+        std::abs(dz - pawn_dz) < .5 * std::abs(dz);
+}
+
 // FRotationMatrix axes: X forward, Y right, Z up, in world space.
 inline void uevr_rotator_axes(const std::array<double, 3>& rotation,
     std::array<double, 3>& forward, std::array<double, 3>& right, std::array<double, 3>& up) noexcept {

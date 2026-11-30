@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1167.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1168.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -3057,6 +3057,8 @@ if(WIN32 AND XRFG_BUILD_TESTS)
  add_test(NAME xrfg_osr_owned_gap_gpu COMMAND xrfg_osr_current_motion_tests owned-gap)
  set_tests_properties(xrfg_osr_owned_gap_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
  add_test(NAME xrfg_osr_current_motion_gpu COMMAND xrfg_osr_current_motion_tests)
+ add_test(NAME xrfg_uevr_followed_jump_gpu COMMAND xrfg_osr_current_motion_tests uevr-followed-jump)
+ set_tests_properties(xrfg_uevr_followed_jump_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
  add_test(NAME xrfg_daysgone_osr_n1_gpu COMMAND xrfg_osr_current_motion_tests daysgone-n1)
  add_test(NAME xrfg_daysgone_osr_colour_phase_gpu COMMAND xrfg_osr_current_motion_tests daysgone-colour-phase)
  set_tests_properties(xrfg_daysgone_osr_colour_phase_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)

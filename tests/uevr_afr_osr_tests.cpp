@@ -393,6 +393,28 @@ int main() {
         check(same, "turned in place like a yaw about up, position kept");
         check(near(uevr_turn_degrees(uevr_turn_between(m, m)), 0.0, 0.05), "a camera onto itself: no turn");
     }
+    {
+        OrbitSequence seq;
+        const auto first = seq.sample(true, 0, 0, 0, 0, true, true);
+        auto next = seq.sample(false, 0, 0, 0, 0, true, true);
+        check(!uevr_followed_vertical_step(first, next), "stationary pawn and camera retain normal history");
+        next.base_location[2] += 12;
+        check(!uevr_followed_vertical_step(first, next), "raising the camera around a stationary pawn is not a jump");
+        next.orbit_target[2] += 12;
+        check(uevr_followed_vertical_step(first, next), "camera follows the ascending pawn");
+        next.orbit_target[2] -= 24;
+        next.base_location[2] -= 24;
+        check(uevr_followed_vertical_step(first, next), "camera follows the descending pawn");
+        auto gap = next;
+        ++gap.game_frame;
+        check(!uevr_followed_vertical_step(first, gap), "a missed game draw invalidates followed motion");
+        auto other = next;
+        ++other.orbit_target_id;
+        check(!uevr_followed_vertical_step(first, other), "changing pawns invalidates followed motion");
+        next.base_location[0] += 25;
+        next.orbit_target[0] += 25;
+        check(!uevr_followed_vertical_step(first, next), "predominantly lateral travel retains normal history");
+    }
     if (failures == 0) std::printf("uevr afr osr tests passed\n");
     return failures == 0 ? 0 : 1;
 }

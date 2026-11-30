@@ -229,6 +229,7 @@ struct UevrOsrRenderer::Impl {
     // the source is passed as the other eye and no history is recorded.
     OsrFullWarp osr_same{kSlots};
     std::array<std::uint64_t, 2> previous_publication{};
+    std::array<std::uint64_t, 2> previous_native_serial{};
     std::array<bool, 2> history_camera_valid{};
     std::array<UevrMatrix, 2> history_engine{}; // the game camera of each eye's history frame
     std::array<bool, 2> history_engine_valid{};
@@ -438,6 +439,7 @@ UevrOsrNativeReference UevrOsrRenderer::previous_native_peer(unsigned current_ey
 void UevrOsrRenderer::reset_history() noexcept {
     if (!impl_) return;
     impl_->previous_publication = {};
+    impl_->previous_native_serial = {};
     impl_->history_camera_valid = {};
     impl_->history_engine_valid = {};
     // A source gap also breaks the generated guides' camera/motion chain.
@@ -593,6 +595,22 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             history.previous_publication != 0 && history.previous_publication + 2 == history.publication;
         in.history_motion_scale[0] = history.motion_scale[0];
         in.history_motion_scale[1] = history.motion_scale[1];
+        const auto& previous_same = s.osr.history(source_eye);
+        if (history_usable && frame.history_motion && frame.followed_vertical_step && !guide.jittered &&
+            std::isfinite(guide.scale_x) && std::isfinite(guide.scale_y) && guide.scale_x != 0 && guide.scale_y != 0 &&
+            history.stream && history.epoch && history.stream != guide.stream && guide.serial > guide.previous_serial &&
+            guide.previous_serial && guide.previous_serial == s.previous_native_serial[source_eye] &&
+            osr_full_current_motion_usable(guide.publication, history.publication, previous_same.publication,
+                s.previous_publication[source_eye], 2, s.history_camera_valid[source_eye], frame.reset,
+                guide.stream && guide.epoch && previous_same.stream == guide.stream && previous_same.epoch == guide.epoch)) {
+            in.use_current_history_motion = true;
+            in.prefer_current_moving_surface = true;
+            const auto to_previous = uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view,
+                frame.source_view_to_world), load(previous_same.camera.world_to_view)), load(previous_same.camera.view_to_clip));
+            store(in.current_history_data + 32, to_previous);
+            in.current_history_data[56] = guide.scale_x * float(guide.depth_width) / float(guide.motion_width);
+            in.current_history_data[57] = guide.scale_y * float(guide.depth_height) / float(guide.motion_height);
+        }
         // UEVR's eye fills its whole DLSS rectangle: no window residual, only
         // this frame's sub-texel jitter (xrfg/osr_full_warp.hpp).
         in.source_dejitter[0] = -guide.jitter_x;
@@ -914,6 +932,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             s.render_valid[source_eye] = true;
         }
         s.previous_publication[source_eye] = guide.publication;
+        s.previous_native_serial[source_eye] = guide.serial;
         s.history_camera_valid[source_eye] = frame.cameras_valid;
         s.history_engine[source_eye] = frame.source_engine_to_world;
         s.history_engine_valid[source_eye] = frame.cameras_valid && frame.engine_valid;
@@ -921,6 +940,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         out.gpu_us = s.gpu_us;
         out.history_used = history_usable;
         out.history_motion_used = in.use_history_motion;
+        out.followed_motion_bound = in.prefer_current_moving_surface;
         return out;
     } catch (...) {
         return refuse(17, E_UNEXPECTED);

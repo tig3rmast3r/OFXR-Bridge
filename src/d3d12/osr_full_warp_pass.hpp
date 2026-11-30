@@ -274,6 +274,7 @@ public:
         // not retroactively validate the older composed field.
         bool retain_history_motion{true};
         bool use_current_history_motion{}; // exact native endpoints; N1 has a separate original field
+        bool prefer_current_moving_surface{}; // use the current stereo colour on followed UEVR geometry
         bool native_history_motion{}; // stored original N1; camera_previous is the previous opposite eye
         bool original_motion_color_aligned{};
         float native_history_stereo[16]{};
@@ -499,7 +500,7 @@ public:
         // 3. resolve: current native motion pulls the previous own-eye colour.
         // History splats/clear keep their original constants and motion field.
         if (current_motion) {
-            constants.flags |= 256u;
+            constants.flags |= in.prefer_current_moving_surface ? kOsrFullFlagPreferCurrentMovingSurface : 256u;
             barriers.track(history_depth_[source_eye], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (!motion_readable) barriers.transition(in.source_motion, in.source_motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if(in.adjacent_motion && !detect_interval) barriers.transition(in.adjacent_motion,in.adjacent_motion_state,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
