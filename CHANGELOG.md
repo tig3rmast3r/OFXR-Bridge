@@ -102,8 +102,15 @@
 
 ## V 0.4.0 (Unreleased)
 
-- [new] Added Independent pacing with automatic delivery buffering.
-- [changed] Updated generator selection and meter labels.
-- [fix] Fixed DLSS-G guide validation with ReShade in MSFS 2024.
-- [fix] Fixed Neural Rendering submission tracking with ReShade.
-- [fix] Removed global warnings for unrelated swapchain diagnostics.
+- [new] Added support for Pimax OpenXR.
+- [new] Added OSR support for UEVR games that use alternating-eye rendering.
+- [new] Added OSR support for Days Gone with the Luke Ross mod.
+- [new] AMD Radeon players can use Hybrid and FSR 3.1 frame generation through OptiScaler in compatible games. RIFE also has experimental Radeon support.
+- [new] Added 4X AER frame generation for smoother motion in supported alternate-eye games.
+- [new] Selected Luke Ross games can now match the headset resolution in SteamVR. This option is experimental.
+- [changed] Unified frame pacing adjusts automatically for smoother play and lower latency.
+- [changed] Hybrid frame generation shows less ghosting in fast motion and runs faster at 3X and 4X.
+- [changed] 3X and 4X frame generation use less video memory on supported setups.
+- [changed] Simplified frame generation settings and made the in-headset status labels clearer.
+- [fix] Fixed DLSS-G with ReShade in Microsoft Flight Simulator 2024 and made Neural Rendering more reliable when ReShade is active.
+- [fix] Fixed cases where 3X or 4X frame generation would not activate on VDXR.
