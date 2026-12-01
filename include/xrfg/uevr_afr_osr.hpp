@@ -754,4 +754,14 @@ inline std::int64_t uevr_aer_half_pair_ns(std::int64_t display_period_ns,
     const std::int64_t half = display_period_ns * ((independent_pacing && aer_4x) ? 2LL : 1LL);
     return std::min<std::int64_t>(half, 40'000'000);
 }
+
+// Once both UGameViewportClient::Draw hooks are registered and observed live,
+// ignore CalculateStereoViewOffset queries outside Draw (e.g. gameplay Tick or
+// audio-listener queries in Hogwarts Legacy). Pushing those extra views into
+// UevrEyeCameraQueue advances camera.sequence by +2 per eye and trips
+// uevr_afr_source_gap on every frame, wiping OSR temporal history.
+inline bool uevr_accept_view_offset_call(bool draw_hooks_paired, bool draw_seen,
+    unsigned viewport_draw_depth) noexcept {
+    return !(draw_hooks_paired && draw_seen && viewport_draw_depth == 0);
+}
 }  // namespace xrfg

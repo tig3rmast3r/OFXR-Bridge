@@ -27,6 +27,8 @@ struct UevrCameraFeed {
     std::uint64_t sequence{};
     std::uint64_t views{}, unknown_eye{};
     std::atomic_bool registered{};
+    std::atomic_bool viewport_draw_paired{};
+    std::atomic_bool viewport_draw_seen{};
     // UEVR's latest stage-space pose query; each view computed after it was
     // rendered with it.
     std::array<xrfg::UevrXrPose, 2> last_xr{};
@@ -67,6 +69,7 @@ thread_local std::chrono::steady_clock::time_point t_uevr_post_wake_time{};
 thread_local std::int64_t t_uevr_tick_overhead_ns{};
 thread_local bool t_uevr_post_wake_valid{};
 thread_local bool t_uevr_draw_is_eye0{};
+thread_local unsigned t_uevr_viewport_draw_depth{};
 
 void uevr_high_res_sleep_until(std::chrono::steady_clock::time_point target) noexcept {
     auto now = std::chrono::steady_clock::now();
@@ -226,6 +229,8 @@ UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api, bool sampl
 }
 
 void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle, UEVR_FCanvasHandle) {
+    ++t_uevr_viewport_draw_depth;
+    uevr_camera_feed().viewport_draw_seen.store(true, std::memory_order_release);
     const auto now_tp = std::chrono::steady_clock::now();
     if (t_uevr_post_wake_valid) {
         const auto gap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp - t_uevr_post_wake_time).count();
@@ -252,6 +257,7 @@ void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewp
 }
 
 void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle fviewport, UEVR_FCanvasHandle canvas) {
+    if (t_uevr_viewport_draw_depth > 0) --t_uevr_viewport_draw_depth;
     const bool bootstrap_pulsed = uevr_stock_bootstrap::draw.pulse;
     uevr_stock_bootstrap::after_draw(viewport, fviewport, canvas);
     t_uevr_game_frame = {};
@@ -316,6 +322,14 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
     if(uevr_stock_bootstrap::draw.overrode && uevr_stock_bootstrap::draw.camera_kept) {
         t_uevr_base_valid=false;return;
     }
+    auto& feed = uevr_camera_feed();
+    if (!xrfg::uevr_accept_view_offset_call(
+            feed.viewport_draw_paired.load(std::memory_order_acquire),
+            feed.viewport_draw_seen.load(std::memory_order_acquire),
+            t_uevr_viewport_draw_depth)) {
+        t_uevr_base_valid = false;
+        return;
+    }
     if (!position || !rotation) return;
     // Sample after this frame's viewpoint has been computed, rather than
     // possibly reading last frame's cache at the start of Draw. The TLS Draw
@@ -328,7 +342,6 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
     } else {
         t_uevr_base_rotation = {rotation->pitch, rotation->yaw, rotation->roll};
     }
-    auto& feed = uevr_camera_feed();
     if (feed.aer_yaw_active.load(std::memory_order_acquire) &&
         !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
         xrfg::UevrAerPairYaw::Decision decision{};
@@ -432,11 +445,12 @@ bool uevr_register_camera_feed() noexcept {
         api->sdk->callbacks->on_pre_viewport_client_draw(&uevr_pre_viewport_draw);
     const bool end = api->sdk->callbacks->on_post_viewport_client_draw &&
         api->sdk->callbacks->on_post_viewport_client_draw(&uevr_post_viewport_draw);
+    feed.viewport_draw_paired.store(game_camera && end, std::memory_order_release);
     if(uevr_stock_bootstrap::state().installed.load(std::memory_order_acquire)) {
         uevr_stock_bootstrap::state().callbacks_ready.store(pre && post && game_camera && end,std::memory_order_release);
     }
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
-        (pre ? 1 : 0) | (post ? 2 : 0) | (game_camera ? 4 : 0), 1405, api->version->minor, 0);
+        (pre ? 1 : 0) | (post ? 2 : 0) | (game_camera ? 4 : 0) | (end ? 8 : 0), 1405, api->version->minor, 0);
     return pre && post;
 }
 

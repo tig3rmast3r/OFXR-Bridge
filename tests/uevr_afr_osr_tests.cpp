@@ -521,6 +521,51 @@ int main() {
         check(same, "turned in place like a yaw about up, position kept");
         check(near(uevr_turn_degrees(uevr_turn_between(m, m)), 0.0, 0.05), "a camera onto itself: no turn");
     }
+    // Outside-Draw CalculateStereoViewOffset filtering (Hogwarts Legacy gameplay
+    // Tick calls CalculateStereoViewOffset outside UGameViewportClient::Draw).
+    {
+        check(uevr_accept_view_offset_call(false, false, 0), "unpaired draw hooks keep accepting view offsets");
+        check(uevr_accept_view_offset_call(true, false, 0), "paired hooks before first Draw keep accepting view offsets");
+        check(uevr_accept_view_offset_call(true, true, 1), "in-Draw view offset accepted");
+        check(uevr_accept_view_offset_call(true, true, 2), "nested in-Draw view offset accepted");
+        check(!uevr_accept_view_offset_call(true, true, 0), "outside-Draw view offset ignored once Draw is live");
+        UevrEyePhase phase;
+        UevrEyeCameraQueue queue;
+        std::uint64_t seq = 0, last_seq = 0;
+        for (unsigned pair = 0; pair < 6; ++pair) {
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                // In-Draw real eye call.
+                if (uevr_accept_view_offset_call(true, true, 1)) {
+                    UevrEyeCamera camera{};
+                    camera.sequence = ++seq;
+                    camera.ticks = 100 + seq;
+                    camera.xr_valid = true;
+                    camera.xr_time = 2'000'000 + pair * 22'222'222;
+                    camera.world_to_meters = 100;
+                    camera.location = {0, eye ? 3.2 : -3.2, 0};
+                    queue.push(camera, phase.observe(camera, 2.0F).value_or(2));
+                }
+                // Outside-Draw stray call repeating the previous eye.
+                if (uevr_accept_view_offset_call(true, true, 0)) {
+                    UevrEyeCamera stray{};
+                    stray.sequence = ++seq;
+                    stray.ticks = 100 + seq;
+                    stray.xr_valid = true;
+                    stray.xr_time = 2'000'000 + pair * 22'222'222;
+                    stray.world_to_meters = 100;
+                    stray.location = {0, eye ? 3.2 : -3.2, 0};
+                    queue.push(stray, phase.observe(stray, 2.0F).value_or(2));
+                }
+            }
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                const auto taken = queue.take_eye(eye, 200, 200);
+                check(taken && taken->eye == eye && taken->camera.sequence == last_seq + 1,
+                    "filtered outside-Draw queries keep camera.sequence contiguous (+1 per eye)");
+                if (taken) last_seq = taken->camera.sequence;
+            }
+            check(queue.size() == 0, "no stray outside-Draw views accumulate in the camera queue");
+        }
+    }
     followed_jump_test();
     if (failures == 0) std::printf("uevr afr osr tests passed\n");
     return failures == 0 ? 0 : 1;
