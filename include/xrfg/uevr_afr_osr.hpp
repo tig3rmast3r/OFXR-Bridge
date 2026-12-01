@@ -636,16 +636,19 @@ private:
     std::deque<Entry> entries_;
 };
 
-// Un-freezes UEVR AFR's pair-held stick yaw on the pair's second eye when AER
-// Frame Gen is active, so Eye 1 renders at its actual second-tick camera yaw
-// (matching its world tick, as in Luke Ross AER) instead of Eye 0's held yaw.
+// Un-freezes UEVR AFR's pair-held stick yaw and pitch on the pair's second eye
+// when AER Frame Gen is active, so Eye 1 renders at its actual second-tick
+// camera orientation (matching its world tick, as in Luke Ross AER) instead of
+// Eye 0's held base rotation.
 // Pure CPU state machine: no game objects or GPU state are retained.
 class UevrAerPairYaw {
 public:
     struct Decision {
         bool apply{};
         double delta{};
-        unsigned status{}; // 1:second_eye 2:base_held 4:qualified 8:applied 16:same_draw_repeat 32:first_eye
+        bool apply_pitch{};
+        double delta_pitch{};
+        unsigned status{}; // 1:second_eye 2:base_held 4:qualified 8:applied 16:same_draw_repeat 32:first_eye 64:pitch_applied
         unsigned matches{};
     };
 
@@ -653,12 +656,16 @@ public:
 
     Decision observe(double base_yaw, std::int64_t xr_time, bool xr_valid,
         double game_yaw, std::uintptr_t game_camera, std::uint64_t game_frame,
-        bool game_yaw_valid) noexcept {
+        bool game_yaw_valid,
+        double base_pitch = 0.0, double game_pitch = 0.0,
+        bool game_pitch_valid = false, bool decoupled_pitch = false) noexcept {
         Decision out{};
         if (!std::isfinite(base_yaw) || !xr_valid || xr_time <= 0) {
             reset();
             return out;
         }
+        const bool pitch_input_ok = !decoupled_pitch && game_pitch_valid &&
+            std::isfinite(base_pitch) && std::isfinite(game_pitch);
         // Idempotent within a single UE viewport Draw (e.g. reflection/capture view).
         if (game_frame && applied_frame_ == game_frame && xr_time == pair_xr_time_) {
             out.matches = matches_;
@@ -666,6 +673,12 @@ public:
             if (applied_valid_ && std::abs(uevr_wrap_degrees(base_yaw - applied_base_yaw_)) < 1e-3) {
                 out.apply = true;
                 out.delta = applied_delta_;
+            }
+            if (applied_pitch_valid_ && pitch_input_ok &&
+                std::abs(uevr_wrap_degrees(base_pitch - applied_base_pitch_)) < 1e-3) {
+                out.apply_pitch = true;
+                out.delta_pitch = applied_pitch_delta_;
+                out.status |= 64u;
             }
             return out;
         }
@@ -676,6 +689,9 @@ public:
             applied_base_yaw_ = base_yaw;
             applied_delta_ = 0;
             applied_valid_ = false;
+            applied_base_pitch_ = base_pitch;
+            applied_pitch_delta_ = 0;
+            applied_pitch_valid_ = false;
             const bool base_held = std::abs(uevr_wrap_degrees(base_yaw - pair_base_yaw_)) < 1e-3;
             if (base_held) out.status |= 2u;
             const bool qualified = pair_game_valid_ && game_yaw_valid && matches_ >= 2 &&
@@ -693,6 +709,23 @@ public:
                     }
                 }
             }
+            const bool base_pitch_held = pitch_input_ok &&
+                std::abs(uevr_wrap_degrees(base_pitch - pair_base_pitch_)) < 1e-3;
+            const bool pitch_qualified = pitch_input_ok && pair_pitch_valid_ && pitch_matches_ >= 2 &&
+                game_camera && game_camera == pair_game_camera_;
+            if (base_pitch_held && pitch_qualified) {
+                const double dp = uevr_wrap_degrees(game_pitch - pair_game_pitch_);
+                if (std::isfinite(dp) && std::abs(dp) < 30.0 &&
+                    std::abs(uevr_wrap_degrees(base_pitch + dp)) <= 89.5) {
+                    out.delta_pitch = dp;
+                    if (std::abs(dp) > 1e-4) {
+                        out.apply_pitch = true;
+                        out.status |= 64u;
+                        applied_pitch_delta_ = dp;
+                        applied_pitch_valid_ = true;
+                    }
+                }
+            }
             return out;
         }
         // Duplicate call during the pair's first Draw: keep Eye 0 unmodified.
@@ -706,14 +739,17 @@ public:
         applied_frame_ = 0;
         applied_valid_ = false;
         applied_delta_ = 0;
+        applied_pitch_valid_ = false;
+        applied_pitch_delta_ = 0;
         pair_xr_time_ = xr_time;
         pair_base_yaw_ = base_yaw;
         pair_game_frame_ = game_frame;
         pair_valid_ = true;
+        const std::uintptr_t previous_camera = pair_game_camera_;
         pair_game_valid_ = game_yaw_valid && game_camera && game_frame && std::isfinite(game_yaw);
         if (pair_game_valid_) {
             const double offset = uevr_wrap_degrees(base_yaw - game_yaw);
-            if (pair_game_camera_ == game_camera && matches_ > 0 &&
+            if (previous_camera == game_camera && matches_ > 0 &&
                 std::abs(uevr_wrap_degrees(offset - offset_)) < 0.25) {
                 matches_ = std::min(3u, matches_ + 1u);
             } else {
@@ -727,6 +763,23 @@ public:
             pair_game_camera_ = 0;
             pair_game_yaw_ = 0;
         }
+        pair_pitch_valid_ = pitch_input_ok && game_camera && game_frame;
+        if (pair_pitch_valid_) {
+            const double poff = uevr_wrap_degrees(base_pitch - game_pitch);
+            if (previous_camera == game_camera && pitch_matches_ > 0 &&
+                std::abs(uevr_wrap_degrees(poff - pitch_offset_)) < 0.25) {
+                pitch_matches_ = std::min(3u, pitch_matches_ + 1u);
+            } else {
+                pitch_matches_ = 1;
+            }
+            pitch_offset_ = poff;
+            pair_base_pitch_ = base_pitch;
+            pair_game_pitch_ = game_pitch;
+        } else {
+            pitch_matches_ = 0;
+            pair_base_pitch_ = 0;
+            pair_game_pitch_ = 0;
+        }
         out.matches = matches_;
         return out;
     }
@@ -736,15 +789,23 @@ private:
     double pair_base_yaw_{};
     double pair_game_yaw_{};
     double offset_{};
+    double pair_base_pitch_{};
+    double pair_game_pitch_{};
+    double pitch_offset_{};
     std::uintptr_t pair_game_camera_{};
     std::uint64_t pair_game_frame_{};
     unsigned matches_{};
+    unsigned pitch_matches_{};
     bool pair_valid_{};
     bool pair_game_valid_{};
+    bool pair_pitch_valid_{};
     std::uint64_t applied_frame_{};
     double applied_base_yaw_{};
     double applied_delta_{};
     bool applied_valid_{};
+    double applied_base_pitch_{};
+    double applied_pitch_delta_{};
+    bool applied_pitch_valid_{};
 };
 
 // Target half-pair game-thread spacing for UEVR AFR under AER Frame Gen:

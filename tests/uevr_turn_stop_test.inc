@@ -333,6 +333,33 @@ static int uevr_turn_stop_test() {
         check(pacer.tick_overhead_ns()==0 &&
             pacer.desired_wait_from_draw_start_ns(k90HzHalf)==k90HzHalf,
             "pacer reset must clear stale tick overhead");
+        // Eye 1 pitch un-freeze + Decoupled Pitch & gimbal-lock guards.
+        xrfg::UevrAerPairYaw pitch;
+        auto p0=pitch.observe(10.0,1000,true,10.0,0x22,1,true, 15.0,15.0,true,false);
+        check(!p0.apply_pitch,"Pair 1 Eye 0 must not mutate pitch");
+        auto p1=pitch.observe(10.0,1000,true,12.0,0x22,2,true, 15.0,18.0,true,false);
+        check(!p1.apply_pitch,"unqualified pitch must not mutate Eye 1");
+        p0=pitch.observe(14.0,2000,true,14.0,0x22,3,true, 21.0,21.0,true,false);
+        check(!p0.apply_pitch,"Pair 2 Eye 0 must keep pitch unmodified");
+        p1=pitch.observe(14.0,2000,true,16.5,0x22,4,true, 21.0,24.25,true,false);
+        check(p1.apply && std::abs(p1.delta-2.5)<1e-6 &&
+            p1.apply_pitch && std::abs(p1.delta_pitch-3.25)<1e-6 && (p1.status&64u)!=0,
+            "Eye 1 must receive measured pitch delta alongside yaw");
+        auto p1dup=pitch.observe(14.0,2000,true,16.5,0x22,4,true, 21.0,24.25,true,false);
+        check(p1dup.apply_pitch && std::abs(p1dup.delta_pitch-3.25)<1e-6 && (p1dup.status&16u)!=0,
+            "duplicate Draw call must repeat exact pitch delta");
+        // Decoupled Pitch ON must suppress pitch mutation while preserving yaw.
+        p0=pitch.observe(20.0,3000,true,20.0,0x22,5,true, 0.0,25.0,true,true);
+        p1=pitch.observe(20.0,3000,true,23.0,0x22,6,true, 0.0,28.0,true,true);
+        check(p1.apply && std::abs(p1.delta-3.0)<1e-6 && !p1.apply_pitch && (p1.status&64u)==0,
+            "Decoupled Pitch must block Eye 1 pitch mutation without breaking yaw");
+        // Gimbal guard: never push pitch past +/-89.5 deg.
+        pitch.reset();
+        pitch.observe(0.0,1000,true,0.0,0x22,1,true, 88.0,88.0,true,false);
+        pitch.observe(0.0,1000,true,0.0,0x22,2,true, 88.0,88.0,true,false);
+        pitch.observe(0.0,2000,true,0.0,0x22,3,true, 88.0,88.0,true,false);
+        auto pg=pitch.observe(0.0,2000,true,0.0,0x22,4,true, 88.0,90.5,true,false);
+        check(!pg.apply_pitch,"pitch un-freeze must not push past gimbal limit");
     }
     std::puts("UEVR_TURN_STOP measured per-frame yaw: smooth turns, stop/restart/reversal, stale/held/missing camera fallback, head and other-route guards; float/double getter ABI; AER Eye 1 yaw un-freeze PASS");
     return 0;

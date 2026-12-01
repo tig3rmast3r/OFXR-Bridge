@@ -38,9 +38,10 @@ struct UevrCameraFeed {
     struct Located { std::int64_t time{}; std::array<XrPosef, 2> poses{}; };
     std::array<Located, 8> located{};
     unsigned located_next{};
-    // AER Frame Gen (ofr_enabled=1, OSR off): un-freeze Eye 1's stick yaw
+    // AER Frame Gen (ofr_enabled=1, OSR off): un-freeze Eye 1's stick yaw/pitch
     // and pace Eye 1 halfway through the pair period so both eyes advance 50/50.
     std::atomic_bool aer_yaw_active{};
+    std::atomic_bool aer_decoupled_pitch{};
     std::atomic_int64_t aer_half_pair_ns{};
     xrfg::UevrAerPairYaw aer_yaw;
 };
@@ -345,20 +346,24 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
     if (feed.aer_yaw_active.load(std::memory_order_acquire) &&
         !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
         xrfg::UevrAerPairYaw::Decision decision{};
+        const bool decoupled_pitch = feed.aer_decoupled_pitch.load(std::memory_order_acquire);
         {
             std::scoped_lock lock(feed.mutex);
             decision = feed.aer_yaw.observe(t_uevr_base_rotation[1], feed.last_xr_time, feed.last_xr_valid,
-                t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid);
+                t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid,
+                t_uevr_base_rotation[0], t_uevr_game_yaw.rotation[0], t_uevr_game_yaw.rotation_valid, decoupled_pitch);
         }
         if ((decision.status & 32u) != 0) {
             t_uevr_draw_is_eye0 = true;
         }
-        if (decision.apply) {
+        if (decision.apply || decision.apply_pitch) {
             if (is_double) {
                 auto* r = reinterpret_cast<UEVR_Rotatord*>(rotation);
-                r->yaw += decision.delta;
+                if (decision.apply) r->yaw += decision.delta;
+                if (decision.apply_pitch) r->pitch += decision.delta_pitch;
             } else {
-                rotation->yaw = static_cast<float>(static_cast<double>(rotation->yaw) + decision.delta);
+                if (decision.apply) rotation->yaw = static_cast<float>(static_cast<double>(rotation->yaw) + decision.delta);
+                if (decision.apply_pitch) rotation->pitch = static_cast<float>(static_cast<double>(rotation->pitch) + decision.delta_pitch);
             }
         }
         const auto bits = [](float v) {
@@ -468,6 +473,7 @@ struct UevrModSettings {
     int rendering_method{-1};
     int synchronization{-1};
     bool ghosting_fix{};
+    bool decoupled_pitch{};
     unsigned bootstrap_reasons{64};
     float world_scale{1.0F};
 };
@@ -496,6 +502,7 @@ UevrModSettings uevr_mod_settings() noexcept {
             s.valid = !method.empty();
             s.rendering_method = method.empty() ? -1 : std::atoi(method.c_str());
             s.ghosting_fix = ghosting == "true" || ghosting == "1";
+            s.decoupled_pitch = api->vr->is_decoupled_pitch_enabled ? api->vr->is_decoupled_pitch_enabled() : false;
             s.synchronization = synchronization.empty() ? -1 : std::atoi(synchronization.c_str());
             s.bootstrap_reasons = xrfg::uevr_stock_bootstrap_setting_reasons(read);
             const float parsed = scale.empty() ? 1.0F : static_cast<float>(std::atof(scale.c_str()));
@@ -830,6 +837,7 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         ? xrfg::uevr_aer_half_pair_ns(afr->display_period, session.independent_pacing, session.independent_aer_double_requested)
         : 0;
     uevr_camera_feed().aer_half_pair_ns.store(half_pair_ns, std::memory_order_release);
+    uevr_camera_feed().aer_decoupled_pitch.store(settings.decoupled_pitch, std::memory_order_release);
     if (aer_yaw_wanted != afr->aer_yaw_active) {
         afr->aer_yaw_active = aer_yaw_wanted;
         auto& feed = uevr_camera_feed();
