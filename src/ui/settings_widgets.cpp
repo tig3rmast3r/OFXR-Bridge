@@ -478,7 +478,7 @@ constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full qu
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
 constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other games that use alternate-eye rendering. These games render one eye at a time. AER Frame Gen uses frame generation to create the missing eye's image, giving you a view in both eyes with quality approaching full stereo rendering."};
+constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -988,8 +988,9 @@ bool framewarp(Panel& p) {
     reconstruction_setup(p,"Setup: UEVR",r.uevr_osr,{
         "Use the latest UEVR nightly with OpenXR selected.",
         "Set Rendering Method to Alternating / AFR and keep Synchronization on Very Late (default).",
-        "Enable Ghosting Fix, and leave SplitScreen / SceneView compatibility fixes off.",
-        "Run the game on D3D12 with DLSS enabled (required for OSR depth and motion vectors; FSR/XeSS not supported)."});
+        "Enable Ghosting Fix (required for OSR, Hybrid and DLSS-G so each eye keeps its own DLSS history), and leave SplitScreen / SceneView compatibility fixes off.",
+        "Run the game on D3D12 with DLSS enabled (required for OSR depth and motion vectors; FSR/XeSS not supported).",
+        "If one eye shimmers or resets in games with live reflections or in-world cameras (e.g. Atomic Heart), use PureDark's UEVR fork instead of stock nightly: enable Ghosting Fix and Bootstrap Separate View States, save config, and restart the game."});
     // Advanced is for tuning and debugging, shown only with AdvancedMode=1 in the
     // ini. There is no switch for that in the panel, on purpose.
     if(draft.afw_mode!=0 && draft.advanced_mode) {
