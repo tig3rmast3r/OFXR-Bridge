@@ -15,24 +15,27 @@ static int independent_panel_budget_test(unsigned order) {
         session->graphics_binding=SessionGraphicsBinding::d3d12;
         session->d3d12_device=f.device12;session->d3d12_queue=f.queue;session->private_delivery_queue=f.delivery_queue;
         session->private_runtime=f.transport;session->nvidia_options.rife_model=-1;session->nvidia_new_route=true;
+        if(order==2)session->nvidia_options.rife_multiplier=4;
         session->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
         session->optical_flow_backend=xrfg::D3D12OpticalFlowBackend::fidelity_fx;
         D3D12_COMMAND_QUEUE_DESC desc{};desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
         ok(f.device12->CreateCommandQueue(&desc,IID_PPV_ARGS(&session->d3d12_synthesis_queue)),"panel budget synthesis queue");
         {std::scoped_lock lock(g_state_mutex);g_sessions[session->handle]=session;}
         std::array<XrSwapchain,6> sources{};
-        std::array<std::shared_ptr<SwapchainState>,4> chains;
+        std::array<std::shared_ptr<SwapchainState>,6> chains;
         for(unsigned i=0;i<sources.size();++i) {
             sources[i]=f.make_chain();
-            if(i>=chains.size())continue;
+            if(i>=4 && order!=4)continue;
             auto chain=std::make_shared<SwapchainState>(session,optional_surface_info());chain->handle=sources[i];
             chain->enumerated_image_count=3;chain->generation_eligible_pending=true;
             std::array<XrSwapchainImageD3D12KHR,3> images{};for(auto& image:images)image.type=XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR;
             unsigned count{};xr_ok(f.transport->enumerate_images(sources[i],3,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())),"panel budget source images");
             std::array<ID3D12Resource*,3> textures{};for(unsigned j=0;j<count;++j)textures[j]=images[j].texture;
             if(order==4)for(unsigned j=0;j<count;++j)chain->enumerated_d3d12_images.emplace_back(textures[j]);
-            chain->d3d12_history=std::make_shared<xrfg::D3D12SwapchainHistory>();
-            ok(chain->d3d12_history->initialize(f.device12.Get(),f.queue.Get(),std::span(textures.data(),count),D3D12_RESOURCE_STATE_RENDER_TARGET),"panel budget source history");
+            if(i<4) {
+                chain->d3d12_history=std::make_shared<xrfg::D3D12SwapchainHistory>();
+                ok(chain->d3d12_history->initialize(f.device12.Get(),f.queue.Get(),std::span(textures.data(),count),D3D12_RESOURCE_STATE_RENDER_TARGET),"panel budget source history");
+            }
             chains[i]=chain;std::scoped_lock lock(g_state_mutex);g_swapchains[sources[i]]=chain;
         }
         const auto base=f.chains.size();f.native_chain_limit=base+(order==4?17:8);
@@ -41,7 +44,6 @@ static int independent_panel_budget_test(unsigned order) {
         const std::array<PanelSource,2> panels{{{sources[2],0},{sources[3],0}}};
         bool panels_ok{};std::size_t after_panels{};
         const auto arm_panels=[&] {
-            if(order==2)for(unsigned i=2;i<4;++i)chains[i]->pooled_publication=true;
             panels_ok=arm_panel_generation(session,panels);after_panels=f.chains.size();
             if(!panels_ok)retire_panel_generation(session);
         };
@@ -75,9 +77,16 @@ static int independent_panel_budget_test(unsigned order) {
             return budget_refusal(chain->generation_refusal) &&
                 static_cast<std::int64_t>(chain->generation_refusal_detail)==XR_ERROR_LIMIT_REACHED;
         });
-        if(order==0)check(panels_ok && !eyes_ok && failed_eye && session->generation_budget_exhausted,
-            "panel-first control did not reproduce session-wide eye budget failure");
-        else check(eyes_ok && !failed_eye && !session->generation_budget_exhausted &&
+        if(order==0 || order==2) {
+            check(panels_ok && eyes_ok && !failed_eye && !session->generation_budget_exhausted &&
+                chains[0]->frame_generation && chains[1]->frame_generation &&
+                chains[2]->frame_generation && chains[3]->frame_generation &&
+                after_panels<=base+4 && f.chains.size()<=base+8,
+                "Independent pooled panel outputs must share native sinks and preserve eyes (2X and 4X)");
+            if(order==2)check(chains[2]->frame_generation->synthetic_runtime_rings==6 &&
+                chains[3]->frame_generation->synthetic_runtime_rings==6,
+                "4X Independent panels must retain all six synthetic work banks behind pooled native sinks");
+        } else check(eyes_ok && !failed_eye && !session->generation_budget_exhausted &&
             chains[0]->frame_generation && chains[1]->frame_generation,
             "eye-priority/shared-panel control lost required eye outputs");
         std::printf("PANEL_BUDGET order=%u base=%zu limit=%zu after_panels=%zu after_eyes=%zu panels_ok=%d eyes_ok=%d eye_limit=%d session_latched=%d\n",
@@ -94,9 +103,12 @@ static int independent_panel_budget_test(unsigned order) {
                 auto& view=views[eye];view.type=XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
                 view.pose.orientation.w=1;view.pose.position.x=eye?.032F:-.032F;
                 view.fov={-.5F,.5F,.5F,-.5F};view.subImage.swapchain=sources[eye];view.subImage.imageRect.extent={1,1};
-                f.write(sources[eye+2],30+eye*40);
-                ok(capture_composition_image(chains[eye+2],0),"capture the required quad pixels");
-                chains[eye+2]->composition_capture->valid=true;
+                // Pooled panels (sources[2..3]) already share lane-0 native sinks;
+                // use two additional required UI quads (sources[4..5]) to hit the
+                // runtime swapchain ceiling and verify optional panel retirement.
+                f.write(sources[eye+4],30+eye*40);
+                ok(capture_composition_image(chains[eye+4],0),"capture the required quad pixels");
+                chains[eye+4]->composition_capture->valid=true;
             }
             XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
             projection.space=reinterpret_cast<XrSpace>(3);projection.viewCount=2;projection.views=views.data();
@@ -105,7 +117,7 @@ static int independent_panel_budget_test(unsigned order) {
             for(unsigned i=0;i<2;++i) {
                 auto& q=quads[i];q.type=XR_TYPE_COMPOSITION_LAYER_QUAD;q.space=projection.space;
                 q.pose.orientation.w=1;q.pose.position.x=float(i+1);q.size={1,1};
-                q.subImage.swapchain=sources[i+2];q.subImage.imageRect.extent={1,1};
+                q.subImage.swapchain=sources[i+4];q.subImage.imageRect.extent={1,1};
                 layers[i+1]=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
             }
             XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=period;end.layerCount=3;end.layers=layers.data();
@@ -142,7 +154,7 @@ static int independent_panel_budget_test(unsigned order) {
             check(inspected && f.pixels==std::vector<unsigned>{80} && f.right_pixels==std::vector<unsigned>{87} &&
                 std::abs(f.positions.front()+.032F)<.0001F,"recovery changed world pixels or eye pose");
             recovered.reset();f.inspect_layers={};
-            for(unsigned i=2;i<4;++i)destroy_composition_capture(chains[i]);
+            for(unsigned i=4;i<6;++i)destroy_composition_capture(chains[i]);
             std::puts("REQUIRED_UI_BUDGET old=-2 native=-10 partial_quad=1 world_and_both_ui_pixels_poses=PASS no_extra_capacity=PASS");
         }
         if(order==3) {
@@ -153,13 +165,16 @@ static int independent_panel_budget_test(unsigned order) {
             });
             session->generation_budget_exhausted=true;
             release_session_generation_budget(session);
-            for(const auto& chain:chains)check(!chain->frame_generation && chain->generation_declined &&
-                !chain->generation_eligible_pending && chain->generation_refusal==SwapchainEligibilityReason::budget_exhausted,
-                "late async adoption overwrote the retired budget state");
+            for(unsigned i=0;i<4;++i) {
+                const auto& chain=chains[i];
+                check(!chain->frame_generation && chain->generation_declined &&
+                    !chain->generation_eligible_pending && chain->generation_refusal==SwapchainEligibilityReason::budget_exhausted,
+                    "late async adoption overwrote the retired budget state");
+            }
             std::puts("PANEL_PRIORITY real_pixels=3 nonblocking=1 late_adoption_budget_state=PASS");
         }
         f.transport->stop();
-        for(auto& chain:chains)destroy_frame_generation_swapchains(chain);
+        for(auto& chain:chains)if(chain)destroy_frame_generation_swapchains(chain);
         check(f.chains.size()==base,"panel budget replay leaked native endpoints");
         {std::scoped_lock lock(g_state_mutex);for(auto h:sources)g_swapchains.erase(h);g_sessions.erase(session->handle);}
         for(auto h:sources)xr_ok(f.transport->destroy_swapchain(h),"panel budget original source cleanup");

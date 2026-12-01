@@ -15796,9 +15796,10 @@ bool arm_panel_generation(const std::shared_ptr<SessionState>& state,std::span<c
         bool replace_existing{};
         {std::scoped_lock lock(chain->mutex);replace_existing=!chain->panel_source&&bool(chain->frame_generation);chain->panel_source=true;chain->composition_referenced=true;}
         // Panel work banks retain independent GPU images and FIFO leases just
-        // like eye outputs. Share only this source's final native destination;
-        // eight 4X work images must not require eight runtime swapchains.
-        if(!state->independent_pacing && state->private_runtime && !state->luke_afw_enabled &&
+        // like eye outputs. Share only this source's final native destination
+        // (separated by real/synthetic lane under Independent pacing); eight 4X
+        // work images must not require eight runtime swapchains.
+        if(state->private_runtime && !state->luke_afw_enabled &&
             state->graphics_binding==SessionGraphicsBinding::d3d12 &&
             !state->d3d11_bridge && !state->vulkan_bridge)
             chain->pooled_publication=true;
