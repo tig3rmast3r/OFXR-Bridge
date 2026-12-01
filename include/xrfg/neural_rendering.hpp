@@ -72,6 +72,10 @@ void abandon_submission(const std::vector<SubmissionReceipt>& receipts);
 void retire_handle(unsigned int native_handle_id);
 void retry();
 Status status();
+// Observe an application's direct command list so NR can restore bound compute
+// root signatures, root arguments, PSO, and descriptor heaps after its passes.
+void observe_command_list(ID3D12GraphicsCommandList* list) noexcept;
+void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept;
 // Call only after application-owned NR recording/submission has quiesced.
 void shutdown();
 void request_capture(unsigned int frames);

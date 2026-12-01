@@ -13,6 +13,7 @@
 #include "DeviceRemovalDred.h"
 #include "NrForwarderContract.h"
 #include "NrCommandListIdentity.h"
+#include "nr_command_list_state.hpp"
 #include "NrSecondPassChain.h"
 
 
@@ -1508,6 +1509,20 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     BindNrDevice(nr,device);
 
+    DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
+    struct NrStateRestoreLogger {
+        DlssNr::CommandListStateTracker::RestoreSummary& summary;
+        ~NrStateRestoreLogger() {
+            static std::atomic_uint logs{0};
+            if (summary.restored && logs.fetch_add(1, std::memory_order_relaxed) < 4)
+                LOG_INFO("DLSS-NR restored command-list state heaps={} compute_rs={} root_args={} graphics_rs={} pso={} hooks=0x{:X}",
+                         summary.heaps, summary.compute_rs, summary.root_args,
+                         summary.graphics_rs, summary.pso,
+                         DlssNr::CommandListStateTracker::instance().hook_mask());
+        }
+    } nrStateRestoreLogger{restoreSummary};
+    DlssNr::CommandListStateTracker::Scope commandListStateScope(cmdList, submissionList.Get(), &restoreSummary);
+
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     const auto allocationWidth = (unsigned int) desc.Width;
     const auto allocationHeight = desc.Height;
@@ -2217,6 +2232,20 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
     BindNrDevice(nr,device);
 
+    DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
+    struct NrStateRestoreLogger {
+        DlssNr::CommandListStateTracker::RestoreSummary& summary;
+        ~NrStateRestoreLogger() {
+            static std::atomic_uint logs{0};
+            if (summary.restored && logs.fetch_add(1, std::memory_order_relaxed) < 4)
+                LOG_INFO("DLSS-NR restored command-list state heaps={} compute_rs={} root_args={} graphics_rs={} pso={} hooks=0x{:X}",
+                         summary.heaps, summary.compute_rs, summary.root_args,
+                         summary.graphics_rs, summary.pso,
+                         DlssNr::CommandListStateTracker::instance().hook_mask());
+        }
+    } nrStateRestoreLogger{restoreSummary};
+    DlssNr::CommandListStateTracker::Scope commandListStateScope(cmdList, submissionList.Get(), &restoreSummary);
+
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     const auto width = (unsigned int) desc.Width;
     const auto height = desc.Height;
@@ -2889,8 +2918,31 @@ void AbandonCommandListSubmission(const std::vector<NrSubmissionReceipt>& receip
     }
 }
 
+void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
+{
+    if (!list) return;
+    try {
+        auto native = NrNativeCommandList(list);
+        if (!native) return;
+        const auto mask = CommandListStateTracker::instance().observe(native.Get());
+        static std::atomic_bool logged{false};
+        if (!logged.exchange(true, std::memory_order_acq_rel))
+            LOG_INFO("DLSS-NR command-list state hooks installed mask=0x{:X}", mask);
+    } catch (...) {}
+}
+
+void OnCommandListReset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initialState) noexcept
+{
+    if (!list) return;
+    try {
+        auto native = NrNativeCommandList(list);
+        if (native) CommandListStateTracker::instance().on_reset(native.Get(), initialState);
+    } catch (...) {}
+}
+
 void Shutdown()
 {
+    CommandListStateTracker::instance().clear_all();
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
 
     // Never free game-recorded commands during session teardown before their
@@ -3058,6 +3110,12 @@ Status status() {
     return {c.DlssNrEnabled.value_or_default(),c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning(),
         c.DlssNrRunBeforeSr.value_or_default(),DlssNr::FailureReason(),g_successfulEvaluations,
         c.DlssNrEnabled.value_or_default() && DlssNr::ModelMissing()};
+}
+void observe_command_list(ID3D12GraphicsCommandList* list) noexcept {
+    DlssNr::ObserveCommandList(list);
+}
+void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept {
+    DlssNr::OnCommandListReset(list, initial_state);
 }
 void shutdown(){DlssNr::Shutdown();}
 void request_capture(unsigned int frames) {

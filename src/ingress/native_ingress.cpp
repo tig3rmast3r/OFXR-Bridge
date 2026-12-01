@@ -148,7 +148,10 @@ HRESULT STDMETHODCALLTYPE create_queue(ID3D12Device* device,const D3D12_COMMAND_
 HRESULT STDMETHODCALLTYPE reset_command_list(ID3D12GraphicsCommandList* list,
     ID3D12CommandAllocator* allocator,ID3D12PipelineState* initial) {
     const auto result=hooks().reset(list,allocator,initial);
-    if(SUCCEEDED(result))report_dlss_motion_vector_reset(list);
+    if(SUCCEEDED(result)) {
+        report_dlss_motion_vector_reset(list);
+        neural_rendering::on_command_list_reset(list,initial);
+    }
     return result;
 }
 bool kcd() {
@@ -300,7 +303,9 @@ void install_device(ID3D12Device* input) noexcept {
     }
 }
 void observe_guide_list(ID3D12GraphicsCommandList* input) noexcept {
-    if(!input || has_reset_hook.load(std::memory_order_acquire))return;
+    if(!input)return;
+    neural_rendering::observe_command_list(input);
+    if(has_reset_hook.load(std::memory_order_acquire))return;
     const auto now=GetTickCount64();
     if(now<reset_hook_retry_at.load(std::memory_order_relaxed))return;
     try {

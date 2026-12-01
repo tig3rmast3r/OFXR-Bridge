@@ -10,7 +10,7 @@ target_include_directories(xrfg_neural_rendering PUBLIC
 target_compile_features(xrfg_neural_rendering PUBLIC cxx_std_20)
 target_compile_definitions(xrfg_neural_rendering PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
     _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
-target_link_libraries(xrfg_neural_rendering PUBLIC d3d12 dxgi d3dcompiler advapi32)
+target_link_libraries(xrfg_neural_rendering PUBLIC d3d12 dxgi d3dcompiler advapi32 PRIVATE safetyhook)
 if(MSVC)
     target_compile_options(xrfg_neural_rendering PRIVATE /W4 /permissive- /EHsc)
 endif()
@@ -48,7 +48,7 @@ if(XRFG_BUILD_TESTS)
     target_compile_features(xrfg_neural_multipass_host_tests PRIVATE cxx_std_20)
     target_compile_definitions(xrfg_neural_multipass_host_tests PRIVATE
         NOMINMAX WIN32_LEAN_AND_MEAN _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
-    target_link_libraries(xrfg_neural_multipass_host_tests PRIVATE d3d12 dxgi d3dcompiler advapi32)
+    target_link_libraries(xrfg_neural_multipass_host_tests PRIVATE d3d12 dxgi d3dcompiler advapi32 safetyhook)
     add_test(NAME xrfg_neural_multipass_host_pre COMMAND xrfg_neural_multipass_host_tests pre)
     add_test(NAME xrfg_neural_multipass_host_post COMMAND xrfg_neural_multipass_host_tests post)
     set_tests_properties(xrfg_neural_multipass_host_pre xrfg_neural_multipass_host_post

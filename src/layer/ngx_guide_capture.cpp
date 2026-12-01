@@ -1463,6 +1463,7 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
 }
 template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSDK_NGX_Feature id,
     NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(list)neural_rendering::observe_command_list(list);
     // Preserve the caller's real creation contract before an injector or the
     // native implementation mutates its parameter map. No opaque handle reads.
     Feature f{0,id,get<int>(p,NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags),
