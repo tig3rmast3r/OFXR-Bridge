@@ -105,7 +105,7 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 ## Installation
 
 1. Extract the complete archive to a writable folder. For an Easy Anti-Cheat
-   game, choose the **signed** ZIP from the release assets.
+   game, use the **signed** ZIP when it is available.
 2. If you want DLSS 5 Neural Rendering on NVIDIA, add its model DLL to the
    `ofxr` folder as described below.
 3. Run `OFXRBridgeTray.exe` and select **Enable**. To use RIFE, complete
@@ -380,9 +380,9 @@ simulator's target frame rate. See the [status.json format](docs/STATUS_JSON.md)
 
 ### Star Citizen (Easy Anti-Cheat)
 
-Use the **signed** ZIP attached to the release for Star Citizen. OFXR's tray,
-OpenXR and Vulkan layers, and NGX forwarders need to be signed for Easy Anti-Cheat
-to let them load. Enable the tray before starting the game.
+Use the **signed** ZIP for Star Citizen when it is available. Easy Anti-Cheat
+requires a signature on OFXR's tray, OpenXR and Vulkan layers, and NGX
+forwarders. Enable the tray before starting the game.
 
 Optical flow, Hybrid and DLSS-G have been tested with SteamVR and VDXR. Other
 OpenXR games using Easy Anti-Cheat may also work, but have not been verified.

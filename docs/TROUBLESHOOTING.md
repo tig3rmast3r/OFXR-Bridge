@@ -66,7 +66,7 @@ The information overlay says what OFXR is doing:
 | The game runs under another Windows user | Run the tray and the game under the same Windows account. |
 | The game is 32-bit | Extract the complete archive, including its `ofxr_x86` folder, so the tray can enable the 32-bit layer. |
 | The game uses OpenGL | Not supported. |
-| The game's anti-cheat blocks it | For Star Citizen, use the **signed ZIP** attached to the release. Other EAC games may work but are not verified, and other anti-cheats may still block OFXR. Using OFXR with an anti-cheat protected game is at your own risk. |
+| The game's anti-cheat blocks it | For Star Citizen, use the **signed ZIP** when it is available. Other EAC games may work but are not verified, and other anti-cheats may still block OFXR. Using OFXR with an anti-cheat protected game is at your own risk. |
 | The game crashes at start | Try without ReShade and other OpenXR layers, then [send a log](#still-stuck-send-a-log). |
 
 ## B. OFXR is loaded but not generating
