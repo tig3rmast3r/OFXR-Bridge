@@ -219,6 +219,7 @@ inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
 inline constexpr std::uint32_t kUevrBlockerSceneView = 1U << 2;
 inline constexpr std::uint32_t kUevrBlockerSyncNotVeryLate = 1U << 3;
+inline constexpr std::uint32_t kUevrBlockerSyncEarly = 1U << 4;
 std::string uevr_blocker_warning(std::uint32_t mask);
 std::string uevr_blocker_summary(std::uint32_t mask);
 inline bool pacing_comparison_runtime(const RuntimeStatus& r) noexcept {

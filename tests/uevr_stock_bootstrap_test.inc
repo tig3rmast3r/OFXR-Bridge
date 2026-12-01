@@ -178,6 +178,13 @@ static int uevr_stock_bootstrap_test() {
             "UEVR blocker warning text missing actionable guidance");
         const auto summary=uevr_blocker_summary(kUevrBlockerGhostingFix);
         check(summary.find("Ghosting Fix")!=std::string::npos,"UEVR blocker status summary missing Ghosting Fix");
+        // OpticalFlow-only AER with Early sync warns; Late sync is supported and silent.
+        check(xrfg::uevr_setup_blocker_mask(0,false,false,false,true,false,0,true,true)==kUevrBlockerSyncEarly,
+            "Early sync during OpticalFlow AER must surface SyncEarly warning");
+        check(xrfg::uevr_setup_blocker_mask(0,false,false,false,true,false,1,true,true)==0,
+            "Late sync during OpticalFlow AER must not warn");
+        check(uevr_blocker_warning(kUevrBlockerSyncEarly).find("Very Late (or Late)")!=std::string::npos,
+            "SyncEarly warning wording missing Late guidance");
     }
     std::puts("STOCK_UEVR_BOOTSTRAP official-code rejection/control, real mid-hooks, all readiness gates, bounded lifecycle and temporal identity PASS");
     return 0;

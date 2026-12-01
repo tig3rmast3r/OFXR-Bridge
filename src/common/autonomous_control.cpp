@@ -83,7 +83,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 117901;
+constexpr std::uint32_t kAbi = 118001;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1717,6 +1717,8 @@ std::string uevr_blocker_warning(std::uint32_t mask) {
         out += "\n- Enable Ghosting Fix in UEVR (required for OSR, Hybrid, FSR, and DLSS-G).";
     if (mask & kUevrBlockerSyncNotVeryLate)
         out += "\n- Set UEVR Synchronization to Very Late (default).";
+    else if (mask & kUevrBlockerSyncEarly)
+        out += "\n- Set UEVR Synchronization to Very Late (or Late) for AER eye pacing and smooth stick turns.";
     if (mask & kUevrBlockerSplitScreen)
         out += "\n- Turn off UEVR SplitScreen compatibility.";
     if (mask & kUevrBlockerSceneView)
@@ -1732,6 +1734,7 @@ std::string uevr_blocker_summary(std::uint32_t mask) {
     };
     if (mask & kUevrBlockerGhostingFix) add("enable Ghosting Fix");
     if (mask & kUevrBlockerSyncNotVeryLate) add("set Sync to Very Late");
+    else if (mask & kUevrBlockerSyncEarly) add("avoid Early Sync");
     if (mask & kUevrBlockerSplitScreen) add("disable SplitScreen");
     if (mask & kUevrBlockerSceneView) add("disable SceneView");
     return out.empty() ? std::string{} : "UEVR: " + out;

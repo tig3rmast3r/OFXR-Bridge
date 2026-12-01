@@ -42,7 +42,10 @@ struct UevrCameraFeed {
     // and pace Eye 1 halfway through the pair period so both eyes advance 50/50.
     std::atomic_bool aer_yaw_active{};
     std::atomic_bool aer_decoupled_pitch{};
+    std::atomic_int aer_sync_mode{-1};
     std::atomic_int64_t aer_half_pair_ns{};
+    unsigned last_post_eye{2};
+    std::uint64_t last_post_eye_frame{};
     xrfg::UevrAerPairYaw aer_yaw;
 };
 UevrCameraFeed& uevr_camera_feed() {
@@ -347,11 +350,15 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
         !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
         xrfg::UevrAerPairYaw::Decision decision{};
         const bool decoupled_pitch = feed.aer_decoupled_pitch.load(std::memory_order_acquire);
+        const bool late_sync = feed.aer_sync_mode.load(std::memory_order_acquire) == xrfg::kUevrSynchronizationLate;
         {
             std::scoped_lock lock(feed.mutex);
+            const unsigned prev_eye = (feed.last_post_eye <= 1u && t_uevr_game_frame.serial > 0 &&
+                feed.last_post_eye_frame + 1 == t_uevr_game_frame.serial) ? feed.last_post_eye : 2u;
             decision = feed.aer_yaw.observe(t_uevr_base_rotation[1], feed.last_xr_time, feed.last_xr_valid,
                 t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid,
-                t_uevr_base_rotation[0], t_uevr_game_yaw.rotation[0], t_uevr_game_yaw.rotation_valid, decoupled_pitch);
+                t_uevr_base_rotation[0], t_uevr_game_yaw.rotation[0], t_uevr_game_yaw.rotation_valid, decoupled_pitch,
+                late_sync, prev_eye);
         }
         if ((decision.status & 32u) != 0) {
             t_uevr_draw_is_eye0 = true;
@@ -426,6 +433,10 @@ void uevr_post_view_offset(UEVR_StereoRenderingDeviceHandle, int, float world_to
         // is 0.05; UE titles use about 100 units per metre).
         const float min_separation = std::max(0.02F, world_to_meters * 0.02F);
         const auto eye = feed.phase.observe(camera, min_separation);
+        if (t_uevr_game_frame.serial > 0) {
+            feed.last_post_eye = eye.value_or(2u);
+            feed.last_post_eye_frame = t_uevr_game_frame.serial;
+        }
         feed.queue.push(camera, eye.value_or(2));
         if(uevr_stock_bootstrap::draw.overrode)uevr_stock_bootstrap::draw.camera_kept=true;
         if (!eye) ++feed.unknown_eye;
@@ -620,8 +631,11 @@ struct UevrAfrOsrState {
         if (aer_yaw_active) {
             auto& feed = uevr_camera_feed();
             feed.aer_yaw_active.store(false, std::memory_order_release);
+            feed.aer_sync_mode.store(-1, std::memory_order_release);
             feed.aer_half_pair_ns.store(0, std::memory_order_release);
             std::scoped_lock lock(feed.mutex);
+            feed.last_post_eye = 2;
+            feed.last_post_eye_frame = 0;
             feed.aer_yaw.reset();
         }
     }
@@ -666,6 +680,8 @@ void uevr_afr_reset_sources(UevrAfrOsrState& afr) {
     feed.phase.reset();
     feed.last_xr_valid = false;
     feed.located = {};
+    feed.last_post_eye = 2;
+    feed.last_post_eye_frame = 0;
     feed.aer_yaw.reset();
 }
 
@@ -810,11 +826,13 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         if(!requested){std::scoped_lock stock_lock(stock.mutex);stock.policy.begin({},false);}
         if(requested)uevr_register_camera_feed();
     }
+    const bool any_aer_requested = !osr_requested && layout && uevr_alt &&
+        session.menu_enabled && session.nvidia_options.ofr;
     const bool stock_ready = stock_installed && uevr_stock_bootstrap::ready();
     session.uevr_blocker_mask.store(
         xrfg::uevr_setup_blocker_mask(settings.bootstrap_reasons, stock_ready,
             osr_requested, guided_aer_requested, uevr_alt,
-            settings.ghosting_fix, settings.synchronization, stock_installed),
+            settings.ghosting_fix, settings.synchronization, stock_installed, any_aer_requested),
         std::memory_order_release);
     // Changed pixels require a completed second-frame receipt. Untouched raw
     // pairs can pass through when no reconstruction source was available.
@@ -830,20 +848,26 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
             static_cast<std::uint64_t>(static_cast<std::int64_t>(settings.synchronization)));
         afr->off_reasons = off_reasons;
     }
+    const bool aer_sync_supported = settings.synchronization == xrfg::kUevrSynchronizationVeryLate ||
+        settings.synchronization == xrfg::kUevrSynchronizationLate;
     const bool aer_yaw_wanted = !wanted && layout && session.menu_enabled && session.nvidia_options.ofr &&
         settings.valid && settings.rendering_method == xrfg::kUevrRenderingMethodAlternating &&
-        settings.synchronization == xrfg::kUevrSynchronizationVeryLate;
+        aer_sync_supported;
     const std::int64_t half_pair_ns = aer_yaw_wanted
         ? xrfg::uevr_aer_half_pair_ns(afr->display_period, session.independent_pacing, session.independent_aer_double_requested)
         : 0;
-    uevr_camera_feed().aer_half_pair_ns.store(half_pair_ns, std::memory_order_release);
-    uevr_camera_feed().aer_decoupled_pitch.store(settings.decoupled_pitch, std::memory_order_release);
-    if (aer_yaw_wanted != afr->aer_yaw_active) {
+    auto& aer_feed = uevr_camera_feed();
+    aer_feed.aer_half_pair_ns.store(half_pair_ns, std::memory_order_release);
+    aer_feed.aer_decoupled_pitch.store(settings.decoupled_pitch, std::memory_order_release);
+    const int sync_value = aer_yaw_wanted ? settings.synchronization : -1;
+    const int prev_sync = aer_feed.aer_sync_mode.exchange(sync_value, std::memory_order_acq_rel);
+    if (aer_yaw_wanted != afr->aer_yaw_active || prev_sync != sync_value) {
         afr->aer_yaw_active = aer_yaw_wanted;
-        auto& feed = uevr_camera_feed();
-        feed.aer_yaw_active.store(aer_yaw_wanted, std::memory_order_release);
-        std::scoped_lock feed_lock(feed.mutex);
-        feed.aer_yaw.reset();
+        aer_feed.aer_yaw_active.store(aer_yaw_wanted, std::memory_order_release);
+        std::scoped_lock feed_lock(aer_feed.mutex);
+        aer_feed.last_post_eye = 2;
+        aer_feed.last_post_eye_frame = 0;
+        aer_feed.aer_yaw.reset();
     }
     if (wanted || aer_yaw_wanted) uevr_register_camera_feed();
     if (wanted != afr->active) {

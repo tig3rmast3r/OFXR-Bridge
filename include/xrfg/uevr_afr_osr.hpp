@@ -23,7 +23,9 @@ using UevrMatrix = std::array<float, 16>;
 
 // UEVR's VR_RenderingMethod value for Alternating/AFR.
 constexpr int kUevrRenderingMethodAlternating = 2;
-// UEVR's VR_SynchronizationMode value for Very Late, its default.
+// UEVR's VR_SynchronizationMode values: Early (0), Late (1), Very Late (2, default).
+constexpr int kUevrSynchronizationEarly = 0;
+constexpr int kUevrSynchronizationLate = 1;
 constexpr int kUevrSynchronizationVeryLate = 2;
 
 inline UevrMatrix uevr_identity() noexcept {
@@ -658,16 +660,18 @@ public:
         double game_yaw, std::uintptr_t game_camera, std::uint64_t game_frame,
         bool game_yaw_valid,
         double base_pitch = 0.0, double game_pitch = 0.0,
-        bool game_pitch_valid = false, bool decoupled_pitch = false) noexcept {
+        bool game_pitch_valid = false, bool decoupled_pitch = false,
+        bool late_sync = false, unsigned prev_post_eye = 2) noexcept {
         Decision out{};
-        if (!std::isfinite(base_yaw) || !xr_valid || xr_time <= 0) {
+        if (!std::isfinite(base_yaw) || (!late_sync && (!xr_valid || xr_time <= 0)) ||
+            (late_sync && game_frame == 0)) {
             reset();
             return out;
         }
         const bool pitch_input_ok = !decoupled_pitch && game_pitch_valid &&
             std::isfinite(base_pitch) && std::isfinite(game_pitch);
         // Idempotent within a single UE viewport Draw (e.g. reflection/capture view).
-        if (game_frame && applied_frame_ == game_frame && xr_time == pair_xr_time_) {
+        if (game_frame && applied_frame_ == game_frame && (late_sync || xr_time == pair_xr_time_)) {
             out.matches = matches_;
             out.status = 1u | 16u | (applied_valid_ ? (2u | 4u | 8u) : 0u);
             if (applied_valid_ && std::abs(uevr_wrap_degrees(base_yaw - applied_base_yaw_)) < 1e-3) {
@@ -682,7 +686,70 @@ public:
             }
             return out;
         }
-        if (pair_valid_ && xr_time == pair_xr_time_ && game_frame > pair_game_frame_) {
+        // Duplicate call during the pair's first Draw: keep Eye 0 unmodified.
+        if (pair_valid_ && game_frame == pair_game_frame_ && (late_sync || xr_time == pair_xr_time_)) {
+            out.matches = matches_;
+            out.status = 16u;
+            return out;
+        }
+        bool is_second_eye = false;
+        if (late_sync) {
+            if (prev_post_eye > 1u) {
+                // Wait until UevrEyePhase identifies the previous rendered eye.
+                pair_valid_ = false;
+                applied_frame_ = 0;
+                applied_valid_ = false;
+                applied_pitch_valid_ = false;
+                prev_draw_valid_ = true;
+                prev_draw_frame_ = game_frame;
+                prev_draw_base_yaw_ = base_yaw;
+                prev_draw_game_yaw_ = game_yaw;
+                prev_draw_camera_ = game_camera;
+                prev_draw_game_valid_ = game_yaw_valid && game_camera && std::isfinite(game_yaw);
+                out.matches = matches_;
+                return out;
+            }
+            const unsigned cur_eye = 1u - prev_post_eye;
+            // Self-correct if a UEVR profile swaps which physical eye holds base_yaw.
+            if (cur_eye != late_second_eye_ && prev_draw_valid_ && game_frame == prev_draw_frame_ + 1 &&
+                prev_draw_game_valid_ && game_yaw_valid && game_camera && game_camera == prev_draw_camera_ &&
+                std::isfinite(game_yaw) &&
+                std::abs(uevr_wrap_degrees(base_yaw - prev_draw_base_yaw_)) < 1e-3 &&
+                std::abs(uevr_wrap_degrees(game_yaw - prev_draw_game_yaw_)) > 0.25) {
+                late_second_eye_ = cur_eye;
+                pair_valid_ = false;
+                applied_frame_ = 0;
+                applied_valid_ = false;
+                applied_pitch_valid_ = false;
+                prev_draw_frame_ = game_frame;
+                prev_draw_base_yaw_ = base_yaw;
+                prev_draw_game_yaw_ = game_yaw;
+                prev_draw_camera_ = game_camera;
+                prev_draw_game_valid_ = true;
+                out.matches = matches_;
+                return out;
+            }
+            is_second_eye = (cur_eye == late_second_eye_);
+            if (is_second_eye && !(pair_valid_ && game_frame == pair_game_frame_ + 1)) {
+                prev_draw_valid_ = true;
+                prev_draw_frame_ = game_frame;
+                prev_draw_base_yaw_ = base_yaw;
+                prev_draw_game_yaw_ = game_yaw;
+                prev_draw_camera_ = game_camera;
+                prev_draw_game_valid_ = game_yaw_valid && game_camera && std::isfinite(game_yaw);
+                out.matches = matches_;
+                return out;
+            }
+            prev_draw_valid_ = true;
+            prev_draw_frame_ = game_frame;
+            prev_draw_base_yaw_ = base_yaw;
+            prev_draw_game_yaw_ = game_yaw;
+            prev_draw_camera_ = game_camera;
+            prev_draw_game_valid_ = game_yaw_valid && game_camera && std::isfinite(game_yaw);
+        } else {
+            is_second_eye = pair_valid_ && xr_time == pair_xr_time_ && game_frame > pair_game_frame_;
+        }
+        if (is_second_eye) {
             out.status |= 1u;
             out.matches = matches_;
             applied_frame_ = game_frame;
@@ -728,13 +795,7 @@ public:
             }
             return out;
         }
-        // Duplicate call during the pair's first Draw: keep Eye 0 unmodified.
-        if (pair_valid_ && xr_time == pair_xr_time_ && game_frame == pair_game_frame_) {
-            out.matches = matches_;
-            out.status = 16u;
-            return out;
-        }
-        // Pair's first eye (new OpenXR pose sample).
+        // Pair's first eye (new OpenXR pose sample or Late-sync Eye 0).
         out.status |= 32u;
         applied_frame_ = 0;
         applied_valid_ = false;
@@ -806,6 +867,13 @@ private:
     double applied_base_pitch_{};
     double applied_pitch_delta_{};
     bool applied_pitch_valid_{};
+    unsigned late_second_eye_{1u};
+    bool prev_draw_valid_{};
+    std::uint64_t prev_draw_frame_{};
+    double prev_draw_base_yaw_{};
+    double prev_draw_game_yaw_{};
+    std::uintptr_t prev_draw_camera_{};
+    bool prev_draw_game_valid_{};
 };
 
 // Target half-pair game-thread spacing for UEVR AFR under AER Frame Gen:

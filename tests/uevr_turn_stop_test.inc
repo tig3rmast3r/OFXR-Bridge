@@ -360,6 +360,37 @@ static int uevr_turn_stop_test() {
         pitch.observe(0.0,2000,true,0.0,0x22,3,true, 88.0,88.0,true,false);
         auto pg=pitch.observe(0.0,2000,true,0.0,0x22,4,true, 88.0,90.5,true,false);
         check(!pg.apply_pitch,"pitch un-freeze must not push past gimbal limit");
+        // Late sync mode: xr_time advances BETWEEN Eye 0 and Eye 1, so eye pairing
+        // follows UevrEyePhase (prev_post_eye) instead of xr_time equality.
+        xrfg::UevrAerPairYaw late;
+        // Unknown phase must wait safely without pacing or mutating.
+        auto lu=late.observe(10.0,1000,true,10.0,0x22,1,true, 5.0,5.0,true,false, true,2u);
+        check(!lu.apply && (lu.status&32u)==0,"Late sync with unknown phase must not pace or mutate");
+        // Pair 1 (Eye 0: prev_post_eye==1 -> cur_eye==0; Eye 1: prev_post_eye==0 -> cur_eye==1, new xr_time=2000).
+        auto l0=late.observe(10.0,1000,true,10.0,0x22,2,true, 5.0,5.0,true,false, true,1u);
+        check((l0.status&32u)!=0 && !l0.apply && l0.matches==1,"Late sync Pair 1 Eye 0 must pace");
+        auto l1=late.observe(10.0,2000,true,14.0,0x22,3,true, 5.0,7.0,true,false, true,0u);
+        check((l1.status&1u)!=0 && !l1.apply,"Late sync unqualified Pair 1 Eye 1 must not mutate");
+        // Pair 2 (Eye 0 shares xr_time=2000 with prior Eye 1, Eye 1 advances to xr_time=3000!).
+        l0=late.observe(18.0,2000,true,18.0,0x22,4,true, 9.0,9.0,true,false, true,1u);
+        check((l0.status&32u)!=0 && l0.matches==2 && !l0.apply,"Late sync Pair 2 Eye 0 must qualify despite shared xr_time");
+        l1=late.observe(18.0,3000,true,22.5,0x22,5,true, 9.0,11.5,true,false, true,0u);
+        check(l1.apply && std::abs(l1.delta-4.5)<1e-6 &&
+            l1.apply_pitch && std::abs(l1.delta_pitch-2.5)<1e-6,
+            "Late sync Pair 2 Eye 1 must un-freeze yaw and pitch even when xr_time advanced");
+        auto l1dup=late.observe(18.0,3000,true,22.5,0x22,5,true, 9.0,11.5,true,false, true,0u);
+        check(l1dup.apply && std::abs(l1dup.delta-4.5)<1e-6 && (l1dup.status&16u)!=0,
+            "Late sync duplicate Eye 1 Draw must repeat exact delta");
+        // Swapped physical eye order in Late sync (eye 0 is the held second eye): auto-corrects.
+        xrfg::UevrAerPairYaw swapped;
+        swapped.observe(30.0,1000,true,30.0,0x22,1,true, 0.0,0.0,true,false, true,0u); // cur=1 (actual Eye 0)
+        swapped.observe(30.0,2000,true,34.0,0x22,2,true, 0.0,0.0,true,false, true,1u); // cur=0 held -> flips late_second_eye_=0
+        auto s0=swapped.observe(38.0,2000,true,38.0,0x22,3,true, 0.0,0.0,true,false, true,0u); // cur=1 -> now Eye 0!
+        check((s0.status&32u)!=0 && s0.matches==1,"swapped Late sync must treat cur=1 as Eye 0 after detection");
+        swapped.observe(38.0,3000,true,42.0,0x22,4,true, 0.0,0.0,true,false, true,1u);
+        swapped.observe(46.0,3000,true,46.0,0x22,5,true, 0.0,0.0,true,false, true,0u);
+        auto s1=swapped.observe(46.0,4000,true,50.5,0x22,6,true, 0.0,0.0,true,false, true,1u);
+        check(s1.apply && std::abs(s1.delta-4.5)<1e-6,"swapped Late sync must un-freeze held cur=0 eye");
     }
     std::puts("UEVR_TURN_STOP measured per-frame yaw: smooth turns, stop/restart/reversal, stale/held/missing camera fallback, head and other-route guards; float/double getter ABI; AER Eye 1 yaw un-freeze PASS");
     return 0;
