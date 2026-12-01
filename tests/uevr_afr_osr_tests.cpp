@@ -175,6 +175,30 @@ void held_orbit_rejections() {
         check(!decel.held.observe(s, false, true, stopped_slot),
             "prior-pair head motion cannot trigger held-camera turn after stopping");
     }
+    // Casual horizontal head turn (0.5 deg yaw, 0 deg pitch) while the 3rd-person
+    // camera is pitching vertically must keep pitch tracking without snapping to 0,
+    // while still suppressing yaw (reproduces Hogwarts Legacy pid55920 88.578s).
+    {
+        OrbitSequence pitch_seq;
+        for (int i = 0; i < 6; ++i) pitch_seq.pair(-2.0 * i, 4.0 * i, -1.0, 2.0, true, true);
+        auto f = pitch_seq.sample(true, -12.0, 24.0, -12.0, 24.0, true, true);
+        pitch_seq.held.observe(f, true, true, pitch_seq.slot);
+        auto s = pitch_seq.sample(false, -13.5, 26.0, -12.0, 24.0, true, true);
+        auto yawed_slot = pitch_seq.slot;
+        yawed_slot.orientation = {0, .00436331F, 0, .99999048F}; // 0.50 deg pure yaw
+        const auto c = pitch_seq.held.observe(s, false, true, yawed_slot, false);
+        check(c && c->axes == 1u && near(c->pitch, -1.5, .06) && near(c->yaw, 0.0, 1e-6),
+            "casual horizontal head turn must preserve vertical pitch tracking while suppressing yaw");
+        // Decoupled Pitch ON must suppress pitch while keeping yaw when head is still.
+        OrbitSequence dp_seq;
+        for (int i = 0; i < 6; ++i) dp_seq.pair(-2.0 * i, 4.0 * i, -1.0, 2.0, true, true);
+        auto df = dp_seq.sample(true, -12.0, 24.0, -12.0, 24.0, true, true);
+        dp_seq.held.observe(df, true, true, dp_seq.slot, true);
+        auto ds = dp_seq.sample(false, -13.5, 26.0, -12.0, 24.0, true, true);
+        const auto dc = dp_seq.held.observe(ds, false, true, dp_seq.slot, true);
+        check(dc && dc->axes == 2u && near(dc->pitch, 0.0, 1e-6) && near(dc->yaw, 2.0, .06),
+            "Decoupled Pitch must suppress OSR held-camera pitch without breaking yaw");
+    }
 }
 
 

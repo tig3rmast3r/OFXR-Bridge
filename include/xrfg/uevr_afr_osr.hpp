@@ -330,8 +330,23 @@ class UevrHeldCamera {
         }
         return aa>0 && bb>0 && dot*dot >= min_cos_sq*aa*bb;
     }
-    static bool quiet_head(const UevrXrPose& a, const UevrXrPose& b) noexcept {
-        return quiet_head_within(a, b, .99999067); // at most .35 degrees
+    // Head-local pitch (axis 0, OpenXR X) or yaw (axis 1, OpenXR Y) delta in
+    // degrees between two OpenXR orientations, invariant to stage heading.
+    static double head_axis_delta_degrees(const UevrXrPose& a, const UevrXrPose& b, unsigned axis) noexcept {
+        const double ax = a.orientation[0], ay = a.orientation[1], az = a.orientation[2], aw = a.orientation[3];
+        const double bx = b.orientation[0], by = b.orientation[1], bz = b.orientation[2], bw = b.orientation[3];
+        const double aa = ax*ax + ay*ay + az*az + aw*aw;
+        const double bb = bx*bx + by*by + bz*bz + bw*bw;
+        if (!(aa > 0) || !(bb > 0)) return 180.0;
+        // Relative quaternion r = conj(a) * b (scale cancels in atan2).
+        const double rw =  aw*bw + ax*bx + ay*by + az*bz;
+        const double rx =  aw*bx - ax*bw - ay*bz + az*by;
+        const double ry =  aw*by + ax*bz - ay*bw - az*bx;
+        const double comp = axis == 0 ? rx : ry;
+        return 2.0 * std::atan2(std::abs(comp), std::abs(rw)) * 57.29577951308232;
+    }
+    static bool quiet_axis_within(const UevrXrPose& a, const UevrXrPose& b, unsigned axis, double max_deg) noexcept {
+        return head_axis_delta_degrees(a, b, axis) <= max_deg;
     }
     // Pair-level head-carried rotation between the first and second eyes of the
     // same XR pose (e.g. 1st-person head-aiming where UEVR adds HMD rotation on
@@ -347,7 +362,7 @@ class UevrHeldCamera {
 public:
     struct Correction { double pitch{}, yaw{}; unsigned source{}, axes{}; };
     std::optional<Correction> observe(const UevrEyeCamera& c, bool first_eye, bool relocated,
-        const UevrXrPose& slot) noexcept {
+        const UevrXrPose& slot, bool decoupled_pitch = false) noexcept {
         if (!relocated || !c.xr_valid || !c.xr_time || !c.game_frame || !c.sequence ||
             !(std::abs(c.base_rotation[0]) <= 36000 && std::abs(c.base_rotation[1]) <= 36000 &&
               std::abs(c.base_rotation[2]) <= 36000)) {
@@ -378,21 +393,36 @@ public:
             }
             first_ = c; slot_ = slot; return {};
         }
-        // Reject when the head moved on the prior pair, when the slot poses
-        // diverge from this pair's render pose (including a duplicate slot-grid
-        // snap mid-turn), or when eye 0 and eye 1 already carry a head-driven
-        // pair_turn (1st-person HMD-aiming profiles where game_rotation reflects
-        // the head turn that pair_turn already applied).
-        constexpr double kPairQuietCosSq = .99998096;  // at most .50 degrees over prior pair
-        constexpr double kSlotSpanCosSq = .99997258;   // at most .60 degrees from render pose to slot
-        if (!linked || !same_manager || first_.xr_time != c.xr_time || !quiet_head(slot_, slot) ||
-            (prev_head_valid_ && !quiet_head_within(prev_head_, first_.xr_eyes[0], kPairQuietCosSq)) ||
-            !quiet_head_within(first_.xr_eyes[0], slot_, kSlotSpanCosSq) ||
-            !quiet_head_within(first_.xr_eyes[0], slot, kSlotSpanCosSq) ||
+        // Reject globally on fast 3D head whip turns or when eye 0 and eye 1
+        // already carry a head-driven pair_turn (1st-person HMD-aiming profiles
+        // where game_rotation reflects the head turn pair_turn already applied).
+        // Per-axis head quietness (0.35 / 0.50 / 0.60 deg) is enforced below so
+        // casual horizontal head turns do not abruptly drop vertical pitch
+        // tracking in 3rd-person games (e.g. Hogwarts Legacy).
+        constexpr double kWhipSlotCosSq = .99952408;   // at most 2.50 deg 3D step slot_ -> slot
+        constexpr double kWhipSpanCosSq = .99906725;   // at most 3.50 deg 3D span
+        constexpr double kQuietSlotCosSq = .99999067;  // at most .35 deg 3D step (yaw)
+        constexpr double kPairQuietCosSq = .99998096;  // at most .50 deg 3D over prior pair (yaw)
+        constexpr double kSlotSpanCosSq = .99997258;   // at most .60 deg 3D render -> slot (yaw)
+        if (!linked || !same_manager || first_.xr_time != c.xr_time ||
+            !quiet_head_within(slot_, slot, kWhipSlotCosSq) ||
+            (prev_head_valid_ && !quiet_head_within(prev_head_, first_.xr_eyes[0], kWhipSpanCosSq)) ||
+            !quiet_head_within(first_.xr_eyes[0], slot_, kWhipSpanCosSq) ||
+            !quiet_head_within(first_.xr_eyes[0], slot, kWhipSpanCosSq) ||
             pair_view_turn(first_, c) > .08) return {};
+        const bool yaw_head_quiet = quiet_head_within(slot_, slot, kQuietSlotCosSq) &&
+            (!prev_head_valid_ || quiet_head_within(prev_head_, first_.xr_eyes[0], kPairQuietCosSq)) &&
+            quiet_head_within(first_.xr_eyes[0], slot_, kSlotSpanCosSq) &&
+            quiet_head_within(first_.xr_eyes[0], slot, kSlotSpanCosSq);
+        const bool pitch_head_quiet = !decoupled_pitch &&
+            quiet_axis_within(slot_, slot, 0, 0.35) &&
+            (!prev_head_valid_ || quiet_axis_within(prev_head_, first_.xr_eyes[0], 0, 0.50)) &&
+            quiet_axis_within(first_.xr_eyes[0], slot_, 0, 0.60) &&
+            quiet_axis_within(first_.xr_eyes[0], slot, 0, 0.60);
         const auto angle = orbit(first_, c);
         Correction out{};
         for (unsigned axis=0; axis<2; ++axis) {
+            if (axis == 0 ? !pitch_head_quiet : !yaw_head_quiet) continue;
             if (std::abs(uevr_wrap_degrees(c.base_rotation[axis]-first_.base_rotation[axis])) > .02) continue;
             const bool can_orbit = angle && orbit_matches_[axis] >= 2 && std::abs((*angle)[axis]) < 20;
             double observed = 0;

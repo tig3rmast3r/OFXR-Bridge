@@ -1380,7 +1380,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
         std::optional<xrfg::UevrHeldCamera::Correction> measured;
         if (!session.menu_enabled && !frame.reset)
             measured = afr.held_camera.observe(*camera, afr.eye_releases == 0, frame.relocate_same,
-                uevr_xr_pose(slot[0]));
+                uevr_xr_pose(slot[0]), settings.decoupled_pitch);
         if (!measured && extra_yaw != 0) {
             frame.destination_view_to_world = xrfg::uevr_yaw_about_up(frame.destination_view_to_world, extra_yaw);
             frame.same_view_to_world = xrfg::uevr_yaw_about_up(frame.same_view_to_world, extra_yaw);
