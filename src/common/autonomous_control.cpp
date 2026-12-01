@@ -83,7 +83,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 117601;
+constexpr std::uint32_t kAbi = 117701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1710,6 +1710,32 @@ std::string_view interface_reconstruction_text(const Snapshot& s,std::uint64_t n
     if(osr)return r.luke_detected?"OSR: Luke Ross":r.uevr_osr?"OSR: UEVR":"OSR: Unsupported source";
     return r.luke_detected?"AFW: Luke Ross":"AFW: Unsupported source";
 }
+std::string uevr_blocker_warning(std::uint32_t mask) {
+    if (!mask) return {};
+    std::string out = "UEVR setting blocking OSR / per-eye DLSS guides";
+    if (mask & kUevrBlockerGhostingFix)
+        out += "\n- Enable Ghosting Fix in UEVR (required for OSR, Hybrid, FSR, and DLSS-G).";
+    if (mask & kUevrBlockerSyncNotVeryLate)
+        out += "\n- Set UEVR Synchronization to Very Late (default).";
+    if (mask & kUevrBlockerSplitScreen)
+        out += "\n- Turn off UEVR SplitScreen compatibility.";
+    if (mask & kUevrBlockerSceneView)
+        out += "\n- Turn off UEVR SceneView compatibility.";
+    return out;
+}
+std::string uevr_blocker_summary(std::uint32_t mask) {
+    if (!mask) return {};
+    std::string out;
+    const auto add = [&](std::string_view part) {
+        if (!out.empty()) out += ", ";
+        out += part;
+    };
+    if (mask & kUevrBlockerGhostingFix) add("enable Ghosting Fix");
+    if (mask & kUevrBlockerSyncNotVeryLate) add("set Sync to Very Late");
+    if (mask & kUevrBlockerSplitScreen) add("disable SplitScreen");
+    if (mask & kUevrBlockerSceneView) add("disable SceneView");
+    return out.empty() ? std::string{} : "UEVR: " + out;
+}
 std::string interface_status_text(const Snapshot& s,bool include_reconstruction) {
     if (!s.connected) return "No active game";
     std::string result;
@@ -1775,6 +1801,7 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
         add(code);
     }
     if (r.overlay_limit_mask) add("Overlay swapchain limit reached");
+    if (r.uevr_blocker_mask) add(uevr_blocker_summary(r.uevr_blocker_mask));
     if (r.luke_detected) add("Luke Ross detected");
     if (r.uevr_osr) add("UEVR Alternating detected");
     if (r.vulkan_detected) add("Vulkan detected");

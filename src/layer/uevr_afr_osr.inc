@@ -468,6 +468,7 @@ struct UevrModSettings {
     int rendering_method{-1};
     int synchronization{-1};
     bool ghosting_fix{};
+    unsigned bootstrap_reasons{64};
     float world_scale{1.0F};
 };
 
@@ -496,6 +497,7 @@ UevrModSettings uevr_mod_settings() noexcept {
             s.rendering_method = method.empty() ? -1 : std::atoi(method.c_str());
             s.ghosting_fix = ghosting == "true" || ghosting == "1";
             s.synchronization = synchronization.empty() ? -1 : std::atoi(synchronization.c_str());
+            s.bootstrap_reasons = xrfg::uevr_stock_bootstrap_setting_reasons(read);
             const float parsed = scale.empty() ? 1.0F : static_cast<float>(std::atof(scale.c_str()));
             s.world_scale = std::isfinite(parsed) && parsed > 0.0F ? parsed : 1.0F;
         } catch (...) {
@@ -788,14 +790,25 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         (settings.synchronization == xrfg::kUevrSynchronizationVeryLate ? 0u : 8u) | (layout ? 0u : 16u);
     const bool wanted = off_reasons == 0;
     auto& stock=uevr_stock_bootstrap::state();
-    if(stock.installed.load(std::memory_order_acquire)) {
-        const bool native=session.graphics_binding==SessionGraphicsBinding::d3d12 && !session.d3d11_bridge && !session.vulkan_bridge;
-        const bool requested=wanted || (layout && native && session.menu_enabled && session.nvidia_options.ofr && session.nvidia_options.rife_model<0 &&
-            (session.hybrid_requested || session.frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr));
+    const bool native=session.graphics_binding==SessionGraphicsBinding::d3d12 && !session.d3d11_bridge && !session.vulkan_bridge;
+    const bool uevr_alt=settings.valid && settings.rendering_method==xrfg::kUevrRenderingMethodAlternating;
+    const bool osr_requested=uevr_afr_osr_wanted(session) && layout && uevr_alt;
+    const bool guided_aer_requested=!osr_requested && layout && native && uevr_alt &&
+        session.menu_enabled && session.nvidia_options.ofr && session.nvidia_options.rife_model<0 &&
+        (session.hybrid_requested || session.frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr);
+    const bool stock_installed=stock.installed.load(std::memory_order_acquire);
+    if(stock_installed) {
+        const bool requested=wanted || guided_aer_requested;
         stock.requested.store(requested,std::memory_order_release);
         if(!requested){std::scoped_lock stock_lock(stock.mutex);stock.policy.begin({},false);}
         if(requested)uevr_register_camera_feed();
     }
+    const bool stock_ready = stock_installed && uevr_stock_bootstrap::ready();
+    session.uevr_blocker_mask.store(
+        xrfg::uevr_setup_blocker_mask(settings.bootstrap_reasons, stock_ready,
+            osr_requested, guided_aer_requested, uevr_alt,
+            settings.ghosting_fix, settings.synchronization, stock_installed),
+        std::memory_order_release);
     // Changed pixels require a completed second-frame receipt. Untouched raw
     // pairs can pass through when no reconstruction source was available.
     out.discard = wanted && session.independent_pacing && session.private_runtime &&

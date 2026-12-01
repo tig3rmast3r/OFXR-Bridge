@@ -677,6 +677,9 @@ bool generation(Panel& p) {
             if(state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision &&
                 state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
                 notice(p,Tone::warn,"AER input not detected\nAER Frame Gen is enabled. Turn it off if your game uses normal stereo rendering. You can ignore this warning for Mutar mods or when you know AER is active, as detection may fail in some situations.");
+            if(state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision &&
+                state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
+                notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
             const char* delivery=state.runtime.ofr_delivery==1?"Alternating eye releases":state.runtime.ofr_delivery==2?"Paired releases (phase assumed)":"Learning release cadence";
             reason(p,delivery);
             notice(p,interface_aer_active(state,GetTickCount64())?Tone::ok:Tone::warn,
@@ -964,6 +967,8 @@ bool framewarp(Panel& p) {
     ImGui::AlignTextToFramePadding();ImGui::TextDisabled("%s",source);
     bool changed=false;
     if(aer)notice(p,Tone::idle,"OSR/AFW off, using AER Frame Gen. Saved reconstruction preferences resume when AER Frame Gen is off.");
+    if(!aer && state.connected && fresh && state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision)
+        notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
     ImGui::BeginDisabled(aer);
     int reconstruction=draft.afw_mode==0?0:osr?1:2;
     if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod)) {

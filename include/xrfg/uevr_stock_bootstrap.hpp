@@ -90,4 +90,31 @@ struct UevrStockBootstrap {
 inline std::uintptr_t uevr_stock_bootstrap_flags(std::uintptr_t flags,bool pulse) noexcept {
     return pulse?flags|std::uintptr_t{1}:flags;
 }
+
+// Map live UEVR settings into user-actionable blocker bits for the tray and
+// headset overlay (matching xrfg::autonomous::kUevrBlocker*):
+//   bit 0 (1): Ghosting Fix off while OSR or guided AER FG is requested
+//   bit 1 (2): SplitScreen compatibility on (stock UEVR bootstrap)
+//   bit 2 (4): SceneView compatibility on (stock UEVR bootstrap)
+//   bit 3 (8): Synchronization != Very Late (when OSR or stock bootstrap needs it)
+inline std::uint32_t uevr_setup_blocker_mask(unsigned setting_reasons, bool bootstrap_ready,
+    bool osr_requested, bool guided_aer_requested, bool uevr_alternating,
+    bool ghosting_fix, int synchronization, bool stock_bootstrap_installed) noexcept {
+    if (!uevr_alternating || (!osr_requested && !guided_aer_requested)) return 0;
+    const bool pure_dark_fork = (setting_reasons & 32u) != 0;
+    // Once stock bootstrap has already proven two distinct eye histories for the
+    // active scene, do not nag about stock bootstrap settings.
+    if (bootstrap_ready && !pure_dark_fork && stock_bootstrap_installed &&
+        !(osr_requested && synchronization >= 0 && synchronization != 2)) return 0;
+    std::uint32_t mask = 0;
+    if (!ghosting_fix) mask |= 1U << 0;
+    const bool stock_needs_bootstrap = stock_bootstrap_installed && !pure_dark_fork;
+    if (synchronization >= 0 && synchronization != 2 && (osr_requested || stock_needs_bootstrap))
+        mask |= 1U << 3;
+    if (stock_needs_bootstrap) {
+        if ((setting_reasons & 8u) != 0) mask |= 1U << 1;
+        if ((setting_reasons & 16u) != 0) mask |= 1U << 2;
+    }
+    return mask;
+}
 } // namespace xrfg

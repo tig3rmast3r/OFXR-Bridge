@@ -213,7 +213,14 @@ struct RuntimeStatus {
     std::uint64_t pacing_expired{};
     std::int64_t pacing_allowance_ns{};
     bool aer_input_warning{}; // manual AER enabled, input unrecognized after the detection delay
+    std::uint32_t uevr_blocker_mask{}; // actionable UEVR settings blocking OSR / per-eye guides / AER
 };
+inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
+inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
+inline constexpr std::uint32_t kUevrBlockerSceneView = 1U << 2;
+inline constexpr std::uint32_t kUevrBlockerSyncNotVeryLate = 1U << 3;
+std::string uevr_blocker_warning(std::uint32_t mask);
+std::string uevr_blocker_summary(std::uint32_t mask);
 inline bool pacing_comparison_runtime(const RuntimeStatus& r) noexcept {
     return !r.vdxr_legacy;
 }

@@ -1015,6 +1015,19 @@ void aer_framegen_widgets() {
         require(view.rendered_text.find("AER input not detected")==std::string::npos,"an unapplied toggle cannot reuse an old warning");
         sample.runtime.applied_revision=sample.revision;sample.desired.enabled=false;++sample.revision;view.draw(true);
         require(view.rendered_text.find("AER input not detected")==std::string::npos,"global off hides the advisory");
+        sample.desired.enabled=true;sample.desired.ofr_enabled=true;++sample.revision;
+        sample.runtime.aer_input_warning=false;
+        sample.runtime.uevr_blocker_mask=kUevrBlockerGhostingFix|kUevrBlockerSplitScreen;
+        sample.runtime.applied_revision=sample.revision;sample.runtime.heartbeat_ms=GetTickCount64();
+        view.draw(true);
+        require(view.rendered_text.find("Enable Ghosting Fix in UEVR")!=std::string::npos &&
+            view.rendered_text.find("SplitScreen")!=std::string::npos,
+            "desktop and VR show UEVR setup blockers when active");
+        require(interface_status_text(sample,true).find("UEVR: enable Ghosting Fix, disable SplitScreen")!=std::string::npos,
+            "headset status line surfaces UEVR setup blockers");
+        sample.runtime.uevr_blocker_mask=0;view.draw(true);
+        require(view.rendered_text.find("Enable Ghosting Fix in UEVR")==std::string::npos,
+            "clearing UEVR blockers hides the warning");
     }
     settings=saved;
     settings.frame_generation=4;settings.enabled=true;settings.advanced_mode=false;

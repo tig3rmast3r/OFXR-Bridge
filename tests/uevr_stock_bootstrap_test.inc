@@ -151,6 +151,34 @@ static int uevr_stock_bootstrap_test() {
         check(chains[0]->fsr_eye_identity.stream==10 && chains[1]->fsr_eye_identity.stream==11,
             "ready stock AER kept clearing verified eye identities");
     }
+    // User-facing UEVR setup blocker mask mapping.
+    {
+        using namespace xrfg::autonomous;
+        check(xrfg::uevr_setup_blocker_mask(0,false,false,false,true,false,1,true)==0,
+            "inactive OSR and OpticalFlow-only AER must not surface UEVR setup blockers");
+        check(xrfg::uevr_setup_blocker_mask(4,false,true,false,false,false,2,true)==0,
+            "non-Alternating UEVR must not surface AFR setup blockers");
+        check(xrfg::uevr_setup_blocker_mask(4,false,true,false,true,false,2,true)==kUevrBlockerGhostingFix,
+            "Ghosting Fix off under OSR must surface Ghosting Fix blocker");
+        check(xrfg::uevr_setup_blocker_mask(4,false,false,true,true,false,2,true)==kUevrBlockerGhostingFix,
+            "Ghosting Fix off under guided AER FG must surface Ghosting Fix blocker");
+        check(xrfg::uevr_setup_blocker_mask(8|16|2,false,false,true,true,true,1,true)==
+            (kUevrBlockerSplitScreen|kUevrBlockerSceneView|kUevrBlockerSyncNotVeryLate),
+            "stock bootstrap SplitScreen/SceneView/Sync blockers must surface");
+        check(xrfg::uevr_setup_blocker_mask(32|8|16,false,false,true,true,true,1,false)==0,
+            "PureDark fork with Ghosting Fix on must not surface stock-only blockers in guided AER");
+        check(xrfg::uevr_setup_blocker_mask(32|4,false,true,false,true,false,1,false)==
+            (kUevrBlockerGhostingFix|kUevrBlockerSyncNotVeryLate),
+            "PureDark fork still surfaces Ghosting Fix and Sync blockers for OSR");
+        check(xrfg::uevr_setup_blocker_mask(4,true,true,false,true,false,2,true)==0,
+            "ready stock bootstrap clears stock setting warnings");
+        const auto warning=uevr_blocker_warning(kUevrBlockerGhostingFix|kUevrBlockerSplitScreen|kUevrBlockerSceneView|kUevrBlockerSyncNotVeryLate);
+        check(warning.find("Ghosting Fix")!=std::string::npos && warning.find("Very Late")!=std::string::npos &&
+            warning.find("SplitScreen")!=std::string::npos && warning.find("SceneView")!=std::string::npos,
+            "UEVR blocker warning text missing actionable guidance");
+        const auto summary=uevr_blocker_summary(kUevrBlockerGhostingFix);
+        check(summary.find("Ghosting Fix")!=std::string::npos,"UEVR blocker status summary missing Ghosting Fix");
+    }
     std::puts("STOCK_UEVR_BOOTSTRAP official-code rejection/control, real mid-hooks, all readiness gates, bounded lifecycle and temporal identity PASS");
     return 0;
 }

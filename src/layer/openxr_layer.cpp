@@ -1033,6 +1033,7 @@ struct SessionState {
     xrfg::ofr::InputDetection aer_input_detection;
     std::uint64_t aer_warning_started_ms{};
     std::atomic_bool aer_input_warning{};
+    std::atomic_uint32_t uevr_blocker_mask{};
     std::shared_ptr<AerNativeGuideCache> aer_native_guide_cache;
     std::array<XrPosef,2> ofr_source_poses{};
     std::array<XrFovf,2> ofr_source_fovs{};
@@ -7810,6 +7811,7 @@ XrResult layer_destroy_session_impl(XrSession session) {
         auto report = xrfg::autonomous::snapshot().runtime;
         report.sessions = 0;
         report.aer_input_warning=false;
+        report.uevr_blocker_mask=0;
         xrfg::autonomous::report_runtime(report);
         xrfg::autonomous::report_interface_telemetry({});
     }
@@ -7828,6 +7830,7 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
         state->aer_input_detection={};
         state->aer_warning_started_ms=0;
         state->aer_input_warning=false;
+        state->uevr_blocker_mask=0;
         state->pipelined_wait_streak = 0;
         state->pipelined_presenter_mode = false;
         state->pipelined_presenter_start_requested = false;
@@ -20459,7 +20462,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load()); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
