@@ -20,6 +20,7 @@ struct OverlayMenuInputFrame {
     std::array<bool,5> mouse_down{};
     std::array<bool,256> keys{};
     std::vector<OverlayMenuInputEvent> events;
+    std::uint64_t diagnostic_flags{},diagnostic_detail{};
 };
 // Process input follows only the actual foreground HWND owned by this process.
 // Relative input drives a virtual cursor in this framebuffer's coordinates;

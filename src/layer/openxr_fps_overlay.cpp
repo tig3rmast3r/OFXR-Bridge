@@ -258,6 +258,7 @@ struct OpenXrFpsOverlay::Impl {
     struct UiProgress { std::uint64_t attempts{},publications{},published_at{};unsigned stage{};std::int64_t result{}; };
     std::array<UiProgress,3> ui_progress;
     std::uint64_t meter_snapshot_revision{},meter_snapshot_index{},meter_snapshot_started{},meter_snapshot_now{};
+    std::uint64_t menu_input_diag_flags{},menu_input_diag_detail{};
     std::int64_t next_ui_diagnostic{},next_ui_submit_diagnostic{};
     void ui_stage(unsigned surface,unsigned stage,std::int64_t result=0) noexcept {
         if(!bridge_flight_logger().enabled())return;
@@ -275,6 +276,7 @@ struct OpenXrFpsOverlay::Impl {
         logger.event(BridgeFlightOperation::menu_status,89800,flags,ui_projected_total,ui_published.size());
         logger.event(BridgeFlightOperation::menu_status,89805,meter_snapshot_revision,meter_snapshot_index,meter_snapshot_started);
         logger.event(BridgeFlightOperation::menu_status,89806,meter_snapshot_now,GetTickCount64(),0);
+        logger.event(BridgeFlightOperation::menu_status,89814,menu_input_diag_flags,menu_input_diag_detail,0);
         const std::array<XrSwapchain,3> handles{swapchain,meter.swapchain,menu_swapchain};
         for(unsigned i=0;i<3;++i){const auto& v=ui_progress[i];
             logger.event(BridgeFlightOperation::menu_status,89801+i,xr_handle_bits(handles[i]),
@@ -1115,6 +1117,8 @@ struct OpenXrFpsOverlay::Impl {
         if (disabled || !info->layerCount || !info->layers) { close_menu();release_unused_surfaces();return; }
         if (menu_enabled && menu_focused) {
             auto input = menu_input_source ? menu_input_source(menu_input_user) : menu_input->poll(menu_width, menu_height);
+            menu_input_diag_flags = input.diagnostic_flags;
+            menu_input_diag_detail = input.diagnostic_detail;
             menu_open = input.open && input.focused;
             if (!menu_open) { close_menu(!input.requested_open); }
             else {

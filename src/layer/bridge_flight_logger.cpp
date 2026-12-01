@@ -436,7 +436,7 @@ struct BridgeFlightLogger::Impl {
              record.operation==BridgeFlightOperation::timing_publication_complete);
         const bool rife_dependency=record.operation==BridgeFlightOperation::gpu_fence_snapshot &&
             record.result>=86700 && record.result<=86799;
-        const bool ui_progress=record.operation==BridgeFlightOperation::menu_status && record.result>=89800 && record.result<=89813;
+        const bool ui_progress=record.operation==BridgeFlightOperation::menu_status && record.result>=89800 && record.result<=89814;
         const bool control_transition=record.operation==BridgeFlightOperation::embedded_configuration && (record.result==89830 || record.result==89910 || record.result<0);
         const bool allocation_failure=record.operation==BridgeFlightOperation::swapchain_eligibility && record.result==13;
         const bool hybrid_guide_receipt=record.operation==BridgeFlightOperation::luke_afw_stage &&

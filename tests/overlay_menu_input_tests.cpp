@@ -351,8 +351,46 @@ void repeated_input_lifecycle() {
     }
     require(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC))==original,"repeated controller lifecycle restores original WndProc");
 }
+WNDPROC external_mod_next{};
+unsigned external_mod_seen{};
+bool external_mod_swallow_app{};
+LRESULT CALLBACK external_mod_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    ++external_mod_seen;
+    if(external_mod_swallow_app&&msg>=WM_APP&&msg<0xC000)return 0;
+    return external_mod_next?CallWindowProcW(external_mod_next,hwnd,msg,wp,lp):DefWindowProcW(hwnd,msg,wp,lp);
+}
+void reframework_wndproc_recovery() {
+    Window window;
+    auto original=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
+    {
+        xrfg::OverlayMenuInput input;
+        require(!input.poll().open,"reframework fixture starts closed");
+        // Case 1: REFramework resets WindowsMessageHook, evicting OFXR from GWLP_WNDPROC.
+        external_mod_next=original;external_mod_seen=0;external_mod_swallow_app=true;
+        SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(external_mod_proc));
+        const auto after_evict=input.poll();
+        require((after_evict.diagnostic_flags&(1ULL<<16))!=0,"poll detects eviction and re-attaches WndProc");
+        const unsigned mod_before=external_mod_seen,game_before=game_key_down;
+        SendMessageW(window.hwnd,WM_KEYDOWN,'A',0);SendMessageW(window.hwnd,WM_KEYUP,'A',0);
+        require(external_mod_seen>mod_before&&game_key_down==game_before+1,"closed menu forwards through both external mod and game after eviction");
+        SendMessageW(window.hwnd,WM_KEYDOWN,VK_F10,0);SendMessageW(window.hwnd,WM_KEYUP,VK_F10,0);
+        require(input.poll().open,"F10 opens menu after WndProc eviction");
+        input.close();require(!input.poll().open,"close after eviction recovery");
+        // Case 2: External mod hooks on top of OFXR (chaining back into OFXR) and swallows WM_APP.
+        external_mod_next=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
+        SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(external_mod_proc));
+        input.poll();
+        const unsigned mod_chain_before=external_mod_seen,game_chain_before=game_key_down;
+        SendMessageW(window.hwnd,WM_KEYDOWN,'B',0);SendMessageW(window.hwnd,WM_KEYUP,'B',0);
+        require(external_mod_seen>mod_chain_before&&game_key_down==game_chain_before+1,"re-attaching over chaining mod avoids recursion and reaches both mod and game");
+        require(input.set_open(true)&&input.poll().open,"menu opens even when downstream mod would swallow WM_APP");
+        input.close();require(!input.poll().open,"menu closes cleanly over chaining mod");
+    }
+    external_mod_swallow_app=false;
+    SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(original));
+}
 }
 int main(){
     const auto root=std::filesystem::temp_directory_path()/(L"ofxr-keybind-input-"+std::to_wstring(GetCurrentProcessId()));
     SetEnvironmentVariableW(L"OFXR_BRIDGE_PROFILE_DIR",root.c_str());
-    try{cursor_and_mask();controller_and_imgui();repeated_input_lifecycle();std::cout<<"Overlay menu input "<<checks<<" checks passed\n";return 0;}catch(const std::exception& e){std::cerr<<"Overlay menu input failure: "<<e.what()<<"\n";return 1;}}
+    try{cursor_and_mask();controller_and_imgui();repeated_input_lifecycle();reframework_wndproc_recovery();std::cout<<"Overlay menu input "<<checks<<" checks passed\n";return 0;}catch(const std::exception& e){std::cerr<<"Overlay menu input failure: "<<e.what()<<"\n";return 1;}}

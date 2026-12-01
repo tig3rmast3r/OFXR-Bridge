@@ -24,6 +24,43 @@ using overlay_input_detail::ButtonMask;
 using overlay_input_detail::VirtualCursor;
 constexpr UINT control_message=WM_APP+0x4B3;
 constexpr WPARAM control_cookie=0x4F465852;
+constexpr std::uint64_t kDiagSetCursorPatchedC3=1ULL<<13;
+constexpr std::uint64_t kDiagForegroundOwned=1ULL<<14;
+constexpr std::uint64_t kDiagWndProcAttached=1ULL<<15;
+constexpr std::uint64_t kDiagWndProcReattached=1ULL<<16;
+constexpr std::uint64_t kDiagTogglePoll=1ULL<<17;
+constexpr std::uint64_t kDiagToggleWndProc=1ULL<<18;
+constexpr std::uint64_t kDiagOpenAttempted=1ULL<<19;
+constexpr std::uint64_t kDiagCaptureServiced=1ULL<<20;
+constexpr std::uint64_t kDiagRawRegFailed=1ULL<<21;
+constexpr std::uint64_t kDiagSetCaptureFailed=1ULL<<22;
+constexpr std::uint64_t kDiagPhaseTimeout=1ULL<<23;
+constexpr std::uint64_t kDiagClosedCaptureChanged=1ULL<<24;
+constexpr std::uint64_t kDiagClosedFocusLoss=1ULL<<25;
+struct ForwardedMessage {HWND window{};UINT message{};WPARAM wp{};LPARAM lp{};};
+struct ForwardScope {
+    bool active{};
+    ForwardScope(HWND window,UINT message,WPARAM wp,LPARAM lp);
+    ~ForwardScope();
+};
+thread_local std::array<ForwardedMessage,16> forwarded_messages{};
+thread_local unsigned forwarded_depth{};
+bool is_forwarded_cycle(HWND window,UINT message,WPARAM wp,LPARAM lp) noexcept {
+    if(forwarded_depth>=forwarded_messages.size())return true;
+    for(unsigned i=0;i<forwarded_depth;++i) {
+        const auto& m=forwarded_messages[i];
+        if(m.window==window&&m.message==message&&m.wp==wp&&m.lp==lp)return true;
+    }
+    return false;
+}
+ForwardScope::ForwardScope(HWND window,UINT message,WPARAM wp,LPARAM lp) {
+    if(forwarded_depth<forwarded_messages.size()) {
+        forwarded_messages[forwarded_depth++]={window,message,wp,lp};
+        active=true;
+    }
+}
+ForwardScope::~ForwardScope() {if(active&&forwarded_depth)--forwarded_depth;}
+struct WindowProcedureEntry {WNDPROC current{};WNDPROC base{};};
 thread_local unsigned bypass_depth{};
 thread_local unsigned window_dispatch_depth{},capture_transition_depth{};
 thread_local HRAWINPUT current_raw_message{};
@@ -38,7 +75,7 @@ struct RawDecision {HRAWINPUT handle{};bool suppress{};USHORT allowed_mouse_ups{
 enum class CapturePhase {idle,acquiring,active,restoring};
 struct Capture {
     HWND window{};
-    bool ready{},saved_clip_active{},deferred_clip{},deferred_clip_null{};
+    bool ready{},raw_registered{},owns_capture{},saved_clip_active{},deferred_clip{},deferred_clip_null{};
     RECT saved_clip{},requested_clip{};
     HWND saved_capture{},requested_capture{};
     bool deferred_capture{};
@@ -52,7 +89,7 @@ struct DirectHook {
 struct State {
     std::mutex mutex,install_mutex;
     std::unordered_set<std::uint64_t> owners;
-    std::unordered_map<HWND,WNDPROC> procedures;
+    std::unordered_map<HWND,WindowProcedureEntry> procedures;
     std::uint64_t active_owner{},next_owner{1};
     HWND target{};
     bool open{},focused{},toggle_latched{},esc_latched{},raw_mouse_seen{};
@@ -64,11 +101,14 @@ struct State {
     std::size_t decision_cursor{};
     Capture capture;
     CapturePhase phase{CapturePhase::idle};
-    std::uint64_t revision{};
+    std::uint64_t revision{},phase_tick{},reattach_window_tick{},last_reattach_tick{};
+    unsigned phase_retries{},reattach_burst{};
     wchar_t high_surrogate{};
     SafetyHookInline raw_data,raw_buffer,register_raw,set_pos,get_pos,set_physical,get_physical,
         clip,set_capture,release_capture,async_key,key_state,keyboard_state;
-    bool hooks_ready{};
+    bool hooks_ready{},set_pos_deferred{};
+    std::uint64_t hook_mask{},diag_flags{};
+    std::uint16_t reattach_count{},last_win32_error{};
     std::array<DirectHook,8> direct;
     std::unordered_map<void*,unsigned> direct_kind;
     std::unordered_map<void*,overlay_input_detail::BufferedButtons> direct_buttons;
@@ -102,17 +142,50 @@ void service_capture(HWND window,std::uint64_t revision);
 void detach_windows_if_idle();
 LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp);
 
-bool attach(HWND window) {
+bool attach(HWND window,bool force_reattach=false) {
     if(!window||window!=foreground_owned())return false;
     auto& s=state();std::scoped_lock installation(s.install_mutex);
-    {std::scoped_lock lock(s.mutex);if(s.procedures.contains(window)){s.target=window;return true;}}
-    auto previous=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window,GWLP_WNDPROC));
-    if(!previous||previous==window_proc)return false;
-    {std::scoped_lock lock(s.mutex);s.procedures.emplace(window,previous);}
+    auto current=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window,GWLP_WNDPROC));
+    if(!current)return false;
+    if(current==window_proc) {
+        std::scoped_lock lock(s.mutex);
+        if(s.procedures.contains(window)){s.target=window;return true;}
+        return false;
+    }
+    bool existed{};
+    WindowProcedureEntry saved{};
+    {std::scoped_lock lock(s.mutex);
+        if(auto found=s.procedures.find(window);found!=s.procedures.end()){
+            existed=true;saved=found->second;
+            const auto now=GetTickCount64();
+            if(!force_reattach&&s.reattach_burst>=4&&now-s.last_reattach_tick<500) {
+                s.target=window;return true;
+            }
+            found->second.current=current;
+        }
+        else s.procedures.emplace(window,WindowProcedureEntry{current,current});
+    }
     SetLastError(0);
     auto actual_previous=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(window_proc)));
-    if(!actual_previous&&GetLastError()){std::scoped_lock lock(s.mutex);s.procedures.erase(window);return false;}
-    {std::scoped_lock lock(s.mutex);s.procedures[window]=actual_previous;s.target=window;}
+    const DWORD err=GetLastError();
+    if(!actual_previous&&err) {
+        std::scoped_lock lock(s.mutex);
+        s.last_win32_error=static_cast<std::uint16_t>(err);
+        if(existed)s.procedures[window]=saved;else s.procedures.erase(window);
+        return false;
+    }
+    {std::scoped_lock lock(s.mutex);
+        auto& entry=s.procedures[window];
+        entry.current=actual_previous;
+        if(!existed)entry.base=actual_previous;
+        else {
+            const auto now=GetTickCount64();
+            if(now-s.reattach_window_tick>=1000){s.reattach_window_tick=now;s.reattach_burst=0;}
+            ++s.reattach_burst;s.last_reattach_tick=now;
+            s.diag_flags|=kDiagWndProcReattached;++s.reattach_count;
+        }
+        s.target=window;
+    }
     return true;
 }
 void request_close() noexcept {
@@ -120,7 +193,7 @@ void request_close() noexcept {
     {std::scoped_lock lock(s.mutex);
         if(!s.open)return;
         s.open=false;s.focused=false;s.active_owner=0;window=s.capture.window?s.capture.window:s.target;
-        revision=++s.revision;
+        revision=++s.revision;s.phase_tick=GetTickCount64();s.phase_retries=0;
         s.cursor.reset_seeds();s.raw_mouse_seen=false;s.high_surrogate=0;
         event_locked(s,{OverlayMenuInputEventKind::focus,0,0,0,false});
     }
@@ -132,7 +205,9 @@ void request_close() noexcept {
     }
 }
 bool request_open(std::uint64_t owner) {
-    auto& s=state();HWND window=foreground_owned();if(!window||!attach(window))return false;
+    auto& s=state();
+    {std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagOpenAttempted;}
+    HWND window=foreground_owned();if(!window||!attach(window,true))return false;
     POINT cursor{},physical{};{Bypass bypass;GetCursorPos(&cursor);GetPhysicalCursorPos(&physical);}
     std::array<bool,256> held{};for(unsigned k=0;k<256;++k)held[k]=(physical_key(int(k))&0x8000)!=0;
     {std::scoped_lock lock(s.mutex);
@@ -140,7 +215,8 @@ bool request_open(std::uint64_t owner) {
         if(s.open)return s.active_owner==owner;
         // Capture restoration must finish before another ownership transition.
         if(s.phase!=CapturePhase::idle)return false;
-        s.phase=CapturePhase::acquiring;s.capture={};s.capture.window=window;++s.revision;
+        s.phase=CapturePhase::acquiring;s.phase_tick=GetTickCount64();s.phase_retries=0;
+        s.capture={};s.capture.window=window;++s.revision;
         s.open=s.focused=true;s.active_owner=owner;s.stable_cursor=cursor;s.stable_physical_cursor=physical;
         // The game may have received these presses before the API layer loaded.
         // Seed their ownership as game-held so their eventual release passes.
@@ -152,7 +228,10 @@ bool request_open(std::uint64_t owner) {
     }
     std::uint64_t revision{};{std::scoped_lock lock(s.mutex);revision=s.revision;}
     if(GetWindowThreadProcessId(window,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth&&!capture_transition_depth)service_capture(window,revision);
-    else if(!PostMessageW(window,control_message,control_cookie,LPARAM(revision))){request_close();return false;}
+    else if(!PostMessageW(window,control_message,control_cookie,LPARAM(revision))){
+        const DWORD err=GetLastError();{std::scoped_lock lock(s.mutex);s.last_win32_error=static_cast<std::uint16_t>(err);}
+        request_close();return false;
+    }
     {std::scoped_lock lock(s.mutex);return s.open&&s.active_owner==owner;}
 }
 void service_capture(HWND window,std::uint64_t revision) {
@@ -163,10 +242,11 @@ void service_capture(HWND window,std::uint64_t revision) {
         opening=s.open&&s.phase==CapturePhase::acquiring;
         if(s.phase==CapturePhase::active&&s.open)return;
         if(!opening&&!s.capture.ready){s.capture={};s.phase=CapturePhase::idle;return;}
-        if(!opening)s.phase=CapturePhase::restoring;
+        if(!opening){s.phase=CapturePhase::restoring;s.phase_tick=GetTickCount64();}
     }
     Transition transition;
     if(opening) {
+        {std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagCaptureServiced;}
         if(window!=foreground_owned()){request_close();return;}
         Bypass bypass;
         capture.window=window;capture.ready=true;GetClipCursor(&capture.saved_clip);
@@ -190,30 +270,50 @@ void service_capture(HWND window,std::uint64_t revision) {
             s.capture=capture;
         }
         // Preserve the accepted registration behavior, including NOLEGACY for
-        // raw-only games. Only transition ownership changes in this fix.
+        // raw-only games. Fall back to basic INPUTSINK if extended flags fail.
         RAWINPUTDEVICE raw[2]{{1,2,RIDEV_INPUTSINK|RIDEV_DEVNOTIFY,window},
                              {1,6,RIDEV_INPUTSINK|RIDEV_DEVNOTIFY,window}};
         for(unsigned i=0;i<2;++i)if(capture.had_raw[i])raw[i].dwFlags|=capture.saved_raw[i].dwFlags&RIDEV_NOLEGACY;
-        if(!RegisterRawInputDevices(raw,2,sizeof(RAWINPUTDEVICE)))request_close();
+        bool raw_ok=RegisterRawInputDevices(raw,2,sizeof(RAWINPUTDEVICE))!=FALSE;
+        if(!raw_ok) {
+            RAWINPUTDEVICE fallback[2]{{1,2,RIDEV_INPUTSINK,window},{1,6,RIDEV_INPUTSINK,window}};
+            raw_ok=RegisterRawInputDevices(fallback,2,sizeof(RAWINPUTDEVICE))!=FALSE;
+        }
+        if(!raw_ok) {
+            const DWORD err=GetLastError();
+            std::scoped_lock lock(s.mutex);
+            s.diag_flags|=kDiagRawRegFailed;
+            s.last_win32_error=static_cast<std::uint16_t>(err);
+        } else {
+            std::scoped_lock lock(s.mutex);s.capture.raw_registered=true;
+        }
         // The headset cursor is independent of the desktop pointer. Keep
         // button messages owned by this foreground HWND even when the desktop
         // pointer leaves its client rectangle, without confining that pointer.
         bool wanted{};{std::scoped_lock lock(s.mutex);wanted=s.open&&revision==s.revision;}
-        if(wanted){ClipCursor(nullptr);SetCapture(window);if(GetCapture()!=window)request_close();}
+        if(wanted) {
+            ClipCursor(nullptr);SetCapture(window);
+            const bool captured=GetCapture()==window;
+            std::scoped_lock lock(s.mutex);
+            s.capture.owns_capture=captured;
+            if(!captured)s.diag_flags|=kDiagSetCaptureFailed;
+        }
         bool close_again{};std::uint64_t next{};
-        {std::scoped_lock lock(s.mutex);s.phase=CapturePhase::active;close_again=!s.open||revision!=s.revision;next=s.revision;}
+        {std::scoped_lock lock(s.mutex);s.phase=CapturePhase::active;s.phase_retries=0;close_again=!s.open||revision!=s.revision;next=s.revision;}
         if(close_again)PostMessageW(window,control_message,control_cookie,LPARAM(next));
     } else {
         {std::scoped_lock lock(s.mutex);capture=s.capture;}
         Bypass bypass;
-        for(unsigned i=0;i<2;++i) {
-            RAWINPUTDEVICE restore{};
-            if(capture.deferred_raw[i])restore=capture.requested_raw[i];
-            else if(capture.had_raw[i])restore=capture.saved_raw[i];
-            else restore={1,USHORT(i?6:2),RIDEV_REMOVE,nullptr};
-            // Win32 requires NULL hwnd for RIDEV_REMOVE.
-            if(restore.dwFlags&RIDEV_REMOVE)restore.hwndTarget=nullptr;
-            RegisterRawInputDevices(&restore,1,sizeof(restore));
+        if(capture.raw_registered) {
+            for(unsigned i=0;i<2;++i) {
+                RAWINPUTDEVICE restore{};
+                if(capture.deferred_raw[i])restore=capture.requested_raw[i];
+                else if(capture.had_raw[i])restore=capture.saved_raw[i];
+                else restore={1,USHORT(i?6:2),RIDEV_REMOVE,nullptr};
+                // Win32 requires NULL hwnd for RIDEV_REMOVE.
+                if(restore.dwFlags&RIDEV_REMOVE)restore.hwndTarget=nullptr;
+                RegisterRawInputDevices(&restore,1,sizeof(restore));
+            }
         }
         // A focus loss releases confinement instead of trapping the cursor in
         // a background game's saved rectangle.
@@ -224,7 +324,7 @@ void service_capture(HWND window,std::uint64_t revision) {
         if(restore&&IsWindow(restore)&&window==foreground_owned()&&
             GetWindowThreadProcessId(restore,nullptr)==GetCurrentThreadId())SetCapture(restore);
         else if(GetCapture()==window)ReleaseCapture();
-        {std::scoped_lock lock(s.mutex);s.capture={};s.phase=CapturePhase::idle;}
+        {std::scoped_lock lock(s.mutex);s.capture={};s.phase=CapturePhase::idle;s.phase_retries=0;}
         detach_windows_if_idle();
     }
 }
@@ -464,44 +564,97 @@ void discover_direct_input() {
         s.direct_module=module;
     }
 }
+bool try_hook_set_pos_locked(State& s,HMODULE user) {
+    if(s.set_pos)return true;
+    auto* entry=reinterpret_cast<const BYTE*>(GetProcAddress(user,"SetCursorPos"));
+    if(!entry)return false;
+    // REFramework patches byte 0 of SetCursorPos to 0xC3 (ret) while its UI is
+    // open and restores that single byte when closed. Installing a 5-byte E9
+    // jump over 0xC3 would be corrupted when REFramework restores byte 0.
+    if(*entry==0xC3) {
+        std::scoped_lock lock(s.mutex);
+        s.diag_flags|=kDiagSetCursorPatchedC3;s.set_pos_deferred=true;
+        return false;
+    }
+    s.set_pos=safetyhook::create_inline(const_cast<BYTE*>(entry),reinterpret_cast<void*>(hooked_set_pos),SafetyHookInline::StartDisabled);
+    if(!s.set_pos||!s.set_pos.enable()){s.set_pos={};return false;}
+    std::scoped_lock lock(s.mutex);
+    s.hook_mask|=(1ULL<<3);s.set_pos_deferred=false;
+    return true;
+}
 void install_hooks() {
     auto& s=state();std::scoped_lock install(s.install_mutex);
     if(s.hooks_ready)return;
     HMODULE user=GetModuleHandleW(L"user32.dll");if(!user)return;
-    auto hook=[&](SafetyHookInline& destination,const char* name,void* replacement) {
-        if(destination)return true;void* entry=reinterpret_cast<void*>(GetProcAddress(user,name));if(!entry)return false;
+    std::uint64_t mask{};
+    auto hook=[&](unsigned bit,SafetyHookInline& destination,const char* name,void* replacement) {
+        if(destination){mask|=(1ULL<<bit);return true;}
+        void* entry=reinterpret_cast<void*>(GetProcAddress(user,name));if(!entry)return false;
         destination=safetyhook::create_inline(entry,replacement,SafetyHookInline::StartDisabled);
-        if(!destination)return false;return bool(destination.enable());
+        if(!destination||!destination.enable()){destination={};return false;}
+        mask|=(1ULL<<bit);return true;
     };
-    const bool ready=hook(s.raw_data,"GetRawInputData",reinterpret_cast<void*>(hooked_raw_data))&&
-        hook(s.raw_buffer,"GetRawInputBuffer",reinterpret_cast<void*>(hooked_raw_buffer))&&
-        hook(s.register_raw,"RegisterRawInputDevices",reinterpret_cast<void*>(hooked_register))&&
-        hook(s.set_pos,"SetCursorPos",reinterpret_cast<void*>(hooked_set_pos))&&
-        hook(s.get_pos,"GetCursorPos",reinterpret_cast<void*>(hooked_get_pos))&&
-        hook(s.clip,"ClipCursor",reinterpret_cast<void*>(hooked_clip))&&
-        hook(s.set_capture,"SetCapture",reinterpret_cast<void*>(hooked_set_capture))&&
-        hook(s.release_capture,"ReleaseCapture",reinterpret_cast<void*>(hooked_release_capture))&&
-        hook(s.async_key,"GetAsyncKeyState",reinterpret_cast<void*>(hooked_async_key))&&
-        hook(s.key_state,"GetKeyState",reinterpret_cast<void*>(hooked_key_state))&&
-        hook(s.keyboard_state,"GetKeyboardState",reinterpret_cast<void*>(hooked_keyboard_state));
-    hook(s.set_physical,"SetPhysicalCursorPos",reinterpret_cast<void*>(hooked_set_physical));
-    hook(s.get_physical,"GetPhysicalCursorPos",reinterpret_cast<void*>(hooked_get_physical));
-    {std::scoped_lock lock(s.mutex);s.hooks_ready=ready;}
+    // Attempt every hook independently (never short-circuit) so a single
+    // mod-patched or busy API cannot permanently disable the headset menu.
+    hook(0,s.raw_data,"GetRawInputData",reinterpret_cast<void*>(hooked_raw_data));
+    hook(1,s.raw_buffer,"GetRawInputBuffer",reinterpret_cast<void*>(hooked_raw_buffer));
+    hook(2,s.register_raw,"RegisterRawInputDevices",reinterpret_cast<void*>(hooked_register));
+    if(try_hook_set_pos_locked(s,user))mask|=(1ULL<<3);
+    hook(4,s.get_pos,"GetCursorPos",reinterpret_cast<void*>(hooked_get_pos));
+    hook(5,s.clip,"ClipCursor",reinterpret_cast<void*>(hooked_clip));
+    hook(6,s.set_capture,"SetCapture",reinterpret_cast<void*>(hooked_set_capture));
+    hook(7,s.release_capture,"ReleaseCapture",reinterpret_cast<void*>(hooked_release_capture));
+    hook(8,s.async_key,"GetAsyncKeyState",reinterpret_cast<void*>(hooked_async_key));
+    hook(9,s.key_state,"GetKeyState",reinterpret_cast<void*>(hooked_key_state));
+    hook(10,s.keyboard_state,"GetKeyboardState",reinterpret_cast<void*>(hooked_keyboard_state));
+    // On Windows 11 SetPhysicalCursorPos/GetPhysicalCursorPos can alias
+    // SetCursorPos/GetCursorPos to the exact same export address; never
+    // double-hook an aliased entry or hook over a 0xC3 patch.
+    void* set_pos_entry=reinterpret_cast<void*>(GetProcAddress(user,"SetCursorPos"));
+    void* set_phys_entry=reinterpret_cast<void*>(GetProcAddress(user,"SetPhysicalCursorPos"));
+    if(set_phys_entry&&set_phys_entry!=set_pos_entry&&*reinterpret_cast<const BYTE*>(set_phys_entry)!=0xC3)
+        hook(11,s.set_physical,"SetPhysicalCursorPos",reinterpret_cast<void*>(hooked_set_physical));
+    void* get_pos_entry=reinterpret_cast<void*>(GetProcAddress(user,"GetCursorPos"));
+    void* get_phys_entry=reinterpret_cast<void*>(GetProcAddress(user,"GetPhysicalCursorPos"));
+    if(get_phys_entry&&get_phys_entry!=get_pos_entry)
+        hook(12,s.get_physical,"GetPhysicalCursorPos",reinterpret_cast<void*>(hooked_get_physical));
+    {std::scoped_lock lock(s.mutex);s.hook_mask|=mask;s.hooks_ready=true;}
 }
 
 LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(window_dispatch_detail::defer_foreign_probe(window,message,wp,lp,
         window_dispatch_detail::alanwake_process()))return 0;
     WindowDispatch dispatch;
-    auto& s=state();WNDPROC previous{};bool open{},has_owners{};
-    {std::scoped_lock lock(s.mutex);auto found=s.procedures.find(window);if(found!=s.procedures.end())previous=found->second;open=s.open&&s.target==window;has_owners=!s.owners.empty();}
+    auto& s=state();WindowProcedureEntry entry{};bool open{},has_owners{},owns_capture{};
+    {std::scoped_lock lock(s.mutex);
+        auto found=s.procedures.find(window);
+        if(found!=s.procedures.end())entry=found->second;
+        open=s.open&&s.target==window;has_owners=!s.owners.empty();
+        owns_capture=s.capture.owns_capture;
+    }
+    // If a downstream hook (e.g. REFramework's WindowsMessageHook) still chains
+    // back to us after we re-attached at the head, forward straight to `base`.
+    if(is_forwarded_cycle(window,message,wp,lp)) {
+        return entry.base?CallWindowProcW(entry.base,window,message,wp,lp):DefWindowProcW(window,message,wp,lp);
+    }
+    auto forward=[&]() -> LRESULT {
+        if(!entry.current)return DefWindowProcW(window,message,wp,lp);
+        ForwardScope scope(window,message,wp,lp);
+        return CallWindowProcW(entry.current,window,message,wp,lp);
+    };
     if(message==control_message&&wp==control_cookie){service_capture(window,std::uint64_t(lp));return 0;}
     if(!has_owners){
         if(message==WM_NCDESTROY){std::scoped_lock lock(s.mutex);s.procedures.erase(window);}
-        return previous?CallWindowProcW(previous,window,message,wp,lp):DefWindowProcW(window,message,wp,lp);
+        WNDPROC passthrough=entry.base?entry.base:entry.current;
+        return passthrough?CallWindowProcW(passthrough,window,message,wp,lp):DefWindowProcW(window,message,wp,lp);
     }
-    if(message==WM_KILLFOCUS||(message==WM_ACTIVATEAPP&&!wp)||message==WM_CANCELMODE||message==WM_NCDESTROY||
-        (message==WM_CAPTURECHANGED&&reinterpret_cast<HWND>(lp)!=window))request_close();
+    if(message==WM_KILLFOCUS||(message==WM_ACTIVATEAPP&&!wp)||message==WM_CANCELMODE||message==WM_NCDESTROY) {
+        if(open){std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagClosedFocusLoss;}
+        request_close();
+    } else if(message==WM_CAPTURECHANGED&&reinterpret_cast<HWND>(lp)!=window&&owns_capture) {
+        if(open){std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagClosedCaptureChanged;}
+        request_close();
+    }
     if(message==WM_INPUT) {
         struct RawMessageScope {
             HRAWINPUT previous{current_raw_message};
@@ -530,8 +683,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         }
         // A game-held keyboard/mouse release must reach its own input handler.
         bool allowed_release=!decision.suppress||decision.allowed_mouse_ups!=0;
-        LRESULT result=open&&!allowed_release?DefWindowProcW(window,message,wp,lp):
-            previous?CallWindowProcW(previous,window,message,wp,lp):DefWindowProcW(window,message,wp,lp);
+        LRESULT result=open&&!allowed_release?DefWindowProcW(window,message,wp,lp):forward();
         {std::scoped_lock lock(s.mutex);for(auto& cached:s.decisions)if(cached.handle==reinterpret_cast<HRAWINPUT>(lp))cached={};}
         return result;
     }
@@ -547,7 +699,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
             const auto keys=autonomous::keybinds();const auto chord=keys.bindings[KeybindAction::open_interface];
             if(code==chord.key){
                 const bool matched=keybind_matches(chord,[&](unsigned k){return k==code?down:(physical_key(int(k))&0x8000)!=0;});
-                if(matched&&!s.toggle_latched&&!keys.suspended)toggle=true;
+                if(matched&&!s.toggle_latched&&!keys.suspended){toggle=true;s.diag_flags|=kDiagToggleWndProc;}
                 s.toggle_latched=matched;
             }
             if(code==VK_ESCAPE){if(down&&!s.esc_latched&&active)close=true;s.esc_latched=down;}
@@ -579,7 +731,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(close){request_close();consume=true;}
     if(message==WM_NCDESTROY){std::scoped_lock lock(s.mutex);s.procedures.erase(window);if(s.target==window)s.target=nullptr;}
     if(consume)return message==WM_MOUSEACTIVATE?MA_ACTIVATE:0;
-    return previous?CallWindowProcW(previous,window,message,wp,lp):DefWindowProcW(window,message,wp,lp);
+    return forward();
 }
 ImGuiKey imgui_key(unsigned key) {
     if(key>='0'&&key<='9')return ImGuiKey(ImGuiKey_0+key-'0');
@@ -637,11 +789,11 @@ namespace {
 void detach_windows_if_idle() {
     auto& s=state();
     std::scoped_lock installation(s.install_mutex);
-    std::vector<std::pair<HWND,WNDPROC>> procedures;
+    std::vector<std::pair<HWND,WindowProcedureEntry>> procedures;
     {std::scoped_lock lock(s.mutex);if(!s.owners.empty()||s.phase!=CapturePhase::idle)return;for(auto pair:s.procedures)procedures.push_back(pair);}
-    for(auto [hwnd,previous]:procedures)if(IsWindow(hwnd)&&reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd,GWLP_WNDPROC))==window_proc) {
-        SetWindowLongPtrW(hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(previous));
-        std::scoped_lock lock(s.mutex);s.procedures.erase(hwnd);
+    for(auto [hwnd,entry]:procedures)if(IsWindow(hwnd)&&reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd,GWLP_WNDPROC))==window_proc) {
+        SetWindowLongPtrW(hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(entry.current));
+        if(entry.current==entry.base){std::scoped_lock lock(s.mutex);s.procedures.erase(hwnd);}
     }
     // A later WndProc hook may still chain to us; keep its original procedure
     // record alive and pass through. No game chain is overwritten to unhook it.
@@ -661,24 +813,55 @@ void OverlayMenuInput::offset_pointer(float delta_x,float delta_y) noexcept {
     position_locked(s);
 }
 OverlayMenuInputFrame OverlayMenuInput::poll(unsigned width,unsigned height) {
-    discover_direct_input();auto& s=state();HWND foreground=foreground_owned();bool lost{};
+    discover_direct_input();auto& s=state();
+    {bool deferred{};{std::scoped_lock lock(s.mutex);deferred=s.set_pos_deferred;}
+        if(deferred){HMODULE user=GetModuleHandleW(L"user32.dll");if(user){std::scoped_lock install(s.install_mutex);try_hook_set_pos_locked(s,user);}}
+    }
+    HWND foreground=foreground_owned();bool lost{};
     {std::scoped_lock lock(s.mutex);lost=s.open&&s.target!=foreground;}
     if(lost)request_close();
-    HWND control_window{};std::uint64_t revision{};
-    {std::scoped_lock lock(s.mutex);control_window=s.capture.window;revision=s.revision;}
+    HWND control_window{};std::uint64_t revision{};CapturePhase phase{};std::uint64_t phase_tick{};unsigned phase_retries{};bool open_state{};
+    {std::scoped_lock lock(s.mutex);control_window=s.capture.window;revision=s.revision;phase=s.phase;phase_tick=s.phase_tick;phase_retries=s.phase_retries;open_state=s.open;}
     if(control_window&&GetWindowThreadProcessId(control_window,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth)service_capture(control_window,revision);
     if(foreground)attach(foreground);
+    const bool pending_close=phase==CapturePhase::restoring||(!open_state&&phase==CapturePhase::active);
+    if((phase==CapturePhase::acquiring||pending_close)&&GetTickCount64()-phase_tick>=250) {
+        if(!control_window||!IsWindow(control_window)) {
+            std::scoped_lock lock(s.mutex);
+            if(s.revision==revision&&s.phase==phase) {
+                s.capture={};s.phase=CapturePhase::idle;s.phase_retries=0;
+                s.open=false;s.focused=false;s.active_owner=0;
+                s.diag_flags|=kDiagPhaseTimeout;
+            }
+        } else if(pending_close||phase_retries<2) {
+            // For acquiring, retry twice then reset (no Win32 state changed yet).
+            // For restoring/pending_close, keep retrying while the HWND exists
+            // so a temporary UI-thread loading hitch never skips capture cleanup.
+            if(control_window==foreground)attach(control_window,true);
+            {std::scoped_lock lock(s.mutex);if(s.revision==revision&&s.phase==phase){s.phase_tick=GetTickCount64();++s.phase_retries;}}
+            PostMessageW(control_window,control_message,control_cookie,LPARAM(revision));
+        } else {
+            std::scoped_lock lock(s.mutex);
+            if(s.revision==revision&&s.phase==phase) {
+                s.capture={};s.phase=CapturePhase::idle;s.phase_retries=0;
+                s.open=false;s.focused=false;s.active_owner=0;
+                s.diag_flags|=kDiagPhaseTimeout;
+            }
+        }
+    }
     const auto keys=autonomous::keybinds();
     const bool toggle_down=keybind_matches(keys.bindings[KeybindAction::open_interface],[](unsigned k){return (physical_key(int(k))&0x8000)!=0;}),escape=(physical_key(VK_ESCAPE)&0x8000)!=0;
     bool toggle{},closing{};
     {std::scoped_lock lock(s.mutex);
         toggle=foreground&&!keys.suspended&&toggle_down&&!s.toggle_latched;s.toggle_latched=toggle_down;
+        if(toggle)s.diag_flags|=kDiagTogglePoll;
         closing=s.open&&escape&&!s.esc_latched;s.esc_latched=escape;
     }
     if(toggle){bool open{};{std::scoped_lock lock(s.mutex);open=s.open;}if(open)request_close();else request_open(owner_);}
     if(closing)request_close();
     std::array<bool,256> physical{};
     for(unsigned k=0;k<256;++k)physical[k]=(physical_key(int(k))&0x8000)!=0;
+    const bool attached=foreground&&reinterpret_cast<WNDPROC>(GetWindowLongPtrW(foreground,GWLP_WNDPROC))==window_proc;
     OverlayMenuInputFrame frame;
     {std::scoped_lock lock(s.mutex);
         const float scale_x=float(std::max(1u,width))/s.cursor.width,scale_y=float(std::max(1u,height))/s.cursor.height;
@@ -687,6 +870,12 @@ OverlayMenuInputFrame OverlayMenuInput::poll(unsigned width,unsigned height) {
         frame.requested_open=s.open&&s.active_owner==owner_;
         frame.transitioning=s.phase==CapturePhase::acquiring||s.phase==CapturePhase::restoring||(!s.open&&s.phase==CapturePhase::active);
         frame.mouse_valid=frame.focused;frame.mouse_x=s.cursor.x;frame.mouse_y=s.cursor.y;
+        const auto chord=keys.bindings[KeybindAction::open_interface];
+        frame.diagnostic_flags=(s.hook_mask&0x1FFFULL)|s.diag_flags|
+            (foreground?kDiagForegroundOwned:0ULL)|(attached?kDiagWndProcAttached:0ULL)|
+            (std::uint64_t(s.phase)<<28)|(s.open?(1ULL<<30):0ULL)|(keys.suspended?(1ULL<<31):0ULL);
+        frame.diagnostic_detail=std::uint64_t(chord.key&0xFFFFu)|(std::uint64_t(chord.modifiers&0xFFFFu)<<16)|
+            (std::uint64_t(s.reattach_count)<<32)|(std::uint64_t(s.last_win32_error)<<48);
         if(frame.open) {
             frame.keys=physical;
             for(unsigned b=0;b<5;++b)frame.mouse_down[b]=s.mouse.down[b];
