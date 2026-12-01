@@ -66,7 +66,7 @@ struct UevrGameFrame { std::uint64_t serial{}; ULONGLONG ticks{}; bool sample_or
 thread_local UevrGameFrame t_uevr_game_frame{};
 thread_local std::chrono::steady_clock::time_point t_uevr_draw_started{};
 thread_local std::chrono::steady_clock::time_point t_uevr_post_wake_time{};
-thread_local std::int64_t t_uevr_tick_overhead_ns{};
+thread_local xrfg::UevrAerHalfPairPacer t_uevr_aer_pacer{};
 thread_local bool t_uevr_post_wake_valid{};
 thread_local bool t_uevr_draw_is_eye0{};
 thread_local unsigned t_uevr_viewport_draw_depth{};
@@ -232,13 +232,14 @@ void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewp
     ++t_uevr_viewport_draw_depth;
     uevr_camera_feed().viewport_draw_seen.store(true, std::memory_order_release);
     const auto now_tp = std::chrono::steady_clock::now();
-    if (t_uevr_post_wake_valid) {
+    const bool aer_yaw_active = uevr_camera_feed().aer_yaw_active.load(std::memory_order_relaxed);
+    if (!aer_yaw_active) {
+        t_uevr_aer_pacer.reset();
+        t_uevr_post_wake_valid = false;
+    } else if (t_uevr_post_wake_valid) {
         const auto gap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp - t_uevr_post_wake_time).count();
-        if (gap_ns >= 0 && gap_ns <= 8'000'000) {
-            const auto clamped = std::clamp<std::int64_t>(gap_ns, 0, 4'000'000);
-            t_uevr_tick_overhead_ns = t_uevr_tick_overhead_ns > 0
-                ? (t_uevr_tick_overhead_ns * 3 + clamped) / 4 : clamped;
-        }
+        const auto half_ns = uevr_camera_feed().aer_half_pair_ns.load(std::memory_order_acquire);
+        t_uevr_aer_pacer.observe_wake_to_draw(gap_ns, half_ns);
         t_uevr_post_wake_valid = false;
     }
     t_uevr_draw_started = now_tp;
@@ -248,7 +249,6 @@ void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewp
     t_uevr_game_yaw = {};
     t_uevr_game_frame = {};
     const bool osr_active = xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed);
-    const bool aer_yaw_active = uevr_camera_feed().aer_yaw_active.load(std::memory_order_relaxed);
     if (!osr_active && !aer_yaw_active) return;
     const auto control = xrfg::embedded::snapshot();
     const bool standalone_osr = osr_active && !control.desired.enabled;
@@ -269,7 +269,7 @@ void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FView
         if (!feed.aer_yaw_active.load(std::memory_order_acquire)) return;
         const auto half_ns = feed.aer_half_pair_ns.load(std::memory_order_acquire);
         if (half_ns >= 4'000'000 && half_ns <= 40'000'000) {
-            const auto desired_ns = std::max<std::int64_t>(0, half_ns - t_uevr_tick_overhead_ns);
+            const auto desired_ns = t_uevr_aer_pacer.desired_wait_from_draw_start_ns(half_ns);
             const auto target = t_uevr_draw_started + std::chrono::nanoseconds(desired_ns);
             const auto before_wait = std::chrono::steady_clock::now();
             uevr_high_res_sleep_until(target);
@@ -281,7 +281,7 @@ void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FView
             // b = half-pair target us, c = measured post-wake -> pre-draw tick overhead us.
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
                 waited_us, 1425, static_cast<std::uint64_t>(half_ns / 1000),
-                static_cast<std::uint64_t>(t_uevr_tick_overhead_ns / 1000));
+                static_cast<std::uint64_t>(t_uevr_aer_pacer.tick_overhead_ns() / 1000));
         }
     } else {
         t_uevr_draw_is_eye0 = false;
@@ -350,7 +350,7 @@ void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vec
             decision = feed.aer_yaw.observe(t_uevr_base_rotation[1], feed.last_xr_time, feed.last_xr_valid,
                 t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid);
         }
-        if ((decision.status & 1u) == 0 && (decision.status & 16u) == 0 && decision.matches >= 1) {
+        if ((decision.status & 32u) != 0) {
             t_uevr_draw_is_eye0 = true;
         }
         if (decision.apply) {

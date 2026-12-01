@@ -307,6 +307,32 @@ static int uevr_turn_stop_test() {
         check(xrfg::uevr_aer_half_pair_ns(13'888'889,true,true)==27'777'778,"72Hz AER 4X half-pair must be 2 periods");
         check(xrfg::uevr_aer_half_pair_ns(11'111'111,false,true)==11'111'111,"non-independent AER must stay 1 period");
         check(xrfg::uevr_aer_half_pair_ns(0,true,true)==0,"missing display period must disable half-pair sleep");
+        // Eye 0 detection (status bit 32) must work without PlayerCameraManager reflection.
+        xrfg::UevrAerPairYaw no_cam;
+        auto n0=no_cam.observe(10.0,1000,true,0.0,0,1,false);
+        check((n0.status&32u)!=0 && n0.matches==0 && !n0.apply,"Eye 0 must still pace when game_yaw is unavailable");
+        auto n0dup=no_cam.observe(10.0,1000,true,0.0,0,1,false);
+        check((n0dup.status&32u)==0 && (n0dup.status&16u)!=0,"duplicate Eye 0 call must not re-mark first eye");
+        auto n1=no_cam.observe(10.0,1000,true,0.0,0,2,false);
+        check((n1.status&32u)==0 && (n1.status&1u)!=0 && !n1.apply,"Eye 1 must not be marked first eye");
+        auto ninv=no_cam.observe(10.0,0,false,0.0,0,3,false);
+        check((ninv.status&32u)==0,"invalid xr_time must not trigger Eye 0 pacing");
+        // Adaptive half-pair tick overhead compensation above 4 ms and hitch immunity.
+        xrfg::UevrAerHalfPairPacer pacer;
+        constexpr std::int64_t k90HzHalf = 11'111'111;
+        pacer.observe_wake_to_draw(7'000'000, k90HzHalf);
+        check(pacer.tick_overhead_ns()==7'000'000 &&
+            pacer.desired_wait_from_draw_start_ns(k90HzHalf)==k90HzHalf-7'000'000,
+            "heavy UE5 tick overhead (>4 ms) must not be clamped down to 4 ms");
+        pacer.observe_wake_to_draw(30'000'000, k90HzHalf);
+        check(pacer.tick_overhead_ns()==7'000'000,"loading hitch (>24 ms) must not poison tick overhead");
+        for(int i=0;i<16;++i)pacer.observe_wake_to_draw(14'000'000, k90HzHalf);
+        check(pacer.desired_wait_from_draw_start_ns(k90HzHalf)==0,
+            "CPU-bound game thread (overhead >= half_pair) must sleep 0 ns");
+        pacer.reset();
+        check(pacer.tick_overhead_ns()==0 &&
+            pacer.desired_wait_from_draw_start_ns(k90HzHalf)==k90HzHalf,
+            "pacer reset must clear stale tick overhead");
     }
     std::puts("UEVR_TURN_STOP measured per-frame yaw: smooth turns, stop/restart/reversal, stale/held/missing camera fallback, head and other-route guards; float/double getter ABI; AER Eye 1 yaw un-freeze PASS");
     return 0;

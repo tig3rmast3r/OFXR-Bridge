@@ -645,7 +645,7 @@ public:
     struct Decision {
         bool apply{};
         double delta{};
-        unsigned status{}; // 1:second_eye 2:base_held 4:qualified 8:applied 16:same_draw_repeat
+        unsigned status{}; // 1:second_eye 2:base_held 4:qualified 8:applied 16:same_draw_repeat 32:first_eye
         unsigned matches{};
     };
 
@@ -702,6 +702,7 @@ public:
             return out;
         }
         // Pair's first eye (new OpenXR pose sample).
+        out.status |= 32u;
         applied_frame_ = 0;
         applied_valid_ = false;
         applied_delta_ = 0;
@@ -754,6 +755,37 @@ inline std::int64_t uevr_aer_half_pair_ns(std::int64_t display_period_ns,
     const std::int64_t half = display_period_ns * ((independent_pacing && aer_4x) ? 2LL : 1LL);
     return std::min<std::int64_t>(half, 40'000'000);
 }
+
+// Adaptive Eye 0 -> Eye 1 half-pair sleep budget for UEVR AFR under AER FG.
+// Tracks post-wake -> Eye 1 Draw game-thread tick overhead up to min(half_pair, 16 ms)
+// so heavy UE5 CPU frames do not oversleep (and drop to 0 sleep when CPU-bound),
+// while ignoring >24 ms hitches/loading stalls.
+class UevrAerHalfPairPacer {
+public:
+    static constexpr std::int64_t kMaxObservedGapNs = 24'000'000;
+    static constexpr std::int64_t kMaxOverheadClampNs = 16'000'000;
+
+    void reset() noexcept { tick_overhead_ns_ = 0; }
+
+    void observe_wake_to_draw(std::int64_t gap_ns, std::int64_t half_pair_ns) noexcept {
+        if (gap_ns < 0 || gap_ns > kMaxObservedGapNs) return;
+        const std::int64_t ceiling = std::max<std::int64_t>(
+            kMaxOverheadClampNs, std::min<std::int64_t>(half_pair_ns, kMaxObservedGapNs));
+        const std::int64_t clamped = std::clamp<std::int64_t>(gap_ns, 0, ceiling);
+        tick_overhead_ns_ = tick_overhead_ns_ > 0
+            ? (tick_overhead_ns_ * 3 + clamped + 2) / 4 : clamped;
+    }
+
+    [[nodiscard]] std::int64_t desired_wait_from_draw_start_ns(std::int64_t half_pair_ns) const noexcept {
+        if (half_pair_ns < 4'000'000 || half_pair_ns > 40'000'000) return 0;
+        return std::max<std::int64_t>(0, half_pair_ns - tick_overhead_ns_);
+    }
+
+    [[nodiscard]] std::int64_t tick_overhead_ns() const noexcept { return tick_overhead_ns_; }
+
+private:
+    std::int64_t tick_overhead_ns_{};
+};
 
 // Once both UGameViewportClient::Draw hooks are registered and observed live,
 // ignore CalculateStereoViewOffset queries outside Draw (e.g. gameplay Tick or
