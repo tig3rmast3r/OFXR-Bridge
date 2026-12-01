@@ -1225,13 +1225,12 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     XrTime slot_time = afr.application_display_time;
     bool snapped = false;
     if (session.private_runtime && afr.display_period > 0 && slot_time) {
-        const XrTime last = session.private_runtime->last_native_display_time();
-        if (last > 0) {
-            const double periods = static_cast<double>(slot_time - last) / static_cast<double>(afr.display_period);
-            const auto k = static_cast<std::int64_t>(std::floor(periods + kUevrSlotSnapBias + 0.5));
-            const XrTime grid = last + k * afr.display_period;
-            if (k >= 1 && std::llabs(grid - slot_time) <= afr.display_period) { slot_time = grid; snapped = true; }
-        }
+        const auto anchor = session.private_runtime->native_slot_anchor();
+        const auto [snapped_time, did_snap] = xrfg::uevr_snap_osr_slot_time(
+            slot_time, anchor.last_display_time, afr.display_period,
+            anchor.pending, anchor.last_delivered_time, session.independent_pacing, kUevrSlotSnapBias);
+        slot_time = snapped_time;
+        snapped = did_snap;
     }
     if (camera && camera->xr_valid && afr.space != XR_NULL_HANDLE && slot_time &&
         session.dispatch && session.dispatch->locate_views) {

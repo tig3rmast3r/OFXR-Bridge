@@ -273,6 +273,7 @@ struct PrivateOpenXrRuntime::Impl {
     EndTiming next_independent_end; // passed to the submitting thread's reservation under mutex
     std::atomic<XrTime> last_end_display{}; // written by the consumer thread: the slot time of the last native End
     std::atomic<XrTime> last_end_prediction{}; // native cycle, independent of an OSR content timestamp
+    std::atomic<XrTime> last_native_cycle_prediction{}; // latest native Wait prediction consumed (delivered or idle)
     XrResult failure{XR_SUCCESS};
     XrFrameState anchor{XR_TYPE_FRAME_STATE};
     std::int64_t anchor_at{};
@@ -457,7 +458,7 @@ struct PrivateOpenXrRuntime::Impl {
         trace(-1,static_cast<std::uint64_t>(-result));
         stopping=true;fifo->stop();changed.notify_all();SetEvent(independent_ready);
     }
-    void retire(const std::shared_ptr<Packet>& packet) {
+    void retire(const std::shared_ptr<Packet>& packet, XrTime delivered_prediction = 0) {
         if(packet->capture_recording){two_frame_capture_finish_delivery_copy(packet->capture_token,E_ABORT);packet->capture_recording=false;}
         if(packet->capture_token)two_frame_capture_complete_delivery(packet->capture_token,XR_ERROR_RUNTIME_FAILURE,0,0,0,0,false);
         {std::scoped_lock lock(mutex);
@@ -485,6 +486,7 @@ struct PrivateOpenXrRuntime::Impl {
                  }
              }
          }
+         if(delivered_prediction>0){last_end_prediction=delivered_prediction;last_native_cycle_prediction=delivered_prediction;}
          if(pending)--pending;}
         if(!options.independent_pacing && std::exchange(packet->batch_credit,false))notify_output_retired(0);
         changed.notify_all();
@@ -1381,6 +1383,9 @@ struct PrivateOpenXrRuntime::Impl {
     }
     void run_independent() noexcept {
         bool begun=false;
+        last_end_display.store(0);
+        last_end_prediction=0;
+        last_native_cycle_prediction=0;
         XrFrameState prediction{XR_TYPE_FRAME_STATE};
         IndependentDeliveryReserve reserve;
         IndependentDeliveryClock cadence;
@@ -1478,7 +1483,14 @@ struct PrivateOpenXrRuntime::Impl {
                 bool early_begin=false;
                 if(!release_independent_head_before(boundary,begin_lead,early_begin))break;
                 auto clock=take_wait();if(!clock)break;
+                const auto prev_wait_prediction=last_native_cycle_prediction.load();
                 prediction=clock->prediction;
+                struct RecordCyclePrediction {
+                    std::atomic<XrTime>& slot;
+                    XrTime value{};
+                    bool done{};
+                    ~RecordCyclePrediction(){if(!done && value>0)slot.store(value);}
+                } record_cycle{last_native_cycle_prediction,prediction.predictedDisplayTime};
                 const auto wait_enter=clock->entered,wait_leave=clock->returned;
                 auto result=clock->result;
                 if(XR_FAILED(result)){if(!stopping)fail(result);break;}
@@ -1619,8 +1631,16 @@ struct PrivateOpenXrRuntime::Impl {
                     // release under the binding's synchronization contract.
                     result=release_prepared(*packet);
                     if(XR_FAILED(result)){if(!stopping)fail(result);retire(packet);fifo->retire();packet.reset();break;}
-                    const bool stale_pose=packet->content_time && packet->content_time<=last_end_prediction.load();
-                    if(stale_pose && options.trace)options.trace(95,packet->sequence,packet->content_time,last_end_prediction.load());
+                    constexpr XrDuration kOsrClockDriftAllowanceNs=1'000'000;
+                    const auto last_display=last_end_display.load();
+                    const bool behind_displayed=packet->content_time<=last_display;
+                    const bool behind_prev_wait=prev_wait_prediction>kOsrClockDriftAllowanceNs &&
+                        packet->content_time<prev_wait_prediction-kOsrClockDriftAllowanceNs;
+                    const bool too_old_for_slot=prediction.predictedDisplayTime>physical+physical/2 &&
+                        packet->content_time<prediction.predictedDisplayTime-physical-physical/2;
+                    const bool stale_pose=packet->content_time && (behind_displayed || behind_prev_wait || too_old_for_slot);
+                    if(stale_pose && options.trace)options.trace(95,packet->sequence,packet->content_time,
+                        behind_displayed?last_display:(behind_prev_wait?prev_wait_prediction:prediction.predictedDisplayTime));
                     const auto expired_at=clock_ns();
                     if(!stale_pose && !packet->expired_by_director.load() && !independent_expired(packet->independent_due,expired_at,
                             independent_allowance(*packet,reserve.reserve()),physical))break;
@@ -1666,7 +1686,17 @@ struct PrivateOpenXrRuntime::Impl {
                 // OSR has already reconstructed both eyes for content_time.
                 // SteamVR must reproject from that pose instant even when the
                 // Independent consumer uses a different native delivery slot.
-                end.displayTime=packet->content_time?packet->content_time:prediction.predictedDisplayTime;
+                // SteamVR rejects displayTime <= the previous xrWaitFrame's
+                // prediction with XR_ERROR_TIME_INVALID (-30); nudge sub-ms
+                // vsync clock drift (integer display_period vs real refresh)
+                // 1 ns past that floor.
+                constexpr XrDuration kOsrClockDriftAllowanceNs=1'000'000;
+                XrTime target_display_time=packet->content_time?packet->content_time:prediction.predictedDisplayTime;
+                if(packet->content_time && prev_wait_prediction>0 &&
+                   target_display_time<=prev_wait_prediction &&
+                   prev_wait_prediction-target_display_time<=kOsrClockDriftAllowanceNs)
+                    target_display_time=prev_wait_prediction+1;
+                end.displayTime=target_display_time;
                 if(!prediction.shouldRender){end.layerCount=0;end.layers=nullptr;}
                 const auto entered=clock_ns();result=options.real.end(options.real.session,&end);
                 if(result==XR_SUCCESS && end.layerCount){
@@ -1719,11 +1749,10 @@ struct PrivateOpenXrRuntime::Impl {
                         options.trace(97,packet->sequence,std::max(std::int64_t{},granted-entry_checked),use_grid?1:0);
                     if(granted<spaced)options.trace(98,packet->sequence,spaced,cutoff);
                 }
-                last_end_prediction=prediction.predictedDisplayTime;
                 if(XR_SUCCEEDED(result)){last_end_display=end.displayTime;trace(2,packet->sequence);}
                 result=drop_refused_frame(packet->sequence,result,packet->content_time>0);
                 if(XR_FAILED(result) && !stopping)fail(result);
-                retire(packet);fifo->retire();
+                retire(packet,prediction.predictedDisplayTime);record_cycle.done=true;fifo->retire();
                 if(XR_FAILED(result))break;
             }
         }catch(...){if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);}
@@ -2602,6 +2631,14 @@ XrResult PrivateOpenXrRuntime::discard_virtual_frame() {
 }
 XrTime PrivateOpenXrRuntime::last_native_display_time() const noexcept {
     return impl_->options.independent_pacing?impl_->last_end_prediction.load():impl_->last_end_display.load();
+}
+PrivateOpenXrRuntime::NativeSlotAnchor PrivateOpenXrRuntime::native_slot_anchor() const noexcept {
+    std::scoped_lock lock(impl_->mutex);
+    const XrTime delivered=impl_->last_end_display.load();
+    const XrTime cycle=impl_->options.independent_pacing
+        ? std::max(impl_->last_end_prediction.load(),impl_->last_native_cycle_prediction.load())
+        : delivered;
+    return {cycle, delivered, impl_->pending};
 }
 void PrivateOpenXrRuntime::set_next_end_content_time(XrTime time) noexcept {impl_->next_content_time.store(time);}
 void PrivateOpenXrRuntime::set_next_independent_deadline(std::int64_t due,bool phase_head,

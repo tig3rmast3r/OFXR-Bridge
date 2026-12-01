@@ -764,4 +764,48 @@ inline bool uevr_accept_view_offset_call(bool draw_hooks_paired, bool draw_seen,
     unsigned viewport_draw_depth) noexcept {
     return !(draw_hooks_paired && draw_seen && viewport_draw_depth == 0);
 }
+
+// Snap an OSR frame's target display time to the native runtime's vsync grid.
+// Under Independent pacing, virtual WaitFrame predictions omit queued FIFO
+// depth (pending * period), so without a pending floor the snap can land on an
+// already-queued packet's slot (one full period early). Keep consecutive
+// snapped slots strictly advancing by at least one period when prior OSR
+// frames are still queued or recently delivered.
+inline std::pair<std::int64_t, bool> uevr_snap_osr_slot_time(
+    std::int64_t application_display_time,
+    std::int64_t last_native_display_time,
+    std::int64_t display_period,
+    std::size_t pending_packets,
+    std::int64_t last_delivered_display_time,
+    bool independent_pacing,
+    double snap_bias = 0.4) noexcept {
+    if (display_period <= 0 || application_display_time <= 0 || last_native_display_time <= 0)
+        return {application_display_time, false};
+    const double periods =
+        static_cast<double>(application_display_time - last_native_display_time) /
+        static_cast<double>(display_period);
+    const std::int64_t floor_k = independent_pacing
+        ? static_cast<std::int64_t>(pending_packets) + 1
+        : std::int64_t{1};
+    std::int64_t k = std::max(floor_k,
+        static_cast<std::int64_t>(std::floor(periods + snap_bias + 0.5)));
+    std::int64_t grid = last_native_display_time + k * display_period;
+    if (independent_pacing && last_delivered_display_time > 0 &&
+        grid <= last_delivered_display_time + display_period / 4 &&
+        last_delivered_display_time - last_native_display_time <= 2 * display_period) {
+        const std::int64_t delta = last_delivered_display_time + display_period - last_native_display_time;
+        const std::int64_t needed = (delta + display_period / 2) / display_period;
+        if (needed > k && needed <= floor_k + 2) {
+            k = needed;
+            grid = last_native_display_time + k * display_period;
+        }
+    }
+    const std::int64_t max_ahead = independent_pacing
+        ? (static_cast<std::int64_t>(pending_packets) + 2) * display_period
+        : display_period;
+    if (k >= 1 && grid >= application_display_time - display_period &&
+        grid <= application_display_time + max_ahead)
+        return {grid, true};
+    return {application_display_time, false};
+}
 }  // namespace xrfg

@@ -228,7 +228,13 @@ public:
     // The last native delivery slot (0 before the first). Independent delivery
     // exposes its actual native prediction here, separately from the OSR
     // content timestamp carried by End, so OSR's grid stays tied to the runtime.
+    struct NativeSlotAnchor {
+        XrTime last_display_time{};
+        XrTime last_delivered_time{};
+        std::size_t pending{};
+    };
     [[nodiscard]] XrTime last_native_display_time() const noexcept;
+    [[nodiscard]] NativeSlotAnchor native_slot_anchor() const noexcept;
     XrResult create_swapchain(const XrSwapchainCreateInfo*, XrSwapchain*,
         D3D12_RESOURCE_STATES image_state=D3D12_RESOURCE_STATE_RENDER_TARGET,
         std::uint32_t image_count=3,

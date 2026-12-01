@@ -566,6 +566,32 @@ int main() {
             check(queue.size() == 0, "no stray outside-Draw views accumulate in the camera queue");
         }
     }
+    {
+        // Regression: under Independent pacing, virtual WaitFrame predictions
+        // omit queued FIFO depth (pending * period), so snapping without the
+        // pending floor can collide with an already-queued packet's slot.
+        constexpr std::int64_t P = 11'111'111;
+        constexpr std::int64_t last = 186'098'404'199'000;
+        // Phase A (77s log): pending=1, app 7.63ms ahead of last -> must snap to k=2, not k=1.
+        const auto [s1, ok1] = uevr_snap_osr_slot_time(last + 7'626'200, last, P, 1, last + P, true);
+        check(ok1 && s1 == last + 2 * P, "Independent snap respects pending=1 floor instead of colliding on k=1");
+        // Phase B (98s log): pending=1, app 14.73ms ahead of last -> remains k=2.
+        const auto [s2, ok2] = uevr_snap_osr_slot_time(last + 14'730'000, last, P, 1, last + P, true);
+        check(ok2 && s2 == last + 2 * P, "Independent snap keeps k=2 when phase is already aligned");
+        // Empty queue: pending=0 -> unchanged (k=1 when 7.63ms ahead).
+        const auto [s3, ok3] = uevr_snap_osr_slot_time(last + 7'626'200, last, P, 0, last, true);
+        check(ok3 && s3 == last + P, "Independent snap with empty queue uses k=1");
+        // Non-Independent pacing: unchanged (uses app directly without pending floor).
+        const auto [s4, ok4] = uevr_snap_osr_slot_time(last + 7'626'200, last, P, 1, last + P, false);
+        check(ok4 && s4 == last + P, "Non-Independent snap behavior unchanged");
+        // Previous packet delivered early at last with content_time = last + P:
+        // next frame with pending=0 must advance past last_delivered_display_time.
+        const auto [s5, ok5] = uevr_snap_osr_slot_time(last + 10'500'000, last, P, 0, last + P, true);
+        check(ok5 && s5 == last + 2 * P, "Independent snap advances strictly past recent last_delivered_display_time");
+        // After a 5778 idle cycle with pending=2 (seq 2465 in pid46528): snap must succeed, not fall back unsnapped.
+        const auto [s6, ok6] = uevr_snap_osr_slot_time(last + 17'600'000, last, P, 2, last, true);
+        check(ok6 && s6 == last + 3 * P, "Independent snap with pending=2 after idle snaps cleanly to k=3");
+    }
     followed_jump_test();
     if (failures == 0) std::printf("uevr afr osr tests passed\n");
     return failures == 0 ? 0 : 1;

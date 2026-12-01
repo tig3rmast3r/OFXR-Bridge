@@ -2200,16 +2200,18 @@ void independent_osr_content_test(bool d12) {
     Fixture f(d12,true,[](unsigned){return int(period/2/1000);},false,true,false,8,false);
     f.osr_content_timestamps=true;f.expected_views=2;f.prediction_horizon_ns=period;f.unblock();
     const std::array<XrSwapchain,2> eyes{f.make_chain(),f.make_chain()};
-    std::array<XrTime,6> pose_times{};
+    std::array<XrTime,8> pose_times{};
+    std::atomic<XrTime> expected_drift_nudge{};
     f.inspect_layers=[&](const XrFrameEndInfo* info) {
         const auto* projection=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[0]);
         const auto identity=static_cast<unsigned>(projection->views[0].pose.position.x);
         check(identity>=1 && identity<=pose_times.size(),"OSR stereo source identity survives native copying");
-        if(info->displayTime!=pose_times[identity-1])std::fprintf(stderr,
-            "OSR timestamp mismatch: source=%u native=%lld reconstructed=%lld delta=%.6fms\n",
-            identity,info->displayTime,pose_times[identity-1],(info->displayTime-pose_times[identity-1])/1e6);
-        check(info->displayTime==pose_times[identity-1],
-            "native End must preserve the exact timestamp used to reconstruct both OSR eyes");
+        const auto expected_time=(identity==6 && expected_drift_nudge.load()>0)?expected_drift_nudge.load():pose_times[identity-1];
+        if(info->displayTime!=expected_time)std::fprintf(stderr,
+            "OSR timestamp mismatch: source=%u native=%lld expected=%lld delta=%.6fms\n",
+            identity,info->displayTime,expected_time,(info->displayTime-expected_time)/1e6);
+        check(info->displayTime==expected_time,
+            "native End must preserve the exact timestamp used to reconstruct both OSR eyes (or nudge sub-ms drift past prev wait)");
     };
     const auto submit=[&](unsigned identity,XrTime pose_time) {
         f.begin_virtual();f.write(eyes[0],40+identity);f.write(eyes[1],100+identity);
@@ -2246,15 +2248,39 @@ void independent_osr_content_test(bool d12) {
     xr_ok(f.transport->drain(),"stale OSR pose retires without relabelling its pixels");
     check(f.real_ends==3 && f.transport->independent_load().expired==expired+1,
         "an inadmissible old OSR pose is discarded before native End");
-    f.refuse_end_call=4;f.refused_end_result=XR_ERROR_TIME_INVALID;
-    submit(5,epoch+ns()+2*period);f.wait_count(4);
+    // A fresh OSR frame reconstructed for the previous native prediction slot
+    // (slightly earlier by sub-ms oscillator drift) is still +1 period ahead of
+    // last_end_display and within 1 period of the current prediction: it must
+    // NOT be discarded as stale_pose.
+    std::this_thread::sleep_for(3*std::chrono::nanoseconds(period));
+    submit(5,epoch+ns()); // > pose_times[2], ~1 period behind its native prediction
+    f.wait_count(4);
+    xr_ok(f.transport->drain(),"1-period-behind OSR pose delivers cleanly");
+    const auto prev_native_pred=f.last_osr_native_prediction.load();
+    const auto expired_before_drift=f.transport->independent_load().expired;
+    // SteamVR rejects displayTime <= prev_wait_prediction with XR_ERROR_TIME_INVALID (-30);
+    // verify 5us sub-ms drift is nudged to prev_native_pred + 1 rather than dropped or refused.
+    expected_drift_nudge.store(prev_native_pred+1);
+    submit(6,prev_native_pred-5'000);
+    f.wait_count(5);
+    xr_ok(f.transport->drain(),"sub-ms oscillator drift below last_wait_prediction nudges past SteamVR floor");
+    check(f.transport->independent_load().expired==expired_before_drift,
+        "oscillator-drifted fresh OSR frame did not trip stale_pose expiry");
+    // Also verify native_slot_anchor advances across idle cycles.
+    const auto anchor_before_idle=f.transport->native_slot_anchor();
+    std::this_thread::sleep_for(3*std::chrono::nanoseconds(period));
+    const auto anchor_after_idle=f.transport->native_slot_anchor();
+    check(anchor_after_idle.last_display_time>anchor_before_idle.last_display_time,
+        "native_slot_anchor advances across idle cycles so OSR does not snap against a stale anchor");
+    f.refuse_end_call=6;f.refused_end_result=XR_ERROR_TIME_INVALID;
+    submit(7,epoch+ns()+2*period);f.wait_count(6);
     xr_ok(f.transport->drain(),"a refused OSR timestamp closes one native cycle without stopping the session");
-    submit(6,epoch+ns()+2*period);f.wait_count(5);
+    submit(8,epoch+ns()+2*period);f.wait_count(7);
     xr_ok(f.transport->drain(),"fresh OSR pose recovers after stale input and a native timestamp refusal");
     f.transport->stop();
-    check(f.pixels==std::vector<unsigned>({41,42,43,45,46}) &&
-        f.right_pixels==std::vector<unsigned>({101,102,103,105,106}),
-        "both OSR eye images retain FIFO identity across a gap and stale-pose rejection");
+    check(f.pixels==std::vector<unsigned>({41,42,43,45,46,47,48}) &&
+        f.right_pixels==std::vector<unsigned>({101,102,103,105,106,107,108}),
+        "both OSR eye images retain FIFO identity across a gap, drift, and stale-pose rejection");
     independent_fixture_mode=false;
     std::puts(d12?"Independent D12 OSR exact pose timestamps, idle, stale rejection and recovery PASS":
         "Independent D11 OSR exact pose timestamps, idle, stale rejection and recovery PASS");
