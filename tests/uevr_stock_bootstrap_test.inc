@@ -47,7 +47,20 @@ static int uevr_stock_bootstrap_test() {
     p.observe(0,10,1,6,5,7,false);p.observe(1,20,1,2,1,8,false);
     check(p.ready && !p.begin({4,5,6},true),"verified same-eye chains did not stop pulses");
     p.observe(0,10,2,1,0,9,true);
-    check(!p.ready && !p.attempts,"stream reset kept old readiness or exhausted budget");
+    check(p.ready && !p.begin({4,5,6},true),"same-stream reset spuriously cleared readiness");
+    p.observe(1,20,1,3,2,10,false);
+    check(p.ready,"peer observation after same-stream reset cleared readiness");
+    p.observe(0,10,2,2,1,11,false);
+    check(p.ready,"same-stream recovery after reset cleared readiness");
+    p.observe(1,20,1,4,3,13,false);p.observe(0,10,2,3,2,12,false);
+    check(p.ready && p.eyes[0].publication==12 && p.eyes[1].publication==13,
+        "out-of-order distinct eye publication was dropped");
+    p.observe(0,30,1,1,0,14,true);
+    check(!p.ready && !p.attempts,"replaced stream kept old readiness or exhausted budget");
+    p.observe(0,30,1,2,1,15,false);p.observe(1,20,1,5,4,16,false);
+    check(p.ready,"re-established distinct streams did not restore readiness");
+    p.observe(1,30,1,3,2,17,false);
+    check(!p.ready && !p.attempts,"collapsed stream kept old readiness or exhausted budget");
     check(!p.begin(scene,false) && !p.enabled,"disabled reconstruction still bootstrapped");
     Policy warming;
     for(unsigned i=0;i<12;++i)warming.begin(scene,true);

@@ -21108,15 +21108,26 @@ XrResult layer_end_frame_impl(
     }
     if(uevr_aer_crop_requested(*state) && uevr_reports_aer() && resource_mappings.ready() &&
         !projection_frame_generation_pending(state,projection_mappings)) {
+        const bool hybrid_flow_fallback=state->frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
+            state->hybrid_requested;
         if(!uevr_stock_bootstrap_ready()) {
-            state->generation_status=xrfg::autonomous::GenerationState::missing_motion;
-            return bypass_generation(GenerationPrepareReason::synthesis_stale_guides,true);
+            if(!hybrid_flow_fallback) {
+                state->generation_status=xrfg::autonomous::GenerationState::missing_motion;
+                return bypass_generation(GenerationPrepareReason::synthesis_stale_guides,true);
+            }
+            for(const auto& mapping:projection_mappings) {
+                if(auto chain=find_swapchain(mapping.application_swapchain)) {
+                    std::scoped_lock lock(chain->mutex);
+                    chain->last_released_motion_vectors.reset();
+                }
+            }
+        } else {
+            record_projection_capture_order(current_snapshot,projection_mappings);
+            // An inapplicable adapter leaves both original guide sets intact.
+            // Existing consumer placement/validation still decides whether that
+            // layout is usable; do not narrow previously supported UEVR inputs.
+            (void)prepare_uevr_aer_crop_guides(*state,current_snapshot,projection_mappings);
         }
-        record_projection_capture_order(current_snapshot,projection_mappings);
-        // An inapplicable adapter leaves both original guide sets intact.
-        // Existing consumer placement/validation still decides whether that
-        // layout is usable; do not narrow previously supported UEVR inputs.
-        (void)prepare_uevr_aer_crop_guides(*state,current_snapshot,projection_mappings);
     }
     if(state->nvidia_options.ofr && state->luke_afw_enabled && state->dlss_motion_vectors &&
         resource_mappings.ready() && !projection_frame_generation_pending(state,projection_mappings) &&

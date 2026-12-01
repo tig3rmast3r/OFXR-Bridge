@@ -1034,8 +1034,9 @@ void uevr_afr_before_release(const std::shared_ptr<SwapchainState>& chain) {
         for(unsigned e=0;e<2;++e)if(afr->eye_swapchain[e]==chain->handle)native_eye=e;
         if(native_eye<2) {
             const bool was_ready=uevr_stock_bootstrap::ready();
+            const auto [preferred_stream,min_publication]=uevr_stock_bootstrap::expected_eye(native_eye);
             const auto id=xrfg::peek_dlss_motion_vector_identity(chain->session->d3d12_queue.Get(),
-                chain->create_info.width,chain->create_info.height);
+                chain->create_info.width,chain->create_info.height,preferred_stream,min_publication);
             uevr_stock_bootstrap::observe(native_eye,id);
             if(!was_ready)for(auto handle:afr->eye_swapchain)if(auto eye_chain=find_swapchain(handle)) {
                 std::scoped_lock eye_lock(eye_chain->mutex);eye_chain->fsr_eye_identity={};

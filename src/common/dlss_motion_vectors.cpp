@@ -2121,19 +2121,29 @@ std::uint64_t dlss_motion_vector_publications() noexcept {
 }
 
 DlssMotionVectorIdentity peek_dlss_motion_vector_identity(
-    ID3D12CommandQueue* queue,std::uint32_t width,std::uint32_t height) noexcept {
+    ID3D12CommandQueue* queue,std::uint32_t width,std::uint32_t height,
+    std::uint64_t preferred_stream,std::uint64_t min_publication) noexcept {
     DlssMotionVectorIdentity out{};
     if(!queue || !g_tracking_enabled.load(std::memory_order_acquire))return out;
     try {
         auto& state=registry();std::scoped_lock lock(state.mutex);
-        for(const auto& [id,stream]:state.streams) {
-            const auto& f=stream.latest;
-            if(!f || f->output_x || f->output_y || f->output_width!=width || f->output_height!=height ||
-                f->publication<=out.publication)continue;
-            const bool queue_match=same_identity(f->producer_queue.Get(),queue) ||
+        const auto matches=[&](const std::shared_ptr<const DlssMotionVectorFrame>& f) {
+            if(!f || f->output_x || f->output_y || f->output_width!=width || f->output_height!=height)return false;
+            return same_identity(f->producer_queue.Get(),queue) ||
                 (f->producer_fence && f->producer_fence_value!=0 &&
                  same_device(f->producer_fence.Get(),queue));
-            if(!queue_match)continue;
+        };
+        if(preferred_stream) {
+            if(const auto it=state.streams.find(preferred_stream); it!=state.streams.end()) {
+                const auto& f=it->second.latest;
+                if(matches(f) && f->publication>min_publication) {
+                    return {f->stream,f->epoch,f->serial,f->previous_serial,f->publication,f->reset};
+                }
+            }
+        }
+        for(const auto& [id,stream]:state.streams) {
+            const auto& f=stream.latest;
+            if(!matches(f) || f->publication<=out.publication)continue;
             out={f->stream,f->epoch,f->serial,f->previous_serial,f->publication,f->reset};
         }
     } catch(...) {}

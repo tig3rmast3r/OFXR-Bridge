@@ -64,16 +64,22 @@ struct UevrStockBootstrap {
 
     void observe(unsigned eye,std::uint64_t stream,std::uint64_t epoch,
         std::uint64_t serial,std::uint64_t previous,std::uint64_t publication,bool reset) noexcept {
-        if(!enabled || eye>1 || !stream || !epoch || !serial || !publication || publication<=last_publication)return;
-        last_publication=publication;
+        if(!enabled || eye>1 || !stream || !epoch || !serial || !publication ||
+            publication<=eyes[eye].publication || publication==eyes[1-eye].publication)return;
+        if(publication>last_publication)last_publication=publication;
         auto& prior=eyes[eye];
-        const bool chained=!reset && prior.stream==stream && prior.epoch==epoch &&
+        const bool same_stream=prior.stream==stream;
+        const bool chained=!reset && same_stream && prior.epoch==epoch &&
             prior.serial==previous && serial>prior.serial;
         const auto count=chained?(prior.consecutive<2?prior.consecutive+1:2):1;
         prior={stream,epoch,serial,publication,count};
+        const bool distinct=eyes[0].stream && eyes[1].stream && eyes[0].stream!=eyes[1].stream;
         const bool was_ready=ready;
-        ready=!reset && eyes[0].stream && eyes[1].stream && eyes[0].stream!=eyes[1].stream &&
-            eyes[0].consecutive>=2 && eyes[1].consecutive>=2;
+        // Once two distinct advancing eye histories are proven for this scene,
+        // a game-side reset or gap on the same distinct stream does not mean
+        // UEVR lost its second ViewState; re-pulsing two views cannot fix it.
+        ready=distinct && ((!reset && eyes[0].consecutive>=2 && eyes[1].consecutive>=2) ||
+            (was_ready && same_stream));
         if(was_ready && !ready) {stable=attempts=pulse_remaining=0;next_attempt=frame;}
         if(ready)phase=Phase::ready;
     }

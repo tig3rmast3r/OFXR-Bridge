@@ -25,6 +25,12 @@ bool ready() noexcept {
     if(!active())return true;
     auto& s=state();std::scoped_lock lock(s.mutex);return s.policy.ready;
 }
+std::pair<std::uint64_t,std::uint64_t> expected_eye(unsigned eye) noexcept {
+    if(!active() || eye>1)return {};
+    auto& s=state();std::scoped_lock lock(s.mutex);
+    if(!s.policy.ready)return {};
+    return {s.policy.eyes[eye].stream,s.policy.eyes[eye].publication};
+}
 #if defined(_WIN64)
 void gate(SafetyHookContext& ctx) noexcept {
     if(draw.pulse) {ctx.rflags=xrfg::uevr_stock_bootstrap_flags(ctx.rflags,true);draw.overrode=true;}

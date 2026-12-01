@@ -431,7 +431,8 @@ struct DlssMotionVectorIdentity {
     bool reset{};
 };
 DlssMotionVectorIdentity peek_dlss_motion_vector_identity(
-    ID3D12CommandQueue*,std::uint32_t width,std::uint32_t height) noexcept;
+    ID3D12CommandQueue*,std::uint32_t width,std::uint32_t height,
+    std::uint64_t preferred_stream=0,std::uint64_t min_publication=0) noexcept;
 // Request after the layer has drained its consumers on disable. Nonblocking:
 // exact unsubmitted/in-flight producer copies and retained GPU readers remain
 // protected. Repeat at a bounded cadence until the final writer receipts finish.
