@@ -7448,6 +7448,71 @@ int main(int argc, char** argv) {
             xrfg::set_hybrid_hud_fix(false);
             hud_fixture.require_no_debug_errors();return 0;
         }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-hud-sc") {
+            D3D12WarpFixture sc_fixture(true);
+            const std::array<std::pair<ScHudScenario, const char*>, 7> scenarios{{
+                {ScHudScenario::textured_thin_bloom, "textured_thin_bloom_4x"},
+                {ScHudScenario::fast_turn_96px, "fast_turn_96px_4x"},
+                {ScHudScenario::dense_ladder, "dense_ladder_4x"},
+                {ScHudScenario::contrast_sweep, "contrast_sweep_4x"},
+                {ScHudScenario::thin_1px_diag_jitter, "thin_1px_diag_jitter_4x"},
+                {ScHudScenario::head_turn_cockpit, "head_turn_cockpit_4x"},
+                {ScHudScenario::textured_no_hud, "textured_no_hud_4x"},
+            }};
+            const bool bench_only = argc > 2 &&
+                (std::string_view(argv[2]) == "bench" || std::string_view(argv[2]) == "profile");
+            const bool profile_split = argc > 2 && std::string_view(argv[2]) == "profile";
+            if (!bench_only) {
+                for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
+                                           xrfg::D3D12OpticalFlowBackend::nvidia}) {
+                    const char* bname = backend == xrfg::D3D12OpticalFlowBackend::nvidia ? "nvidia" : "ffx";
+                    for (const auto& [sc, name] : scenarios) {
+                        xrfg::set_hybrid_hud_fix(false);
+                        const auto off = test_star_citizen_hud_scenario(sc_fixture, sc, backend, false, 3);
+                        xrfg::set_hybrid_hud_fix(true);
+                        const auto on = test_star_citizen_hud_scenario(sc_fixture, sc, backend, false, 3);
+                        std::cout << "SC [" << bname << "] " << name
+                                  << " | OFF hud=" << off.hud_mae << " halo=" << off.halo_mae
+                                  << " wake=" << off.wake_mae << " ghost=" << off.ghost_px << " max=" << off.max_wake_err
+                                  << " | ON hud=" << on.hud_mae << " halo=" << on.halo_mae
+                                  << " wake=" << on.wake_mae << " ghost=" << on.ghost_px << " max=" << on.max_wake_err << '\n';
+                    }
+                    // Also check synthetic camera on head+stick turn cockpit.
+                    xrfg::set_hybrid_hud_fix(false);
+                    const auto off_sc = test_star_citizen_hud_scenario(
+                        sc_fixture, ScHudScenario::head_turn_cockpit, backend, true, 3);
+                    xrfg::set_hybrid_hud_fix(true);
+                    const auto on_sc = test_star_citizen_hud_scenario(
+                        sc_fixture, ScHudScenario::head_turn_cockpit, backend, true, 3);
+                    std::cout << "SC [" << bname << "] head_turn_cockpit_syncam_4x"
+                              << " | OFF hud=" << off_sc.hud_mae << " halo=" << off_sc.halo_mae
+                              << " wake=" << off_sc.wake_mae << " ghost=" << off_sc.ghost_px << " max=" << off_sc.max_wake_err
+                              << " | ON hud=" << on_sc.hud_mae << " halo=" << on_sc.halo_mae
+                              << " wake=" << on_sc.wake_mae << " ghost=" << on_sc.ghost_px << " max=" << on_sc.max_wake_err << '\n';
+                }
+            }
+            for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
+                                       xrfg::D3D12OpticalFlowBackend::nvidia}) {
+                const auto d4_hud = bench_star_citizen_hud_gpu(sc_fixture, backend, true, 3);
+                const auto d4_no = bench_star_citizen_hud_gpu(sc_fixture, backend, false, 3);
+                if (profile_split) {
+                    const auto d2_hud = bench_star_citizen_hud_gpu(sc_fixture, backend, true, 1);
+                    const auto d2_no = bench_star_citizen_hud_gpu(sc_fixture, backend, false, 1);
+                    const auto synth_hud = (d4_hud - d2_hud) / 2;
+                    const auto mask_hud = d2_hud - synth_hud;
+                    const auto synth_no = (d4_no - d2_no) / 2;
+                    const auto mask_no = d2_no - synth_no;
+                    const char* bname = backend == xrfg::D3D12OpticalFlowBackend::nvidia ? "nvidia" : "fidelityfx";
+                    std::cout << "SC SPLIT [" << bname << "] with_hud: mask~" << mask_hud
+                              << "us synth_x3~" << (synth_hud * 3) << "us (" << synth_hud << "us/out)\n"
+                              << "SC SPLIT [" << bname << "] no_hud  : mask~" << mask_no
+                              << "us synth_x3~" << (synth_no * 3) << "us (" << synth_no << "us/out)\n";
+                }
+            }
+            xrfg::set_hybrid_hud_fix(false);
+            sc_fixture.require_no_debug_errors();
+            return 0;
+        }
         if (argc>1 && std::string_view(argv[1])=="r19-camera") {
             D3D12WarpFixture camera_fixture(true);
             for (const auto path : {SyntheticCameraPath::flow,SyntheticCameraPath::vectors,SyntheticCameraPath::nvidia,SyntheticCameraPath::native,SyntheticCameraPath::hybrid}) {

@@ -1053,6 +1053,632 @@ HudError test_hybrid_hud_double_wide(D3D12WarpFixture& fixture,
     return error;
 }
 
+// Star Citizen bright thin-line HUD simulation at 4X (sRGB linear-light SRVs,
+// textured moving backgrounds, emissive bloom halos, fast turns > 72 px, dense
+// pitch ladders, 1-frame contrast sweeps, 1-px diagonal TAA jitter, cockpit
+// head+stick turns, and a no-HUD false-positive guardrail) plus a 2048x2048
+// stereo 4X GPU timing benchmark.
+enum class ScHudScenario {
+    textured_thin_bloom,
+    fast_turn_96px,
+    dense_ladder,
+    contrast_sweep,
+    thin_1px_diag_jitter,
+    head_turn_cockpit,
+    textured_no_hud,
+};
+
+struct ScHudMetrics {
+    double hud_mae{};
+    double halo_mae{};
+    double wake_mae{};
+    std::size_t ghost_px{};
+    int max_wake_err{};
+};
+
+ScHudMetrics test_star_citizen_hud_scenario(
+    D3D12WarpFixture& fixture,
+    ScHudScenario scenario,
+    xrfg::D3D12OpticalFlowBackend backend,
+    bool synthetic_camera = false,
+    UINT outputs = 3) {
+    constexpr UINT width = 512, height = 256;
+    constexpr int warm_up_pairs = 4;
+    constexpr int judged = warm_up_pairs + 1;
+    const bool fast_turn = scenario == ScHudScenario::fast_turn_96px;
+    const bool dense = scenario == ScHudScenario::dense_ladder;
+    const bool sweep = scenario == ScHudScenario::contrast_sweep;
+    const bool jitter_diag = scenario == ScHudScenario::thin_1px_diag_jitter;
+    const bool cockpit = scenario == ScHudScenario::head_turn_cockpit;
+    const bool no_hud = scenario == ScHudScenario::textured_no_hud;
+    const int world_motion = fast_turn ? 96 : dense ? 28 : jitter_diag ? 20 : 24;
+    constexpr float yaw_step = 0.025F, stick_step = 0.045F;
+
+    auto srgb_to_linear = [](double s) {
+        s = std::clamp(s, 0.0, 1.0);
+        return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+    auto linear_to_srgb_byte = [](double l) {
+        l = std::clamp(l, 0.0, 1.0);
+        const double s = l <= 0.0031308 ? 12.92 * l : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
+        return static_cast<std::uint8_t>(std::lround(std::clamp(s, 0.0, 1.0) * 255.0));
+    };
+    auto yaw_rotation = [](float angle) {
+        xrfg::Quaternion q{};
+        q.y = std::sin(angle * 0.5F);
+        q.w = std::cos(angle * 0.5F);
+        return q;
+    };
+    struct Tangents { float left, right, up, down; };
+    auto tangents = [](const ReprojectionViews& views, UINT eye) {
+        const auto& fov = views[eye].fov;
+        return Tangents{std::tan(fov.angle_left), std::tan(fov.angle_right),
+                        std::tan(fov.angle_up), std::tan(fov.angle_down)};
+    };
+
+    // Richly textured planet/station background (varies smoothly + sharply in x, y).
+    auto world_linear_rgb = [&](double wx, double wy, UINT eye, double bright_flash) {
+        const double u = wx * 0.055 + eye * 0.7;
+        const double v = wy * 0.065;
+        const double ridge = 0.5 + 0.5 * std::sin(u) * std::cos(v * 0.8 + 0.4 * std::sin(u * 0.35));
+        const double panel = ((static_cast<int>(std::floor(wx / 19.0)) +
+                               static_cast<int>(std::floor(wy / 17.0))) & 1)
+            ? 0.09 : 0.0;
+        const double fine = 0.04 * (0.5 + 0.5 * std::sin(wx * 0.43 + wy * 0.27));
+        const double sr = std::clamp(0.14 + 0.34 * ridge + panel + fine + bright_flash * 0.72, 0.0, 0.96);
+        const double sg = std::clamp(0.17 + 0.30 * ridge + panel * 0.8 + fine + bright_flash * 0.68, 0.0, 0.96);
+        const double sb = std::clamp(0.22 + 0.26 * (1.0 - ridge) + panel * 0.6 + fine + bright_flash * 0.62, 0.0, 0.96);
+        return std::array<double, 3>{srgb_to_linear(sr), srgb_to_linear(sg), srgb_to_linear(sb)};
+    };
+
+    // Distance to Star Citizen thin bright HUD strokes (reticle + pitch ladder +
+    // brackets). Returns {distance_px, color_selector}.
+    auto hud_distance = [&](double x, double y) -> std::pair<double, int> {
+        if (no_hud) return {1.0e6, 0};
+        double best = 1.0e6;
+        int kind = 0;
+        auto seg = [&](double x0, double y0, double x1, double y1, int k) {
+            const double dx = x1 - x0, dy = y1 - y0;
+            const double len2 = dx * dx + dy * dy;
+            const double t = len2 > 1.0e-6 ? std::clamp(((x - x0) * dx + (y - y0) * dy) / len2, 0.0, 1.0) : 0.0;
+            const double px = x0 + t * dx, py = y0 + t * dy;
+            const double d = std::hypot(x - px, y - py);
+            if (d < best) { best = d; kind = k; }
+        };
+        if (dense) {
+            // Pitch ladder: 6 thin parallel vertical/horizontal bright bars spaced 12 px apart.
+            for (int i = 0; i < 6; ++i) {
+                const double rx = 180.0 + i * 12.0;
+                seg(rx, 64.0, rx, 192.0, i & 1);
+            }
+            for (int j = 0; j < 5; ++j) {
+                const double ry = 80.0 + j * 24.0;
+                seg(168.0, ry, 252.0, ry, 0);
+            }
+        } else if (jitter_diag) {
+            // Velocity vector diamond + thin 1-px diagonal crosshair + horizontal wings.
+            const double cx = 256.0, cy = 128.0;
+            seg(cx - 28.0, cy - 28.0, cx + 28.0, cy + 28.0, 0);
+            seg(cx - 28.0, cy + 28.0, cx + 28.0, cy - 28.0, 0);
+            seg(cx - 46.0, cy, cx - 14.0, cy, 1);
+            seg(cx + 14.0, cy, cx + 46.0, cy, 1);
+            seg(cx, cy - 42.0, cx, cy - 14.0, 1);
+            seg(cx, cy + 14.0, cx, cy + 42.0, 1);
+        } else {
+            // Classic Star Citizen ship HUD: curved/bracketed reticle + thin pitch rungs + side arcs.
+            const double cx = 256.0, cy = 128.0;
+            // Left and right thin vertical curved-style brackets (2 px thin).
+            seg(cx - 54.0, cy - 52.0, cx - 54.0, cy + 52.0, 0);
+            seg(cx - 54.0, cy - 52.0, cx - 40.0, cy - 52.0, 0);
+            seg(cx - 54.0, cy + 52.0, cx - 40.0, cy + 52.0, 0);
+            seg(cx + 54.0, cy - 52.0, cx + 54.0, cy + 52.0, 0);
+            seg(cx + 40.0, cy - 52.0, cx + 54.0, cy - 52.0, 0);
+            seg(cx + 40.0, cy + 52.0, cx + 54.0, cy + 52.0, 0);
+            // Center bright amber crosshair + pitch ticks.
+            seg(cx - 22.0, cy, cx - 6.0, cy, 1);
+            seg(cx + 6.0, cy, cx + 22.0, cy, 1);
+            seg(cx, cy - 18.0, cx, cy - 6.0, 1);
+            seg(cx, cy + 6.0, cx, cy + 18.0, 1);
+            seg(cx - 32.0, cy - 28.0, cx - 12.0, cy - 28.0, 0);
+            seg(cx + 12.0, cy - 28.0, cx + 32.0, cy - 28.0, 0);
+            seg(cx - 32.0, cy + 28.0, cx - 12.0, cy + 28.0, 0);
+            seg(cx + 12.0, cy + 28.0, cx + 32.0, cy + 28.0, 0);
+        }
+        return {best, kind};
+    };
+
+    const double core_half_width = jitter_diag ? 0.65 : 1.0;
+    const double bloom_sigma = fast_turn ? 2.2 : 2.6;
+    const double bloom_gain = no_hud ? 0.0 : 0.32;
+    const std::array<std::array<double, 3>, 2> hud_palette{{
+        // Bright Star Citizen cyan & bright amber in linear light.
+        {srgb_to_linear(0.38), srgb_to_linear(0.96), srgb_to_linear(1.00)},
+        {srgb_to_linear(1.00), srgb_to_linear(0.84), srgb_to_linear(0.24)},
+    }};
+
+    auto render_frame = [&](double bg_shift, double head_yaw, double hud_jitter, double bright_flash) {
+        StereoPattern pattern;
+        const ReprojectionViews views_at = make_reprojection_views(static_cast<float>(head_yaw));
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            auto& bytes = pattern[eye];
+            bytes.resize(static_cast<std::size_t>(width) * height * kBytesPerPixel);
+            const Tangents t = tangents(views_at, eye);
+            for (UINT y = 0; y < height; ++y) {
+                for (UINT x = 0; x < width; ++x) {
+                    const double px = static_cast<double>(x) + 0.5;
+                    const double py = static_cast<double>(y) + 0.5;
+                    double wx = px - bg_shift, wy = py;
+                    double hx = px + hud_jitter, hy = py + hud_jitter * 0.5;
+                    if (cockpit) {
+                        const xrfg::Vec3 world_ray = rotate_vector(
+                            yaw_rotation(static_cast<float>(-bg_shift)),
+                            rotate_vector(views_at[eye].pose.orientation, {
+                                static_cast<float>(t.left + (t.right - t.left) * px / width),
+                                static_cast<float>(t.up + (t.down - t.up) * py / height),
+                                -1.0F}));
+                        wx = (world_ray.x / -std::min(world_ray.z, -1.0e-4F) - t.left) / (t.right - t.left) * width;
+                        wy = (world_ray.y / -std::min(world_ray.z, -1.0e-4F) - t.up) / (t.down - t.up) * height;
+                        const xrfg::Vec3 room_ray = rotate_vector(views_at[eye].pose.orientation, {
+                            static_cast<float>(t.left + (t.right - t.left) * px / width),
+                            static_cast<float>(t.up + (t.down - t.up) * py / height),
+                            -1.0F});
+                        hx = (room_ray.x / -std::min(room_ray.z, -1.0e-4F) - t.left) / (t.right - t.left) * width;
+                        hy = (room_ray.y / -std::min(room_ray.z, -1.0e-4F) - t.up) / (t.down - t.up) * height;
+                    }
+                    auto rgb = world_linear_rgb(wx, wy, eye, bright_flash);
+                    const auto [dist, kind] = hud_distance(hx, hy);
+                    const double core_alpha = dist <= core_half_width
+                        ? 0.82
+                        : dist < core_half_width + 1.0
+                            ? 0.82 * (core_half_width + 1.0 - dist)
+                            : 0.0;
+                    const double glow = dist < 10.0
+                        ? bloom_gain * std::exp(-(dist * dist) / (2.0 * bloom_sigma * bloom_sigma))
+                        : 0.0;
+                    const auto& col = hud_palette[static_cast<std::size_t>(kind)];
+                    for (UINT c = 0; c < 3; ++c) {
+                        const double blended = core_alpha * col[c] + (1.0 - core_alpha) * rgb[c] + glow * col[c];
+                        bytes[(static_cast<std::size_t>(y) * width + x) * kBytesPerPixel + c] =
+                            linear_to_srgb_byte(blended);
+                    }
+                    bytes[(static_cast<std::size_t>(y) * width + x) * kBytesPerPixel + 3] = 255;
+                }
+            }
+        }
+        return pattern;
+    };
+
+    auto frame_flash = [&](int frame) {
+        // Flash on frame 3 (one pair BEFORE the judged pair 4->5) to test
+        // whether a 1-frame bright background sweep wipes accumulated age.
+        return (sweep && frame == warm_up_pairs - 1) ? 1.0 : 0.0;
+    };
+    auto frame_jitter = [&](int frame) {
+        return jitter_diag ? ((frame & 1) ? 0.35 : -0.35) : 0.0;
+    };
+    auto frame_scene = [&](int frame) {
+        const double shift = cockpit ? static_cast<double>(stick_step) * frame
+                                     : static_cast<double>(world_motion) * frame;
+        const double yaw = cockpit ? static_cast<double>(yaw_step) * frame : 0.0;
+        return render_frame(shift, yaw, frame_jitter(frame), frame_flash(frame));
+    };
+
+    auto game_motion = create_and_upload_game_motion_field(
+        fixture, width, height, [&](UINT eye, UINT mx, UINT my) {
+            if (!cockpit) return std::array<float, 2>{-static_cast<float>(world_motion), 0.0F};
+            const ReprojectionViews views_a = make_reprojection_views(0.0F);
+            const ReprojectionViews views_b = make_reprojection_views(yaw_step);
+            const Tangents t = tangents(views_b, eye);
+            const float bx = static_cast<float>(mx) + 0.5F, by = static_cast<float>(my) + 0.5F;
+            const xrfg::Vec3 world = rotate_vector(yaw_rotation(-stick_step),
+                rotate_vector(views_b[eye].pose.orientation,
+                    {t.left + (t.right - t.left) * bx / width, t.up + (t.down - t.up) * by / height, -1.0F}));
+            xrfg::Quaternion inverse_a = views_a[eye].pose.orientation;
+            inverse_a.x = -inverse_a.x; inverse_a.y = -inverse_a.y; inverse_a.z = -inverse_a.z;
+            const xrfg::Vec3 seen = rotate_vector(inverse_a, world);
+            return std::array<float, 2>{(seen.x / -seen.z - t.left) / (t.right - t.left) * width - bx,
+                                        (seen.y / -seen.z - t.up) / (t.down - t.up) * height - by};
+        });
+
+    constexpr DXGI_FORMAT storage = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    std::array<ComPtr<ID3D12Resource>, 2> sources{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    std::array<ComPtr<ID3D12Resource>, 2> current_destinations{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    std::array<ComPtr<ID3D12Resource>, 3> synthetic_destinations{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    upload_pattern(fixture, sources[0].Get(), frame_scene(0));
+    upload_pattern(fixture, sources[1].Get(), frame_scene(1));
+    std::array<ID3D12Resource*, 2> source_pointers{sources[0].Get(), sources[1].Get()};
+    std::array<ID3D12Resource*, 2> current_pointers{
+        current_destinations[0].Get(), current_destinations[1].Get()};
+    std::array<ID3D12Resource*, 3> synthetic_pointers{
+        synthetic_destinations[0].Get(), synthetic_destinations[1].Get(), synthetic_destinations[2].Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                source_pointers, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+        "SC HUD history initialization failed");
+    xrfg::D3D12FrameSynthesizer synthesizer;
+    xrfg::D3D12NvidiaOpticalFlowOptions options;
+    options.hybrid = true;
+    require(operation_succeeded(synthesizer.initialize(fixture.device(), fixture.queue(),
+                history, current_pointers, synthetic_pointers, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, backend, options)),
+        "SC HUD synthesizer initialization failed");
+    const auto guides = [&](std::uint64_t serial) {
+        auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+        set->eye_count = kEyeCount;
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            auto frame = std::make_shared<xrfg::DlssMotionVectorFrame>();
+            frame->stream = 911 + eye;
+            frame->epoch = 3;
+            frame->serial = serial;
+            frame->previous_serial = serial - 1;
+            frame->motion_vectors = game_motion;
+            frame->producer_queue = fixture.queue();
+            frame->output_width = frame->motion_width = width;
+            frame->output_height = frame->motion_height = height;
+            frame->motion_slice = frame->output_slice = eye;
+            frame->resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            set->eyes[eye] = frame;
+        }
+        return set;
+    };
+    const auto frame_views = [&](int frame) {
+        return make_reprojection_views(cockpit ? yaw_step * static_cast<float>(frame) : 0.0F);
+    };
+    const ReprojectionViews first_views = frame_views(0);
+    xrfg::D3D12HistoryCaptureTicket capture_a{};
+    xrfg::D3D12FrameSynthesisTicket prime{};
+    require(operation_succeeded(history->capture(0, &capture_a)) &&
+            operation_succeeded(history->commit(capture_a)),
+        "SC HUD capture A failed");
+    require(operation_succeeded(synthesizer.submit_prime(capture_a, first_views, 0, &prime, guides(1))),
+        "SC HUD prime failed");
+    require_frame_start_gate(synthesizer, "SC HUD frame-start gate");
+
+    const std::array<float, 3> fractions = outputs == 3
+        ? std::array<float, 3>{0.25F, 0.5F, 0.75F}
+        : outputs == 2 ? std::array<float, 3>{1.0F / 3.0F, 2.0F / 3.0F, 0.75F}
+                       : std::array<float, 3>{0.5F, 0.5F, 0.5F};
+    for (int frame = 1; frame <= judged; ++frame) {
+        const UINT source = static_cast<UINT>(frame % 2);
+        if (frame > 1) upload_pattern(fixture, sources[source].Get(), frame_scene(frame));
+        xrfg::D3D12HistoryCaptureTicket capture{};
+        require(operation_succeeded(history->capture(source, &capture)) &&
+                operation_succeeded(history->commit(capture)),
+            "SC HUD capture failed");
+        const ReprojectionViews views = frame_views(frame);
+        const ReprojectionViews target0 = synthetic_camera
+            ? make_reprojection_views((cockpit ? yaw_step : 0.0F) * (static_cast<float>(frame - 1) + fractions[0]))
+            : views;
+        const ReprojectionViews target1 = synthetic_camera
+            ? make_reprojection_views((cockpit ? yaw_step : 0.0F) * (static_cast<float>(frame - 1) + fractions[1]))
+            : views;
+        const ReprojectionViews target2 = synthetic_camera
+            ? make_reprojection_views((cockpit ? yaw_step : 0.0F) * (static_cast<float>(frame - 1) + fractions[2]))
+            : views;
+        const auto extra = outputs >= 2
+            ? std::make_optional(xrfg::D3D12ExtraSynthetic{
+                  1U, fractions[1], target1, outputs == 3 ? 2U : UINT32_MAX, fractions[2], target2})
+            : std::nullopt;
+        xrfg::D3D12FrameSynthesisTicket pair{};
+        require(operation_succeeded(synthesizer.submit_pair(capture, views, target0, 0, 1, &pair,
+                    std::nullopt, guides(static_cast<std::uint64_t>(frame) + 1U), false, fractions[0],
+                    {}, extra, synthetic_camera)),
+            "SC HUD pair failed");
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+    }
+
+    ScHudMetrics m{};
+    double hud_sum = 0.0, halo_sum = 0.0, wake_sum = 0.0;
+    std::size_t hud_n = 0, halo_n = 0, wake_n = 0;
+    int worst_x = -1, worst_y = -1, worst_out = -1;
+    double worst_dist = 0.0;
+    std::array<int, 3> worst_act{}, worst_exp{};
+    std::size_t ghost_by_out[3]{0, 0, 0};
+    std::size_t ghost_brighter = 0, ghost_darker = 0;
+    const int x_min = fast_turn ? 120 : 120;
+    const int x_max = fast_turn ? 460 : 400;
+    const int y_min = 48, y_max = 208;
+    for (UINT output = 0; output < outputs; ++output) {
+        const float f = fractions[output];
+        const double bg_shift = cockpit
+            ? static_cast<double>(stick_step) * (warm_up_pairs + f)
+            : static_cast<double>(world_motion) * (warm_up_pairs + f);
+        const double head_yaw = cockpit
+            ? static_cast<double>(yaw_step) * (synthetic_camera ? (warm_up_pairs + f) : static_cast<double>(judged))
+            : 0.0;
+        const double expected_flash = (1.0 - f) * frame_flash(warm_up_pairs) + f * frame_flash(judged);
+        const StereoPattern expected = render_frame(bg_shift, head_yaw, 0.0, expected_flash);
+        const StereoPattern actual = readback_pattern(fixture, synthetic_destinations[output].Get(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const ReprojectionViews views_at = make_reprojection_views(static_cast<float>(head_yaw));
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            const Tangents t = tangents(views_at, eye);
+            for (int y = y_min; y < y_max; ++y) {
+                for (int x = x_min; x < x_max; ++x) {
+                    const std::size_t off = (static_cast<std::size_t>(y) * width + static_cast<UINT>(x)) * kBytesPerPixel;
+                    double hx = x + 0.5, hy = y + 0.5;
+                    if (cockpit) {
+                        const xrfg::Vec3 room_ray = rotate_vector(views_at[eye].pose.orientation, {
+                            static_cast<float>(t.left + (t.right - t.left) * hx / width),
+                            static_cast<float>(t.up + (t.down - t.up) * hy / height),
+                            -1.0F});
+                        hx = (room_ray.x / -std::min(room_ray.z, -1.0e-4F) - t.left) / (t.right - t.left) * width;
+                        hy = (room_ray.y / -std::min(room_ray.z, -1.0e-4F) - t.up) / (t.down - t.up) * height;
+                    }
+                    const double dist = hud_distance(hx, hy).first;
+                    int px_max = 0;
+                    double px_sum = 0.0;
+                    int signed_sum = 0;
+                    for (UINT c = 0; c < 3; ++c) {
+                        const int d = static_cast<int>(actual[eye][off + c]) -
+                                      static_cast<int>(expected[eye][off + c]);
+                        px_max = std::max(px_max, std::abs(d));
+                        px_sum += std::abs(d);
+                        signed_sum += d;
+                    }
+                    if (!no_hud && dist <= core_half_width + 0.75) {
+                        hud_sum += px_sum;
+                        hud_n += 3;
+                    } else if (!no_hud && dist <= 6.5) {
+                        halo_sum += px_sum;
+                        halo_n += 3;
+                    } else {
+                        wake_sum += px_sum;
+                        wake_n += 3;
+                        if (px_max >= 20) {
+                            ++m.ghost_px;
+                            ++ghost_by_out[output];
+                            if (signed_sum > 0) ++ghost_brighter; else ++ghost_darker;
+                        }
+                        if (px_max > m.max_wake_err) {
+                            m.max_wake_err = px_max;
+                            worst_x = x; worst_y = y; worst_out = static_cast<int>(output);
+                            worst_dist = dist;
+                            for (UINT c = 0; c < 3; ++c) {
+                                worst_act[c] = actual[eye][off + c];
+                                worst_exp[c] = expected[eye][off + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (xrfg::hybrid_hud_fix_enabled() && GetEnvironmentVariableA("XRFG_SC_HUD_DIAG", nullptr, 0) != 0) {
+        std::cout << "  DIAG out_ghosts=[" << ghost_by_out[0] << "," << ghost_by_out[1] << "," << ghost_by_out[2]
+                  << "] brighter=" << ghost_brighter << " darker=" << ghost_darker
+                  << " worst=(" << worst_x << "," << worst_y << " out=" << worst_out
+                  << " dist=" << worst_dist << " act=" << worst_act[0] << "," << worst_act[1] << "," << worst_act[2]
+                  << " exp=" << worst_exp[0] << "," << worst_exp[1] << "," << worst_exp[2] << ")\n";
+    }
+    m.hud_mae = hud_n ? hud_sum / static_cast<double>(hud_n) : 0.0;
+    m.halo_mae = halo_n ? halo_sum / static_cast<double>(halo_n) : 0.0;
+    m.wake_mae = wake_n ? wake_sum / static_cast<double>(wake_n) : 0.0;
+    require(operation_succeeded(synthesizer.wait_for_idle()), "SC HUD final drain failed");
+    require(operation_succeeded(history->invalidate()), "SC HUD history invalidate failed");
+    return m;
+}
+
+long long bench_star_citizen_hud_gpu(
+    D3D12WarpFixture& fixture,
+    xrfg::D3D12OpticalFlowBackend backend,
+    bool with_hud,
+    UINT outputs = 3) {
+    constexpr UINT width = 2048, height = 2048;
+    constexpr DXGI_FORMAT storage = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    auto make_frame = [&](int frame) {
+        StereoPattern pattern;
+        const int shift = frame * 36;
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            auto& bytes = pattern[eye];
+            bytes.resize(static_cast<std::size_t>(width) * height * kBytesPerPixel);
+            for (UINT y = 0; y < height; ++y) {
+                for (UINT x = 0; x < width; ++x) {
+                    const int bx = static_cast<int>(x) - shift;
+                    const int v = 42 + ((bx * 5 + static_cast<int>(y) * 3) & 63);
+                    std::uint8_t r = static_cast<std::uint8_t>(v);
+                    std::uint8_t g = static_cast<std::uint8_t>(v + 8);
+                    std::uint8_t b = static_cast<std::uint8_t>(v + 16);
+                    if (with_hud) {
+                        const int dx = std::abs(static_cast<int>(x) - 1024);
+                        const int dy = std::abs(static_cast<int>(y) - 1024);
+                        const bool bracket = (dx >= 280 && dx <= 283 && dy <= 260) ||
+                            (dy >= 258 && dy <= 261 && dx >= 210 && dx <= 283) ||
+                            (dy <= 2 && dx >= 32 && dx <= 120) ||
+                            (dx <= 2 && dy >= 32 && dy <= 100) ||
+                            ((dy % 96) <= 2 && dy <= 288 && dx >= 120 && dx <= 210);
+                        if (bracket) {
+                            r = 120; g = 245; b = 255;
+                        }
+                    }
+                    const std::size_t off = (static_cast<std::size_t>(y) * width + x) * kBytesPerPixel;
+                    bytes[off] = r; bytes[off + 1] = g; bytes[off + 2] = b; bytes[off + 3] = 255;
+                }
+            }
+        }
+        return pattern;
+    };
+    std::array<ComPtr<ID3D12Resource>, 2> sources{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    std::array<ComPtr<ID3D12Resource>, 2> current_destinations{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    std::array<ComPtr<ID3D12Resource>, 3> synthetic_destinations{
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage),
+        create_source_texture(fixture, width, height, storage)};
+    const StereoPattern frame0 = make_frame(0);
+    const StereoPattern frame1 = make_frame(1);
+    upload_pattern(fixture, sources[0].Get(), frame0);
+    upload_pattern(fixture, sources[1].Get(), frame1);
+    auto game_motion_neg = create_and_upload_game_motion_field(
+        fixture, width / 2, height / 2,
+        [](UINT, UINT, UINT) { return std::array<float, 2>{-36.0F, 0.0F}; });
+    auto game_motion_pos = create_and_upload_game_motion_field(
+        fixture, width / 2, height / 2,
+        [](UINT, UINT, UINT) { return std::array<float, 2>{36.0F, 0.0F}; });
+    auto game_depth = create_and_upload_game_depth_field(
+        fixture, width / 2, height / 2,
+        [](UINT, UINT, UINT) { return 0.02F; });
+    std::array<ID3D12Resource*, 2> source_pointers{sources[0].Get(), sources[1].Get()};
+    std::array<ID3D12Resource*, 2> current_pointers{current_destinations[0].Get(), current_destinations[1].Get()};
+    std::array<ID3D12Resource*, 3> synthetic_pointers{
+        synthetic_destinations[0].Get(), synthetic_destinations[1].Get(), synthetic_destinations[2].Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+                source_pointers, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+        "SC bench history init failed");
+    xrfg::D3D12FrameSynthesizer synthesizer;
+    xrfg::D3D12NvidiaOpticalFlowOptions options;
+    options.hybrid = true;
+    options.input_scale = xrfg::D3D12NvidiaInputScale::quarter;
+    if (backend == xrfg::D3D12OpticalFlowBackend::nvidia) {
+        options.grayscale_input = options.pose_compensated_input = true;
+        options.input_encoding = xrfg::flow_encoding_for_route(true);
+    }
+    xrfg::set_hybrid_depth_search(true);
+    require_hresult(synthesizer.initialize(fixture.device(), fixture.queue(),
+                history, current_pointers, synthetic_pointers, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, backend, options, false),
+        "SC bench synthesizer init");
+    // Direct GPU timestamp query heap around each pair on fixture.queue(), so
+    // both FidelityFX and NVIDIA backends are timed identically with zero
+    // debug-layer warnings.
+    D3D12_QUERY_HEAP_DESC qdesc{};
+    qdesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qdesc.Count = 2;
+    ComPtr<ID3D12QueryHeap> qheap;
+    require_hresult(fixture.device()->CreateQueryHeap(&qdesc, IID_PPV_ARGS(qheap.GetAddressOf())),
+        "SC bench query heap");
+    ComPtr<ID3D12Resource> qbuf = create_buffer(
+        fixture, D3D12_HEAP_TYPE_READBACK, sizeof(std::uint64_t) * 2U,
+        D3D12_RESOURCE_STATE_COPY_DEST);
+    std::uint64_t gpu_freq = 0;
+    require_hresult(fixture.queue()->GetTimestampFrequency(&gpu_freq), "SC bench timestamp freq");
+    const auto guides = [&](std::uint64_t serial, bool neg) {
+        auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+        set->eye_count = kEyeCount;
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            auto frame = std::make_shared<xrfg::DlssMotionVectorFrame>();
+            frame->stream = 951 + eye;
+            frame->epoch = 3;
+            frame->serial = serial;
+            frame->previous_serial = serial - 1;
+            frame->motion_vectors = neg ? game_motion_neg : game_motion_pos;
+            frame->depth = game_depth;
+            frame->producer_queue = fixture.queue();
+            frame->output_width = width;
+            frame->output_height = height;
+            frame->motion_width = width / 2;
+            frame->motion_height = height / 2;
+            frame->depth_width = width / 2;
+            frame->depth_height = height / 2;
+            frame->depth_inverted = true;
+            frame->motion_slice = frame->output_slice = eye;
+            frame->resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            frame->depth_resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            set->eyes[eye] = frame;
+        }
+        return set;
+    };
+    const ReprojectionViews views = make_reprojection_views();
+    xrfg::D3D12HistoryCaptureTicket capture_a{};
+    xrfg::D3D12FrameSynthesisTicket prime{};
+    require(operation_succeeded(history->capture(0, &capture_a)) &&
+            operation_succeeded(history->commit(capture_a)),
+        "SC bench capture A failed");
+    require(operation_succeeded(synthesizer.submit_prime(capture_a, views, 0, &prime, guides(1, true))),
+        "SC bench prime failed");
+    require_frame_start_gate(synthesizer, "SC bench gate");
+
+    std::uint64_t next_serial = 2;
+    auto run_one_pair = [&](bool hud_on) -> std::uint64_t {
+        xrfg::set_hybrid_hud_fix(hud_on);
+        const UINT src = static_cast<UINT>((next_serial + 1U) & 1U);
+        const bool neg = (src == 1U);
+        xrfg::D3D12HistoryCaptureTicket cap{};
+        require(operation_succeeded(history->capture(src, &cap)) &&
+                operation_succeeded(history->commit(cap)),
+            "SC bench capture failed");
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            list->EndQuery(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        });
+        const auto extra = outputs >= 2
+            ? std::make_optional(xrfg::D3D12ExtraSynthetic{1U, 0.5F, {}, outputs == 3 ? 2U : UINT32_MAX, 0.75F, {}})
+            : std::nullopt;
+        xrfg::D3D12FrameSynthesisTicket pair{};
+        require_hresult(synthesizer.submit_pair(cap, views, views, 0, 1, &pair,
+                    std::nullopt, guides(next_serial++, neg), false, 0.25F, {}, extra),
+            "SC bench pair");
+        require_frame_start_gate(synthesizer, "SC bench pair gate");
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            list->EndQuery(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list->ResolveQueryData(qheap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qbuf.Get(), 0);
+        });
+        void* mapped = nullptr;
+        const D3D12_RANGE range{0, sizeof(std::uint64_t) * 2U};
+        require_hresult(qbuf->Map(0, &range, &mapped), "SC bench map");
+        const auto* ts = static_cast<const std::uint64_t*>(mapped);
+        const std::uint64_t ticks = ts[1] >= ts[0] ? (ts[1] - ts[0]) : 0ULL;
+        const D3D12_RANGE none{0, 0};
+        qbuf->Unmap(0, &none);
+        return gpu_freq ? static_cast<std::uint64_t>((static_cast<long double>(ticks) * 1000000.0L) / gpu_freq) : 0ULL;
+    };
+
+    // Warm up GPU boost clocks & StillMask age before measuring.
+    for (int i = 0; i < 24; ++i) (void)run_one_pair(true);
+    std::vector<std::uint64_t> off_us, on_us;
+    std::vector<double> blk_pct;
+    // Measure in alternating blocks (so StillMask stays warm on ON blocks while
+    // paired per-block % deltas cancel GPU clock drift across blocks).
+    for (int blk = 0; blk < 6; ++blk) {
+        std::vector<std::uint64_t> boff, bon;
+        for (int k = 0; k < 5; ++k) {
+            const auto t = run_one_pair(false);
+            if (k >= 1) { off_us.push_back(t); boff.push_back(t); }
+        }
+        for (int k = 0; k < 7; ++k) {
+            const auto t = run_one_pair(true);
+            // Skip first 3 pairs so StillMask age >= kStillAgePairs is active!
+            if (k >= 3) { on_us.push_back(t); bon.push_back(t); }
+        }
+        std::sort(boff.begin(), boff.end());
+        std::sort(bon.begin(), bon.end());
+        const auto bo = boff[boff.size() / 2];
+        const auto bn = bon[bon.size() / 2];
+        if (bo > 0) blk_pct.push_back(100.0 * (static_cast<double>(bn) - static_cast<double>(bo)) / static_cast<double>(bo));
+    }
+    std::sort(off_us.begin(), off_us.end());
+    std::sort(on_us.begin(), on_us.end());
+    std::sort(blk_pct.begin(), blk_pct.end());
+    const auto off_med = off_us[off_us.size() / 2];
+    const auto on_med = on_us[on_us.size() / 2];
+    const auto off_min = off_us.front();
+    const auto on_min = on_us.front();
+    const double med_pct = blk_pct.empty() ? 0.0 : blk_pct[blk_pct.size() / 2];
+    const long long delta = static_cast<long long>(on_med) - static_cast<long long>(off_med);
+    const long long min_delta = static_cast<long long>(on_min) - static_cast<long long>(off_min);
+    std::cout << "SC GPU bench 2048x2048x2 " << (outputs + 1U) << "X "
+              << (backend == xrfg::D3D12OpticalFlowBackend::nvidia ? "nvidia" : "fidelityfx")
+              << (with_hud ? " with_hud" : " no_hud  ")
+              << " off=" << off_med << "us on=" << on_med << "us delta=" << delta << "us"
+              << " (min=" << off_min << "->" << on_min << "us d=" << min_delta << "us, paired=" << med_pct << "%)\n";
+    xrfg::set_hybrid_hud_fix(false);
+    xrfg::set_hybrid_depth_search(false);
+    require(operation_succeeded(synthesizer.wait_for_idle()), "SC bench drain failed");
+    require(operation_succeeded(history->invalidate()), "SC bench invalidate failed");
+    return delta;
+}
+
 // 0.2 V546: the eye-order measurement on the GPU, for a swapchain of one eye
 // whose two DLSS streams nothing tells apart. A textured object moves 16 pixels
 // over a background moving 4; this eye's stream has the object where the image
