@@ -830,6 +830,7 @@ void independent_widgets() {
             auto hybrid=snapshot().desired;select_generation(hybrid,3,0);hybrid.hybrid_backend=backend;
             require(request(hybrid),"Independent Hybrid UI setup");view.draw();view.draw(true);
             require(view.rendered_text.find("NVIDIA")!=std::string::npos && view.rendered_text.find("0.2.1")==std::string::npos && view.rendered_text.find("0.3.0")==std::string::npos,"Independent Hybrid has one NVIDIA engine, without legacy versions");
+            require(view.rendered_text.find("Thin object fix")!=std::string::npos && view.rendered_text.find("Depth search")==std::string::npos,"Hybrid labels depth search as Thin object fix");
             view.choose("Optical flow engine",0,"FidelityFX");
             require(snapshot().desired.hybrid_backend==0,"Hybrid Fidelity selection works");
             view.choose("Optical flow engine",1,"NVIDIA");
