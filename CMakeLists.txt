@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1184.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1185.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -995,6 +995,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_private_independent_paced COMMAND xrfg_private_openxr_runtime_tests independent-paced)
         add_test(NAME xrfg_private_independent_osr_content COMMAND xrfg_private_openxr_runtime_tests independent-osr-content)
         set_tests_properties(xrfg_private_independent_osr_content PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_expired_renewal COMMAND xrfg_private_openxr_runtime_tests independent-expired-renewal)
+        set_tests_properties(xrfg_private_independent_expired_renewal PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_d11_pair_copies COMMAND xrfg_private_openxr_runtime_tests independent-d11-pair-copies)
         add_test(NAME xrfg_private_d11_binding_context_handoff COMMAND xrfg_private_openxr_runtime_tests d11-binding-context-handoff)
         add_test(NAME xrfg_private_d11_early_begin COMMAND xrfg_private_openxr_runtime_tests d11-early-begin)

@@ -97,6 +97,7 @@ struct Fixture {
     std::atomic<std::uint64_t> wait_input_ordinal{},begun_input_ordinal{};
     std::atomic_uint discarded_clocks{};
     std::atomic_bool stale_next_clock{};
+    std::atomic_bool expired_until_end{},expired_clears_on_end{true};
     // Waits [stall_from,stall_from+stall_count) block stall_us and return an
     // already expired cycle, as SteamVR with VRto3D did on a 165Hz 3D monitor.
     std::atomic_uint stall_from{},stall_count{},stalled_waits{},stalled_traces{};
@@ -265,7 +266,10 @@ struct Fixture {
         check(!f.cycle_waited && f.real_begins==f.successful_waits,"one real Wait, after prior Begin; it may overlap prior End");++f.successful_waits;f.cycle_waited=true;
         // Vary the runtime horizon while retaining the monotonic prediction
         // required by OpenXR. XR time deliberately has another epoch than QPC.
-        if(n>1 && (stalled || f.stale_next_clock.exchange(false)))f.raw_prediction+=period;
+        if(f.expired_until_end.load()) {
+            const auto stale=epoch+ns()-500'000'000;
+            f.raw_prediction=f.raw_prediction>0 && f.raw_prediction<epoch+ns()-100'000'000?f.raw_prediction+1:stale;
+        } else if(n>1 && (stalled || f.stale_next_clock.exchange(false)))f.raw_prediction+=period;
         else f.raw_prediction=std::max(f.raw_prediction+1,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
         output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=(!f.throttled || n%2)?period:period*2;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
     }
@@ -305,7 +309,11 @@ struct Fixture {
         }
         XrTime prediction{};std::int64_t predicted_at{};
         {std::scoped_lock protocol(f.protocol);check(f.cycle_begun,"real End follows real Begin even if next Wait completed");f.cycle_begun=false;prediction=f.begun_prediction;predicted_at=f.begun_wait_return;}
-        if(!info->layerCount){++f.empty_ends;return XR_SUCCESS;}
+        if(!info->layerCount){
+            check(info->displayTime>0,"empty End requires positive displayTime");
+            if(f.expired_clears_on_end.load())f.expired_until_end.store(false);
+            ++f.empty_ends;return XR_SUCCESS;
+        }
         if(f.osr_content_timestamps)f.last_osr_native_prediction=prediction;
         // Independent replay retains the same owned packet's layer array.
         // A fresh packet owns different metadata even when an immutable native
@@ -2844,7 +2852,52 @@ void d11_early_begin_test() {
     period=saved_period;
 }
 
+void independent_expired_renewal_test(bool d12) {
+    independent_fixture_mode=true;
+    {
+        Fixture f(d12,true,{},false,true,false,8,false);
+        f.throttled=false;
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.begin_virtual();f.write(chain,40);xr_ok(f.submit(chain,1),"initial frame before expired-prediction stall");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"initial frame drains");
+
+        // Model VDXR/LibOVR after a hitch: xrWaitFrame returns immediately with
+        // an expired prediction creeping +1ns per call until xrEndFrame runs.
+        f.expired_clears_on_end=true;
+        f.expired_until_end=true;
+        const auto waits_before=f.real_waits.load();
+        const auto discards_before=f.discarded_clocks.load();
+        f.begin_virtual();f.write(chain,80);xr_ok(f.submit(chain,2),"frame queued while runtime returns expired predictions");
+        f.wait_count(2);
+        xr_ok(f.transport->drain(),"recovered frame drains");
+        check(f.empty_ends.load()>=1,"bounded renewal must close stuck cycle with 0-layer EndFrame");
+        check(f.discarded_clocks.load()-discards_before<40,"bounded renewal must not spin in XR_FRAME_DISCARDED loop");
+        check(f.real_waits.load()-waits_before<40,"bounded renewal must not spin WaitFrame");
+        check(f.pixels==std::vector<unsigned>({40,80}) && f.positions==std::vector<float>({1,2}),
+            "queued frame delivers exact pixels and pose after expired-prediction recovery");
+
+        // Permanently expired runtime: retries must stay paced (~1 refresh), never spinning.
+        f.expired_clears_on_end=false;
+        f.expired_until_end=true;
+        const auto stall_waits=f.real_waits.load();
+        const auto stall_empty=f.empty_ends.load();
+        std::this_thread::sleep_for(80ms);
+        const auto delta_waits=f.real_waits.load()-stall_waits;
+        const auto delta_empty=f.empty_ends.load()-stall_empty;
+        f.expired_until_end=false;
+        f.transport->stop();
+        check(delta_empty>=1,"permanently expired runtime closes cycles via recovery EndFrame");
+        check(delta_waits<40,"permanently expired runtime must stay paced rather than spinning");
+        std::printf("Independent %s expired-renewal recovery: empty_ends=%u stall_waits_80ms=%u PASS\n",
+            d12?"D12":"D11",f.empty_ends.load(),delta_waits);
+    }
+    independent_fixture_mode=false;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
     if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}

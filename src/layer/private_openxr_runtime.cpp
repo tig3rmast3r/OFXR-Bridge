@@ -1464,6 +1464,8 @@ struct PrivateOpenXrRuntime::Impl {
             // Keep exactly one native Wait ahead, using the same worker as
             // Framework. The consumer remains the sole Begin/End owner.
             if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);}
+            unsigned expired_cycles{};
+            std::int64_t expired_started{};
             while(!stopping) {
                 // Native timing runs concurrently with generation/preparation.
                 // A Wait grants a delivery window. Prepared images wake this
@@ -1510,8 +1512,9 @@ struct PrivateOpenXrRuntime::Impl {
                 // A prefetched prediction can arrive during the prior End.
                 // Bound its delivery horizon at THIS Begin, while a genuinely
                 // expired predicted time still closes the window immediately.
+                const auto predicted_qpc=prediction_qpc(prediction);
                 const auto window_start=early_begin?std::max(begun_at,boundary):begun_at;
-                const auto window=independent_window_end(window_start,prediction_qpc(prediction).value_or(0),physical);
+                const auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
                 independent_cycle_at=cadence.target();
                 const auto cutoff=window-1'250'000; // wake before the final native-entry guard
                 const auto entry_deadline=window-250'000;
@@ -1530,8 +1533,44 @@ struct PrivateOpenXrRuntime::Impl {
                 // grid or discarding the prepared FIFO head.
                 if(granted>=cutoff){
                     if(tracing())options.trace(98,0,granted,cutoff);
-                    cycle.advance=false;continue;
+                    cycle.advance=false;
+                    const bool expired_prediction=predicted_qpc && *predicted_qpc<=entry_checked+1'250'000;
+                    if(!expired_prediction) {
+                        expired_cycles=0;expired_started=0;
+                        continue;
+                    }
+                    if(!expired_cycles)expired_started=entry_checked;
+                    ++expired_cycles;
+                    // Some runtimes (e.g. VDXR/LibOVR) do not advance their
+                    // frame index or predictedDisplayTime across repeated
+                    // XR_FRAME_DISCARDED cycles without an xrEndFrame, returning
+                    // prev+1ns immediately in a tight spin loop. After a bounded
+                    // discard budget (matching v1006), close the begun cycle with
+                    // a 0-layer xrEndFrame so the runtime can advance, and pace
+                    // retries to at most one refresh period.
+                    if(expired_cycles>=8 || entry_checked-expired_started>=100'000'000) {
+                        XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
+                        empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                        auto recovery_time=display_time(prediction);
+                        const auto prev_end=last_end_display.load();
+                        if(prev_end>0 && recovery_time<=prev_end)recovery_time=prev_end+1;
+                        empty.displayTime=recovery_time;
+                        const auto end_result=options.real.end(options.real.session,&empty);
+                        begun=false;
+                        if(XR_SUCCEEDED(end_result)) {
+                            if(recovery_time>prev_end)last_end_display=recovery_time;
+                        } else if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
+                                  end_result==XR_ERROR_SESSION_NOT_RUNNING) {
+                            if(!stopping)fail(end_result);
+                            break;
+                        }
+                        if(tracing())options.trace(56,0,entry_checked-expired_started,expired_cycles);
+                        if(last_wait_cost<physical/2 && !sleep_until(clock_ns()+physical,1'250'000))break;
+                        expired_cycles=6;expired_started=clock_ns();
+                    }
+                    continue;
                 }
+                expired_cycles=0;expired_started=0;
                 const auto replay_cutoff=has_physical_clock && cadence.delivered() && !guided_late
                     ? independent_physical_replay_cutoff(granted,cadence.target(),physical,cadence.lead(),cutoff)
                     : cutoff;
