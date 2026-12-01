@@ -138,6 +138,43 @@ void held_orbit_rejections() {
     auto changed = second; ++changed.game_camera; ++changed.orbit_target_id;
     check(rejects(changed,true), "switching camera and actor invalidates prior qualification");
     check(rejects(second,false), "a view without relocation leaves fallback in control");
+
+    // 1st-person HMD-aiming: eye 0 carries the head turn in rotation while eye 1
+    // drops it (pair_turn already realigns eye 1), and game_rotation catches up.
+    {
+        auto head_driven = seq;
+        auto f = head_driven.sample(true, 0, 28, 0, 28, true, true);
+        f.rotation[1] += 1.47;
+        head_driven.held.observe(f, true, true, head_driven.slot);
+        auto s = head_driven.sample(false, 0, 29.47, 0, 28, true, true);
+        check(!head_driven.held.observe(s, false, true, head_driven.slot),
+            "head-driven pair_turn must not be double-applied as a held-camera turn");
+    }
+    // Mid-turn duplicate slot-grid snap: slot_ == slot, but both sit > 0.6 deg
+    // ahead of the rendered XR pose.
+    {
+        auto dup_slot = seq;
+        auto f = dup_slot.sample(true, 0, 28, 0, 28, true, true);
+        auto snapped = dup_slot.slot;
+        snapped.orientation = {0, .01047178F, 0, .99994517F}; // 1.2 deg yaw
+        dup_slot.held.observe(f, true, true, snapped);
+        auto s = dup_slot.sample(false, 0, 29.3, 0, 28, true, true);
+        check(!dup_slot.held.observe(s, false, true, snapped),
+            "duplicate slot snap away from render pose cannot trigger held-camera turn");
+    }
+    // Head deceleration/reversal: the prior pair moved the head 1.0 deg in pitch
+    // before stopping on this pair; lagged game_rotation must not fire.
+    {
+        auto decel = seq;
+        auto f = decel.sample(true, 0, 28, 0, 28, true, true);
+        f.xr_eyes[0].orientation = {.00872654F, 0, 0, .99996192F}; // 1.0 deg pitch
+        auto stopped_slot = f.xr_eyes[0];
+        decel.held.observe(f, true, true, stopped_slot);
+        auto s = decel.sample(false, 1.0, 28, 0, 28, true, true);
+        s.xr_eyes[0].orientation = f.xr_eyes[0].orientation;
+        check(!decel.held.observe(s, false, true, stopped_slot),
+            "prior-pair head motion cannot trigger held-camera turn after stopping");
+    }
 }
 
 

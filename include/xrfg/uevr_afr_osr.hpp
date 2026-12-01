@@ -285,6 +285,8 @@ class UevrHeldCamera {
     using Angles = std::array<double, 2>; // pitch, yaw
     UevrEyeCamera first_{};
     UevrXrPose slot_{};
+    UevrXrPose prev_head_{};
+    bool prev_head_valid_{};
     std::array<unsigned, 2> orbit_matches_{}, rotation_matches_{}, advancing_{};
 
     // Keep the pawn at its measured camera-local bearing. A shoulder camera
@@ -318,13 +320,22 @@ class UevrHeldCamera {
         return c.game_camera && c.game_rotation_valid && std::isfinite(c.game_rotation[0]) &&
             std::isfinite(c.game_rotation[1]) && std::abs(c.game_rotation[0]) < 36000 && std::abs(c.game_rotation[1]) < 36000;
     }
-    static bool quiet_head(const UevrXrPose& a, const UevrXrPose& b) noexcept {
+    static bool quiet_head_within(const UevrXrPose& a, const UevrXrPose& b, double min_cos_sq) noexcept {
         double dot = 0, aa = 0, bb = 0;
         for (int i=0; i<4; ++i) {
             dot += double(a.orientation[i])*b.orientation[i];
             aa += double(a.orientation[i])*a.orientation[i]; bb += double(b.orientation[i])*b.orientation[i];
         }
-        return aa>0 && bb>0 && dot*dot >= .99999067*aa*bb; // at most .35 degrees
+        return aa>0 && bb>0 && dot*dot >= min_cos_sq*aa*bb;
+    }
+    static bool quiet_head(const UevrXrPose& a, const UevrXrPose& b) noexcept {
+        return quiet_head_within(a, b, .99999067); // at most .35 degrees
+    }
+    // Pair-level head-carried rotation between the first and second eyes of the
+    // same XR pose (e.g. 1st-person head-aiming where UEVR adds HMD rotation on
+    // eye 0 and drops it on eye 1 while pair_turn already realigns eye 1).
+    static double pair_view_turn(const UevrEyeCamera& first, const UevrEyeCamera& second) noexcept {
+        return uevr_turn_degrees(uevr_turn_between(uevr_view_to_world(second, {}), uevr_view_to_world(first, {})));
     }
     static void qualify(unsigned& matches, double estimate, double actual) noexcept {
         if (!std::isfinite(estimate) || std::abs(actual) >= 20 ||
@@ -346,8 +357,12 @@ public:
             c.game_frame > first_.game_frame && c.game_frame-first_.game_frame == (first_eye ? 2u : 1u) &&
             c.sequence > first_.sequence && c.sequence-first_.sequence == (first_eye ? 2u : 1u);
         if (first_eye) {
-            if (!linked || !same_manager) { orbit_matches_ = {}; rotation_matches_ = {}; advancing_ = {}; }
-            else {
+            if (!linked || !same_manager) {
+                orbit_matches_ = {}; rotation_matches_ = {}; advancing_ = {};
+                prev_head_valid_ = false;
+            } else {
+                prev_head_ = first_.xr_eyes[0];
+                prev_head_valid_ = first_.xr_valid;
                 const auto angle = orbit(first_, c);
                 for (unsigned axis=0; axis<2; ++axis) {
                     const double actual = uevr_wrap_degrees(c.base_rotation[axis] - first_.base_rotation[axis]);
@@ -361,7 +376,18 @@ public:
             }
             first_ = c; slot_ = slot; return {};
         }
-        if (!linked || !same_manager || first_.xr_time != c.xr_time || !quiet_head(slot_,slot)) return {};
+        // Reject when the head moved on the prior pair, when the slot poses
+        // diverge from this pair's render pose (including a duplicate slot-grid
+        // snap mid-turn), or when eye 0 and eye 1 already carry a head-driven
+        // pair_turn (1st-person HMD-aiming profiles where game_rotation reflects
+        // the head turn that pair_turn already applied).
+        constexpr double kPairQuietCosSq = .99998096;  // at most .50 degrees over prior pair
+        constexpr double kSlotSpanCosSq = .99997258;   // at most .60 degrees from render pose to slot
+        if (!linked || !same_manager || first_.xr_time != c.xr_time || !quiet_head(slot_, slot) ||
+            (prev_head_valid_ && !quiet_head_within(prev_head_, first_.xr_eyes[0], kPairQuietCosSq)) ||
+            !quiet_head_within(first_.xr_eyes[0], slot_, kSlotSpanCosSq) ||
+            !quiet_head_within(first_.xr_eyes[0], slot, kSlotSpanCosSq) ||
+            pair_view_turn(first_, c) > .08) return {};
         const auto angle = orbit(first_, c);
         Correction out{};
         for (unsigned axis=0; axis<2; ++axis) {
