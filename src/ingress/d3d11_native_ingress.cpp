@@ -44,6 +44,14 @@ std::uint64_t extent(ID3D11Resource* resource) {
     texture->GetDesc(&desc);return pack(desc.Width,desc.Height);
 }
 std::uint32_t bits(float value){std::uint32_t result{};std::memcpy(&result,&value,sizeof(result));return result;}
+bool skyrim_vr_process() {
+    static const bool selected=[] {
+        wchar_t process[MAX_PATH]{};GetModuleFileNameW(nullptr,process,MAX_PATH);
+        const auto* basename=wcsrchr(process,L'\\');basename=basename?basename+1:process;
+        return !_wcsicmp(basename,L"SkyrimVR.exe");
+    }();
+    return selected;
+}
 // Scalar queries preserve the exact immutable native evaluation table. Only
 // transport-owned GPU objects are substituted; callers' maps are never edited.
 // Depth is withheld when this evaluation's depth did not cross over.
@@ -278,12 +286,16 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     g.output_x=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);g.output_y=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
     g.motion_x=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);g.motion_y=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
     g.depth_x=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);g.depth_y=get<UINT>(p,NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+    g.scale_x=get<float>(p,NVSDK_NGX_Parameter_MV_Scale_X,1);g.scale_y=get<float>(p,NVSDK_NGX_Parameter_MV_Scale_Y,1);
     const std::array<std::uint32_t,4> reported_depth{g.depth_x,g.depth_y,g.depth_width,g.depth_height};
     const auto depth_extent=extent(depth_texture.Get());
-    // Luke's AFW keeps the rectangle it has always read.
-    const bool depth_slot=g.depth&&!luke_detected()&&dlss_depth_fills_eye_slot(g.depth_x,g.depth_y,g.depth_width,g.depth_height,
-        g.output_width,g.output_height,static_cast<std::uint32_t>(depth_extent>>32),static_cast<std::uint32_t>(depth_extent));
-    g.scale_x=get<float>(p,NVSDK_NGX_Parameter_MV_Scale_X,1);g.scale_y=get<float>(p,NVSDK_NGX_Parameter_MV_Scale_Y,1);
+    // Only SkyrimVR's upscaler fills the full eye slot behind a smaller
+    // reported depth rect (V882). Fallout 4 VR (same PureDark upscaler family)
+    // renders depth at the reported DRS subrect inside the 2*eye-wide texture.
+    const bool depth_slot=g.depth&&!luke_detected()&&skyrim_vr_process()&&
+        dlss_depth_fills_eye_slot(g.depth_x,g.depth_y,g.depth_width,g.depth_height,
+        g.output_width,g.output_height,static_cast<std::uint32_t>(depth_extent>>32),
+        static_cast<std::uint32_t>(depth_extent),g.scale_x);
     g.jitter_x=get<float>(p,NVSDK_NGX_Parameter_Jitter_Offset_X);g.jitter_y=get<float>(p,NVSDK_NGX_Parameter_Jitter_Offset_Y);
     g.reset=get<int>(p,NVSDK_NGX_Parameter_Reset)!=0;g.jittered=(f->flags&NVSDK_NGX_DLSS_Feature_Flags_MVJittered)!=0;
     g.depth_inverted=(f->flags&NVSDK_NGX_DLSS_Feature_Flags_DepthInverted)!=0;

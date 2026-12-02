@@ -55,6 +55,34 @@ int main() {
         "a render-sized texture");
     x = 0; y = 0; w = 4870; h = 3813;
     expect(!dlss_depth_fills_eye_slot(x, y, w, h, 4870, 3813, 9740, 3813), "already the whole eye");
+    // SkyrimUpscalerVR hardcoded mFoveatedScaleY = 0.989999 (4870 x 3774 output).
+    x = 0; y = 11; w = 2824; h = 2189;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 4870, 3774, 9740, 3813, 2824.0F) &&
+        x == 0 && y == 0 && w == 4870 && h == 3813, "foveated 0.99 left eye slot");
+    x = 2824; y = 11; w = 2824; h = 2189;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 4870, 3774, 9740, 3813, 2824.0F) &&
+        x == 4870 && y == 0 && w == 4870 && h == 3813, "foveated 0.99 right eye slot");
+    // Strong foveation (sX=0.5, sY=0.5, oX=0.04, oY=0.04): left center < R_eye, right >= R_eye.
+    x = 819; y = 641; w = 1412; h = 1106;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 2435, 1906, 9740, 3813, 2824.0F) &&
+        x == 0 && y == 0 && w == 4870 && h == 3813, "foveated 0.5 left eye slot");
+    x = 3417; y = 641; w = 1412; h = 1106;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 2435, 1906, 9740, 3813, 2824.0F) &&
+        x == 4870 && y == 0 && w == 4870 && h == 3813, "foveated 0.5 right eye slot");
+    // Same without motion_scale_x (falls back to width / (output_width / eye_width)).
+    x = 819; y = 641; w = 1412; h = 1106;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 2435, 1906, 9740, 3813) &&
+        x == 0 && y == 0 && w == 4870 && h == 3813, "foveated 0.5 left eye slot fallback");
+    x = 3417; y = 641; w = 1412; h = 1106;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 2435, 1906, 9740, 3813) &&
+        x == 4870 && y == 0 && w == 4870 && h == 3813, "foveated 0.5 right eye slot fallback");
+    // Foveated DLAA (R_eye == eye_width, sX=0.7, sY=0.7).
+    x = 925; y = 724; w = 3409; h = 2669;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 3409, 2669, 9740, 3813, 4870.0F) &&
+        x == 0 && y == 0 && w == 4870 && h == 3813, "foveated DLAA left eye slot");
+    x = 5405; y = 724; w = 3409; h = 2669;
+    expect(dlss_depth_fills_eye_slot(x, y, w, h, 3409, 2669, 9740, 3813, 4870.0F) &&
+        x == 4870 && y == 0 && w == 4870 && h == 3813, "foveated DLAA right eye slot");
     std::cout << checks - failures << '/' << checks << " dlss input region checks passed\n";
     return failures == 0 ? 0 : 1;
 }
