@@ -208,6 +208,109 @@ void split_device_capture(ID3D11Device* game,ID3D11DeviceContext* context,
     expect(capture_queue.Get()==xr_queue,"XR queue identity preserved");
     xrfg::unregister_d3d11_guide_owner(90);
 }
+class D3D11DeviceAlias : public ID3D11Device {
+public:
+    explicit D3D11DeviceAlias(ID3D11Device* native) : native_(native) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(ID3D11Device)) {
+            *object = static_cast<ID3D11Device*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (iid == __uuidof(IDXGIDevice)) return native_->QueryInterface(iid, object);
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&references_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto left = InterlockedDecrement(&references_);
+        if (!left) delete this;
+        return static_cast<ULONG>(left);
+    }
+    HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* i, ID3D11Buffer** o) override { return native_->CreateBuffer(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC* d, const D3D11_SUBRESOURCE_DATA* i, ID3D11Texture1D** o) override { return native_->CreateTexture1D(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC* d, const D3D11_SUBRESOURCE_DATA* i, ID3D11Texture2D** o) override { return native_->CreateTexture2D(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC* d, const D3D11_SUBRESOURCE_DATA* i, ID3D11Texture3D** o) override { return native_->CreateTexture3D(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource* r, const D3D11_SHADER_RESOURCE_VIEW_DESC* d, ID3D11ShaderResourceView** o) override { return native_->CreateShaderResourceView(r, d, o); }
+    HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource* r, const D3D11_UNORDERED_ACCESS_VIEW_DESC* d, ID3D11UnorderedAccessView** o) override { return native_->CreateUnorderedAccessView(r, d, o); }
+    HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource* r, const D3D11_RENDER_TARGET_VIEW_DESC* d, ID3D11RenderTargetView** o) override { return native_->CreateRenderTargetView(r, d, o); }
+    HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource* r, const D3D11_DEPTH_STENCIL_VIEW_DESC* d, ID3D11DepthStencilView** o) override { return native_->CreateDepthStencilView(r, d, o); }
+    HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC* d, UINT n, const void* b, SIZE_T l, ID3D11InputLayout** o) override { return native_->CreateInputLayout(d, n, b, l, o); }
+    HRESULT STDMETHODCALLTYPE CreateVertexShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11VertexShader** o) override { return native_->CreateVertexShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11GeometryShader** o) override { return native_->CreateGeometryShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(const void* b, SIZE_T l, const D3D11_SO_DECLARATION_ENTRY* s, UINT ne, const UINT* st, UINT ns, UINT rs, ID3D11ClassLinkage* c, ID3D11GeometryShader** o) override { return native_->CreateGeometryShaderWithStreamOutput(b, l, s, ne, st, ns, rs, c, o); }
+    HRESULT STDMETHODCALLTYPE CreatePixelShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11PixelShader** o) override { return native_->CreatePixelShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateHullShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11HullShader** o) override { return native_->CreateHullShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateDomainShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11DomainShader** o) override { return native_->CreateDomainShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateComputeShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11ComputeShader** o) override { return native_->CreateComputeShader(b, l, c, o); }
+    HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage** o) override { return native_->CreateClassLinkage(o); }
+    HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC* d, ID3D11BlendState** o) override { return native_->CreateBlendState(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC* d, ID3D11DepthStencilState** o) override { return native_->CreateDepthStencilState(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC* d, ID3D11RasterizerState** o) override { return native_->CreateRasterizerState(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* d, ID3D11SamplerState** o) override { return native_->CreateSamplerState(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC* d, ID3D11Query** o) override { return native_->CreateQuery(d, o); }
+    HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC* d, ID3D11Predicate** o) override { return native_->CreatePredicate(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC* d, ID3D11Counter** o) override { return native_->CreateCounter(d, o); }
+    HRESULT STDMETHODCALLTYPE CreateDeferredContext(UINT f, ID3D11DeviceContext** o) override { return native_->CreateDeferredContext(f, o); }
+    HRESULT STDMETHODCALLTYPE OpenSharedResource(HANDLE h, REFIID i, void** o) override { return native_->OpenSharedResource(h, i, o); }
+    HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT f, UINT* o) override { return native_->CheckFormatSupport(f, o); }
+    HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(DXGI_FORMAT f, UINT s, UINT* o) override { return native_->CheckMultisampleQualityLevels(f, s, o); }
+    void STDMETHODCALLTYPE CheckCounterInfo(D3D11_COUNTER_INFO* o) override { native_->CheckCounterInfo(o); }
+    HRESULT STDMETHODCALLTYPE CheckCounter(const D3D11_COUNTER_DESC* d, D3D11_COUNTER_TYPE* t, UINT* a, LPSTR n, UINT* nl, LPSTR u, UINT* ul, LPSTR ds, UINT* dl) override { return native_->CheckCounter(d, t, a, n, nl, u, ul, ds, dl); }
+    HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D11_FEATURE f, void* d, UINT n) override { return native_->CheckFeatureSupport(f, d, n); }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* s, void* d) override { return native_->GetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT s, const void* d) override { return native_->SetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override { return native_->SetPrivateDataInterface(g, d); }
+    D3D_FEATURE_LEVEL STDMETHODCALLTYPE GetFeatureLevel() override { return native_->GetFeatureLevel(); }
+    UINT STDMETHODCALLTYPE GetCreationFlags() override { return native_->GetCreationFlags(); }
+    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return native_->GetDeviceRemovedReason(); }
+    void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** o) override { native_->GetImmediateContext(o); }
+    HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT f) override { return native_->SetExceptionMode(f); }
+    UINT STDMETHODCALLTYPE GetExceptionMode() override { return native_->GetExceptionMode(); }
+private:
+    ComPtr<ID3D11Device> native_;
+    volatile LONG references_{1};
+};
+void proxy_device_owner(ID3D11Device* native, IDXGIAdapter* adapter,
+    ID3D12Device* d12, ID3D12CommandQueue* queue) {
+    ComPtr<D3D11DeviceAlias> proxy;
+    proxy.Attach(new D3D11DeviceAlias(native));
+    ComPtr<ID3D11Device> other;
+    ComPtr<ID3D11DeviceContext> other_ctx;
+    require(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &other, nullptr, &other_ctx), "distinct same-adapter D3D11 device");
+    expect(xrfg::same_d3d11_device(native, proxy.Get()), "proxy matches native via COM private-data round trip");
+    expect(xrfg::same_d3d11_device(proxy.Get(), native), "symmetric proxy match");
+    expect(!xrfg::same_d3d11_device(native, other.Get()), "distinct same-adapter device rejected");
+    expect(!xrfg::same_d3d11_device(proxy.Get(), other.Get()), "proxy does not match distinct same-adapter device");
+
+    xrfg::register_d3d11_guide_owner(91, native, d12, queue);
+    ComPtr<ID3D12Device> acquired; ComPtr<ID3D12CommandQueue> acquired_queue; std::uint64_t generation{};
+    require(xrfg::acquire_d3d11_guide_owner(proxy.Get(), &acquired, &acquired_queue, &generation),
+        "proxy device resolves registered native XR owner");
+    expect(acquired.Get() == d12 && acquired_queue.Get() == queue && generation,
+        "proxy lookup returns exact DX12 bridge owner");
+    expect(xrfg::claim_d3d11_guides(proxy.Get(), generation), "proxy claim marks native owner claimed");
+    expect(xrfg::d3d11_guides_claimed(native) && xrfg::d3d11_guides_claimed(proxy.Get()),
+        "claimed status visible from both native and proxy device");
+    std::shared_ptr<xrfg::D3D11GuideCaptureOwner> duplicate_capture;
+    expect(xrfg::create_d3d11_guide_capture_owner(proxy.Get(), duplicate_capture) ==
+        HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) && !duplicate_capture,
+        "proxy cannot spawn duplicate capture owner for registered native session");
+    xrfg::register_d3d11_guide_owner(92, proxy.Get(), d12, queue);
+    expect(xrfg::acquire_d3d11_guide_owner(native, acquired.ReleaseAndGetAddressOf(),
+        acquired_queue.ReleaseAndGetAddressOf(), &generation) == E_UNEXPECTED,
+        "ambiguous native + proxy registration rejected");
+    xrfg::unregister_d3d11_guide_owner(91);
+    require(xrfg::acquire_d3d11_guide_owner(native, acquired.ReleaseAndGetAddressOf(),
+        acquired_queue.ReleaseAndGetAddressOf(), &generation),
+        "native device resolves registered proxy XR owner");
+    expect(xrfg::acquire_d3d11_guide_owner(other.Get(), acquired.ReleaseAndGetAddressOf(),
+        acquired_queue.ReleaseAndGetAddressOf(), &generation) == HRESULT_FROM_WIN32(ERROR_NOT_READY),
+        "distinct same-adapter device still fails with ERROR_NOT_READY");
+    xrfg::unregister_d3d11_guide_owner(92);
+}
 }
 int main() {
     ComPtr<ID3D12Debug> debug12;
@@ -224,6 +327,7 @@ int main() {
         require(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(d12.GetAddressOf())),"D12 owner");
         D3D12_COMMAND_QUEUE_DESC q{};require(d12->CreateCommandQueue(&q,IID_PPV_ARGS(queue.GetAddressOf())),"owner queue");
         split_device_capture(d11.Get(),context.Get(),adapter.Get(),d12.Get(),queue.Get());
+        proxy_device_owner(d11.Get(),adapter.Get(),d12.Get(),queue.Get());
         submitted_queue_alias(d11.Get(),context.Get(),d12.Get(),queue.Get());
         ComPtr<ID3D12Device> acquired;ComPtr<ID3D12CommandQueue> acquired_queue;std::uint64_t generation{};
         expect(FAILED(xrfg::acquire_d3d11_guide_owner(d11.Get(),acquired.GetAddressOf(),acquired_queue.GetAddressOf(),&generation)),"no speculative owner");

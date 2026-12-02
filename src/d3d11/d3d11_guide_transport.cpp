@@ -1,4 +1,5 @@
 #include "xrfg/two_frame_capture.hpp"
+#include "xrfg/d3d11_dlss_guides.hpp"
 #include "xrfg/d3d11_guide_transport.hpp"
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "d3d11_depth_unpack_shader.hpp"
@@ -197,7 +198,7 @@ HRESULT D3D11GuideTransport::copy(Role role, ID3D11Resource* source) noexcept {
     try {
         if (!impl_ || !impl_->recording || role<0 || role>=role_count || !source) return E_INVALIDARG;
         ComPtr<ID3D11Device> source_device; source->GetDevice(source_device.GetAddressOf());
-        ComPtr<IUnknown> a,b; source_device.As(&a); impl_->d11.As(&b); if (!a || a.Get()!=b.Get()) return E_INVALIDARG;
+        if (!same_d3d11_device(source_device.Get(), impl_->d11.Get())) return E_INVALIDARG;
         ComPtr<ID3D11Texture2D> texture; HRESULT result=source->QueryInterface(IID_PPV_ARGS(texture.GetAddressOf())); if (FAILED(result)) return result;
         result=impl_->prepare(role,texture.Get()); if (FAILED(result)) return result;
         if (impl_->textures[role].unpacked) {result=impl_->unpack(impl_->textures[role],texture.Get()); if (FAILED(result)) return result;}

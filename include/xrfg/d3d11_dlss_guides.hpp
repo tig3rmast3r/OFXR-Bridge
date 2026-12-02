@@ -33,6 +33,15 @@ bool d3d11_sr_pending() noexcept;
 void set_d3d11_sr_origin(ID3D11Resource*, const D3D11SuperResolutionOrigin&) noexcept;
 D3D11SuperResolutionOrigin get_d3d11_sr_origin(ID3D11Resource*) noexcept;
 void clear_d3d11_sr_origin(ID3D11Resource*) noexcept;
+// Proves two ID3D11Device interfaces share one underlying D3D11 device via
+// a public COM private-data round trip (e.g. a ReShade 5.x device proxy vs the
+// native device). Distinct devices on the same adapter still return false.
+bool same_d3d11_device(ID3D11Device*, ID3D11Device*) noexcept;
+// Diagnostic summary when acquire_d3d11_guide_owner returns ERROR_NOT_READY:
+// returns owner count, writes first registered device pointer and flags
+// (bit 0: same adapter LUID as source).
+std::uint32_t describe_d3d11_guide_owners(ID3D11Device* source,
+    std::uintptr_t* first_owner = nullptr, std::uint32_t* flags = nullptr) noexcept;
 // One actual OpenXR D3D11 device -> its authoritative DX12 bridge owner.
 void register_d3d11_guide_owner(std::uintptr_t session, ID3D11Device*, ID3D12Device*, ID3D12CommandQueue*) noexcept;
 void unregister_d3d11_guide_owner(std::uintptr_t session) noexcept;

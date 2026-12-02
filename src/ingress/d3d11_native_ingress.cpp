@@ -85,6 +85,7 @@ struct Feature {
     std::uint64_t owner{};
     // Last outcome and stream shape written to the capture log: one line per change.
     std::uint64_t noted{};std::array<std::uint64_t,5> described{};
+    bool unwrapped_device_logged{};
     std::uint64_t daysgone_camera_sequence{};
     bool daysgone_context_admitted{};
     unsigned daysgone_source_status{~0U};
@@ -188,6 +189,36 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         capture_log("d3d11_evaluate",code,static_cast<std::uint32_t>(hr),detail,reinterpret_cast<std::uintptr_t>(handle));
     };
     ComPtr<ID3D11Device> game_device;ctx->GetDevice(&game_device);
+    auto output=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Output));
+    auto motion=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_MotionVectors));
+    // Wrappers such as ReShade 5.x proxy ID3D11Device/ID3D11DeviceContext but
+    // not ID3D11Texture2D. When a resource reports the underlying native device
+    // proven by a COM private-data round trip, switch to that native immediate
+    // context so guide ownership, shared fences, and copies stay on one owner.
+    if (auto* probe = motion ? motion.Get() : output.Get()) {
+        ComPtr<ID3D11Device> resource_device;
+        probe->GetDevice(&resource_device);
+        ComPtr<IUnknown> ctx_id, res_id;
+        if (game_device) game_device.As(&ctx_id);
+        if (resource_device) resource_device.As(&res_id);
+        if (ctx_id && res_id && ctx_id.Get() != res_id.Get() &&
+            same_d3d11_device(game_device.Get(), resource_device.Get())) {
+            ComPtr<ID3D11DeviceContext> native_ctx;
+            resource_device->GetImmediateContext(&native_ctx);
+            if (native_ctx && native_ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+                if (!f->unwrapped_device_logged) {
+                    f->unwrapped_device_logged = true;
+                    capture_log("d3d11_device_unwrap",
+                        reinterpret_cast<std::uintptr_t>(game_device.Get()),
+                        reinterpret_cast<std::uintptr_t>(resource_device.Get()),
+                        reinterpret_cast<std::uintptr_t>(ctx.Get()),
+                        reinterpret_cast<std::uintptr_t>(native_ctx.Get()));
+                }
+                game_device = std::move(resource_device);
+                ctx = std::move(native_ctx);
+            }
+        }
+    }
     ComPtr<ID3D12Device> device;ComPtr<ID3D12CommandQueue> queue;std::uint64_t generation{};
     std::shared_ptr<D3D11GuideCaptureOwner> capture_owner;
     auto owner_result=acquire_d3d11_guide_owner(game_device.Get(),&device,&queue,&generation,&capture_owner);
@@ -203,7 +234,17 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
                 reinterpret_cast<std::uintptr_t>(queue.Get()));
         }
     }
-    if(FAILED(owner_result)){note(1,owner_result,reinterpret_cast<std::uintptr_t>(game_device.Get()));return raw();}
+    if(FAILED(owner_result)) {
+        const auto prev = f->noted;
+        note(1,owner_result,reinterpret_cast<std::uintptr_t>(game_device.Get()));
+        if (f->noted != prev) {
+            std::uintptr_t first_owner{}; std::uint32_t owner_flags{};
+            const auto owner_count = describe_d3d11_guide_owners(game_device.Get(), &first_owner, &owner_flags);
+            capture_log("d3d11_owner_miss", owner_count, owner_flags, first_owner,
+                reinterpret_cast<std::uintptr_t>(game_device.Get()));
+        }
+        return raw();
+    }
     observe_copies(ctx.Get());configure_queue(queue.Get());
     if(f->owner!=generation){f->transport.reset();f->owner=generation;f->daysgone_context_admitted=false;}
     f->capture_owner=std::move(capture_owner);
@@ -211,8 +252,6 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         if(const auto hr=f->transport->initialize(ctx.Get(),device.Get(),queue.Get());FAILED(hr)){f->transport.reset();note(2,hr);return raw();}}
     auto& t=*f->transport;
     auto color=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Color));
-    auto output=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Output));
-    auto motion=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_MotionVectors));
     auto depth_texture=native(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Depth));
     // Depth is optional (0.2 V505): vectors alone drive Hybrid, as in Ready
     // or Not on 0.2. Luke Ross titles keep requiring it.
