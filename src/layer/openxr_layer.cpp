@@ -9804,7 +9804,13 @@ XrResult release_swapchain_image_locked(
                 if (!receipt && *candidate_index < state->enumerated_d3d12_images.size() &&
                     state->enumerated_d3d12_images[*candidate_index]->GetDesc().DepthOrArraySize == 1) {
                     auto side_by_side = resolve_by_size(false);
-                    if (side_by_side && side_by_side->eye_count == xrfg::kDlssMotionVectorEyeCount)
+                    const int half_view = state->projection_half_view.load(std::memory_order_relaxed);
+                    const bool matched_half_view = (half_view == 0 || half_view == 1) &&
+                        side_by_side && side_by_side->eye_count == 1 &&
+                        side_by_side->eyes[0] &&
+                        side_by_side->eyes[0]->output_width * 2U == state->create_info.width;
+                    if (side_by_side && (side_by_side->eye_count == xrfg::kDlssMotionVectorEyeCount ||
+                        matched_half_view))
                         pending_motion_vectors = std::move(side_by_side);
                 }
                 // Record 811: result 0 by receipt, 2 by size, 1 none; c the

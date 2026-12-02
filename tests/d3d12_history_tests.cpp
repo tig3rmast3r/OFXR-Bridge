@@ -4806,6 +4806,49 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
         "without both_eyes one shared stream no longer gave the left eye the earlier evaluation");
     xrfg::retire_dlss_motion_vector_stream(799);
 
+    // Per-eye double-wide swapchains (each projecting one horizontal half,
+    // both_eyes=true) with two half-width DLSS streams (e.g. OpenComposite
+    // Fallout 4 VR + PureDark DLSS): each swapchain takes only its own eye
+    // placed on its half (eye_count == 1), while a single double-wide
+    // swapchain without both_eyes still receives both eyes (eye_count == 2).
+    const auto half_color = texture(32);
+    const auto publish_half = [&](std::uint64_t stream, UINT motion_x) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = half_color.Get(); p.motion_vectors = motion.Get();
+            p.output_width = 32; p.output_height = 32;
+            p.motion_x = motion_x; p.motion_width = 32; p.motion_height = 32;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "packed half-view publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_half(801, 0);
+    const auto half_release = publish_half(802, 32);
+    const auto half_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, half_release, half_release, both_eyes);
+    const auto half_right = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        1, half_release, half_release, both_eyes_right);
+    require(half_left && half_right && half_left->eye_count == 1 && half_right->eye_count == 1 &&
+            half_left->eyes[0] && half_right->eyes[0] &&
+            half_left->eyes[0]->stream == 801 && half_right->eyes[0]->stream == 802 &&
+            half_left->eyes[0]->output_x == 0 && half_left->eyes[0]->output_width == 32 &&
+            half_right->eyes[0]->output_x == 32 && half_right->eyes[0]->output_width == 32 &&
+            half_left->eyes[0]->motion_x == 0 && half_right->eyes[0]->motion_x == 32,
+        "per-eye double-wide swapchain did not select its own half-width DLSS eye");
+    const auto packed_both = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), -1);
+    require(packed_both && packed_both->eye_count == 2 &&
+            packed_both->eyes[0] && packed_both->eyes[1] &&
+            packed_both->eyes[0]->stream == 801 && packed_both->eyes[0]->output_x == 0 &&
+            packed_both->eyes[1]->stream == 802 && packed_both->eyes[1]->output_x == 32,
+        "single double-wide swapchain lost 2-eye packed stereo resolution");
+    xrfg::retire_dlss_motion_vector_stream(801);
+    xrfg::retire_dlss_motion_vector_stream(802);
+
     // A CPU publication on another queue is insufficient. Only the actual
     // producer submission attaches the fence to the selected older snapshot.
     ComPtr<ID3D12CommandQueue> consumer;

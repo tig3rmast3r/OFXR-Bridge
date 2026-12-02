@@ -2766,10 +2766,18 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 left->previous_serial = left->serial > 2 ? left->serial - 2 : 0;
                 right->previous_serial = right->serial > 2 ? right->serial - 2 : 0;
                 auto result = std::make_shared<DlssMotionVectorSet>();
-                result->eye_count = 2;
-                result->array_guides_in_eye_order = array_stereo;
-                result->eyes[0] = std::move(left);
-                result->eyes[1] = std::move(right);
+                if (packed_stereo && identity.both_eyes && (eye == 0 || eye == 1) &&
+                    identity.view_half < kDlssMotionVectorEyeCount) {
+                    auto frame = eye == 0 ? std::move(left) : std::move(right);
+                    frame->output_x = identity.view_half * frame->output_width;
+                    result->eye_count = 1;
+                    result->eyes[0] = std::move(frame);
+                } else {
+                    result->eye_count = 2;
+                    result->array_guides_in_eye_order = array_stereo;
+                    result->eyes[0] = std::move(left);
+                    result->eyes[1] = std::move(right);
+                }
                 ++state.statistics.matched;
                 return result;
             }
@@ -2832,27 +2840,41 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         auto result = std::make_shared<DlssMotionVectorSet>();
         result->eye_count = eye_count;
         result->array_guides_in_eye_order = array_stereo;
-        for (std::uint32_t eye = 0; eye < eye_count; ++eye) {
+        const auto build_packed_eye = [&](std::uint32_t source_eye, std::uint32_t output_half) {
+            auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[source_eye].frame);
+            if (aligned_packed_stereo) {
+                // The final packed color uses the unpadded eye viewport.
+                // Crop the same right/bottom fraction of the native guide;
+                // retaining its whole extent would scale motion incorrectly.
+                frame->placed = frame->alignment_cropped = true;
+                frame->placed_motion_rect = {static_cast<float>(frame->motion_x),
+                    static_cast<float>(frame->motion_y),
+                    static_cast<float>(double(frame->motion_width) * (description.Width / 2U) / frame->output_width),
+                    static_cast<float>(double(frame->motion_height) * description.Height / frame->output_height)};
+                frame->output_width = static_cast<std::uint32_t>(description.Width / 2U);
+                frame->output_height = description.Height;
+            }
+            // Each mono producer uses local coordinates. Only the resolved
+            // XR join maps color to its half; native input rects stay intact.
+            frame->output_x = output_half * frame->output_width;
+            return frame;
+        };
+        if (packed_stereo && identity.both_eyes && (eye == 0 || eye == 1) &&
+            identity.view_half < eye_count) {
+            // Two per-eye double-wide swapchains each projecting one horizontal
+            // half (e.g. OpenComposite Fallout 4 VR), with two half-width DLSS
+            // streams: return this eye's single guide placed on its half so the
+            // 1-view synthesizer sees eye_count == 1.
+            result->eye_count = 1;
+            result->eyes[0] = build_packed_eye(static_cast<std::uint32_t>(eye), identity.view_half);
+            ++state.statistics.matched;
+            return result;
+        }
+        for (std::uint32_t slot_eye = 0; slot_eye < eye_count; ++slot_eye) {
             if (packed_stereo) {
-                auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[eye].frame);
-                if (aligned_packed_stereo) {
-                    // The final packed color uses the unpadded eye viewport.
-                    // Crop the same right/bottom fraction of the native guide;
-                    // retaining its whole extent would scale motion incorrectly.
-                    frame->placed = frame->alignment_cropped = true;
-                    frame->placed_motion_rect = {static_cast<float>(frame->motion_x),
-                        static_cast<float>(frame->motion_y),
-                        static_cast<float>(double(frame->motion_width) * (description.Width / 2U) / frame->output_width),
-                        static_cast<float>(double(frame->motion_height) * description.Height / frame->output_height)};
-                    frame->output_width = static_cast<std::uint32_t>(description.Width / 2U);
-                    frame->output_height = description.Height;
-                }
-                // Each mono producer uses local coordinates. Only the resolved
-                // XR join maps color to its half; native input rects stay intact.
-                frame->output_x = eye * frame->output_width;
-                result->eyes[eye] = std::move(frame);
+                result->eyes[slot_eye] = build_packed_eye(slot_eye, slot_eye);
             } else {
-                result->eyes[eye] = candidates[eye].frame;
+                result->eyes[slot_eye] = candidates[slot_eye].frame;
             }
         }
         ++state.statistics.matched;
