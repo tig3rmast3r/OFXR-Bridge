@@ -80,3 +80,19 @@
 - [fix] Fixed Neural Rendering in MSFS 2024, including foveated rendering.
 - [fix] Fixed vector-based frame generation in MSFS 2024 with foveated rendering.
 - [fix] Several other minor fixes.
+
+## V 0.4.0 (2026/12/01)
+
+- [new] Added support for Pimax OpenXR.
+- [new] Added OSR support for UEVR games that use alternating-eye rendering.
+- [new] Added OSR support for Days Gone with the Luke Ross mod.
+- [new] AMD Radeon players can use Hybrid and FSR 3.1 frame generation through OptiScaler in compatible games. RIFE also has experimental Radeon support.
+- [new] Added 4X AER frame generation for smoother motion in supported alternate-eye games.
+- [new] Selected Luke Ross games can now match the headset resolution in SteamVR. This option is experimental.
+- [changed] Unified frame pacing adjusts automatically for smoother play, lower latency and better performance.
+- [changed] Hybrid frame generation runs faster at 3X and 4X, with less ghosting in fast motion and cleaner HUD detail.
+- [changed] 3X and 4X frame generation use less video memory on supported setups.
+- [changed] Simplified frame generation settings and made the in-headset status labels clearer.
+- [fix] Fixed DLSS-G with ReShade in Microsoft Flight Simulator 2024 and made Neural Rendering more reliable when ReShade is active.
+- [fix] Fixed cases where 3X or 4X frame generation would not activate on VDXR.
+- [fix] Restored the F10 menu in REFramework games and fixed a black screen in RE4 VR on VDXR.

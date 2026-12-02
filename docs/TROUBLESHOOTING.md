@@ -15,25 +15,26 @@
 ## Low frame rate or stutter?
 
 Try these in order. Most apply while you play; open the settings with **F10**
-in the headset or **Settings...** in the tray.
+in the headset or **Settings...** in the tray. Under **Frame generation**,
+**OpticalFlow** offers **NVIDIA** for NVIDIA OFA and **FidelityFX** for AMD
+or NVIDIA cards.
 
 | Step | Change |
 | --- | --- |
-| 1 | **Frame generation / Pacing**: switch between **Director** (default) and **Framework**, and compare in the same scene. Framework can be better. |
-| 2 | **Flow resolution**: 25% |
-| 3 | **Frame generation**: **OFXR** instead of Hybrid, FSR 3.1 or DLSS-G (the menu marks those slow and slowest) |
+| 1 | With ordinary frame generation, choose **2X** if the game can sustain at least half your headset refresh rate. |
+| 2 | With **OpticalFlow** or **Hybrid**, lower **Flow resolution** under **Flow tuning**. |
+| 3 | Try **OpticalFlow** to reduce the GPU load from frame generation. |
 | 4 | **Neural Rendering**: off |
 | 5 | Lower the per-eye resolution in your VR software |
 
-Still not right? Click **Reset to defaults** in the **Frame generation** tab
-and restart the game. You can also let OFXR find the best settings: with
-**Enable benchmarks** ticked in the tray, run a suite from the **Display** tab
-with **Auto pick best one** on. If the problem is still there, carry on below.
+Still not right? Use **Reset defaults** at the bottom of desktop Settings,
+confirm the reset and restart the game. If the problem persists, check the
+overlay below.
 
 ## Step 1: is OFXR running in your game?
 
 OFXR shows an **information overlay** at the bottom of your view by default.
-Use **Display / On-screen FPS counter** to show or hide it, or press **F6**
+Use **Overlay / On-screen FPS counter** to show or hide it, or press **F6**
 (configurable in the tray's **Configure keybinds...**). **Counter type** selects
 a corner counter, controller overlay or bottom overlay and stays selected while hidden.
 
@@ -41,13 +42,13 @@ a corner counter, controller overlay or bottom overlay and stays selected while 
 | --- | --- | --- |
 | No overlay or counter with **On-screen FPS counter** enabled | OFXR may not be loaded in the game | [A](#a-ofxr-is-not-loaded) |
 | Numbers in **red**, or a **red** corner counter | OFXR is loaded but not generating frames | [B](#b-ofxr-is-loaded-but-not-generating), or [C](#c-luke-ross-games) in a Luke Ross game |
-| Numbers in **green**, or a **green** or **blue** corner counter | OFXR is working (blue: Luke Ross reconstruction is producing the frames) | [D](#d-ofxr-works-but-it-does-not-feel-better) |
+| Numbers in **green**, or a **green** or **blue** corner counter | OFXR is working. A blue counter indicates stereo reconstruction. | [D](#d-ofxr-works-but-it-does-not-feel-better) |
 | **Paused** in the top right corner | Frame generation is paused | Press the pause key again (**F7** unless you changed it; the tray menu shows it), or tick **Enable frame generation** in Settings |
 
 The information overlay says what OFXR is doing:
 
-- **Top right:** what runs, for example **OFXR 0.3.0**, **Hybrid + OSR**,
-  **OSR**, **Real frames only**, **Waiting** or **Paused**.
+- **Top right:** what runs, for example **Nvidia OFA**, **FidelityFX**,
+  **Hybrid + OSR**, **OSR**, **Real frames only**, **Waiting** or **Paused**.
 - **Top centre:** VRAM use.
 - **AER:** **ACTIVE** confirms recent reconstructed output submitted to the runtime;
   **BYPASS** or **NO CONFIRMED OUTPUT** means that AER output is not confirmed.
@@ -67,7 +68,7 @@ The information overlay says what OFXR is doing:
 | The game runs under another Windows user | Run the tray and the game under the same Windows account. |
 | The game is 32-bit | Extract the complete archive, including its `ofxr_x86` folder, so the tray can enable the 32-bit layer. |
 | The game uses OpenGL | Not supported. |
-| The game's anti-cheat blocks it | For Star Citizen, use the **signed ZIP** attached to the release. Other EAC games may work but are not verified, and other anti-cheats may still block OFXR. Using OFXR with an anti-cheat protected game is at your own risk. |
+| The game's anti-cheat blocks it | For Star Citizen, use the **signed ZIP** when it is available. Other EAC games may work but are not verified, and other anti-cheats may still block OFXR. Using OFXR with an anti-cheat protected game is at your own risk. |
 | The game crashes at start | Try without ReShade and other OpenXR layers, then [send a log](#still-stuck-send-a-log). |
 
 ## B. OFXR is loaded but not generating
@@ -78,23 +79,23 @@ Find the words shown after **Status:** on the information overlay.
 | --- | --- |
 | **Waiting**, in a menu or loading screen | Normal. Generation starts once you are in the 3D world. |
 | **OFXR: Off** | **Enable frame generation** is unticked in Settings, or OFXR was disabled in the tray. Tick it; after **Disable** in the tray, select **Enable** and restart the game. |
-| **Missing game vectors**, or **Vectors: None** with Hybrid, FSR 3.1 or DLSS-G | These need the game's **DLSS** (Super Resolution or Ray Reconstruction). Turn DLSS on in the game: not FSR, XeSS or TAA. Enable OFXR before starting the game. Without DLSS, use **OFXR** (optical flow). |
-| **Missing depth** | OFXR could not read the game's depth. [Send a log](#still-stuck-send-a-log), and use **OFXR** (optical flow) meanwhile. |
+| **Missing game vectors**, or **Vectors: None** with Hybrid, FSR 3.1 or DLSS-G | Enable OFXR before starting the game and select **DLSS** (Super Resolution or Ray Reconstruction). On Radeon, check the [OptiScaler setup](../README.md#amd-radeon-with-optiscaler). Use **OpticalFlow** if compatible game motion data is unavailable. |
+| **Missing depth** | OFXR could not read the game's depth. [Send a log](#still-stuck-send-a-log), and use **OpticalFlow** meanwhile. |
 | **Game output does not match the eye image** | The game's DLSS image is not the size of the eye image. Usually a foveated-rendering mod or layer (for example Quad-Views-Foveated) or dynamic resolution: turn it off. MSFS 2024's own foveated rendering and Cheeky Foveated DLSS are supported, except Cheeky in Luke Ross games. |
 | **Missing stereo pair**, **Frame mismatch / missing history pair**, **Invalid vectors / guide identity** | [Send a log](#still-stuck-send-a-log). |
 | **Fallback** in the top right, with Hybrid | Not an error: the game's vectors cannot be used right now, so Hybrid uses optical flow only. |
 | **DLSS-G provider unavailable** | DLSS-G needs an RTX 40 or 50-series card and a recent driver. The first time, restart the game once. Otherwise choose another frame generation. |
-| **NGX refused interpolation** or **NGX rejected generation** | The NVIDIA driver declined DLSS-G for these frames. Choose Hybrid or OFXR, and [send a log](#still-stuck-send-a-log). |
+| **NGX refused interpolation** or **NGX rejected generation** | The NVIDIA driver declined DLSS-G for these frames. Choose **Hybrid** or **OpticalFlow** and [send a log](#still-stuck-send-a-log). |
 | **FSR provider missing** | A file is missing from the `ofxr` folder. Extract the complete archive again. |
 | **Swapchain allocation refused**, **Overlay swapchain limit reached** | SteamVR ran out of OpenXR swapchains. Turn off OpenXR overlays you don't need (OpenKneeboard, toolkits) and, in UEVR, depth submission. Open **Logging / Swapchains** for the swapchain details. |
-| **Vulkan game-vector capture suspended** | In this Vulkan game, OFXR cannot use the game's vectors at the moment. Use **OFXR** or **Hybrid**, which fall back to optical flow; FSR 3.1 and DLSS-G show real frames only. |
+| **Vulkan game-vector capture suspended** | In this Vulkan game, OFXR cannot use the game's vectors at the moment. Use **OpticalFlow** or **Hybrid**, which can run from optical flow. FSR 3.1 and DLSS-G show real frames only. |
 | **Paused** | See [Step 1](#step-1-is-ofxr-running-in-your-game). If it pauses and resumes by itself, your game or a mod uses the same key: choose another with **Configure keybinds...** in the tray menu. |
 | Anything else | [Send a log](#still-stuck-send-a-log). |
 
 ## C. Luke Ross games
 
 In Luke Ross R.E.A.L. VR games, OFXR rebuilds the eye the game skipped. The
-**Status:** line shows **OSR** (or **AFW** with AFW (legacy) selected).
+**Status** line shows the selected reconstruction method, **OSR** or **AFW**.
 
 | You see | What to do |
 | --- | --- |
@@ -103,20 +104,22 @@ In Luke Ross R.E.A.L. VR games, OFXR rebuilds the eye the game skipped. The
 | **OSR: 2D scene (no stereo source)** | Normal in menus and cutscenes the mod shows flat. It starts again in the 3D world. |
 | A doubled or flashing image, or one eye wrong | Usually AER V2 instead of **Legacy AER**: change it in the REAL VR menu. |
 | Turning in a vehicle looks stepped | In the REAL VR menu, turn off **Camera rotation compensation**. |
-| The HUD or icons show twice when you move or turn | It depends on the game: see the HUD table in the [README](https://github.com/tig3rmast3r/OFXR-Bridge#readme). |
+| The HUD or icons show twice when you move or turn | It depends on the game: see the HUD table in the [README](../README.md#compatible-luke-ross-games). |
 | **Frame Reconstruction only** has no effect | Restart the game after changing it. |
-| You want to compare with AFW | Select **AFW (legacy)** under **Luke Ross / Reconstruction**. It applies while you play. |
+| You want to compare with AFW | Select **Reconstruction → Method → AFW**. It applies while you play. |
+
+For OSR with UEVR, see the [UEVR setup](../README.md#uevr).
 
 ## D. OFXR works, but it does not feel better
 
 | Cause | What to do |
 | --- | --- |
 | The game already runs near your headset's refresh rate | In a Luke Ross game, try **Frame Reconstruction only** for OSR/AFW, or compare **AER framegen** when starting from plain Legacy AER. |
-| The game runs **below half** your refresh rate (under 45 FPS at 90 Hz) | Lower the refresh rate (72 Hz needs 36 FPS) or the game's settings until it holds half. For games around a third, try **3X** under **Multiplier** on a supported route. Available 3X/4X choices depend on the generator, graphics path and GPU; **AER framegen** remains 2X. |
-| **3X** is on for a game that can hold half your refresh rate | Go back to 2X: 3X holds the game to a third of the refresh rate, and 2X looks better. |
+| The game runs **below half** your refresh rate (under 45 FPS at 90 Hz) | Lower the refresh rate (72 Hz needs 36 FPS) or the game's settings until it holds half. For ordinary frame generation around a third of the refresh rate, try **3X** under **Multiplier** where supported. **AER Frame Gen** offers **2X** and **4X** on compatible setups. |
+| **3X** is on for a game that can hold half your refresh rate | Try **2X** for more real frames and compare the result in the same scene. |
 | Your VR software's own frame smoothing is on | Turn it off, it fights OFXR: **SteamVR** Motion Smoothing and "fixed frame rate at half" (per-application video settings), **Meta** ASW, **Virtual Desktop** SSW, **Pimax Play** Smart Smoothing, **Pico Streaming Assistant** Frame Interpolation. |
-| Frames feel uneven although the number is high | Switch **Pacing** between Director and Framework (step 1 [above](#low-frame-rate-or-stutter)). |
-| Your GPU runs out of VRAM | Signs: stutter, sudden drops, or a crash, often after a few minutes. Watch VRAM at the top of the information overlay. Lower the game's settings or the per-eye resolution first, then try **Fast mode** (not in Luke Ross games). See [VRAM](#vram). |
+| Frames feel uneven although the number is high | Check that the game holds a steady input FPS. Reduce the game's graphics settings or headset resolution and compare the same scene. |
+| Your GPU runs out of VRAM | Signs include stutter, sudden drops or a crash after a few minutes. Watch VRAM at the top of the information overlay and lower the game's settings or the per-eye resolution. See [VRAM](#vram). |
 | The number stops short of the refresh rate (110 to 115 at 120 Hz, for example), although the game runs above half of it without OFXR | Generating frames costs GPU time too, so the game needs some headroom above half the refresh rate. Lower the refresh rate, the per-eye resolution or the flow resolution. |
 | Dips only in heavy scenes | Disable OFXR and play the same scene. If the dips are still there, lower the per-eye resolution: OFXR can't make up frames the game doesn't render. |
 | Another FPS counter shows half of OFXR's | fpsVR, SteamVR frame timing and in-game counters measure before OFXR. Trust OFXR's overlay. |
@@ -126,17 +129,7 @@ In Luke Ross R.E.A.L. VR games, OFXR rebuilds the eye the game skipped. The
 
 OFXR needs video memory on top of the game's, and more as your per-eye
 resolution grows. Luke Ross reconstruction and Neural Rendering add more.
-The top of the information overlay shows the current use, and every benchmark
-records it in its CSV.
-
-- **Fast mode (lower vram, lower latency, may reduce performance)** keeps
-  fewer working images. Compare both: its effect on performance depends on the
-  game. It does not change Luke Ross OSR/AFW reconstruction itself.
-- **Pimax headsets:** Pimax OpenXR keeps its own copy of every image, so
-  everything costs more VRAM on it. If VRAM is tight, run your Pimax through
-  SteamVR with
-  [sboys3's native SteamVR driver](https://store.pimax.com/blogs/blogs/sboys3-native-steamvr-driver-setup-guide),
-  especially for MSFS 2024.
+The top of the information overlay shows the current use.
 
 ### Know your real per-eye resolution
 
@@ -169,14 +162,14 @@ both OFXR's use and the game's.
 2. Reproduce the problem once.
 3. Close the game, so the log is complete.
 4. Select **Open folder** in the tray, then open **RuntimeLayer** and the
-   folder of your version (for example `v770`).
+   folder for the build shown in the tray's **About** window.
 5. Send the newest `ofxr-bridge-flight-*.log` on
    [GitHub Issues](https://github.com/tig3rmast3r/OFXR-Bridge/issues) or the
    [Flat2VR Modding Discord](https://discord.gg/flat2vr), with:
    - the game and its version, and the VR mod, if any;
    - your headset and VR software (SteamVR, Virtual Desktop, Pimax Play...);
    - your GPU and driver version;
-   - the OFXR version, frame generation, engine and pacing you chose;
+   - the OFXR version, selected generator, engine and multiplier;
    - what you did and what you saw.
 
 If no log appeared, say so too: it usually means OFXR was not loaded

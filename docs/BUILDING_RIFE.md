@@ -7,7 +7,8 @@ The normal RIFE setup downloads its separately pinned dependencies for each user
 
 ## Release build
 
-From the source root, substitute your existing SDK location:
+Check out the [v0.4.0 source](https://github.com/tig3rmast3r/OFXR-Bridge/tree/v0.4.0).
+Run the following commands from that source root with your existing SDK location.
 
 ```powershell
 cmake -S . -B build-rife -G "Visual Studio 17 2022" -A x64 `
@@ -47,7 +48,7 @@ Building the tray alone does **not** supply the installer overlay, scripts or CR
 After building matching binaries and source, run:
 
 ```powershell
-.\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages -Version 951
+.\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages -Version 1185
 ```
 
 The script discovers the pinned Microsoft.VC143.CRT **14.44.35112** folder in the
@@ -55,7 +56,7 @@ installed Visual Studio redist directory, or accepts it explicitly:
 
 ```powershell
 .\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages `
-  -Version 951 -CrtSource "C:/pinned-redist/x64/Microsoft.VC143.CRT"
+  -Version 1185 -CrtSource "C:/pinned-redist/x64/Microsoft.VC143.CRT"
 ```
 
 Every CRT DLL is checked against the existing runtime lock. A missing pinned
@@ -84,12 +85,12 @@ exact executable bytes and the release tag identifying their source.
 ## Integrated Radeon Vulkan installer
 
 See [Radeon build and preparation](RIFE_VULKAN.md) for the separately pinned native
-worker and CPU-only compiler. From V951, `Package-RifeBuild.ps1` requires a sealed
+worker and CPU-only compiler. `Package-RifeBuild.ps1` requires a sealed
 `rife-vulkan/manifest.json` beside the source. It verifies the payload, its recorded
 source hashes and dependency pins before packaging, so changed backend sources
 require rebuilding/resealing first. The complete package enables **AMD Radeon -
 Vulkan (experimental)** beside NVIDIA in the normal RIFE installation dialog.
-The same command also creates `RIFE-Vulkan-Installer-V951.zip` (using the requested
-version) from exactly the same sealed stage, keeping both installers synchronized.
+Add `-StandaloneInstaller` to also create `RIFE-Vulkan-Installer-V1185.zip`
+from the same staged files.
 Model/Python runtimes and prepared GPU caches remain separate downloads; the
 payload contains the native worker, pnnx and licenses.
