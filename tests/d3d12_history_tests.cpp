@@ -4849,6 +4849,161 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
     xrfg::retire_dlss_motion_vector_stream(801);
     xrfg::retire_dlss_motion_vector_stream(802);
 
+    // PureDark FixedFoveatedUpscaling (Fallout 4 VR): two foveated DLSS streams
+    // (sX=0.8, sY=0.7, oX=0.02, oY=0.04) reading cropped boxes out of a full
+    // double-wide (2*W_eye x H_eye) DRS motion/depth buffer. Recover the exact
+    // full-eye (R_eye x R_h) motion and depth rects for both per-eye half-view
+    // swapchains and a single double-wide swapchain.
+    const auto make_tex = [&](UINT width, UINT height, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+        auto desc = stereo_texture_description(width, height);
+        desc.Format = format;
+        desc.DepthOrArraySize = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const auto properties = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> resource;
+        require_hresult(fixture.device()->CreateCommittedResource(&properties,
+            D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&resource)), "foveated packed texture");
+        return resource;
+    };
+    // W_eye=400, H_eye=300 (double-wide 800x300), R_eye=268, R_h=200
+    // sX=0.8 -> out_w=320, mv_w=214; sY=0.7 -> out_h=210, mv_h=140
+    // oX=0.02 -> baseX_L = int((268-214)*0.5 + 268*0.02) = 32
+    //            baseX_R = int(268 + (268-214)*0.5 - 268*0.02) = 289
+    // oY=0.04 -> baseY   = int((200-140)/2 + 200*0.04) = 38
+    const auto fov_xr = make_tex(800, 300);
+    const auto fov_mv = make_tex(800, 300, DXGI_FORMAT_R16G16_FLOAT);
+    const auto fov_depth = make_tex(800, 300, DXGI_FORMAT_R32_FLOAT);
+    const auto fov_out = make_tex(320, 210);
+    const auto publish_fov = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                 UINT ow, UINT oh, ID3D12Resource* out_res,
+                                 ID3D12Resource* mv_res, float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = mv_res; p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = mx; p.depth_y = my; p.depth_width = mw; p.depth_height = mh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "foveated packed publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_fov(811, 32, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_rel = publish_fov(812, 289, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_left = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        0, fov_rel, fov_rel, both_eyes);
+    const auto fov_right = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        1, fov_rel, fov_rel, both_eyes_right);
+    require(fov_left && fov_right && fov_left->eye_count == 1 && fov_right->eye_count == 1 &&
+            fov_left->eyes[0] && fov_right->eyes[0] &&
+            fov_left->eyes[0]->stream == 811 && fov_right->eyes[0]->stream == 812 &&
+            fov_left->eyes[0]->output_x == 0 && fov_left->eyes[0]->output_width == 400 &&
+            fov_left->eyes[0]->output_height == 300 &&
+            fov_right->eyes[0]->output_x == 400 && fov_right->eyes[0]->output_width == 400 &&
+            fov_right->eyes[0]->output_height == 300 &&
+            fov_left->eyes[0]->motion_x == 0 && fov_left->eyes[0]->motion_y == 0 &&
+            fov_left->eyes[0]->motion_width == 268 && fov_left->eyes[0]->motion_height == 200 &&
+            fov_right->eyes[0]->motion_x == 268 && fov_right->eyes[0]->motion_y == 0 &&
+            fov_right->eyes[0]->motion_width == 268 && fov_right->eyes[0]->motion_height == 200 &&
+            fov_left->eyes[0]->depth_x == 0 && fov_left->eyes[0]->depth_y == 0 &&
+            fov_left->eyes[0]->depth_width == 268 && fov_left->eyes[0]->depth_height == 200 &&
+            fov_right->eyes[0]->depth_x == 268 && fov_right->eyes[0]->depth_y == 0 &&
+            fov_right->eyes[0]->depth_width == 268 && fov_right->eyes[0]->depth_height == 200,
+        "foveated packed DRS streams did not recover exact full-eye motion and depth rects");
+    const auto fov_both = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), -1);
+    require(fov_both && fov_both->eye_count == 2 &&
+            fov_both->eyes[0] && fov_both->eyes[1] &&
+            fov_both->eyes[0]->output_x == 0 && fov_both->eyes[0]->motion_x == 0 &&
+            fov_both->eyes[1]->output_x == 400 && fov_both->eyes[1]->motion_x == 268,
+        "foveated packed DRS streams failed on single double-wide swapchain");
+    xrfg::retire_dlss_motion_vector_stream(811);
+    xrfg::retire_dlss_motion_vector_stream(812);
+    // Negative check: non-double-wide motion texture (e.g. Cheeky periphery pass)
+    // must NOT be expanded by foveated packed DRS recovery.
+    const auto small_mv = make_tex(428, 140, DXGI_FORMAT_R16G16_FLOAT);
+    publish_fov(813, 0, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    const auto small_rel = publish_fov(814, 214, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    require(!xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), 0, small_rel, small_rel, both_eyes),
+        "non-double-wide motion texture falsely matched foveated packed DRS recovery");
+    xrfg::retire_dlss_motion_vector_stream(813);
+    xrfg::retire_dlss_motion_vector_stream(814);
+
+    // Skyrim VR single-eye swapchain (400x300 per eye) + double-wide (800x300)
+    // motion and depth textures, with SkyrimUpscalerVR sX=1.0, sY=0.99, oX=0.02
+    // and pre-expanded full-eye depth (400x300 at 0 and 400). Motion expands to
+    // full DRS (268x200 at 0 and 268) while Skyrim's full-eye depth stays intact.
+    const auto skyrim_eye_xr = make_tex(400, 300);
+    const auto skyrim_out_99 = make_tex(400, 297);
+    const auto publish_skyrim = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                    UINT dx, UINT dy, UINT dw, UINT dh,
+                                    UINT ow, UINT oh, ID3D12Resource* out_res,
+                                    float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = fov_mv.Get(); p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = dx; p.depth_y = dy; p.depth_width = dw; p.depth_height = dh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "skyrim foveated publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    // sX=1.0, sY=0.99, oX=0.02: left mx=5, right mx=263 (268-5), mw=268, mh=198
+    publish_skyrim(815, 5, 1, 268, 198, 0, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_rel = publish_skyrim(816, 263, 1, 268, 198, 400, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, sky_rel, sky_rel);
+    const auto sky_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, sky_rel, sky_rel);
+    require(sky_left && sky_right && sky_left->eye_count == 1 && sky_right->eye_count == 1 &&
+            sky_left->foveated_packed_match && sky_right->foveated_packed_match &&
+            sky_left->eyes[0] && sky_right->eyes[0] &&
+            sky_left->eyes[0]->stream == 815 && sky_right->eyes[0]->stream == 816 &&
+            sky_left->eyes[0]->output_x == 0 && sky_left->eyes[0]->output_width == 400 &&
+            sky_left->eyes[0]->output_height == 300 &&
+            sky_right->eyes[0]->output_x == 0 && sky_right->eyes[0]->output_width == 400 &&
+            sky_right->eyes[0]->output_height == 300 &&
+            sky_left->eyes[0]->motion_x == 0 && sky_left->eyes[0]->motion_y == 0 &&
+            sky_left->eyes[0]->motion_width == 268 && sky_left->eyes[0]->motion_height == 200 &&
+            sky_right->eyes[0]->motion_x == 268 && sky_right->eyes[0]->motion_y == 0 &&
+            sky_right->eyes[0]->motion_width == 268 && sky_right->eyes[0]->motion_height == 200 &&
+            sky_left->eyes[0]->depth_x == 0 && sky_left->eyes[0]->depth_y == 0 &&
+            sky_left->eyes[0]->depth_width == 400 && sky_left->eyes[0]->depth_height == 300 &&
+            sky_right->eyes[0]->depth_x == 400 && sky_right->eyes[0]->depth_y == 0 &&
+            sky_right->eyes[0]->depth_width == 400 && sky_right->eyes[0]->depth_height == 300,
+        "Skyrim VR single-eye foveated sY=0.99 streams did not preserve full-eye depth and expand DRS motion");
+    // Unknown eye (-1, e.g. UI quad swapchain of same size) must NOT match single-eye foveated.
+    require(!xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), -1),
+        "unknown eye swapchain falsely matched single-eye foveated streams");
+    xrfg::retire_dlss_motion_vector_stream(815);
+    xrfg::retire_dlss_motion_vector_stream(816);
+
+    // Single-eye swapchain with DRS-sized depth (e.g. Fallout 4 VR via SteamVR,
+    // sX=0.8, sY=0.7): both motion and depth expand to full DRS (268x200).
+    publish_skyrim(817, 32, 38, 214, 140, 32, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_rel = publish_skyrim(818, 289, 38, 214, 140, 289, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, fo4_se_rel, fo4_se_rel);
+    const auto fo4_se_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, fo4_se_rel, fo4_se_rel);
+    require(fo4_se_left && fo4_se_right && fo4_se_left->eye_count == 1 && fo4_se_right->eye_count == 1 &&
+            fo4_se_left->foveated_packed_match && fo4_se_right->foveated_packed_match &&
+            fo4_se_left->eyes[0]->depth_x == 0 && fo4_se_left->eyes[0]->depth_width == 268 &&
+            fo4_se_left->eyes[0]->depth_height == 200 &&
+            fo4_se_right->eyes[0]->depth_x == 268 && fo4_se_right->eyes[0]->depth_width == 268 &&
+            fo4_se_right->eyes[0]->depth_height == 200,
+        "single-eye swapchain foveated DRS depth did not expand to full DRS eye rect");
+    xrfg::retire_dlss_motion_vector_stream(817);
+    xrfg::retire_dlss_motion_vector_stream(818);
+
     // A CPU publication on another queue is insufficient. Only the actual
     // producer submission attaches the fence to the selected older snapshot.
     ComPtr<ID3D12CommandQueue> consumer;

@@ -381,6 +381,10 @@ struct DlssMotionVectorSet {
     // Two-slice XR guide sets use logical eye order until the submitted views
     // establish which physical array slice holds each eye.
     bool array_guides_in_eye_order{};
+    // Set when resolved from two fixed-foveated DLSS streams sharing a
+    // double-wide (2 * W_eye x H_eye) packed motion buffer (e.g. PureDark
+    // FixedFoveatedUpscaling in Skyrim VR / Fallout 4 VR).
+    bool foveated_packed_match{};
     // Validated UEVR whole-colour extent. Keep the native grids intact for
     // any N1 composition; apply the XR crop only at consumer placement.
     std::array<std::uint32_t,2> uevr_aer_image_extent{};

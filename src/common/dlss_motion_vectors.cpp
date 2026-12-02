@@ -2364,14 +2364,28 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         // it as discontinuous (record 1, detail 5) for good.
         bool packed_stereo = false;
         bool aligned_packed_stereo = false;
+        bool foveated_packed_stereo = false;
+        bool foveated_single_eye = false;
+        std::uint32_t foveated_render_eye_width = 0;
+        std::uint32_t foveated_render_eye_height = 0;
         if (eye_count == 1) {
             const auto newest_publication = state.next_publication - 1;
             std::vector<Candidate> horizontal_eye_candidates;
             std::vector<Candidate> aligned_eye_candidates;
+            std::vector<Candidate> foveated_eye_candidates;
+            std::vector<Candidate> foveated_single_eye_candidates;
+            bool has_exact_eye_candidate = false;
             horizontal_eye_candidates.reserve(candidates.size());
+            const std::uint64_t half_width = description.Width / 2U;
             for (const auto& candidate : candidates) {
-                if (newest_publication - candidate.frame->publication <=
-                        kMaximumViewPublicationGap &&
+                const bool recent = newest_publication - candidate.frame->publication <=
+                    kMaximumViewPublicationGap;
+                if (recent && candidate.frame->output_x == 0 && candidate.frame->output_y == 0 &&
+                    candidate.frame->output_width == description.Width &&
+                    candidate.frame->output_height == description.Height) {
+                    has_exact_eye_candidate = true;
+                }
+                if (recent &&
                     candidate.frame->output_width != 0 &&
                     candidate.frame->output_height != 0 &&
                     description.Width ==
@@ -2379,22 +2393,109 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                             candidate.frame->output_width) * 2U &&
                     description.Height == candidate.frame->output_height) {
                     horizontal_eye_candidates.push_back(candidate);
-                } else if (description.Width % 2U == 0 &&
-                    newest_publication - candidate.frame->publication <= kMaximumViewPublicationGap &&
+                } else if (recent &&
                     candidate.frame->output_x == 0 && candidate.frame->output_y == 0 &&
                     candidate.frame->motion_width && candidate.frame->motion_height) {
                     // UE's eye viewport can be two pixels narrower than its
                     // DLSS output (DI2: 3798 vs 3800). Accept only a round-up
                     // to four, with two unambiguous recent mono streams.
                     // Larger/different-sized outputs are not this layout.
-                    const auto rounds_to_four = [](std::uint64_t eye, std::uint64_t output) {
-                        return eye != 0 && output == ((eye + 3U) & ~std::uint64_t{3});
+                    const auto rounds_to_four = [](std::uint64_t eye_dim, std::uint64_t out_dim) {
+                        return eye_dim != 0 && out_dim == ((eye_dim + 3U) & ~std::uint64_t{3});
                     };
-                    if (rounds_to_four(description.Width / 2U, candidate.frame->output_width) &&
-                        rounds_to_four(description.Height, candidate.frame->output_height))
+                    if (description.Width % 2U == 0 &&
+                        rounds_to_four(half_width, candidate.frame->output_width) &&
+                        rounds_to_four(description.Height, candidate.frame->output_height)) {
                         aligned_eye_candidates.push_back(candidate);
+                    } else if (candidate.frame->motion_vectors) {
+                        const auto motion_desc = candidate.frame->motion_vectors->GetDesc();
+                        if (description.Width % 2U == 0 &&
+                            candidate.frame->output_width >= half_width / 4U &&
+                            candidate.frame->output_width <= half_width &&
+                            candidate.frame->output_height >= description.Height / 4U &&
+                            candidate.frame->output_height <= description.Height &&
+                            (candidate.frame->output_width < half_width ||
+                             candidate.frame->output_height < description.Height) &&
+                            motion_desc.Width == description.Width &&
+                            motion_desc.Height == description.Height) {
+                            foveated_eye_candidates.push_back(candidate);
+                        } else if ((eye == 0 || eye == 1) &&
+                            candidate.frame->output_width >= description.Width / 4U &&
+                            candidate.frame->output_width <= description.Width &&
+                            candidate.frame->output_height >= description.Height / 4U &&
+                            candidate.frame->output_height <= description.Height &&
+                            (candidate.frame->output_width < description.Width ||
+                             candidate.frame->output_height < description.Height) &&
+                            motion_desc.Width == description.Width * 2U &&
+                            motion_desc.Height == description.Height) {
+                            foveated_single_eye_candidates.push_back(candidate);
+                        }
+                    }
                 }
             }
+            const auto try_match_foveated = [&](std::vector<Candidate>& fov_candidates,
+                                                std::uint64_t eye_w,
+                                                std::uint64_t motion_tex_w,
+                                                bool single_eye) -> bool {
+                if (fov_candidates.size() != kDlssMotionVectorEyeCount) return false;
+                // Fixed-foveated upscalers (e.g. PureDark Skyrim VR / Fallout 4 VR)
+                // crop a central (sX * W_eye, sY * H_eye) window out of a full
+                // double-wide (2 * W_eye x H_eye) DRS motion/depth texture.
+                // Both eyes' full-eye vectors still live in [0..R_eye) and
+                // [R_eye..2*R_eye) x [0..R_h). Recover (R_eye, R_h) from the
+                // scale ratio and symmetric crop centers and verify they agree
+                // within 4 texels.
+                if (fov_candidates[0].frame->source_motion_x >
+                    fov_candidates[1].frame->source_motion_x) {
+                    std::swap(fov_candidates[0], fov_candidates[1]);
+                }
+                const auto& left_f = *fov_candidates[0].frame;
+                const auto& right_f = *fov_candidates[1].frame;
+                if (left_f.output_width != right_f.output_width ||
+                    left_f.output_height != right_f.output_height ||
+                    left_f.motion_width != right_f.motion_width ||
+                    left_f.motion_height != right_f.motion_height ||
+                    left_f.source_motion_x >= right_f.source_motion_x) {
+                    return false;
+                }
+                const double sx = static_cast<double>(left_f.output_width) /
+                    static_cast<double>(eye_w);
+                const double sy = static_cast<double>(left_f.output_height) /
+                    static_cast<double>(description.Height);
+                const double r_eye_scale = static_cast<double>(left_f.motion_width) / sx;
+                const double r_eye_sym = 0.5 * static_cast<double>(
+                    static_cast<std::uint64_t>(left_f.source_motion_x) +
+                    right_f.source_motion_x + left_f.motion_width);
+                const double r_h_scale = static_cast<double>(left_f.motion_height) / sy;
+                const double abs_scale_x = std::abs(static_cast<double>(left_f.scale_x));
+                const double abs_scale_y = std::abs(static_cast<double>(left_f.scale_y));
+                if (std::abs(r_eye_scale - r_eye_sym) > 4.0) return false;
+                const auto r_eye = static_cast<std::uint32_t>(std::lround(
+                    (abs_scale_x > 0.0 && std::abs(abs_scale_x - r_eye_scale) <= 4.0)
+                        ? abs_scale_x : r_eye_sym));
+                const auto r_h = static_cast<std::uint32_t>(std::lround(
+                    (abs_scale_y > 0.0 && std::abs(abs_scale_y - r_h_scale) <= 4.0)
+                        ? abs_scale_y : r_h_scale));
+                if (r_eye < left_f.motion_width ||
+                    static_cast<std::uint64_t>(r_eye) * 2U > motion_tex_w ||
+                    r_h < left_f.motion_height ||
+                    r_h > description.Height ||
+                    static_cast<std::uint64_t>(left_f.source_motion_x) * 2U + left_f.motion_width >=
+                        static_cast<std::uint64_t>(r_eye) * 2U ||
+                    static_cast<std::uint64_t>(right_f.source_motion_x) * 2U + right_f.motion_width <
+                        static_cast<std::uint64_t>(r_eye) * 2U ||
+                    static_cast<std::uint64_t>(right_f.source_motion_x) + right_f.motion_width >
+                        motion_tex_w) {
+                    return false;
+                }
+                candidates = std::move(fov_candidates);
+                eye_count = kDlssMotionVectorEyeCount;
+                packed_stereo = foveated_packed_stereo = true;
+                foveated_single_eye = single_eye;
+                foveated_render_eye_width = r_eye;
+                foveated_render_eye_height = r_h;
+                return true;
+            };
             if (horizontal_eye_candidates.size() >=
                     kDlssMotionVectorEyeCount) {
                 candidates = std::move(horizontal_eye_candidates);
@@ -2405,6 +2506,13 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 candidates = std::move(aligned_eye_candidates);
                 eye_count = kDlssMotionVectorEyeCount;
                 packed_stereo = aligned_packed_stereo = true;
+            } else if (horizontal_eye_candidates.empty() &&
+                       aligned_eye_candidates.empty()) {
+                if (!try_match_foveated(foveated_eye_candidates, half_width, description.Width, false) &&
+                    !has_exact_eye_candidate) {
+                    (void)try_match_foveated(
+                        foveated_single_eye_candidates, description.Width, description.Width * 2U, true);
+                }
             }
         }
 
@@ -2829,6 +2937,12 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 return {};
             }
             if (!*order) std::swap(candidates[0], candidates[1]);
+        } else if (foveated_packed_stereo) {
+            std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+                if (a.frame->source_motion_x != b.frame->source_motion_x)
+                    return a.frame->source_motion_x < b.frame->source_motion_x;
+                return a.first_publication < b.first_publication;
+            });
         } else {
             std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
                 const auto ao = input_offset(*a.frame), bo = input_offset(*b.frame);
@@ -2840,6 +2954,7 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         auto result = std::make_shared<DlssMotionVectorSet>();
         result->eye_count = eye_count;
         result->array_guides_in_eye_order = array_stereo;
+        result->foveated_packed_match = foveated_packed_stereo;
         const auto build_packed_eye = [&](std::uint32_t source_eye, std::uint32_t output_half) {
             auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[source_eye].frame);
             if (aligned_packed_stereo) {
@@ -2853,12 +2968,43 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                     static_cast<float>(double(frame->motion_height) * description.Height / frame->output_height)};
                 frame->output_width = static_cast<std::uint32_t>(description.Width / 2U);
                 frame->output_height = description.Height;
+            } else if (foveated_packed_stereo) {
+                const std::uint32_t orig_motion_w = frame->motion_width;
+                const std::uint32_t orig_motion_h = frame->motion_height;
+                const std::uint64_t expected_packed_width = foveated_single_eye
+                    ? description.Width * 2U : description.Width;
+                frame->output_width = foveated_single_eye
+                    ? static_cast<std::uint32_t>(description.Width)
+                    : static_cast<std::uint32_t>(description.Width / 2U);
+                frame->output_height = description.Height;
+                frame->output_y = 0;
+                frame->motion_x = source_eye * foveated_render_eye_width;
+                frame->motion_y = 0;
+                frame->motion_width = foveated_render_eye_width;
+                frame->motion_height = foveated_render_eye_height;
+                if (frame->depth && frame->depth_width == orig_motion_w &&
+                    frame->depth_height == orig_motion_h) {
+                    const auto depth_desc = frame->depth->GetDesc();
+                    if (depth_desc.Width == expected_packed_width &&
+                        depth_desc.Height == description.Height) {
+                        frame->depth_x = source_eye * foveated_render_eye_width;
+                        frame->depth_y = 0;
+                        frame->depth_width = foveated_render_eye_width;
+                        frame->depth_height = foveated_render_eye_height;
+                    }
+                }
             }
             // Each mono producer uses local coordinates. Only the resolved
             // XR join maps color to its half; native input rects stay intact.
             frame->output_x = output_half * frame->output_width;
             return frame;
         };
+        if (foveated_single_eye) {
+            result->eye_count = 1;
+            result->eyes[0] = build_packed_eye(static_cast<std::uint32_t>(eye), 0U);
+            ++state.statistics.matched;
+            return result;
+        }
         if (packed_stereo && identity.both_eyes && (eye == 0 || eye == 1) &&
             identity.view_half < eye_count) {
             // Two per-eye double-wide swapchains each projecting one horizontal

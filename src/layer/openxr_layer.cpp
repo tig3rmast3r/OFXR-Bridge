@@ -9809,8 +9809,11 @@ XrResult release_swapchain_image_locked(
                         side_by_side && side_by_side->eye_count == 1 &&
                         side_by_side->eyes[0] &&
                         side_by_side->eyes[0]->output_width * 2U == state->create_info.width;
+                    const bool matched_foveated_eye = side_by_side &&
+                        side_by_side->foveated_packed_match &&
+                        side_by_side->eye_count == 1 && side_by_side->eyes[0];
                     if (side_by_side && (side_by_side->eye_count == xrfg::kDlssMotionVectorEyeCount ||
-                        matched_half_view))
+                        matched_half_view || matched_foveated_eye))
                         pending_motion_vectors = std::move(side_by_side);
                 }
                 // Record 811: result 0 by receipt, 2 by size, 1 none; c the
