@@ -10074,6 +10074,10 @@ XrResult release_swapchain_image_locked(
                 state->luke_released_identity = state->session->luke_fresh_only ? luke_identity : std::nullopt;
                 if (state->session->luke_fresh_only) state->luke_captured_source = luke_identity;
                 state->luke_released_duplicate = false;
+                const int released_eye = state->projection_eye.load(std::memory_order_relaxed);
+                if (released_eye == 0 || released_eye == 1) {
+                    xrfg::foveated::report_swapchain_eye_release(released_eye);
+                }
                 commit_capture = pending_capture &&
                                  pending_capture->source_index == released_index;
             } else if (state->ownership_tracking_valid) {
@@ -10110,7 +10114,6 @@ XrResult release_swapchain_image_locked(
                         pending_motion_vectors->eyes[0] && pending_motion_vectors->eyes[0]->stream) {
                         xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, released_eye);
                     }
-                    xrfg::foveated::report_swapchain_eye_release(released_eye);
                 }
                 if (release_bound_guides && (released_eye == 0 || released_eye == 1))
                     state->session->eye_release_publication[released_eye].store(
@@ -12972,6 +12975,29 @@ enqueue_presenter_submission(
            right.imageRect.offset.x < left_right &&
            left.imageRect.offset.y < right_bottom &&
            right.imageRect.offset.y < left_bottom;
+}
+
+// Lightweight FG-off eye tagging so per-eye swapchain releases keep feeding
+// StreamEyeRegistry for Foveated DLSS even when generation bypasses projection mapping.
+void note_projection_eyes_direct(const XrFrameEndInfo* end_info) noexcept {
+    if (!end_info || !end_info->layers) return;
+    for (std::uint32_t i = 0; i < end_info->layerCount; ++i) {
+        const auto* base = end_info->layers[i];
+        if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+        if (proj->viewCount != 2 || !proj->views) continue;
+        const XrSwapchain s0 = proj->views[0].subImage.swapchain;
+        const XrSwapchain s1 = proj->views[1].subImage.swapchain;
+        if (s0 == XR_NULL_HANDLE || s1 == XR_NULL_HANDLE || s0 == s1) continue;
+        for (int eye = 0; eye < 2; ++eye) {
+            if (const auto sc = find_swapchain(proj->views[eye].subImage.swapchain)) {
+                if (sc->create_info.arraySize == 1) {
+                    sc->projection_eye.store(eye, std::memory_order_relaxed);
+                }
+            }
+        }
+        break;
+    }
 }
 
 // Records, for each swapchain that holds one eye of a two-view projection
@@ -21041,6 +21067,9 @@ XrResult layer_end_frame_impl(
     if (manually_disarmed || state->generation_budget_exhausted.load(std::memory_order_acquire) ||
         ((generation_cooling_down || !state->menu_enabled) &&
           !afw_selected)) {
+        if (!state->luke_afw_enabled && xrfg::foveated::is_enabled()) {
+            note_projection_eyes_direct(end_info);
+        }
         return bypass_generation(manually_disarmed
                 ? GenerationPrepareReason::manual_disarmed
                 : structural_quarantine_active

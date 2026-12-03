@@ -2361,7 +2361,14 @@ void configure_ngx_guide_capture(ID3D12CommandQueue* queue,bool enabled) noexcep
         if(enabled&&queue)configure_dlss_motion_vector_tracking(true);
         // Observe SR/RR input availability even when optical flow needs no
         // owned guide copies. capture() still checks s.active before GPU work.
-        if(!queue||s.started.exchange(true))return;
+        // When Foveated DLSS is enabled without a D3D12 queue (e.g. native
+        // Vulkan or unbridged D3D11 with FG off), still ensure the NGX hook
+        // monitor is running.
+        if(!queue) {
+            if(foveated::is_enabled() || foveated::was_ever_enabled()) start_hook_monitor();
+            return;
+        }
+        if(s.started.exchange(true))return;
         HMODULE pin{}; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&configure_ngx_guide_capture),&pin);
         if(GetEnvironmentVariableW(L"XRFG_TEST_NATIVE_DLSSG_DRED",nullptr,0)) {

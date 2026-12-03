@@ -1228,7 +1228,7 @@ bool foveated_section(Panel& p) {
                 notice(p,Tone::ok,"Foveated DLSS active");
             }
         } else {
-            notice(p,Tone::idle,rt.foveated_message[0] ? rt.foveated_message : "Waiting for a D3D12 DLSS Super Resolution frame");
+            notice(p,Tone::idle,rt.foveated_message[0] ? rt.foveated_message : "Waiting for a DLSS Super Resolution frame");
         }
         if(state.connected && rt.foveated_driver_override)
             notice(p,Tone::warn,"An NVIDIA driver / App DLSS preset override is active for this game and may override Center / Periphery preset hints.");

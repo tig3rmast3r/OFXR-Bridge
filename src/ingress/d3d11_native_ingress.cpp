@@ -264,11 +264,12 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     };
     observe_upscaler_inputs(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_MotionVectors) != nullptr,
         get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Depth) != nullptr);
-    // Warm AFW transports survive menu changes for safe GPU ownership. They
-    // must not keep doing interop copies when HFW returns to both generators
-    // Off. Preserve observation and the game's original DLSS evaluation.
-    if (!embedded::snapshot().desired.enabled && embedded::afw_snapshot().desired.mode==0 &&
-        !neural_rendering::status().enabled && luke_hfw_producer_supported()) return raw();
+    // When Frame Generation, AFW/OSR (Luke), and Neural Rendering are all off,
+    // skip D3D11->D3D12 interop copies and jump straight to raw(), which still
+    // evaluates Foveated DLSS directly on D3D11 with zero interop overhead.
+    if (!embedded::snapshot().desired.enabled &&
+        (!luke_detected() || embedded::afw_snapshot().desired.mode==0) &&
+        !neural_rendering::status().enabled) return raw();
     if(luke_detected()&&!f->flags_known)return raw();
     auto ctx=native(context);if(!f||!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return raw();
     std::scoped_lock lock(f->mutex);

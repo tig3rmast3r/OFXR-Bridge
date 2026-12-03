@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 119401;
+constexpr std::uint32_t kAbi = 119501;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1653,6 +1653,13 @@ std::string_view interface_state_text(const Snapshot& s) noexcept {
         const bool nr=s.desired.nr_enabled && r.nr_running;
         if(normalize_osr_reconstruction(s.desired.luke_osr)==2) return nr ? "OSR + Neural" : "OSR";
         return nr ? "AFW + Neural" : "AFW";
+    }
+    if (!s.desired.enabled && s.desired.foveated_enabled &&
+        r.heartbeat_ms && GetTickCount64() >= r.heartbeat_ms &&
+        GetTickCount64() - r.heartbeat_ms < 2000 &&
+        r.foveated_active && !r.foveated_fallback) {
+        const bool nr = s.desired.nr_enabled && r.nr_running;
+        return nr ? "Foveated + Neural" : "Foveated DLSS";
     }
     if (r.generation_state == GenerationState::paused) return "Paused";
     if (r.pending || r.applied_revision != s.revision) return "Applying settings";

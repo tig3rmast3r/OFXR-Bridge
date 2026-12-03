@@ -366,7 +366,10 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const bool ofxr_active=m.generating && state.desired.enabled && autonomous::interface_generation_active(state) && !r.provider_error;
     const bool rife_error=state.desired.enabled && state.desired.frame_generation==4 && r.rife_error;
     const bool aer_active=autonomous::interface_aer_active(state,now_ms);
-    const bool healthy=(!aer_requested || aer_active) && current && !rife_error && (ofxr_active || autonomous::interface_afw_only_active(state,now_ms)) && optional_ready;
+    const bool foveated_only_active=!state.desired.enabled && state.desired.foveated_enabled &&
+        fresh && r.foveated_active && !r.foveated_fallback;
+    const bool healthy=(!aer_requested || aer_active) && current && !rife_error &&
+        (ofxr_active || autonomous::interface_afw_only_active(state,now_ms) || foveated_only_active) && optional_ready;
     const auto tone=healthy ? PanelTone::good : PanelTone::bad;
     const auto metric_tone=[&](bool valid){return healthy && valid ? PanelTone::good : PanelTone::bad;};
     const auto value=[](float v,bool valid,bool rate){

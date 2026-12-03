@@ -1573,6 +1573,9 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
             PublicFeatureInvocationScope::refuse_child();return raw();}}
     if(!d||!d->owner||!d->queue){ingress_reason(2);return raw();}std::unique_lock lock(d->mutex);
     if(!d->owner_active){lock.unlock();return raw();}
+    if(!embedded::snapshot().desired.enabled &&
+       (!native_ingress::luke_detected() || embedded::afw_snapshot().desired.mode==0) &&
+       !neural_rendering::status().enabled){lock.unlock();return raw();}
     std::array<const char*,role_count> names{NVSDK_NGX_Parameter_Color,NVSDK_NGX_Parameter_MotionVectors,NVSDK_NGX_Parameter_Depth,NVSDK_NGX_Parameter_Output};
     std::array<ImageReceipt,role_count> receipts{};
     std::array<const NVSDK_NGX_Resource_VK*,role_count> resources{};

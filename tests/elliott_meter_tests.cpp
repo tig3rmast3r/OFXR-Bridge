@@ -237,6 +237,14 @@ int main(int argc,char** argv){try{
     check(autonomous::interface_state_text(osr_only)=="OSR" && !autonomous::interface_generation_active(osr_only) &&
         count(rasterize_elliott_meter(osr_only,now,false,false),green)>100,
         "OSR-only reconstruction is active without claiming OFXR frame generation");
+    auto fov_only=active;fov_only.desired.enabled=false;fov_only.desired.afw_mode=0;fov_only.desired.foveated_enabled=true;
+    fov_only.runtime.telemetry.generating=false;fov_only.runtime.generation_state=autonomous::GenerationState::paused;
+    fov_only.runtime.foveated_layer_loaded=true;fov_only.runtime.foveated_active=true;fov_only.runtime.foveated_fallback=false;
+    check(autonomous::interface_state_text(fov_only)=="Foveated DLSS" && !autonomous::interface_generation_active(fov_only),
+        "Foveated-only label identifies standalone Foveated DLSS when frame generation is off");
+    check(count_top(rasterize_elliott_meter(fov_only,now,false,false),green)>100 &&
+        count_top(rasterize_elliott_meter(fov_only,now,false,false),red)==0,
+        "Foveated DLSS alone is green even when frame generation is off");
     afw_only.desired.enabled=true;afw_only.runtime.pacing_mode=autonomous::kAfwOnlyPacingMode;
     check(count(rasterize_elliott_meter(afw_only,now,false,false),red)==0,"startup AFW-only bypass is also green");
     afw_only.runtime.afw_running=false;
