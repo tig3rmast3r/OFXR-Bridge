@@ -841,11 +841,29 @@ void independent_startup_session_test(bool d12) {
         // Invalid prediction requests must not activate the native frame loop.
         check(f.transport->predict_frame(nullptr)==XR_ERROR_VALIDATION_FAILURE,"invalid startup prediction refused");quiet();
         auto chain=f.make_chain();f.write(chain,70);
-        f.begin_virtual();xr_ok(f.submit(chain,1),"first application frame activates Independent");
+        f.begin_virtual();
+        std::this_thread::sleep_for(75ms);
+        check(f.real_waits==1 && f.real_begins==0 && f.empty_ends==0 && f.real_ends==0,
+            "Independent must not spin native Begin/End before first application xrEndFrame");
+        xr_ok(f.submit(chain,1),"first application frame activates Independent");
         f.wait_count(1);xr_ok(f.transport->drain(),"first application frame drains");
         check(!f.pixels.empty() && f.pixels.front()==70,"first requested frame keeps exact pixels");
         f.transport->stop();
         check(!f.cycle_waited && !f.cycle_begun,"active session still balances native cycles on stop");
+    }
+    // OpenComposite (e.g. Skyrim VR) waits/begins once on a throwaway startup
+    // session without submitting xrEndFrame before xrDestroySession. Keep the
+    // single seed Wait without spinning Begin/End cycles or sending a phantom
+    // empty xrEndFrame on destroy.
+    {
+        Fixture f(d12);f.throttled=false;f.unblock();
+        f.begin_virtual();
+        std::this_thread::sleep_for(75ms);
+        check(f.real_waits==1 && f.real_begins==0 && f.empty_ends==0 && f.real_ends==0,
+            "throwaway startup session must stay quiet after seed Wait");
+        f.transport->stop(true);
+        check(f.real_waits==1 && f.real_begins==0 && f.empty_ends==0 && f.real_ends==0,
+            "destroying a throwaway startup session without frames must not submit an empty xrEndFrame");
     }
     independent_fixture_mode=false;
     std::printf("INDEPENDENT_STARTUP d12=%d unused session quiet; stop/restart/first frame PASS\n",d12);

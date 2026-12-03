@@ -7771,7 +7771,7 @@ XrResult layer_destroy_session_impl(XrSession session) {
     finish_session_generation_creation(state);
     xrfg::stop_ngx_guide_capture(state->d3d12_queue.Get());
     stop_continuous_presenter(state);
-    if(state->private_runtime)state->private_runtime->stop();
+    if(state->private_runtime)state->private_runtime->stop(true);
     drain_binding_queue(state.get());
     state->fps_overlay.reset();
     for(auto& grip:state->panel_grip_spaces){if(grip && state->dispatch->destroy_space)state->dispatch->destroy_space(grip);grip=XR_NULL_HANDLE;}

@@ -178,6 +178,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::mutex mutex,accept_mutex,copy_mutex,stop_mutex;
     std::condition_variable changed;
     bool independent_frame_requested{}; // mutex; reset for each session start
+    bool destroying_session{}; // mutex; set when stop() is driven by xrDestroySession
     std::unordered_map<XrSwapchain,std::shared_ptr<Chain>> chains;
     std::vector<std::weak_ptr<Chain>> publication_pools;
     static Chain& destination(Chain& chain) noexcept {
@@ -1464,6 +1465,15 @@ struct PrivateOpenXrRuntime::Impl {
             // Keep exactly one native Wait ahead, using the same worker as
             // Framework. The consumer remains the sole Begin/End owner.
             if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);}
+            // OpenComposite (e.g. Skyrim VR) can Wait/Begin once on a throwaway
+            // startup session without ever submitting xrEndFrame before
+            // xrDestroySession. Keep the seed Wait for predict_frame(), but do
+            // not spin native Begin/End cycles until the app submits a frame.
+            {
+                std::unique_lock lock(mutex);
+                changed.wait(lock,[&]{return stopping || accepted_packets>0 || !prepared.empty() ||
+                    (wait_result && XR_FAILED(wait_result->result));});
+            }
             unsigned expired_cycles{};
             std::int64_t expired_started{};
             while(!stopping) {
@@ -1805,8 +1815,10 @@ struct PrivateOpenXrRuntime::Impl {
         stopping=true;changed.notify_all();
         if(waiter.joinable())waiter.join();
         std::optional<WaitResult> remaining;
-        {std::scoped_lock lock(mutex);remaining=std::move(wait_result);wait_result.reset();wait_job.reset();}
-        if(remaining && XR_SUCCEEDED(remaining->result)) {
+        bool skip_unused_destroy_balance=false;
+        {std::scoped_lock lock(mutex);remaining=std::move(wait_result);wait_result.reset();wait_job.reset();
+         skip_unused_destroy_balance=destroying_session && accepted_packets==0;}
+        if(remaining && XR_SUCCEEDED(remaining->result) && !skip_unused_destroy_balance) {
             XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
             if(XR_SUCCEEDED(options.real.begin(options.real.session,&begin))) {
                 XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -2442,17 +2454,17 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.independent_interrupted_before=0;s.independent_reserve_limit=0;
-    s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
+    s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.destroying_session=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
     if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
         s.copy_completer=std::thread([&s]{s.complete_copies();});
     s.preparer=std::thread([&s]{s.prepare();});
     s.consumer=std::thread([&s]{s.run();});return XR_SUCCESS;
 }
-void PrivateOpenXrRuntime::stop() {
+void PrivateOpenXrRuntime::stop(bool destroying) {
     auto& s=*impl_;
     std::scoped_lock serial_stop(s.stop_mutex);
-    {std::scoped_lock lock(s.mutex);++s.stop_epoch;s.stopping=true;if(s.fifo)s.fifo->stop();}
+    {std::scoped_lock lock(s.mutex);++s.stop_epoch;s.destroying_session=destroying;s.stopping=true;if(s.fifo)s.fifo->stop();}
     s.changed.notify_all();SetEvent(s.independent_ready);if(s.consumer.joinable())s.consumer.join();if(s.preparer.joinable())s.preparer.join();if(s.copy_completer.joinable())s.copy_completer.join();
     std::scoped_lock accept(s.accept_mutex);
     // An interrupted GPU wait never authorizes reuse/free. Drain submitted

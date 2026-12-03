@@ -165,7 +165,7 @@ public:
     // 5 command list, 6 close, 7 D3D12 done, 8 D3D11.
     [[nodiscard]] int initialize_step() const noexcept;
     XrResult start(); // after successful real xrBeginSession
-    void stop(); // wakes producers; consumer closes/joins native Wait; drains GPU reads
+    void stop(bool destroying=false); // wakes producers; consumer closes/joins native Wait; drains GPU reads
     XrResult drain();
     // Drain accepted packets and change only final delivery policy. Session,
     // native binding, private images and worker ownership remain unchanged.
