@@ -1,5 +1,9 @@
 #include "xrfg/autonomous_control.hpp"
 #include "xrfg/elliott_meter.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#ifdef near
+#undef near
+#endif
 #include "xrfg/foveated_dlss.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/fps_overlay_model.hpp"
@@ -302,6 +306,20 @@ void test_dynamic_eye_tracking_math() {
     expect(near(d_neg[0], -16.0f) && near(d_neg[1], 8.0f), "MV delta with -1 scale (inverted UE/CP77 convention)");
     const auto d_uv = compute_crop_shift_mv_delta(20, 10, -2000.0f, 1000.0f);
     expect(near(d_uv[0], -0.01f, 1e-4f) && near(d_uv[1], 0.01f, 1e-4f), "MV delta with UV-scaled MV_Scale");
+
+    // 6. Stream -> physical eye registry (prevents Left/Right optical-center swap on UEVR / native VR).
+    constexpr std::uint64_t kStreamR = 0x2806739F0ull;
+    constexpr std::uint64_t kStreamL = 0x285034410ull;
+    expect(lookup_stream_eye(kStreamR) == -1, "unknown stream returns -1");
+    note_dlss_stream_eval(kStreamR);
+    report_swapchain_eye_release(1);
+    expect(lookup_stream_eye(kStreamR) == 1, "swapchain release fallback binds stream to right eye");
+    report_stream_eye_exact(kStreamL, 0);
+    report_stream_eye_exact(kStreamR, 1);
+    expect(lookup_stream_eye(kStreamL) == 0 && lookup_stream_eye(kStreamR) == 1, "exact stream eye lookup");
+    erase_stream_eye(kStreamL);
+    erase_stream_eye(kStreamR);
+    expect(lookup_stream_eye(kStreamL) == -1 && lookup_stream_eye(kStreamR) == -1, "erased stream returns -1");
 }
 
 } // namespace

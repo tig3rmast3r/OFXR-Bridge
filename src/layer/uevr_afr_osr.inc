@@ -1061,6 +1061,7 @@ UevrAfrSource uevr_afr_capture_source(SessionState& session, UevrAfrOsrState& af
             uevr_afr_source_gap(afr);
         prior = {swapchain, guide.stream, guide.epoch};
         afr.last_publication = guide.publication;
+        xrfg::foveated::report_stream_eye_exact(guide.stream, static_cast<int>(eye));
         uevr_stock_bootstrap::observe(eye,{guide.stream,guide.epoch,guide.serial,guide.previous_serial,guide.publication,guide.reset});
     } else uevr_afr_source_gap(afr);
     {
@@ -1096,6 +1097,7 @@ void uevr_afr_before_release(const std::shared_ptr<SwapchainState>& chain) {
             const auto [preferred_stream,min_publication]=uevr_stock_bootstrap::expected_eye(native_eye);
             const auto id=xrfg::peek_dlss_motion_vector_identity(chain->session->d3d12_queue.Get(),
                 chain->create_info.width,chain->create_info.height,preferred_stream,min_publication);
+            if (id.stream) xrfg::foveated::report_stream_eye_exact(id.stream, static_cast<int>(native_eye));
             uevr_stock_bootstrap::observe(native_eye,id);
             if(!was_ready)for(auto handle:afr->eye_swapchain)if(auto eye_chain=find_swapchain(handle)) {
                 std::scoped_lock eye_lock(eye_chain->mutex);eye_chain->fsr_eye_identity={};

@@ -10098,6 +10098,13 @@ XrResult release_swapchain_image_locked(
                 state->last_released_motion_vectors = pending_motion_vectors;
                 state->release_publication = release_publication;
                 const int released_eye = state->projection_eye.load(std::memory_order_relaxed);
+                if (released_eye == 0 || released_eye == 1) {
+                    if (pending_motion_vectors && pending_motion_vectors->eye_count == 1 &&
+                        pending_motion_vectors->eyes[0] && pending_motion_vectors->eyes[0]->stream) {
+                        xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, released_eye);
+                    }
+                    xrfg::foveated::report_swapchain_eye_release(released_eye);
+                }
                 if (release_bound_guides && (released_eye == 0 || released_eye == 1))
                     state->session->eye_release_publication[released_eye].store(
                         release_publication, std::memory_order_relaxed);
@@ -13250,6 +13257,12 @@ void refresh_release_bound_projection_guides(
         // always did.
         for (std::size_t eye = 0; eye < chains.size(); ++eye)
             if (chains[eye] && releases[eye] && !resolved[eye]) resolved[eye] = resolve_eye(eye, false);
+        for (std::size_t eye = 0; eye < resolved.size(); ++eye) {
+            if (resolved[eye] && resolved[eye]->eye_count == 1 &&
+                resolved[eye]->eyes[0] && resolved[eye]->eyes[0]->stream) {
+                xrfg::foveated::report_stream_eye_exact(resolved[eye]->eyes[0]->stream, static_cast<int>(eye));
+            }
+        }
         const bool log_placement = by_view &&
             (session.view_placements < 16 || session.view_placements % 512 == 0);
         if (by_view) ++session.view_placements;

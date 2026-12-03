@@ -1241,6 +1241,20 @@ bool d3d12_evaluate(
         if (!is_sbs) {
             if (meta.eye_hint == 0 || meta.eye_hint == 1) {
                 single_eye_slot = meta.eye_hint;
+                auto it = s.handle_eye_assignment.find(meta.handle_id);
+                if (it == s.handle_eye_assignment.end() || it->second != single_eye_slot) {
+                    if (it != s.handle_eye_assignment.end()) {
+                        const std::uint64_t stale_key =
+                            (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(it->second);
+                        if (auto lit = s.lanes.find(stale_key); lit != s.lanes.end()) {
+                            lit->second.center.retire(s.retired, s.eval_counter);
+                            lit->second.periph.retire(s.retired, s.eval_counter);
+                            s.lanes.erase(lit);
+                        }
+                    }
+                    s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                    diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), 1u);
+                }
             } else if (o_sub_x > 0u) {
                 single_eye_slot = 1;
             } else {
@@ -1249,6 +1263,7 @@ bool d3d12_evaluate(
                     single_eye_slot = s.next_auto_eye & 1;
                     s.next_auto_eye = (s.next_auto_eye + 1) & 1;
                     s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                    diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), 0u);
                 } else {
                     single_eye_slot = it->second;
                 }

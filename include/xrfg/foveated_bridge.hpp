@@ -5,6 +5,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 namespace xrfg::foveated {
 
@@ -62,6 +65,69 @@ inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
         api->query_status(&out);
     }
     return out;
+}
+
+// Process-local DLSS stream -> physical eye (0 = Left, 1 = Right) registry shared
+// between OpenXR eye/guide resolution (openxr_layer / uevr_afr_osr) and the NGX
+// SR evaluation boundary (ngx_guide_capture) so asymmetric XrFovf optical centers
+// and canted gaze rays never swap Left and Right eye DLSS handles.
+struct StreamEyeRegistry {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, int> exact_stream_eye;
+    std::unordered_map<std::uint64_t, int> release_stream_eye;
+    std::atomic_uint64_t last_eval_stream{0};
+    std::atomic_uint64_t last_eval_ms{0};
+};
+
+inline StreamEyeRegistry& stream_eye_registry() noexcept {
+    static auto* r = new StreamEyeRegistry();
+    return *r;
+}
+
+inline void note_dlss_stream_eval(std::uint64_t stream) noexcept {
+    if (!stream) return;
+    auto& r = stream_eye_registry();
+    r.last_eval_stream.store(stream, std::memory_order_release);
+    r.last_eval_ms.store(GetTickCount64(), std::memory_order_release);
+}
+
+inline void report_stream_eye_exact(std::uint64_t stream, int eye) noexcept {
+    if (!stream || (eye != 0 && eye != 1)) return;
+    auto& r = stream_eye_registry();
+    std::scoped_lock lock(r.mutex);
+    r.exact_stream_eye[stream] = eye;
+}
+
+inline void report_swapchain_eye_release(int eye) noexcept {
+    if (eye != 0 && eye != 1) return;
+    auto& r = stream_eye_registry();
+    const std::uint64_t stream = r.last_eval_stream.load(std::memory_order_acquire);
+    const std::uint64_t eval_ms = r.last_eval_ms.load(std::memory_order_acquire);
+    const ULONGLONG now = GetTickCount64();
+    if (!stream || !eval_ms || now < eval_ms || (now - eval_ms) > 100u) return;
+    std::scoped_lock lock(r.mutex);
+    r.release_stream_eye[stream] = eye;
+}
+
+inline void erase_stream_eye(std::uint64_t stream) noexcept {
+    if (!stream) return;
+    auto& r = stream_eye_registry();
+    std::scoped_lock lock(r.mutex);
+    r.exact_stream_eye.erase(stream);
+    r.release_stream_eye.erase(stream);
+}
+
+[[nodiscard]] inline int lookup_stream_eye(std::uint64_t stream) noexcept {
+    if (!stream) return -1;
+    auto& r = stream_eye_registry();
+    std::scoped_lock lock(r.mutex);
+    if (const auto it = r.exact_stream_eye.find(stream); it != r.exact_stream_eye.end()) {
+        return it->second;
+    }
+    if (const auto it = r.release_stream_eye.find(stream); it != r.release_stream_eye.end()) {
+        return it->second;
+    }
+    return -1;
 }
 
 } // namespace xrfg::foveated
