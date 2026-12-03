@@ -129,12 +129,15 @@ void test_settings_roundtrip_and_manifests() {
     s.foveated_center_preset = 4; // K
     s.foveated_periphery_preset = 0; // Off Bilinear
     s.foveated_periphery_scale = 50;
+    s.foveated_mode = 1;
     s.foveated_debug_box = true;
     s.foveated_use_optical_center = false;
+    s.foveated_gaze_smoothing = 0.42f;
 
     const std::string ini = serialize_settings(s, false);
     const Settings parsed = parse_settings(ini);
     expect(parsed.foveated_enabled == true, "INI roundtrip enabled");
+    expect(parsed.foveated_mode == 1, "INI roundtrip Dynamic mode");
     expect(near(parsed.foveated_center_width, 0.52f), "INI roundtrip width");
     expect(near(parsed.foveated_center_height, 0.40f), "INI roundtrip height");
     expect(near(parsed.foveated_offset_x, 0.05f), "INI roundtrip offset_x");
@@ -146,6 +149,7 @@ void test_settings_roundtrip_and_manifests() {
     expect(parsed.foveated_periphery_scale == 50, "INI roundtrip periph_scale");
     expect(parsed.foveated_debug_box == true, "INI roundtrip debug_box");
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
+    expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");
 
     const std::filesystem::path main_manifest =
         L"C:\\Users\\test\\AppData\\Local\\ofxr-bridge\\RuntimeLayer\\v1189\\XR_APILAYER_OFXRBridge_manual-1234-5678.json";
@@ -228,6 +232,78 @@ void test_gains_and_overlays() {
     expect(!meter_px.empty() && used_h > 250u, "Elliott meter rasterized with foveated gain banner");
 }
 
+void test_dynamic_eye_tracking_math() {
+    using namespace xrfg::foveated;
+
+    // 1. Gaze quaternion -> VIEW-space unit ray (+X right, +Y up, -Z forward).
+    const GazeRay fwd = gaze_direction_from_quaternion(0.0f, 0.0f, 0.0f, 1.0f, true);
+    expect(fwd.valid && fwd.tracked && near(fwd.x, 0.0f) && near(fwd.y, 0.0f) && near(fwd.z, -1.0f),
+        "identity gaze points straight ahead (0, 0, -1)");
+
+    // Yaw -20 deg around +Y looks RIGHT (+X).
+    const float half_yaw = -20.0f * 3.14159265f / 360.0f;
+    const GazeRay right20 = gaze_direction_from_quaternion(0.0f, std::sin(half_yaw), 0.0f, std::cos(half_yaw), true);
+    expect(right20.valid && right20.x > 0.33f && right20.x < 0.35f && near(right20.y, 0.0f, 1e-3f) && right20.z < -0.93f,
+        "negative Y yaw looks right (+X)");
+
+    // Pitch +15 deg around +X looks UP (+Y).
+    const float half_pitch = 15.0f * 3.14159265f / 360.0f;
+    const GazeRay up15 = gaze_direction_from_quaternion(std::sin(half_pitch), 0.0f, 0.0f, std::cos(half_pitch), true);
+    expect(up15.valid && near(up15.x, 0.0f, 1e-3f) && up15.y > 0.25f && up15.y < 0.27f && up15.z < -0.96f,
+        "positive X pitch looks up (+Y)");
+
+    // 2. Projection into Luke Ross / Streamline DLSS projection matrix (symmetric 90 deg FOV: focal=1, center=0.5).
+    std::array<float, 16> proj{};
+    proj[0] = 1.0f;
+    proj[5] = 1.0f;
+    proj[11] = -1.0f;
+    const EyeProjectionInfo pinfo = projection_info_from_matrix(proj);
+    expect(pinfo.optical_valid && pinfo.focal_valid && near(pinfo.optical_u, 0.5f) && near(pinfo.focal_x, 1.0f),
+        "projection_info_from_matrix extracts focal + optical center");
+    const EyeFovAngles empty_fov{};
+    const std::array<float, 4> id_q{0.0f, 0.0f, 0.0f, 1.0f};
+    const EyeOpticalCenter uv_fwd = project_gaze_to_eye_uv(fwd, empty_fov, id_q, false, true, pinfo);
+    const EyeOpticalCenter uv_right = project_gaze_to_eye_uv(right20, empty_fov, id_q, false, true, pinfo);
+    const EyeOpticalCenter uv_up = project_gaze_to_eye_uv(up15, empty_fov, id_q, false, true, pinfo);
+    expect(near(uv_fwd.u, 0.5f) && near(uv_fwd.v, 0.5f), "straight gaze maps to (0.5, 0.5)");
+    expect(uv_right.u > 0.65f && uv_right.u < 0.72f && near(uv_right.v, 0.5f, 1e-3f), "right gaze shifts u > 0.5");
+    expect(near(uv_up.u, 0.5f, 1e-3f) && uv_up.v > 0.34f && uv_up.v < 0.40f, "up gaze shifts v < 0.5");
+
+    // 3. Projection into canted native OpenXR eye (eye yawed +10 deg left; looking straight ahead shifts right in eye UV).
+    const EyeFovAngles sym_fov{-0.785398f, 0.785398f, 0.785398f, -0.785398f, true};
+    const float half_cant = 10.0f * 3.14159265f / 360.0f;
+    const std::array<float, 4> cant_left_q{0.0f, std::sin(half_cant), 0.0f, std::cos(half_cant)};
+    const EyeProjectionInfo no_proj{};
+    const EyeOpticalCenter uv_canted = project_gaze_to_eye_uv(fwd, sym_fov, cant_left_q, true, false, no_proj);
+    expect(uv_canted.valid && uv_canted.u > 0.58f && uv_canted.u < 0.60f,
+        "canted left eye rotates VIEW gaze into eye-local space");
+
+    // 4. Dual-speed saccade filter: fixation deadzone, instant saccade snap, 600ms blink hold, post-blink decay.
+    GazeFilterState gf{};
+    auto f0 = filter_gaze_uv(gf, 0.50f, 0.50f, true, 0.50f, 0.50f, 0.50f, 1000);
+    expect(near(f0.u, 0.50f), "filter initializes to first tracked gaze");
+    // Tiny 0.001 jitter inside deadzone -> ignored
+    auto f1 = filter_gaze_uv(gf, 0.501f, 0.501f, true, 0.50f, 0.50f, 0.50f, 1016);
+    expect(near(f1.u, 0.50f, 1e-4f), "fixation deadzone suppresses micro-jitter");
+    // Fast saccade (+0.25 UV jump) -> snaps > 90% in a single frame
+    auto f2 = filter_gaze_uv(gf, 0.75f, 0.50f, true, 0.50f, 0.50f, 0.50f, 1032);
+    expect(f2.u > 0.72f, "saccade snaps near-instantly without lag");
+    // Blink (200 ms untracked) -> holds last gaze position
+    auto f3 = filter_gaze_uv(gf, 0.50f, 0.50f, false, 0.50f, 0.50f, 0.50f, 1232);
+    expect(near(f3.u, f2.u, 1e-4f), "blink hold preserves gaze for <= 600 ms");
+    // Extended tracking loss (900 ms) -> smoothly decays toward fallback center
+    auto f4 = filter_gaze_uv(gf, 0.50f, 0.50f, false, 0.50f, 0.50f, 0.50f, 1932);
+    expect(f4.u < f2.u && f4.u > 0.50f, "extended loss smoothly decays toward fixed optical center");
+
+    // 5. Crop-shift MV delta compensation (both positive & negative MV_Scale).
+    const auto d_pos = compute_crop_shift_mv_delta(16, -8, 1.0f, 1.0f);
+    expect(near(d_pos[0], 16.0f) && near(d_pos[1], -8.0f), "MV delta with +1 scale");
+    const auto d_neg = compute_crop_shift_mv_delta(16, -8, -1.0f, -1.0f);
+    expect(near(d_neg[0], -16.0f) && near(d_neg[1], 8.0f), "MV delta with -1 scale (inverted UE/CP77 convention)");
+    const auto d_uv = compute_crop_shift_mv_delta(20, 10, -2000.0f, 1000.0f);
+    expect(near(d_uv[0], -0.01f, 1e-4f) && near(d_uv[1], 0.01f, 1e-4f), "MV delta with UV-scaled MV_Scale");
+}
+
 } // namespace
 
 int main() {
@@ -236,6 +312,7 @@ int main() {
     test_single_eye_and_sbs_layout();
     test_settings_roundtrip_and_manifests();
     test_gains_and_overlays();
+    test_dynamic_eye_tracking_math();
     if (failures > 0) {
         std::fprintf(stderr, "foveated_math_tests: %d failure(s)\n", failures);
         return EXIT_FAILURE;

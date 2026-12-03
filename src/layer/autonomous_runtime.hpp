@@ -116,6 +116,7 @@ inline void apply_runtime_settings() {
     fv.debug_box = s.foveated_debug_box;
     fv.use_optical_center = s.foveated_use_optical_center;
     fv.diagnostics = s.diagnostics;
+    fv.gaze_smoothing = s.foveated_gaze_smoothing;
     foveated::configure_if_loaded(fv);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
     applied=incoming.revision;
@@ -179,6 +180,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.foveated_fallback=fv.fallback;
     out.foveated_optical_center_valid=fv.optical_center_valid;
     out.foveated_eye_tracking_supported=fv.eye_tracking_supported;
+    out.foveated_eye_tracking_active=fv.eye_tracking_active;
     out.foveated_driver_override=fv.driver_override;
     out.foveated_eye_width=fv.eye_width;
     out.foveated_eye_height=fv.eye_height;
@@ -193,6 +195,8 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.foveated_dlss_ms=fv.dlss_foveated_ms;
     out.foveated_passes_per_frame=fv.passes_per_frame;
     out.foveated_eval_interval_ms=fv.dlss_eval_interval_ms;
+    out.foveated_gaze_u=fv.gaze_u;
+    out.foveated_gaze_v=fv.gaze_v;
     snprintf(out.foveated_message,sizeof(out.foveated_message),"%s",fv.message);
     if (nr.enabled && !nr.reason.empty()) snprintf(out.message,sizeof(out.message),"%s",nr.reason.c_str());
     const auto ingress=native_ingress::statistics();

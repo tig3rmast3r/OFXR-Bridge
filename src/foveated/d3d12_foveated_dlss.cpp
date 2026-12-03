@@ -456,6 +456,13 @@ struct EyeLane {
     int committed_periph_scale{50};
     ULONGLONG pending_change_since{};
     bool change_pending{};
+    // Phase 2 dynamic eye-tracking state & previous crop origin for MV delta compensation.
+    GazeFilterState gaze_filter{};
+    bool has_prev_crop{};
+    std::uint32_t prev_center_rx{};
+    std::uint32_t prev_center_ry{};
+    std::uint32_t prev_center_mv_ox{};
+    std::uint32_t prev_center_mv_oy{};
 };
 
 struct DeviceContext {
@@ -647,6 +654,9 @@ struct EngineState {
     bool fallback{};
     bool driver_override_checked{};
     bool driver_override{};
+    bool eye_tracking_active{};
+    float gaze_u{0.5f};
+    float gaze_v{0.5f};
     std::uint32_t eye_width{};
     std::uint32_t eye_height{};
     std::uint32_t center_w_px{};
@@ -1024,6 +1034,7 @@ void d3d12_configure(const RuntimeConfig* config) noexcept {
     std::scoped_lock lock(s.mutex);
     const bool was_enabled = s.config.enabled;
     s.config = *config;
+    set_eye_tracking_requested(s.config.mode == 1);
     if (s.config.enabled && !s.driver_override_checked) {
         s.driver_override_checked = true;
         s.driver_override = detect_driver_dlss_sr_override_once();
@@ -1037,6 +1048,7 @@ void d3d12_configure(const RuntimeConfig* config) noexcept {
         s.lanes.clear();
         s.active = false;
         s.fallback = false;
+        s.eye_tracking_active = false;
         s.message.clear();
     }
 }
@@ -1050,6 +1062,9 @@ void d3d12_query_status(RuntimeTelemetry* out) noexcept {
     out->active = recent;
     out->fallback = s.fallback;
     out->driver_override = s.driver_override;
+    out->eye_tracking_active = recent && s.eye_tracking_active;
+    out->gaze_u = s.gaze_u;
+    out->gaze_v = s.gaze_v;
     out->eye_width = s.eye_width;
     out->eye_height = s.eye_height;
     out->center_width_px = s.center_w_px;
@@ -1320,29 +1335,83 @@ bool d3d12_evaluate(
                 lane.change_pending = false;
             }
 
+            const bool dynamic_mode = (s.config.mode == 1);
             BoxParams bp{};
             bp.center_width = lane.committed_width;
             bp.center_height = lane.committed_height;
-            bp.offset_x = s.config.offset_x;
-            bp.offset_y = s.config.offset_y;
+            bp.offset_x = dynamic_mode ? 0.0f : s.config.offset_x;
+            bp.offset_y = dynamic_mode ? 0.0f : s.config.offset_y;
             bp.transition = s.config.transition;
             bp.history_guard = lane.committed_guard;
             bp.periphery_scale = lane.committed_periph_scale;
-            bp.use_optical_center = s.config.use_optical_center;
+            bp.use_optical_center = dynamic_mode ? true : s.config.use_optical_center;
 
-            // Choose the optical center in DLSS buffer space (not post-crop swapchain space):
+            // Fixed fallback optical center in DLSS buffer space (not post-crop swapchain space):
             // - If the game's DLSS projection matrix supplied an exact optical center, use it.
             // - For Luke Ross R.E.A.L. VR, the game renders a symmetric DLSS buffer (0.5, 0.5)
             //   and crops the asymmetric OpenXR eye FOV afterward; applying XrFovf before the
             //   crop double-shifts left eye right and right eye left.
             // - For native VR / UEVR titles rendering the OpenXR frustum directly, use XrFovf.
-            EyeOpticalCenter eye_optical{};
+            EyeOpticalCenter fixed_optical{};
             if (meta.dlss_optical_valid) {
-                eye_optical = {meta.dlss_optical_u, meta.dlss_optical_v, true};
+                fixed_optical = {meta.dlss_optical_u, meta.dlss_optical_v, true};
             } else if (meta.luke_detected) {
-                eye_optical = {0.5f, 0.5f, true};
+                fixed_optical = {0.5f, 0.5f, true};
             } else {
-                eye_optical = xr_geom.optical[static_cast<std::size_t>(eye_idx)];
+                fixed_optical = xr_geom.optical[static_cast<std::size_t>(eye_idx)];
+            }
+            const float fb_u = (s.config.use_optical_center && fixed_optical.valid) ? fixed_optical.u : 0.5f;
+            const float fb_v = (s.config.use_optical_center && fixed_optical.valid) ? fixed_optical.v : 0.5f;
+
+            EyeOpticalCenter eye_optical = fixed_optical;
+            if (dynamic_mode) {
+                const bool fresh_tracked =
+                    xr_geom.gaze.valid && xr_geom.gaze.tracked &&
+                    xr_geom.gaze_sample_ms != 0 && now_ms >= xr_geom.gaze_sample_ms &&
+                    (now_ms - xr_geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
+                EyeProjectionInfo dlss_proj{};
+                dlss_proj.optical_valid = meta.dlss_optical_valid;
+                dlss_proj.optical_u = meta.dlss_optical_u;
+                dlss_proj.optical_v = meta.dlss_optical_v;
+                dlss_proj.focal_valid = meta.dlss_focal_valid;
+                dlss_proj.focal_x = meta.dlss_focal_x;
+                dlss_proj.focal_y = meta.dlss_focal_y;
+
+                EyeOpticalCenter raw_gaze{};
+                if (fresh_tracked) {
+                    raw_gaze = project_gaze_to_eye_uv(
+                        xr_geom.gaze,
+                        xr_geom.fov[static_cast<std::size_t>(eye_idx)],
+                        xr_geom.eye_orient_view[static_cast<std::size_t>(eye_idx)],
+                        xr_geom.eye_orient_valid,
+                        meta.luke_detected,
+                        dlss_proj);
+                }
+                const EyeOpticalCenter filtered = filter_gaze_uv(
+                    lane.gaze_filter,
+                    raw_gaze.u, raw_gaze.v,
+                    fresh_tracked && raw_gaze.valid,
+                    fb_u, fb_v,
+                    s.config.gaze_smoothing,
+                    now_ms);
+                // In Dynamic mode, horizontal/vertical offset act as unmirrored eye-tracker calibration nudges.
+                eye_optical.u = std::clamp(filtered.u + std::clamp(s.config.offset_x, -0.25f, 0.25f), 0.05f, 0.95f);
+                eye_optical.v = std::clamp(filtered.v + std::clamp(s.config.offset_y, -0.25f, 0.25f), 0.05f, 0.95f);
+                eye_optical.valid = true;
+
+                if (pass == 0) {
+                    const bool live_lock =
+                        xr_geom.gaze.valid && xr_geom.gaze_sample_ms != 0 &&
+                        now_ms >= xr_geom.gaze_sample_ms &&
+                        (now_ms - xr_geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
+                    s.eye_tracking_active = live_lock;
+                    s.gaze_u = eye_optical.u;
+                    s.gaze_v = eye_optical.v;
+                }
+            } else if (pass == 0) {
+                s.eye_tracking_active = false;
+                s.gaze_u = fb_u;
+                s.gaze_v = fb_v;
             }
 
             const EyeFoveatedLayout layout = compute_eye_layout(
@@ -1371,6 +1440,7 @@ bool d3d12_evaluate(
                 set_fallback_status(s, "Fallback: center DLSS feature creation failed");
                 return false;
             }
+            if (created_center) lane.has_prev_crop = false;
             if (created_center || lane.center.needs_reset) any_created_or_reset = true;
 
             const bool periph_needs_pack =
@@ -1415,6 +1485,34 @@ bool d3d12_evaluate(
             const std::uint32_t rel_ry = layout.center_render_y - c_sub_y;
             const std::uint32_t eye_rel_x = layout.eye_render_x - c_sub_x;
             const std::uint32_t eye_rel_y = layout.eye_render_y - c_sub_y;
+            const std::uint32_t mv_crop_x = static_cast<std::uint32_t>(std::lround(layout.eval_u0 * layout.eye_output_w));
+            const std::uint32_t mv_crop_y = static_cast<std::uint32_t>(std::lround(layout.eval_v0 * layout.eye_output_h));
+
+            // Frame-to-frame crop origin delta -> additive MV compensation so DLSS temporal
+            // history tracks moving crops seamlessly during Dynamic eye-tracked gaze shifts.
+            const float caller_mv_scale_x = get_or<float>(caller_params, NVSDK_NGX_Parameter_MV_Scale_X, 1.0f);
+            const float caller_mv_scale_y = get_or<float>(caller_params, NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
+            std::array<float, 2> mv_delta_render{0.0f, 0.0f};
+            std::array<float, 2> mv_delta_full{0.0f, 0.0f};
+            if (lane.has_prev_crop && !lane.center.needs_reset) {
+                const int dx_r = static_cast<int>(layout.center_render_x) - static_cast<int>(lane.prev_center_rx);
+                const int dy_r = static_cast<int>(layout.center_render_y) - static_cast<int>(lane.prev_center_ry);
+                if (std::abs(dx_r) >= static_cast<int>(layout.center_render_w) ||
+                    std::abs(dy_r) >= static_cast<int>(layout.center_render_h)) {
+                    // Extreme teleport jump with zero history overlap -> clean DLSS reset.
+                    lane.center.needs_reset = true;
+                } else {
+                    mv_delta_render = compute_crop_shift_mv_delta(dx_r, dy_r, caller_mv_scale_x, caller_mv_scale_y);
+                    const int dx_o = static_cast<int>(mv_crop_x) - static_cast<int>(lane.prev_center_mv_ox);
+                    const int dy_o = static_cast<int>(mv_crop_y) - static_cast<int>(lane.prev_center_mv_oy);
+                    mv_delta_full = compute_crop_shift_mv_delta(dx_o, dy_o, caller_mv_scale_x, caller_mv_scale_y);
+                }
+            }
+            lane.has_prev_crop = true;
+            lane.prev_center_rx = layout.center_render_x;
+            lane.prev_center_ry = layout.center_render_y;
+            lane.prev_center_mv_ox = mv_crop_x;
+            lane.prev_center_mv_oy = mv_crop_y;
 
             ID3D12DescriptorHeap* heaps[] = {s.dev_ctx.srv_uav_heap.Get()};
             list->SetDescriptorHeaps(1, heaps);
@@ -1467,6 +1565,8 @@ bool d3d12_evaluate(
                     pc.src_bias_max[0] = static_cast<std::uint32_t>(bd.Width) - 1u;
                     pc.src_bias_max[1] = static_cast<std::uint32_t>(bd.Height) - 1u;
                 }
+                pc.mv_delta[0] = mv_delta_render[0];
+                pc.mv_delta[1] = mv_delta_render[1];
                 pc.flags = (use_bias ? 1u : 0u) | (mv_low_res ? 0u : 2u);
 
                 list->SetComputeRootSignature(s.dev_ctx.pipelines.pack_rs.Get());
@@ -1492,14 +1592,14 @@ bool d3d12_evaluate(
                 pc.dst_size[0] = layout.center_out_w;
                 pc.dst_size[1] = layout.center_out_h;
                 const std::uint32_t mv_eye_x = m_sub_x + (is_sbs && eye_idx == 1 ? layout.eye_output_w : 0u);
-                const std::uint32_t mv_crop_x = static_cast<std::uint32_t>(std::lround(layout.eval_u0 * layout.eye_output_w));
-                const std::uint32_t mv_crop_y = static_cast<std::uint32_t>(std::lround(layout.eval_v0 * layout.eye_output_h));
                 pc.src_mv_origin[0] = mv_eye_x + mv_crop_x;
                 pc.src_mv_origin[1] = m_sub_y + mv_crop_y;
                 pc.src_mv_extent[0] = layout.center_out_w;
                 pc.src_mv_extent[1] = layout.center_out_h;
                 pc.src_mv_max[0] = static_cast<std::uint32_t>(m_desc.Width) - 1u;
                 pc.src_mv_max[1] = static_cast<std::uint32_t>(m_desc.Height) - 1u;
+                pc.mv_delta[0] = mv_delta_full[0];
+                pc.mv_delta[1] = mv_delta_full[1];
 
                 list->SetComputeRootSignature(s.dev_ctx.pipelines.pack_rs.Get());
                 list->SetPipelineState(s.dev_ctx.pipelines.pack_mv_full_pso.Get());
@@ -1752,6 +1852,16 @@ bool d3d12_evaluate(
                 (base_us << 32) | (fov_us & 0xffffffffull),
                 (int_us << 32) | ((std::uint64_t(s.baseline_ring_count) & 0xffffull) << 16) | (s.foveated_ring_count & 0xffffull),
                 (std::uint64_t(s.timed_render_w_q) << 32) | s.timed_out_w);
+        }
+        if (s.config.diagnostics && s.config.mode == 1 && (s.foveated_evals <= 4 || s.foveated_evals % 300 == 0)) {
+            const auto gu_milli = static_cast<std::uint64_t>(std::clamp(s.gaze_u, 0.0f, 1.0f) * 1000.0f);
+            const auto gv_milli = static_cast<std::uint64_t>(std::clamp(s.gaze_v, 0.0f, 1.0f) * 1000.0f);
+            diag_log(s, "foveated_gaze",
+                (std::uint64_t(xr_geom.eye_tracking_supported ? 1u : 0u) << 2) |
+                (std::uint64_t(s.eye_tracking_active ? 1u : 0u) << 1) |
+                (meta.dlss_focal_valid ? 1u : 0u),
+                (gu_milli << 32) | gv_milli,
+                (std::uint64_t(preps[0].layout.center_render_x) << 32) | preps[0].layout.center_render_y);
         }
         *out_ngx_result = NVSDK_NGX_Result_Success;
         return true;

@@ -1504,11 +1504,16 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     if (info.luke_detected) {
         const auto cam = native_ingress::streamline_camera::current(false);
         if (cam.valid) {
-            const auto center = foveated::optical_center_from_projection(cam.projection);
-            if (center.valid) {
+            const auto proj = foveated::projection_info_from_matrix(cam.projection);
+            if (proj.optical_valid) {
                 info.dlss_optical_valid = true;
-                info.dlss_optical_u = center.u;
-                info.dlss_optical_v = center.v;
+                info.dlss_optical_u = proj.optical_u;
+                info.dlss_optical_v = proj.optical_v;
+            }
+            if (proj.focal_valid) {
+                info.dlss_focal_valid = true;
+                info.dlss_focal_x = proj.focal_x;
+                info.dlss_focal_y = proj.focal_y;
             }
         }
     }

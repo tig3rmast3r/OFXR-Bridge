@@ -27,6 +27,7 @@ struct RuntimeConfig {
     bool debug_box{};
     bool use_optical_center{true};
     bool diagnostics{};
+    float gaze_smoothing{0.35f};   // 0.00 .. 0.90 (Dynamic mode fixation smoothing; saccades stay instant)
 };
 
 // Plain-data telemetry snapshot returned by the foveated layer DLL.
@@ -37,6 +38,7 @@ struct RuntimeTelemetry {
     bool fallback{};
     bool optical_center_valid{};
     bool eye_tracking_supported{};
+    bool eye_tracking_active{};    // live tracked gaze ray from XR_EXT_eye_gaze_interaction
     bool driver_override{};
     std::uint32_t eye_width{};
     std::uint32_t eye_height{};
@@ -51,6 +53,8 @@ struct RuntimeTelemetry {
     float dlss_foveated_ms{};      // P25 uncontended GPU ms of foveated split-pass (pack + DLSS + composite)
     std::uint32_t passes_per_frame{1u}; // 1 for Luke AER / SBS, 2 for per-eye stereo
     float dlss_eval_interval_ms{}; // rolling average wall-clock interval between DLSS evaluations
+    float gaze_u{0.5f};            // filtered gaze U in [0, 1] (for live UI preview)
+    float gaze_v{0.5f};            // filtered gaze V in [0, 1] (for live UI preview)
     char message[128]{};
 };
 
@@ -85,6 +89,9 @@ struct SourceFeatureInfo {
     bool dlss_optical_valid{}; // exact optical center projected from game's DLSS view_to_clip
     float dlss_optical_u{0.5f};
     float dlss_optical_v{0.5f};
+    bool dlss_focal_valid{};   // exact horizontal/vertical focal lengths from game's DLSS view_to_clip
+    float dlss_focal_x{};
+    float dlss_focal_y{};
 };
 
 // Exported C-ABI table retrieved from XR_APILAYER_OFXR_foveated.dll via

@@ -20,22 +20,61 @@ namespace {
 
 constexpr char kLayerName[] = "XR_APILAYER_OFXR_foveated";
 constexpr XrVersion kLayerApiVersion = XR_MAKE_VERSION(1, 0, 0);
+constexpr char kEyeGazeProfilePath[] = "/interaction_profiles/ext/eye_gaze_interaction";
+constexpr char kEyeGazePosePath[] = "/user/eyes_ext/input/gaze_ext/pose";
 
 struct InstanceDispatch {
+    XrInstance instance{XR_NULL_HANDLE};
     PFN_xrGetInstanceProcAddr next_get_proc_addr{};
     PFN_xrDestroyInstance destroy_instance{};
+    PFN_xrGetSystemProperties get_system_properties{};
     PFN_xrCreateSession create_session{};
     PFN_xrDestroySession destroy_session{};
     PFN_xrLocateViews locate_views{};
     PFN_xrEndFrame end_frame{};
+
+    // XR_EXT_eye_gaze_interaction action & space plumbing
+    PFN_xrStringToPath string_to_path{};
+    PFN_xrCreateActionSet create_action_set{};
+    PFN_xrDestroyActionSet destroy_action_set{};
+    PFN_xrCreateAction create_action{};
+    PFN_xrDestroyAction destroy_action{};
+    PFN_xrCreateActionSpace create_action_space{};
+    PFN_xrCreateReferenceSpace create_reference_space{};
+    PFN_xrDestroySpace destroy_space{};
+    PFN_xrSuggestInteractionProfileBindings suggest_bindings{};
+    PFN_xrAttachSessionActionSets attach_action_sets{};
+    PFN_xrSyncActions sync_actions{};
+    PFN_xrLocateSpace locate_space{};
+
+    bool eye_gaze_ext_enabled{};
+    XrActionSet gaze_action_set{XR_NULL_HANDLE};
+    XrAction gaze_action{XR_NULL_HANDLE};
+    XrPath eye_gaze_profile_path{XR_NULL_PATH};
+    XrPath eye_gaze_pose_path{XR_NULL_PATH};
+};
+
+struct SessionRecord {
+    std::shared_ptr<InstanceDispatch> dispatch;
+    std::mutex mutex;
+    bool system_supports_gaze{};
+    bool gaze_attached{};
+    bool lazy_attach_attempted{};
+    bool view_orient_probed{};
+    XrSpace gaze_space{XR_NULL_HANDLE};
+    XrSpace view_space{XR_NULL_HANDLE};
+    std::uint64_t end_frame_count{};
+    std::uint64_t frame_counter{1u};
+    std::uint64_t last_synced_frame{};
 };
 
 struct LayerGlobals {
     std::mutex mutex;
     std::unordered_map<XrInstance, std::shared_ptr<InstanceDispatch>> instances;
-    std::unordered_map<XrSession, std::shared_ptr<InstanceDispatch>> sessions;
+    std::unordered_map<XrSession, std::shared_ptr<SessionRecord>> sessions;
     XrEyeGeometry geometry{};
     std::atomic_bool layer_negotiated{false};
+    std::atomic_bool eye_tracking_requested{false};
 };
 
 // Leaked intentionally so no static destructor runs under Windows loader lock.
@@ -86,6 +125,8 @@ void update_eye_fov(int eye, const XrFovf& fov) noexcept {
     if (!center.valid) return;
     std::scoped_lock lock(globals().mutex);
     globals().geometry.optical[static_cast<std::size_t>(eye)] = center;
+    globals().geometry.fov[static_cast<std::size_t>(eye)] = EyeFovAngles{
+        fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown, true};
 }
 
 std::shared_ptr<InstanceDispatch> find_instance(XrInstance instance) noexcept {
@@ -94,15 +135,168 @@ std::shared_ptr<InstanceDispatch> find_instance(XrInstance instance) noexcept {
     return it == globals().instances.end() ? nullptr : it->second;
 }
 
-std::shared_ptr<InstanceDispatch> find_session(XrSession session) noexcept {
+std::shared_ptr<SessionRecord> find_session(XrSession session) noexcept {
     std::scoped_lock lock(globals().mutex);
     const auto it = globals().sessions.find(session);
     return it == globals().sessions.end() ? nullptr : it->second;
 }
 
+void setup_instance_gaze_actions(InstanceDispatch& d) noexcept {
+    if (!d.eye_gaze_ext_enabled ||
+        !d.string_to_path || !d.create_action_set || !d.create_action || !d.suggest_bindings) {
+        return;
+    }
+    if (XR_FAILED(d.string_to_path(d.instance, kEyeGazeProfilePath, &d.eye_gaze_profile_path)) ||
+        XR_FAILED(d.string_to_path(d.instance, kEyeGazePosePath, &d.eye_gaze_pose_path))) {
+        return;
+    }
+
+    XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strncpy(asci.actionSetName, "ofxr_foveated_gaze", sizeof(asci.actionSetName) - 1);
+    std::strncpy(asci.localizedActionSetName, "OFXR Foveated Eye Gaze", sizeof(asci.localizedActionSetName) - 1);
+    asci.priority = 0;
+    if (XR_FAILED(d.create_action_set(d.instance, &asci, &d.gaze_action_set)) ||
+        d.gaze_action_set == XR_NULL_HANDLE) {
+        d.gaze_action_set = XR_NULL_HANDLE;
+        return;
+    }
+
+    XrActionCreateInfo aci{XR_TYPE_ACTION_CREATE_INFO};
+    std::strncpy(aci.actionName, "eye_gaze", sizeof(aci.actionName) - 1);
+    std::strncpy(aci.localizedActionName, "Eye Gaze", sizeof(aci.localizedActionName) - 1);
+    aci.actionType = XR_ACTION_TYPE_POSE_INPUT;
+    if (XR_FAILED(d.create_action(d.gaze_action_set, &aci, &d.gaze_action)) ||
+        d.gaze_action == XR_NULL_HANDLE) {
+        if (d.destroy_action_set) d.destroy_action_set(d.gaze_action_set);
+        d.gaze_action_set = XR_NULL_HANDLE;
+        d.gaze_action = XR_NULL_HANDLE;
+        return;
+    }
+
+    XrActionSuggestedBinding binding{d.gaze_action, d.eye_gaze_pose_path};
+    XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    suggested.interactionProfile = d.eye_gaze_profile_path;
+    suggested.countSuggestedBindings = 1;
+    suggested.suggestedBindings = &binding;
+    static_cast<void>(d.suggest_bindings(d.instance, &suggested));
+}
+
+void cleanup_session_gaze(SessionRecord& rec) noexcept {
+    std::scoped_lock lock(rec.mutex);
+    if (rec.dispatch && rec.dispatch->destroy_space) {
+        if (rec.gaze_space != XR_NULL_HANDLE) {
+            rec.dispatch->destroy_space(rec.gaze_space);
+            rec.gaze_space = XR_NULL_HANDLE;
+        }
+        if (rec.view_space != XR_NULL_HANDLE) {
+            rec.dispatch->destroy_space(rec.view_space);
+            rec.view_space = XR_NULL_HANDLE;
+        }
+    }
+}
+
+void probe_static_view_orientations(
+    XrSession session,
+    SessionRecord& rec,
+    XrTime display_time) noexcept {
+    if (rec.view_orient_probed || display_time <= 0 ||
+        rec.view_space == XR_NULL_HANDLE || !rec.dispatch || !rec.dispatch->locate_views) {
+        return;
+    }
+    rec.view_orient_probed = true;
+    XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+    li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    li.displayTime = display_time;
+    li.space = rec.view_space;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView views[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t count = 0;
+    if (XR_SUCCEEDED(rec.dispatch->locate_views(session, &li, &vs, 2, &count, views)) && count >= 2 &&
+        (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0) {
+        std::scoped_lock glock(globals().mutex);
+        for (int e = 0; e < 2; ++e) {
+            const auto& q = views[e].pose.orientation;
+            globals().geometry.eye_orient_view[static_cast<std::size_t>(e)] = {q.x, q.y, q.z, q.w};
+        }
+        globals().geometry.eye_orient_valid = true;
+    }
+}
+
+void poll_eye_gaze_if_needed(
+    XrSession session,
+    SessionRecord& rec,
+    XrTime display_time) noexcept {
+    if (!globals().eye_tracking_requested.load(std::memory_order_acquire)) return;
+    if (display_time <= 0) return;
+
+    auto& d = *rec.dispatch;
+    if (!d.locate_space) return;
+
+    std::scoped_lock lock(rec.mutex);
+    if (!rec.system_supports_gaze ||
+        rec.gaze_space == XR_NULL_HANDLE ||
+        rec.view_space == XR_NULL_HANDLE) {
+        return;
+    }
+
+    // Cache static canted eye orientations relative to VIEW space once.
+    probe_static_view_orientations(session, rec, display_time);
+
+    // Non-controller apps (e.g. Luke Ross R.E.A.L. VR) may never call xrAttachSessionActionSets.
+    // After 5 rendered frames (well past any app's startup attach phase), lazily attach our set.
+    if (!rec.gaze_attached && !rec.lazy_attach_attempted &&
+        rec.end_frame_count >= 5u && d.attach_action_sets && d.gaze_action_set != XR_NULL_HANDLE) {
+        rec.lazy_attach_attempted = true;
+        XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        ai.countActionSets = 1;
+        ai.actionSets = &d.gaze_action_set;
+        const XrResult ar = d.attach_action_sets(session, &ai);
+        if (XR_SUCCEEDED(ar)) {
+            rec.gaze_attached = true;
+        }
+    }
+
+    if (!rec.gaze_attached) return;
+
+    // Sync our eye-gaze action set if the app hasn't already triggered a piggybacked sync this frame.
+    if (rec.last_synced_frame != rec.frame_counter && d.sync_actions && d.gaze_action_set != XR_NULL_HANDLE) {
+        XrActiveActionSet active{d.gaze_action_set, XR_NULL_PATH};
+        XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
+        si.countActiveActionSets = 1;
+        si.activeActionSets = &active;
+        static_cast<void>(d.sync_actions(session, &si));
+        rec.last_synced_frame = rec.frame_counter;
+    }
+
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    const XrResult lr = d.locate_space(rec.gaze_space, rec.view_space, display_time, &loc);
+    if (XR_SUCCEEDED(lr) && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+        const bool tracked = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0;
+        const GazeRay ray = gaze_direction_from_quaternion(
+            loc.pose.orientation.x,
+            loc.pose.orientation.y,
+            loc.pose.orientation.z,
+            loc.pose.orientation.w,
+            tracked);
+        if (ray.valid) {
+            std::scoped_lock glock(globals().mutex);
+            globals().geometry.gaze = ray;
+            if (ray.tracked) {
+                globals().geometry.gaze_sample_ms = GetTickCount64();
+            }
+            return;
+        }
+    }
+
+    // Mark untracked when locate_space fails or eye tracker loses lock (e.g. during a blink).
+    std::scoped_lock glock(globals().mutex);
+    globals().geometry.gaze.tracked = false;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_instance(XrInstance instance) {
     try {
         std::shared_ptr<InstanceDispatch> dispatch;
+        std::vector<std::shared_ptr<SessionRecord>> orphaned_sessions;
         {
             std::scoped_lock lock(globals().mutex);
             const auto it = globals().instances.find(instance);
@@ -111,8 +305,25 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_instance(XrInstance instance) {
                 globals().instances.erase(it);
             }
             for (auto sit = globals().sessions.begin(); sit != globals().sessions.end();) {
-                if (sit->second == dispatch) sit = globals().sessions.erase(sit);
-                else ++sit;
+                if (sit->second && sit->second->dispatch == dispatch) {
+                    orphaned_sessions.push_back(sit->second);
+                    sit = globals().sessions.erase(sit);
+                } else {
+                    ++sit;
+                }
+            }
+        }
+        for (auto& rec : orphaned_sessions) {
+            cleanup_session_gaze(*rec);
+        }
+        if (dispatch) {
+            if (dispatch->gaze_action != XR_NULL_HANDLE && dispatch->destroy_action) {
+                dispatch->destroy_action(dispatch->gaze_action);
+                dispatch->gaze_action = XR_NULL_HANDLE;
+            }
+            if (dispatch->gaze_action_set != XR_NULL_HANDLE && dispatch->destroy_action_set) {
+                dispatch->destroy_action_set(dispatch->gaze_action_set);
+                dispatch->gaze_action_set = XR_NULL_HANDLE;
             }
         }
         if (!dispatch || !dispatch->destroy_instance) return XR_ERROR_HANDLE_INVALID;
@@ -131,8 +342,45 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_session(
         if (!dispatch || !dispatch->create_session) return XR_ERROR_HANDLE_INVALID;
         const XrResult result = dispatch->create_session(instance, create_info, session);
         if (XR_SUCCEEDED(result) && session && *session != XR_NULL_HANDLE) {
+            auto rec = std::make_shared<SessionRecord>();
+            rec->dispatch = dispatch;
+
+            // Query hardware/runtime support for XR_EXT_eye_gaze_interaction on this systemId.
+            bool system_supports_gaze = false;
+            if (dispatch->eye_gaze_ext_enabled && create_info && dispatch->get_system_properties) {
+                XrSystemEyeGazeInteractionPropertiesEXT gaze_props{
+                    XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+                XrSystemProperties sys_props{XR_TYPE_SYSTEM_PROPERTIES};
+                sys_props.next = &gaze_props;
+                if (XR_SUCCEEDED(dispatch->get_system_properties(instance, create_info->systemId, &sys_props))) {
+                    system_supports_gaze = (gaze_props.supportsEyeGazeInteraction == XR_TRUE);
+                }
+            }
+
+            if (system_supports_gaze &&
+                dispatch->gaze_action != XR_NULL_HANDLE &&
+                dispatch->create_action_space &&
+                dispatch->create_reference_space) {
+                XrActionSpaceCreateInfo asci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+                asci.action = dispatch->gaze_action;
+                asci.subactionPath = XR_NULL_PATH;
+                asci.poseInActionSpace.orientation.w = 1.0f;
+
+                XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+                rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+                rsci.poseInReferenceSpace.orientation.w = 1.0f;
+
+                if (XR_SUCCEEDED(dispatch->create_action_space(*session, &asci, &rec->gaze_space)) &&
+                    XR_SUCCEEDED(dispatch->create_reference_space(*session, &rsci, &rec->view_space))) {
+                    rec->system_supports_gaze = true;
+                } else {
+                    cleanup_session_gaze(*rec);
+                }
+            }
+
             std::scoped_lock lock(globals().mutex);
-            globals().sessions[*session] = dispatch;
+            globals().sessions[*session] = rec;
+            globals().geometry.eye_tracking_supported = rec->system_supports_gaze;
         }
         return result;
     } catch (...) {
@@ -142,17 +390,132 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_session(
 
 XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_session(XrSession session) {
     try {
-        std::shared_ptr<InstanceDispatch> dispatch;
+        std::shared_ptr<SessionRecord> rec;
         {
             std::scoped_lock lock(globals().mutex);
             const auto it = globals().sessions.find(session);
             if (it != globals().sessions.end()) {
-                dispatch = it->second;
+                rec = it->second;
                 globals().sessions.erase(it);
             }
         }
-        if (!dispatch || !dispatch->destroy_session) return XR_ERROR_HANDLE_INVALID;
-        return dispatch->destroy_session(session);
+        if (rec) cleanup_session_gaze(*rec);
+        if (!rec || !rec->dispatch || !rec->dispatch->destroy_session) return XR_ERROR_HANDLE_INVALID;
+        return rec->dispatch->destroy_session(session);
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_suggest_bindings(
+    XrInstance instance,
+    const XrInteractionProfileSuggestedBinding* suggested_bindings) {
+    try {
+        const auto dispatch = find_instance(instance);
+        if (!dispatch || !dispatch->suggest_bindings) return XR_ERROR_HANDLE_INVALID;
+        // If the app itself suggests bindings for eye_gaze_interaction, keep our binding attached too.
+        if (suggested_bindings &&
+            dispatch->gaze_action != XR_NULL_HANDLE &&
+            dispatch->eye_gaze_profile_path != XR_NULL_PATH &&
+            suggested_bindings->interactionProfile == dispatch->eye_gaze_profile_path) {
+            std::vector<XrActionSuggestedBinding> merged;
+            merged.reserve(suggested_bindings->countSuggestedBindings + 1u);
+            bool already_present = false;
+            if (suggested_bindings->suggestedBindings) {
+                for (uint32_t i = 0; i < suggested_bindings->countSuggestedBindings; ++i) {
+                    const auto& b = suggested_bindings->suggestedBindings[i];
+                    if (b.action == dispatch->gaze_action) already_present = true;
+                    merged.push_back(b);
+                }
+            }
+            if (!already_present) {
+                merged.push_back(XrActionSuggestedBinding{dispatch->gaze_action, dispatch->eye_gaze_pose_path});
+            }
+            XrInteractionProfileSuggestedBinding copy = *suggested_bindings;
+            copy.countSuggestedBindings = static_cast<uint32_t>(merged.size());
+            copy.suggestedBindings = merged.data();
+            const XrResult r = dispatch->suggest_bindings(instance, &copy);
+            if (XR_SUCCEEDED(r)) return r;
+        }
+        return dispatch->suggest_bindings(instance, suggested_bindings);
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_attach_action_sets(
+    XrSession session,
+    const XrSessionActionSetsAttachInfo* attach_info) {
+    try {
+        const auto rec = find_session(session);
+        if (!rec || !rec->dispatch || !rec->dispatch->attach_action_sets) return XR_ERROR_HANDLE_INVALID;
+        auto& d = *rec->dispatch;
+
+        if (attach_info && rec->system_supports_gaze && d.gaze_action_set != XR_NULL_HANDLE) {
+            std::vector<XrActionSet> merged;
+            merged.reserve(attach_info->countActionSets + 1u);
+            bool already_present = false;
+            if (attach_info->actionSets) {
+                for (uint32_t i = 0; i < attach_info->countActionSets; ++i) {
+                    if (attach_info->actionSets[i] == d.gaze_action_set) already_present = true;
+                    merged.push_back(attach_info->actionSets[i]);
+                }
+            }
+            if (!already_present) merged.push_back(d.gaze_action_set);
+            XrSessionActionSetsAttachInfo copy = *attach_info;
+            copy.countActionSets = static_cast<uint32_t>(merged.size());
+            copy.actionSets = merged.data();
+            const XrResult r = d.attach_action_sets(session, &copy);
+            if (XR_SUCCEEDED(r)) {
+                std::scoped_lock lock(rec->mutex);
+                rec->gaze_attached = true;
+                rec->lazy_attach_attempted = true;
+                return r;
+            }
+        }
+        return d.attach_action_sets(session, attach_info);
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_sync_actions(
+    XrSession session,
+    const XrActionsSyncInfo* sync_info) {
+    try {
+        const auto rec = find_session(session);
+        if (!rec || !rec->dispatch || !rec->dispatch->sync_actions) return XR_ERROR_HANDLE_INVALID;
+        auto& d = *rec->dispatch;
+
+        bool piggyback = false;
+        if (sync_info &&
+            globals().eye_tracking_requested.load(std::memory_order_acquire) &&
+            d.gaze_action_set != XR_NULL_HANDLE) {
+            std::scoped_lock lock(rec->mutex);
+            piggyback = rec->gaze_attached;
+        }
+        if (piggyback) {
+            std::vector<XrActiveActionSet> merged;
+            merged.reserve(sync_info->countActiveActionSets + 1u);
+            bool already_present = false;
+            if (sync_info->activeActionSets) {
+                for (uint32_t i = 0; i < sync_info->countActiveActionSets; ++i) {
+                    if (sync_info->activeActionSets[i].actionSet == d.gaze_action_set) already_present = true;
+                    merged.push_back(sync_info->activeActionSets[i]);
+                }
+            }
+            if (!already_present) merged.push_back(XrActiveActionSet{d.gaze_action_set, XR_NULL_PATH});
+            XrActionsSyncInfo copy = *sync_info;
+            copy.countActiveActionSets = static_cast<uint32_t>(merged.size());
+            copy.activeActionSets = merged.data();
+            const XrResult r = d.sync_actions(session, &copy);
+            if (XR_SUCCEEDED(r)) {
+                std::scoped_lock lock(rec->mutex);
+                rec->last_synced_frame = rec->frame_counter;
+                return r;
+            }
+        }
+        return d.sync_actions(session, sync_info);
     } catch (...) {
         return XR_ERROR_RUNTIME_FAILURE;
     }
@@ -166,15 +529,16 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_locate_views(
     uint32_t* view_count_output,
     XrView* views) {
     try {
-        const auto dispatch = find_session(session);
-        if (!dispatch || !dispatch->locate_views) return XR_ERROR_HANDLE_INVALID;
-        const XrResult result = dispatch->locate_views(
+        const auto rec = find_session(session);
+        if (!rec || !rec->dispatch || !rec->dispatch->locate_views) return XR_ERROR_HANDLE_INVALID;
+        const XrResult result = rec->dispatch->locate_views(
             session, view_locate_info, view_state, view_capacity_input, view_count_output, views);
         if (XR_SUCCEEDED(result) && view_locate_info &&
             view_locate_info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
             views && view_count_output && *view_count_output >= 2 && view_capacity_input >= 2) {
             update_eye_fov(0, views[0].fov);
             update_eye_fov(1, views[1].fov);
+            poll_eye_gaze_if_needed(session, *rec, view_locate_info->displayTime);
         }
         return result;
     } catch (...) {
@@ -186,8 +550,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
     XrSession session,
     const XrFrameEndInfo* frame_end_info) {
     try {
-        const auto dispatch = find_session(session);
-        if (!dispatch || !dispatch->end_frame) return XR_ERROR_HANDLE_INVALID;
+        const auto rec = find_session(session);
+        if (!rec || !rec->dispatch || !rec->dispatch->end_frame) return XR_ERROR_HANDLE_INVALID;
         if (frame_end_info && frame_end_info->layers) {
             for (uint32_t i = 0; i < frame_end_info->layerCount; ++i) {
                 const auto* header = frame_end_info->layers[i];
@@ -200,7 +564,15 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                 }
             }
         }
-        return dispatch->end_frame(session, frame_end_info);
+        {
+            std::scoped_lock lock(rec->mutex);
+            ++rec->end_frame_count;
+            ++rec->frame_counter;
+        }
+        if (frame_end_info && frame_end_info->displayTime > 0) {
+            poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
+        }
+        return rec->dispatch->end_frame(session, frame_end_info);
     } catch (...) {
         return XR_ERROR_RUNTIME_FAILURE;
     }
@@ -230,6 +602,18 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_get_instance_proc_addr(
         }
         if (std::strcmp(name, "xrDestroySession") == 0 && dispatch->destroy_session) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_destroy_session);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrSuggestInteractionProfileBindings") == 0 && dispatch->suggest_bindings) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_suggest_bindings);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrAttachSessionActionSets") == 0 && dispatch->attach_action_sets) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_attach_action_sets);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrSyncActions") == 0 && dispatch->sync_actions) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_sync_actions);
             return XR_SUCCESS;
         }
         if (std::strcmp(name, "xrLocateViews") == 0 && dispatch->locate_views) {
@@ -270,7 +654,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
         const PFN_xrCreateApiLayerInstance next_create =
             layer_info->nextInfo->nextCreateApiLayerInstance;
 
-        // Probe read-only whether runtime advertises XR_EXT_eye_gaze_interaction (for Phase 2 status).
+        // Check whether runtime advertises XR_EXT_eye_gaze_interaction.
         bool eye_gaze_advertised = false;
         PFN_xrEnumerateInstanceExtensionProperties enumerate_ext = nullptr;
         if (load_xr_fn(next_get_proc, XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", enumerate_ext)) {
@@ -288,25 +672,82 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
             }
         }
 
+        bool app_requested_eye_gaze = false;
+        if (create_info->enabledExtensionNames) {
+            for (uint32_t i = 0; i < create_info->enabledExtensionCount; ++i) {
+                const char* name = create_info->enabledExtensionNames[i];
+                if (name && std::strcmp(name, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0) {
+                    app_requested_eye_gaze = true;
+                    break;
+                }
+            }
+        }
+
         XrApiLayerCreateInfo next_info = *layer_info;
         next_info.nextInfo = layer_info->nextInfo->next;
 
         XrInstance created = XR_NULL_HANDLE;
-        const XrResult result = next_create(create_info, &next_info, &created);
+        XrResult result = XR_ERROR_INITIALIZATION_FAILED;
+        bool eye_gaze_ext_enabled = app_requested_eye_gaze;
+
+        if (eye_gaze_advertised && !app_requested_eye_gaze) {
+            std::vector<const char*> exts;
+            exts.reserve(create_info->enabledExtensionCount + 1u);
+            if (create_info->enabledExtensionNames) {
+                for (uint32_t i = 0; i < create_info->enabledExtensionCount; ++i) {
+                    exts.push_back(create_info->enabledExtensionNames[i]);
+                }
+            }
+            exts.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+            XrInstanceCreateInfo modified = *create_info;
+            modified.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+            modified.enabledExtensionNames = exts.data();
+
+            result = next_create(&modified, &next_info, &created);
+            if (XR_SUCCEEDED(result)) {
+                eye_gaze_ext_enabled = true;
+            } else {
+                // Automatic safe fallback: retry unmodified create_info so no runtime can fail startup.
+                created = XR_NULL_HANDLE;
+                eye_gaze_ext_enabled = false;
+                result = next_create(create_info, &next_info, &created);
+            }
+        } else {
+            result = next_create(create_info, &next_info, &created);
+        }
         if (XR_FAILED(result)) return result;
 
         auto dispatch = std::make_shared<InstanceDispatch>();
+        dispatch->instance = created;
         dispatch->next_get_proc_addr = next_get_proc;
+        dispatch->eye_gaze_ext_enabled = eye_gaze_ext_enabled;
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroyInstance", dispatch->destroy_instance));
+        static_cast<void>(load_xr_fn(next_get_proc, created, "xrGetSystemProperties", dispatch->get_system_properties));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateSession", dispatch->create_session));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySession", dispatch->destroy_session));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrLocateViews", dispatch->locate_views));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrEndFrame", dispatch->end_frame));
 
+        if (eye_gaze_ext_enabled) {
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrStringToPath", dispatch->string_to_path));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateActionSet", dispatch->create_action_set));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroyActionSet", dispatch->destroy_action_set));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateAction", dispatch->create_action));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroyAction", dispatch->destroy_action));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateActionSpace", dispatch->create_action_space));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateReferenceSpace", dispatch->create_reference_space));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySpace", dispatch->destroy_space));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrSuggestInteractionProfileBindings", dispatch->suggest_bindings));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrAttachSessionActionSets", dispatch->attach_action_sets));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrSyncActions", dispatch->sync_actions));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrLocateSpace", dispatch->locate_space));
+            setup_instance_gaze_actions(*dispatch);
+        }
+
         {
             std::scoped_lock lock(globals().mutex);
             globals().instances[created] = std::move(dispatch);
-            globals().geometry.eye_tracking_supported = eye_gaze_advertised;
+            globals().geometry.eye_tracking_supported = eye_gaze_ext_enabled;
         }
         *instance = created;
         return result;
@@ -322,6 +763,20 @@ void api_query_status(RuntimeTelemetry* out) noexcept {
     out->layer_loaded = true;
     out->optical_center_valid = geom.optical[0].valid || geom.optical[1].valid;
     out->eye_tracking_supported = geom.eye_tracking_supported;
+    const ULONGLONG now = GetTickCount64();
+    const bool fresh_gaze = geom.gaze.valid && geom.gaze_sample_ms != 0 &&
+                            now >= geom.gaze_sample_ms && (now - geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
+    if (!out->active && fresh_gaze) {
+        // Also reflect live eye tracking & gaze position when previewing before D3D12 DLSS runs.
+        out->eye_tracking_active = true;
+        const EyeProjectionInfo empty_proj{};
+        const auto uv = project_gaze_to_eye_uv(
+            geom.gaze, geom.fov[0], geom.eye_orient_view[0], geom.eye_orient_valid, false, empty_proj);
+        if (uv.valid) {
+            out->gaze_u = uv.u;
+            out->gaze_v = uv.v;
+        }
+    }
 }
 
 const ApiV1 kExportedApi{
@@ -342,6 +797,10 @@ const ApiV1 kExportedApi{
 XrEyeGeometry current_xr_eye_geometry() noexcept {
     std::scoped_lock lock(globals().mutex);
     return globals().geometry;
+}
+
+void set_eye_tracking_requested(bool requested) noexcept {
+    globals().eye_tracking_requested.store(requested, std::memory_order_release);
 }
 
 } // namespace xrfg::foveated

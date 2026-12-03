@@ -134,6 +134,7 @@ struct Settings {
     int foveated_periphery_scale{50}; // 50, 67, 75, or 100
     bool foveated_debug_box{}; // draw center-box outline in headset for tuning
     bool foveated_use_optical_center{true}; // anchor box to OpenXR asymmetric FOV optical center
+    float foveated_gaze_smoothing{0.35F}; // 0.00..0.90 Dynamic mode fixation smoothing (saccades stay instant)
     bool operator==(const Settings&) const = default;
 };
 
@@ -234,6 +235,7 @@ struct RuntimeStatus {
     bool foveated_fallback{};
     bool foveated_optical_center_valid{};
     bool foveated_eye_tracking_supported{};
+    bool foveated_eye_tracking_active{};
     bool foveated_driver_override{};
     std::uint32_t foveated_eye_width{};
     std::uint32_t foveated_eye_height{};
@@ -248,6 +250,8 @@ struct RuntimeStatus {
     float foveated_dlss_ms{};
     std::uint32_t foveated_passes_per_frame{1u};
     float foveated_eval_interval_ms{};
+    float foveated_gaze_u{0.5F};
+    float foveated_gaze_v{0.5F};
     char foveated_message[128]{};
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;

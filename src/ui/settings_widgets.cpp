@@ -1237,15 +1237,36 @@ bool foveated_section(Panel& p) {
     group_title(p,"Mode");
     int mode=draft.foveated_mode;
     if(segmented(p,"Tracking","Foveated mode",mode,{
-            {"Fixed",false,{"Fixed foveated","Centers the high-quality box on each eye's OpenXR optical center plus your X/Y offsets."}},
-            {"Dynamic (Phase 2)",true,{"Dynamic eye tracking","Coming in Phase 2 via XR_EXT_eye_gaze_interaction."}}},
-        {"Tracking mode","Fixed foveated rendering is active in Phase 1; Dynamic eye tracking will follow in Phase 2."})) {
+            {"Fixed",false,{"Fixed foveated","Centers the high-quality box on each eye's optical center plus your X/Y offsets."}},
+            {"Dynamic",false,{"Dynamic eye tracking","Tracks your live eye gaze via OpenXR XR_EXT_eye_gaze_interaction, with automatic blink hold and fallback to Fixed center if tracking is unavailable."}}},
+        {"Tracking mode","Fixed anchors the foveal box to the optical center. Dynamic follows your live eye gaze via XR_EXT_eye_gaze_interaction."})) {
         draft.foveated_mode=mode;
         changed=true;
+    }
+    if(draft.foveated_mode==1) {
+        if(!state.connected)
+            notice(p,Tone::idle,"Dynamic eye tracking uses XR_EXT_eye_gaze_interaction when a headset with eye tracking is connected.");
+        else if(!rt.foveated_layer_loaded)
+            notice(p,Tone::warn,"Foveated companion layer is not loaded. Restart the game while OFXR is armed for Dynamic eye tracking.");
+        else if(!rt.foveated_eye_tracking_supported)
+            notice(p,Tone::warn,"Eye tracking (XR_EXT_eye_gaze_interaction) is not advertised by this headset/OpenXR runtime — holding Fixed center.");
+        else if(rt.foveated_eye_tracking_active)
+            notice(p,Tone::ok,"Eye tracking active (XR_EXT_eye_gaze_interaction) — foveal box follows your gaze.");
+        else
+            notice(p,Tone::idle,"Eye tracking supported — waiting for gaze lock (holding Fixed center).");
+
+        int smooth_pct=static_cast<int>(std::lround(draft.foveated_gaze_smoothing*100.F));
+        if(slider_int(p,"Gaze smoothing","Gaze smoothing",smooth_pct,0,90,"%d%%",
+            {"Gaze smoothing","Filters small eye-tracker jitter during fixation while keeping fast saccades near-instant. 35% is a good starting point; 0% is raw unfiltered gaze."})) {
+            draft.foveated_gaze_smoothing=smooth_pct/100.F;
+            changed=true;
+        }
+        ui.scale_editing|=ImGui::IsItemActive();
     }
 
     group_title(p,"Center box");
     // Compact visual preview of the foveal box inside a single eye frame.
+    // In Dynamic mode with live eye tracking, the preview box & crosshair follow your gaze!
     {
         const float avail=ImGui::GetContentRegionAvail().x;
         const float preview_w=std::min(avail,p.compact?170.F:156.F);
@@ -1258,8 +1279,11 @@ bool foveated_section(Panel& p) {
         list->AddRect(eye_min,eye_max,p.c.line,kCardRadius,0,p.m.border);
         const float bw=std::clamp(draft.foveated_center_width,.20F,.90F);
         const float bh=std::clamp(draft.foveated_center_height,.20F,.90F);
-        const float cu=std::clamp(.5F+draft.foveated_offset_x,bw*.5F,1.F-bw*.5F);
-        const float cv=std::clamp(.5F+draft.foveated_offset_y,bh*.5F,1.F-bh*.5F);
+        const bool live_gaze = state.connected && draft.foveated_mode == 1 && rt.foveated_eye_tracking_active;
+        const float raw_cu = live_gaze ? rt.foveated_gaze_u : (.5F + draft.foveated_offset_x);
+        const float raw_cv = live_gaze ? rt.foveated_gaze_v : (.5F + draft.foveated_offset_y);
+        const float cu=std::clamp(raw_cu,bw*.5F,1.F-bw*.5F);
+        const float cv=std::clamp(raw_cv,bh*.5F,1.F-bh*.5F);
         const float guard=std::clamp(draft.foveated_history_guard,0.F,.15F);
         const float ew=std::min(1.F,bw+2.F*guard),eh=std::min(1.F,bh+2.F*guard);
         const ImVec2 guard_min{eye_min.x+std::max(0.F,cu-ew*.5F)*preview_w,eye_min.y+std::max(0.F,cv-eh*.5F)*preview_h};
@@ -1267,12 +1291,16 @@ bool foveated_section(Panel& p) {
         if(guard>0.005F)dashed_rect(list,guard_min,guard_max,p.c.muted,1.F);
         const ImVec2 box_min{eye_min.x+(cu-bw*.5F)*preview_w,eye_min.y+(cv-bh*.5F)*preview_h};
         const ImVec2 box_max{eye_min.x+(cu+bw*.5F)*preview_w,eye_min.y+(cv+bh*.5F)*preview_h};
-        list->AddRectFilled(box_min,box_max,p.c.accent_soft,2.F);
-        list->AddRect(box_min,box_max,p.c.accent,2.F,0,p.m.border);
+        const ImU32 box_col = live_gaze ? p.c.ok : p.c.accent;
+        const ImU32 box_fill = live_gaze ? rgb(0x10332b) : p.c.accent_soft;
+        list->AddRectFilled(box_min,box_max,box_fill,2.F);
+        list->AddRect(box_min,box_max,box_col,2.F,0,p.m.border);
         const ImVec2 center{eye_min.x+cu*preview_w,eye_min.y+cv*preview_h};
-        list->AddCircleFilled(center,2.5F,p.c.accent);
+        list->AddCircleFilled(center,live_gaze?3.2F:2.5F,box_col);
         ImGui::Dummy(ImVec2(avail,preview_h+6.F));
-        label_help(p,{"Foveal box preview","Solid box: visible center region. Dashed box: evaluated region including the history guard margin."},eye_min,eye_max);
+        label_help(p,{"Foveal box preview",live_gaze
+            ? "Solid green box: live eye-tracked center region. Dashed box: evaluated region including the history guard margin."
+            : "Solid box: visible center region. Dashed box: evaluated region including the history guard margin."},eye_min,eye_max);
     }
 
     int width_pct=static_cast<int>(std::lround(draft.foveated_center_width*100.F));
@@ -1290,14 +1318,22 @@ bool foveated_section(Panel& p) {
     ui.scale_editing|=ImGui::IsItemActive();
 
     int off_x_pct=static_cast<int>(std::lround(draft.foveated_offset_x*100.F));
-    if(slider_int(p,"Horizontal offset","Horizontal offset",off_x_pct,-25,25,"%+d%%",{"Horizontal offset","Shifts the center box inward/outward relative to each eye's optical center (automatically mirrored between left and right eyes)."})) {
+    if(slider_int(p,draft.foveated_mode==1 ? "Gaze calibration X" : "Horizontal offset","Horizontal offset",off_x_pct,-25,25,"%+d%%",
+        {draft.foveated_mode==1 ? "Gaze calibration X" : "Horizontal offset",
+         draft.foveated_mode==1
+             ? "Fine horizontal calibration nudge applied on top of tracked eye gaze."
+             : "Shifts the center box inward/outward relative to each eye's optical center (automatically mirrored between left and right eyes)."})) {
         draft.foveated_offset_x=off_x_pct/100.F;
         changed=true;
     }
     ui.scale_editing|=ImGui::IsItemActive();
 
     int off_y_pct=static_cast<int>(std::lround(draft.foveated_offset_y*100.F));
-    if(slider_int(p,"Vertical offset","Vertical offset",off_y_pct,-25,25,"%+d%%",{"Vertical offset","Shifts the center box up (negative) or down (positive) relative to the optical center."})) {
+    if(slider_int(p,draft.foveated_mode==1 ? "Gaze calibration Y" : "Vertical offset","Vertical offset",off_y_pct,-25,25,"%+d%%",
+        {draft.foveated_mode==1 ? "Gaze calibration Y" : "Vertical offset",
+         draft.foveated_mode==1
+             ? "Fine vertical calibration nudge applied on top of tracked eye gaze (negative = up, positive = down)."
+             : "Shifts the center box up (negative) or down (positive) relative to the optical center."})) {
         draft.foveated_offset_y=off_y_pct/100.F;
         changed=true;
     }

@@ -85,6 +85,31 @@ struct EyeOpticalCenter {
     bool valid{};
 };
 
+struct EyeFovAngles {
+    float left{};
+    float right{};
+    float up{};
+    float down{};
+    bool valid{};
+};
+
+struct GazeRay {
+    float x{};
+    float y{};
+    float z{-1.0f};
+    bool valid{};
+    bool tracked{};
+};
+
+struct EyeProjectionInfo {
+    float optical_u{0.5f};
+    float optical_v{0.5f};
+    float focal_x{};
+    float focal_y{};
+    bool optical_valid{};
+    bool focal_valid{};
+};
+
 // Compute normalized D3D texture coordinates (u in [0,1] left->right, v in [0,1] top->bottom)
 // of the optical center (gaze straight ahead, ray = (0, 0, -1)) from OpenXR asymmetric FOV angles.
 [[nodiscard]] inline EyeOpticalCenter optical_center_from_fov(
@@ -143,6 +168,239 @@ struct EyeOpticalCenter {
     out.v = static_cast<float>(v);
     out.valid = true;
     return out;
+}
+
+// Extract both the straight-ahead optical center and horizontal/vertical focal
+// lengths (|m00 / m23|, |m11 / m23|) from a row-vector perspective projection matrix.
+[[nodiscard]] inline EyeProjectionInfo projection_info_from_matrix(
+    const std::array<float, 16>& proj) noexcept {
+    EyeProjectionInfo out{};
+    const EyeOpticalCenter center = optical_center_from_projection(proj);
+    if (!center.valid) return out;
+    out.optical_u = center.u;
+    out.optical_v = center.v;
+    out.optical_valid = true;
+    const double fw = std::abs(static_cast<double>(proj[11]));
+    if (fw > 1e-6) {
+        const double fx = std::abs(static_cast<double>(proj[0])) / fw;
+        const double fy = std::abs(static_cast<double>(proj[5])) / fw;
+        if (std::isfinite(fx) && std::isfinite(fy) && fx > 0.1 && fx < 10.0 && fy > 0.1 && fy < 10.0) {
+            out.focal_x = static_cast<float>(fx);
+            out.focal_y = static_cast<float>(fy);
+            out.focal_valid = true;
+        }
+    }
+    return out;
+}
+
+// Rotate forward vector (0, 0, -1) by a unit orientation quaternion (qx, qy, qz, qw)
+// to obtain the OpenXR VIEW-space gaze direction (+X right, +Y up, -Z forward).
+[[nodiscard]] inline GazeRay gaze_direction_from_quaternion(
+    float qx, float qy, float qz, float qw, bool tracked) noexcept {
+    GazeRay out{};
+    if (!std::isfinite(qx) || !std::isfinite(qy) || !std::isfinite(qz) || !std::isfinite(qw)) {
+        return out;
+    }
+    const double n2 = double(qx) * qx + double(qy) * qy + double(qz) * qz + double(qw) * qw;
+    if (!(n2 > 1e-6)) return out;
+    const double inv_n = 1.0 / std::sqrt(n2);
+    const double x = qx * inv_n, y = qy * inv_n, z = qz * inv_n, w = qw * inv_n;
+    const double dx = -2.0 * (x * z + w * y);
+    const double dy = -2.0 * (y * z - w * x);
+    const double dz = 2.0 * (x * x + y * y) - 1.0;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) || dz >= -0.05) {
+        return out;
+    }
+    out.x = static_cast<float>(dx);
+    out.y = static_cast<float>(dy);
+    out.z = static_cast<float>(dz);
+    out.valid = true;
+    out.tracked = tracked;
+    return out;
+}
+
+// Rotate a 3D vector by the inverse (conjugate) of unit quaternion q = (qx, qy, qz, qw),
+// transforming a VIEW-space gaze ray into a canted eye's local view space.
+[[nodiscard]] inline std::array<float, 3> rotate_vec_by_conj_quaternion(
+    float vx, float vy, float vz,
+    float qx, float qy, float qz, float qw) noexcept {
+    const double n2 = double(qx) * qx + double(qy) * qy + double(qz) * qz + double(qw) * qw;
+    if (!(n2 > 1e-6)) return {vx, vy, vz};
+    const double inv_n = 1.0 / std::sqrt(n2);
+    // Conjugate quaternion q* = (-x, -y, -z, w)
+    const double x = -qx * inv_n, y = -qy * inv_n, z = -qz * inv_n, w = qw * inv_n;
+    // v' = v + 2 * cross(q_xyz, cross(q_xyz, v) + w * v)
+    const double tx = 2.0 * (y * vz - z * vy);
+    const double ty = 2.0 * (z * vx - x * vz);
+    const double tz = 2.0 * (x * vy - y * vx);
+    return {
+        static_cast<float>(vx + w * tx + (y * tz - z * ty)),
+        static_cast<float>(vy + w * ty + (z * tx - x * tz)),
+        static_cast<float>(vz + w * tz + (x * ty - y * tx))
+    };
+}
+
+// Project a VIEW-space gaze ray into normalized D3D texture UV [0, 1]^2 inside one eye's
+// DLSS buffer. Handles all three VR projection topologies:
+//   1. Exact DLSS projection matrix (Luke Ross + Streamline camera)
+//   2. Luke Ross symmetric fallback (max(|tanL|, |tanR|) around (0.5, 0.5))
+//   3. Native OpenXR / UEVR asymmetric XrFovf (with optional canted eye orientation)
+[[nodiscard]] inline EyeOpticalCenter project_gaze_to_eye_uv(
+    const GazeRay& gaze,
+    const EyeFovAngles& xr_fov,
+    const std::array<float, 4>& eye_orient_xyzw,
+    bool has_eye_orient,
+    bool luke_detected,
+    const EyeProjectionInfo& dlss_proj) noexcept {
+    EyeOpticalCenter out{};
+    if (!gaze.valid || gaze.z >= -0.05f) return out;
+
+    // 1. Exact game DLSS view_to_clip matrix (e.g. Cyberpunk 2077 / Luke Ross Streamline).
+    if (dlss_proj.optical_valid && dlss_proj.focal_valid) {
+        const float tx = gaze.x / -gaze.z;
+        const float ty = gaze.y / -gaze.z;
+        const float u = dlss_proj.optical_u + 0.5f * tx * dlss_proj.focal_x;
+        const float v = dlss_proj.optical_v - 0.5f * ty * dlss_proj.focal_y;
+        if (std::isfinite(u) && std::isfinite(v)) {
+            out.u = std::clamp(u, 0.05f, 0.95f);
+            out.v = std::clamp(v, 0.05f, 0.95f);
+            out.valid = true;
+            return out;
+        }
+    }
+
+    // 2. Luke Ross symmetric pre-crop buffer fallback.
+    if (luke_detected) {
+        const float tx = gaze.x / -gaze.z;
+        const float ty = gaze.y / -gaze.z;
+        float half_tan_x = 1.0f;
+        float half_tan_y = 1.0f;
+        if (xr_fov.valid) {
+            half_tan_x = std::max(0.25f, std::max(std::abs(std::tan(xr_fov.left)), std::abs(std::tan(xr_fov.right))));
+            half_tan_y = std::max(0.25f, std::max(std::abs(std::tan(xr_fov.up)), std::abs(std::tan(xr_fov.down))));
+        }
+        const float u = 0.5f + tx / (2.0f * half_tan_x);
+        const float v = 0.5f - ty / (2.0f * half_tan_y);
+        if (std::isfinite(u) && std::isfinite(v)) {
+            out.u = std::clamp(u, 0.05f, 0.95f);
+            out.v = std::clamp(v, 0.05f, 0.95f);
+            out.valid = true;
+            return out;
+        }
+    }
+
+    // 3. Native OpenXR / UEVR asymmetric XrFovf (accounting for canted displays if present).
+    if (xr_fov.valid) {
+        std::array<float, 3> local_ray{gaze.x, gaze.y, gaze.z};
+        if (has_eye_orient) {
+            local_ray = rotate_vec_by_conj_quaternion(
+                gaze.x, gaze.y, gaze.z,
+                eye_orient_xyzw[0], eye_orient_xyzw[1], eye_orient_xyzw[2], eye_orient_xyzw[3]);
+        }
+        if (local_ray[2] < -0.05f) {
+            const float tx = local_ray[0] / -local_ray[2];
+            const float ty = local_ray[1] / -local_ray[2];
+            const float tan_l = std::tan(xr_fov.left);
+            const float tan_r = std::tan(xr_fov.right);
+            const float tan_u = std::tan(xr_fov.up);
+            const float tan_d = std::tan(xr_fov.down);
+            const float denom_x = tan_r - tan_l;
+            const float denom_y = tan_u - tan_d;
+            if (denom_x > 1e-4f && denom_y > 1e-4f) {
+                const float u = (tx - tan_l) / denom_x;
+                const float v = (tan_u - ty) / denom_y;
+                if (std::isfinite(u) && std::isfinite(v)) {
+                    out.u = std::clamp(u, 0.05f, 0.95f);
+                    out.v = std::clamp(v, 0.05f, 0.95f);
+                    out.valid = true;
+                    return out;
+                }
+            }
+        }
+    }
+
+    // Final generic 90-deg fallback if neither projection matrix nor OpenXR FOV is known yet.
+    const float tx = gaze.x / -gaze.z;
+    const float ty = gaze.y / -gaze.z;
+    out.u = std::clamp(0.5f + 0.5f * tx, 0.05f, 0.95f);
+    out.v = std::clamp(0.5f - 0.5f * ty, 0.05f, 0.95f);
+    out.valid = true;
+    return out;
+}
+
+// Dual-speed saccade-aware gaze filter with deadzone and blink hold.
+struct GazeFilterState {
+    bool initialized{};
+    float u{0.5f};
+    float v{0.5f};
+    std::uint64_t last_tracked_ms{};
+};
+
+inline constexpr std::uint64_t kGazeBlinkHoldMs = 600u;
+
+[[nodiscard]] inline EyeOpticalCenter filter_gaze_uv(
+    GazeFilterState& state,
+    float raw_u, float raw_v,
+    bool tracked,
+    float fallback_u, float fallback_v,
+    float smoothing,
+    std::uint64_t now_ms) noexcept {
+    const float smooth = std::clamp(smoothing, 0.0f, 0.90f);
+    if (!state.initialized) {
+        state.initialized = true;
+        state.u = tracked ? std::clamp(raw_u, 0.05f, 0.95f) : fallback_u;
+        state.v = tracked ? std::clamp(raw_v, 0.05f, 0.95f) : fallback_v;
+        if (tracked) state.last_tracked_ms = now_ms;
+        return {state.u, state.v, true};
+    }
+
+    if (tracked && std::isfinite(raw_u) && std::isfinite(raw_v)) {
+        state.last_tracked_ms = now_ms;
+        const float tu = std::clamp(raw_u, 0.05f, 0.95f);
+        const float tv = std::clamp(raw_v, 0.05f, 0.95f);
+        const float du = tu - state.u;
+        const float dv = tv - state.v;
+        const float dist = std::hypot(du, dv);
+        // Micro-jitter deadzone during fixation (scales with smoothing; 0 when smoothing == 0).
+        const float deadzone = 0.005f * smooth;
+        if (dist > deadzone) {
+            // Smooth fixation at small displacements, instant snap on fast saccades (>= 0.08 UV).
+            const float saccade_t = std::clamp((dist - 0.03f) / 0.05f, 0.0f, 1.0f);
+            const float alpha_fix = 1.0f - smooth * 0.88f;
+            const float alpha = alpha_fix + (0.94f - alpha_fix) * saccade_t;
+            state.u += du * alpha;
+            state.v += dv * alpha;
+        }
+        return {state.u, state.v, true};
+    }
+
+    // Blink hold: freeze last valid gaze position for up to 600 ms so blinks don't snap to center.
+    if (state.last_tracked_ms != 0 && now_ms >= state.last_tracked_ms &&
+        (now_ms - state.last_tracked_ms) <= kGazeBlinkHoldMs) {
+        return {state.u, state.v, true};
+    }
+
+    // Tracking lost beyond blink window: smoothly drift back to the Fixed optical center.
+    state.u += (fallback_u - state.u) * 0.12f;
+    state.v += (fallback_v - state.v) * 0.12f;
+    return {state.u, state.v, true};
+}
+
+// Compute the raw MV additive delta needed inside a zero-origin center crop when the crop
+// origin moves by (dx_px, dy_px) = (curr_origin - prev_origin) between frames.
+// NGX convention: prev_pos = curr_pos + raw_mv * mv_scale.
+// Static pixel moves by -delta_origin in local crop coords, so prev - curr = +delta_origin.
+[[nodiscard]] inline std::array<float, 2> compute_crop_shift_mv_delta(
+    int dx_px, int dy_px, float mv_scale_x, float mv_scale_y) noexcept {
+    float rx = 0.0f;
+    float ry = 0.0f;
+    if (dx_px != 0 && std::isfinite(mv_scale_x) && std::abs(mv_scale_x) > 1e-5f) {
+        rx = static_cast<float>(dx_px) / mv_scale_x;
+    }
+    if (dy_px != 0 && std::isfinite(mv_scale_y) && std::abs(mv_scale_y) > 1e-5f) {
+        ry = static_cast<float>(dy_px) / mv_scale_y;
+    }
+    return {rx, ry};
 }
 
 struct BoxParams {

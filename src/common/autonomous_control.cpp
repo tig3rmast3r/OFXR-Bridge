@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 119101;
+constexpr std::uint32_t kAbi = 119201;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -467,7 +467,7 @@ Settings sanitize(Settings value) noexcept {
     value.nr_compare = std::clamp(value.nr_compare, 0, 2);
     value.nr_compare_split = bounded(value.nr_compare_split, 0.F, 1.F, .5F);
     value.nr_compare_zoom = bounded(value.nr_compare_zoom, 1.F, 2.F, 1.F);
-    value.foveated_mode = 0; // Phase 1 supports Fixed mode; Dynamic (Phase 2) comes next
+    value.foveated_mode = std::clamp(value.foveated_mode, 0, 1);
     value.foveated_center_width = bounded(value.foveated_center_width, .20F, .90F, .45F);
     value.foveated_center_height = bounded(value.foveated_center_height, .20F, .90F, .45F);
     value.foveated_offset_x = bounded(value.foveated_offset_x, -.25F, .25F, 0.F);
@@ -477,6 +477,7 @@ Settings sanitize(Settings value) noexcept {
     value.foveated_center_preset = std::clamp(value.foveated_center_preset, 0, xrfg::foveated::kCenterPresetCount - 1);
     value.foveated_periphery_preset = std::clamp(value.foveated_periphery_preset, 0, xrfg::foveated::kPeripheryPresetCount - 1);
     value.foveated_periphery_scale = xrfg::foveated::sanitize_periphery_scale(value.foveated_periphery_scale);
+    value.foveated_gaze_smoothing = bounded(value.foveated_gaze_smoothing, 0.F, .90F, .35F);
     if(value.overlay_position<=0){value.overlay_enabled=false;value.overlay_position=6;}
     value.overlay_position = std::clamp(value.overlay_position, 1, 6);
     value.menu_scale = bounded(value.menu_scale, .5F, 1.25F, kDefaultMenuScale);
@@ -604,7 +605,7 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(foveated_transition) READ_FIELD(foveated_history_guard)
         READ_FIELD(foveated_center_preset) READ_FIELD(foveated_periphery_preset)
         READ_FIELD(foveated_periphery_scale) READ_FIELD(foveated_debug_box)
-        READ_FIELD(foveated_use_optical_center)
+        READ_FIELD(foveated_use_optical_center) READ_FIELD(foveated_gaze_smoothing)
         READ_FIELD(diagnostics) READ_FIELD(status_json) READ_FIELD(benchmark_csv) READ_FIELD(benchmark_auto_pick) READ_FIELD(overlay_enabled) READ_FIELD(overlay_position)
         READ_FIELD(menu_scale) READ_FIELD(menu_offset_x) READ_FIELD(menu_offset_y)
         READ_FIELD(luke_shared_swapchains)
@@ -658,7 +659,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(foveated_transition) WRITE_FIELD(foveated_history_guard)
     WRITE_FIELD(foveated_center_preset) WRITE_FIELD(foveated_periphery_preset)
     WRITE_FIELD(foveated_periphery_scale) WRITE_FIELD(foveated_debug_box)
-    WRITE_FIELD(foveated_use_optical_center)
+    WRITE_FIELD(foveated_use_optical_center) WRITE_FIELD(foveated_gaze_smoothing)
     WRITE_FIELD(diagnostics) WRITE_FIELD(status_json) WRITE_FIELD(benchmark_csv) WRITE_FIELD(benchmark_auto_pick) WRITE_FIELD(overlay_enabled) WRITE_FIELD(overlay_position)
     WRITE_FIELD(menu_scale) WRITE_FIELD(menu_offset_x) WRITE_FIELD(menu_offset_y)
     WRITE_FIELD(luke_shared_swapchains)
@@ -942,7 +943,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     MERGE_FIELD(foveated_transition) MERGE_FIELD(foveated_history_guard)
     MERGE_FIELD(foveated_center_preset) MERGE_FIELD(foveated_periphery_preset)
     MERGE_FIELD(foveated_periphery_scale) MERGE_FIELD(foveated_debug_box)
-    MERGE_FIELD(foveated_use_optical_center)
+    MERGE_FIELD(foveated_use_optical_center) MERGE_FIELD(foveated_gaze_smoothing)
     MERGE_FIELD(diagnostics) MERGE_FIELD(status_json) MERGE_FIELD(benchmark_csv) MERGE_FIELD(benchmark_auto_pick) MERGE_FIELD(overlay_enabled) MERGE_FIELD(overlay_position)
     MERGE_FIELD(menu_scale) MERGE_FIELD(menu_offset_x) MERGE_FIELD(menu_offset_y)
     MERGE_FIELD(luke_shared_swapchains)
