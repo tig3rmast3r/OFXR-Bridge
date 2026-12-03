@@ -10,6 +10,8 @@
 #include "xrfg/luke_render_identity.hpp"
 #include "xrfg/eye_frame_metadata.h"
 #include "xrfg/native_ingress/DaysGoneCameraSource.h"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include <nvsdk_ngx.h>
 #include <safetyhook.hpp>
 #include <windows.h>
@@ -120,6 +122,13 @@ struct Registry {
 Registry& registry(){static auto* r=new Registry;return *r;}
 thread_local unsigned depth{},outer_module{};
 thread_local bool nested_evaluation{};
+thread_local bool g_foveated_d3d11_internal_ngx{};
+
+struct FoveatedD3D11InternalScope {
+    bool prev{};
+    FoveatedD3D11InternalScope() noexcept : prev(g_foveated_d3d11_internal_ngx) { g_foveated_d3d11_internal_ngx = true; }
+    ~FoveatedD3D11InternalScope() { g_foveated_d3d11_internal_ngx = prev; }
+};
 void barrier(D3D11GuideTransport& t,D3D11GuideTransport::Role role,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to) {
     if(!t.resource(role)||from==to)return;
     D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -148,6 +157,7 @@ void observe_copies(ID3D11DeviceContext* ctx) {
 }
 template<unsigned Slot>NVSDK_NGX_Result create(ID3D11DeviceContext* context,NVSDK_NGX_Feature type,
     NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** output) {
+    if(g_foveated_d3d11_internal_ngx)return registry().modules[Slot].make(context,type,p,output);
     const auto result=registry().modules[Slot].make(context,type,p,output);
     if(NVSDK_NGX_SUCCEED(result)&&p&&output&&*output) {
         auto f=std::make_shared<Feature>();f->type=type;f->identity=allocate_handle_key();
@@ -158,12 +168,29 @@ template<unsigned Slot>NVSDK_NGX_Result create(ID3D11DeviceContext* context,NVSD
         capture_log("d3d11_feature_create",pack(Slot,static_cast<std::uint32_t>(type)),static_cast<std::uint32_t>(f->flags),
             pack(f->width,f->height),pack(f->out_width,f->out_height));
         std::scoped_lock lock(registry().mutex);registry().features[*output]=f;
+        if(type==NVSDK_NGX_Feature_SuperSampling) {
+            if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_create) {
+                foveated::SourceFeatureInfo finfo{};
+                finfo.handle_id=f->identity;
+                finfo.create_flags=f->flags;
+                finfo.flags_known=f->flags_known;
+                finfo.width=f->width;
+                finfo.height=f->height;
+                finfo.out_width=f->out_width;
+                finfo.out_height=f->out_height;
+                int pq{};
+                if(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue,&pq))) {
+                    finfo.perf_quality=pq;finfo.perf_quality_known=true;
+                }
+                fapi->on_d3d11_create(&finfo);
+            }
+        }
     }return result;
 }
 template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* p,void* callback) {
-    auto raw=[&]{return registry().modules[Slot].eval(context,handle,p,callback);};
-    if(!p||!context||!handle)return raw();
+    auto raw_original=[&]{return registry().modules[Slot].eval(context,handle,p,callback);};
+    if(g_foveated_d3d11_internal_ngx||!p||!context||!handle)return raw_original();
     std::shared_ptr<Feature> f;{std::scoped_lock lock(registry().mutex);
         if constexpr(Slot<2)if(registry().modules[Slot].typed_implementation&&!registry().features.contains(handle)) {
             auto recovered=std::make_shared<Feature>();recovered->type=Slot==0?NVSDK_NGX_Feature_SuperSampling:NVSDK_NGX_Feature_RayReconstruction;
@@ -178,9 +205,63 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         }
         auto it=registry().features.find(handle);
         if(it!=registry().features.end())f=it->second;}
-    if(!f||(f->type!=NVSDK_NGX_Feature_SuperSampling&&f->type!=NVSDK_NGX_Feature_RayReconstruction))return raw();
+    if(!f||(f->type!=NVSDK_NGX_Feature_SuperSampling&&f->type!=NVSDK_NGX_Feature_RayReconstruction))return raw_original();
     struct Scope{Scope(){++depth;}~Scope(){--depth;}} scope;
-    if(depth!=1){if(Slot==outer_module)nested_evaluation=true;return raw();}outer_module=Slot;nested_evaluation=false;
+    if(depth!=1){if(Slot==outer_module)nested_evaluation=true;return raw_original();}outer_module=Slot;nested_evaluation=false;
+    auto raw=[&]() -> NVSDK_NGX_Result {
+        if(f->type!=NVSDK_NGX_Feature_SuperSampling)return raw_original();
+        const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
+        foveated::note_dlss_stream_eval(stream_key);
+        const bool fov_on=foveated::is_enabled();
+        if(!fov_on && !foveated::was_ever_enabled())return raw_original();
+        const auto* fapi=foveated::resolve_api();
+        if(!fapi)return raw_original();
+
+        auto unwrapped_ctx=native(context);
+        ID3D11DeviceContext* eval_ctx=unwrapped_ctx ? unwrapped_ctx.Get() : context;
+        foveated::SourceFeatureInfo finfo{};
+        finfo.handle_id=f->identity;
+        finfo.create_flags=f->flags;
+        finfo.flags_known=f->flags_known;
+        finfo.width=f->width;
+        finfo.height=f->height;
+        finfo.out_width=f->out_width;
+        finfo.out_height=f->out_height;
+        finfo.luke_detected=luke_detected();
+        finfo.eye_hint=foveated::lookup_stream_eye(stream_key);
+        if(finfo.luke_detected) {
+            const auto cam=streamline_camera::current(false);
+            if(cam.valid) {
+                const auto proj=foveated::projection_info_from_matrix(cam.projection);
+                finfo.dlss_optical_valid=proj.optical_valid;
+                finfo.dlss_optical_u=proj.optical_u;
+                finfo.dlss_optical_v=proj.optical_v;
+                finfo.dlss_focal_valid=proj.focal_valid;
+                finfo.dlss_focal_x=proj.focal_x;
+                finfo.dlss_focal_y=proj.focal_y;
+            }
+        }
+        if(fov_on && fapi->evaluate_d3d11) {
+            foveated::D3D11NgxDispatch dispatch{};
+            dispatch.create=reinterpret_cast<foveated::D3D11NgxDispatch::CreateFn>(registry().modules[Slot].make);
+            dispatch.evaluate=reinterpret_cast<foveated::D3D11NgxDispatch::EvaluateFn>(registry().modules[Slot].eval);
+            dispatch.release=reinterpret_cast<foveated::D3D11NgxDispatch::ReleaseFn>(registry().modules[Slot].retire);
+            int fov_res=NVSDK_NGX_Result_Fail;
+            FoveatedD3D11InternalScope internal_scope;
+            if(fapi->evaluate_d3d11(eval_ctx,&finfo,p,&dispatch,&fov_res)) {
+                return static_cast<NVSDK_NGX_Result>(fov_res);
+            }
+        }
+        int timing_tok=-1;
+        if(fapi->begin_baseline_timing_d3d11) {
+            timing_tok=fapi->begin_baseline_timing_d3d11(eval_ctx,&finfo,p);
+        }
+        const auto res=raw_original();
+        if(timing_tok>=0 && fapi->end_baseline_timing_d3d11) {
+            fapi->end_baseline_timing_d3d11(eval_ctx,timing_tok);
+        }
+        return res;
+    };
     observe_upscaler_inputs(get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_MotionVectors) != nullptr,
         get<ID3D11Resource*>(p,NVSDK_NGX_Parameter_Depth) != nullptr);
     // Warm AFW transports survive menu changes for safe GPU ownership. They
@@ -431,12 +512,16 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     return result;
 }
 template<unsigned Slot>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if(g_foveated_d3d11_internal_ngx)return registry().modules[Slot].retire(handle);
     unsigned id{};{std::scoped_lock lock(registry().mutex);auto it=registry().features.find(handle);if(it!=registry().features.end())id=it->second->identity;}const auto stream=reinterpret_cast<std::uintptr_t>(handle);
     const auto result=registry().modules[Slot].retire(handle);
     if(NVSDK_NGX_SUCCEED(result)){std::shared_ptr<Feature> feature;
         {std::scoped_lock lock(registry().mutex);auto it=registry().features.find(handle);
         if(it!=registry().features.end()){feature=it->second;registry().features.erase(it);}}
-        if(feature){std::scoped_lock lock(feature->mutex);retire_dlss_motion_vector_stream(stream);neural_rendering::retire_handle(id);}}
+        if(feature){std::scoped_lock lock(feature->mutex);retire_dlss_motion_vector_stream(stream);neural_rendering::retire_handle(id);}
+        foveated::erase_stream_eye(stream);
+        if(id)if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_release)fapi->on_d3d11_release(id);
+    }
     return result;
 }
 template<unsigned Slot>void install(HMODULE module) {

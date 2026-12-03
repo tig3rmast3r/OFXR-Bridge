@@ -1,0 +1,85 @@
+#version 450
+
+// OFXR Foveated DLSS - Vulkan feathered center + periphery composite compute shader.
+// Compiled per output image format (OUT_FMT macro: rgba16f, r11f_g11f_b10f, rgba8, rgb10_a2, rgba32f).
+
+#ifndef OUT_FMT
+#define OUT_FMT rgba16f
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform CompositeParams {
+    uvec2 eye_out_origin;
+    uvec2 eye_out_size;
+    vec2  periph_uv_origin;
+    vec2  periph_uv_extent;
+    vec2  periph_uv_min;
+    vec2  periph_uv_max;
+    vec2  eval_uv_origin;
+    vec2  eval_uv_inv_size;
+    vec4  disp_bounds;
+    vec2  feather_uv;
+    uint  debug_box;
+    uint  reserved0;
+} pc;
+
+layout(set = 0, binding = 0) uniform texture2D PeriphTex;
+layout(set = 0, binding = 1) uniform texture2D CenterTex;
+layout(set = 0, binding = 2, OUT_FMT) uniform writeonly image2D OutColor;
+layout(set = 0, binding = 3) uniform sampler LinearClamp;
+
+void main() {
+    const uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.eye_out_size.x || gid.y >= pc.eye_out_size.y) {
+        return;
+    }
+
+    const vec2 inv_size = 1.0 / vec2(pc.eye_out_size);
+    const vec2 uv = (vec2(gid) + 0.5) * inv_size;
+
+    const vec2 p_uv = clamp(pc.periph_uv_origin + uv * pc.periph_uv_extent, pc.periph_uv_min, pc.periph_uv_max);
+    const vec4 periph = textureLod(sampler2D(PeriphTex, LinearClamp), p_uv, 0.0);
+
+    const float dx = min(uv.x - pc.disp_bounds.x, pc.disp_bounds.z - uv.x);
+    const float dy = min(uv.y - pc.disp_bounds.y, pc.disp_bounds.w - uv.y);
+
+    vec4 result = periph;
+    if (dx > 0.0 && dy > 0.0) {
+        const float wx = smoothstep(0.0, pc.feather_uv.x, dx);
+        const float wy = smoothstep(0.0, pc.feather_uv.y, dy);
+        const float weight = wx * wy;
+
+        const vec2 c_uv = clamp((uv - pc.eval_uv_origin) * pc.eval_uv_inv_size, vec2(0.0), vec2(1.0));
+        const vec4 center = textureLod(sampler2D(CenterTex, LinearClamp), c_uv, 0.0);
+        result = mix(periph, center, weight);
+    }
+
+    if (pc.debug_box != 0u) {
+        const float px = inv_size.x;
+        const float py = inv_size.y;
+        const bool in_x = uv.x >= (pc.disp_bounds.x - 2.0 * px) && uv.x <= (pc.disp_bounds.z + 2.0 * px);
+        const bool in_y = uv.y >= (pc.disp_bounds.y - 2.0 * py) && uv.y <= (pc.disp_bounds.w + 2.0 * py);
+        const bool on_outer =
+            (in_y && (abs(uv.x - pc.disp_bounds.x) <= 2.0 * px || abs(uv.x - pc.disp_bounds.z) <= 2.0 * px)) ||
+            (in_x && (abs(uv.y - pc.disp_bounds.y) <= 2.0 * py || abs(uv.y - pc.disp_bounds.w) <= 2.0 * py));
+        if (on_outer) {
+            result = vec4(0.15, 0.85, 1.0, result.a);
+        } else {
+            const float inner_x0 = pc.disp_bounds.x + pc.feather_uv.x;
+            const float inner_x1 = pc.disp_bounds.z - pc.feather_uv.x;
+            const float inner_y0 = pc.disp_bounds.y + pc.feather_uv.y;
+            const float inner_y1 = pc.disp_bounds.w - pc.feather_uv.y;
+            const bool in_ix = uv.x >= inner_x0 && uv.x <= inner_x1;
+            const bool in_iy = uv.y >= inner_y0 && uv.y <= inner_y1;
+            const bool on_inner =
+                (in_iy && (abs(uv.x - inner_x0) <= px || abs(uv.x - inner_x1) <= px)) ||
+                (in_ix && (abs(uv.y - inner_y0) <= py || abs(uv.y - inner_y1) <= py));
+            if (on_inner) {
+                result = mix(result, vec4(0.35, 1.0, 0.55, result.a), 0.55);
+            }
+        }
+    }
+
+    imageStore(OutColor, ivec2(pc.eye_out_origin + gid), result);
+}

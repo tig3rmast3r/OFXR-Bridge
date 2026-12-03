@@ -16,6 +16,8 @@
 #include "xrfg/native_ingress/streamline_camera.hpp"
 #include "xrfg/native_ingress/Rdr2CameraPacket.h"
 #include "xrfg/two_frame_capture.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "vulkan_device_request.hpp"
 #include "vulkan_luke_camera.hpp"
 #include "rdr2_native_camera_probe.hpp"
@@ -1369,13 +1371,114 @@ VkResult PublicFeatureInvocationScope::copy_original(VkCommandBuffer command,con
         return VK_SUCCESS;
     }catch(...){return VK_ERROR_INITIALIZATION_FAILED;}
 }
+thread_local bool g_foveated_vk_native_internal_ngx{};
+
+struct FoveatedVkNativeInternalScope {
+    bool prev{};
+    FoveatedVkNativeInternalScope() noexcept : prev(g_foveated_vk_native_internal_ngx) { g_foveated_vk_native_internal_ngx = true; }
+    ~FoveatedVkNativeInternalScope() { g_foveated_vk_native_internal_ngx = prev; }
+};
+
 template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* p,void* callback) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].evaluate(native(original),handle,p,callback);
     VkCommandBuffer recording=original;
     PublicFeatureInvocationScope public_invocation(Index,handle,original);
     public_invocation.prepare(p);
     auto raw=[&]{
-        const auto result=hooks().modules[Index].evaluate(native(recording),handle,p,callback);
+        NVSDK_NGX_Result result{};
+        bool handled_by_foveated=false;
+        if constexpr(Index==0) {
+            if(hooks().modules[0].typed_implementation && p && handle) {
+                const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
+                foveated::note_dlss_stream_eval(stream_key);
+                const bool fov_on=foveated::is_enabled();
+                if(fov_on || foveated::was_ever_enabled()) {
+                    if(const auto* fapi=foveated::resolve_api()) {
+                        Feature ff{};
+                        VulkanSessionBinding binding{};
+                        PFN_vkGetInstanceProcAddr gipa{};
+                        PFN_vkGetDeviceProcAddr gdpa{};
+                        const VkDevice rec_dev=device_for(recording);
+                        {
+                            std::scoped_lock lk(hooks().mutex);
+                            if(const auto fit=hooks().features.find(handle); fit!=hooks().features.end())ff=fit->second;
+                            const VkDevice lookup_dev=ff.device ? ff.device : rec_dev;
+                            if(const auto oit=hooks().observed_devices.find(lookup_dev); oit!=hooks().observed_devices.end()) {
+                                binding=oit->second;
+                            }
+                            gipa=hooks().gipa;
+                            gdpa=hooks().gdpa;
+                        }
+                        if(!gipa) {
+                            if(const HMODULE loader=GetModuleHandleW(L"vulkan-1.dll")) {
+                                gipa=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader,"vkGetInstanceProcAddr"));
+                            }
+                        }
+                        if(gipa && !gdpa && binding.instance) {
+                            gdpa=reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(binding.instance,"vkGetDeviceProcAddr"));
+                        }
+                        if(binding.device && binding.physical_device && binding.instance && gipa && gdpa) {
+                            foveated::SourceFeatureInfo finfo{};
+                            finfo.handle_id=ff.identity;
+                            finfo.create_flags=ff.flags;
+                            finfo.flags_known=ff.flags_known;
+                            finfo.width=ff.width;
+                            finfo.height=ff.height;
+                            finfo.out_width=ff.out_width;
+                            finfo.out_height=ff.out_height;
+                            finfo.luke_detected=native_ingress::luke_detected();
+                            finfo.eye_hint=foveated::lookup_stream_eye(stream_key);
+                            if(finfo.luke_detected) {
+                                const auto cam=native_ingress::streamline_camera::current(false);
+                                if(cam.valid) {
+                                    const auto proj=foveated::projection_info_from_matrix(cam.projection);
+                                    finfo.dlss_optical_valid=proj.optical_valid;
+                                    finfo.dlss_optical_u=proj.optical_u;
+                                    finfo.dlss_optical_v=proj.optical_v;
+                                    finfo.dlss_focal_valid=proj.focal_valid;
+                                    finfo.dlss_focal_x=proj.focal_x;
+                                    finfo.dlss_focal_y=proj.focal_y;
+                                }
+                            }
+                            foveated::VulkanNgxDispatch dispatch{};
+                            dispatch.instance=binding.instance;
+                            dispatch.physical_device=binding.physical_device;
+                            dispatch.device=binding.device;
+                            dispatch.vk_get_instance_proc_addr=reinterpret_cast<void*>(gipa);
+                            dispatch.vk_get_device_proc_addr=reinterpret_cast<void*>(gdpa);
+                            dispatch.create=reinterpret_cast<foveated::VulkanNgxDispatch::CreateFn>(hooks().modules[0].create);
+                            dispatch.create1=reinterpret_cast<foveated::VulkanNgxDispatch::Create1Fn>(hooks().modules[0].create1);
+                            dispatch.evaluate=reinterpret_cast<foveated::VulkanNgxDispatch::EvaluateFn>(hooks().modules[0].evaluate);
+                            dispatch.release=reinterpret_cast<foveated::VulkanNgxDispatch::ReleaseFn>(hooks().modules[0].release);
+                            VkCommandBuffer native_cmd=native(recording);
+                            if(fov_on && fapi->evaluate_vulkan) {
+                                int fov_res=NVSDK_NGX_Result_Fail;
+                                FoveatedVkNativeInternalScope internal_scope;
+                                if(fapi->evaluate_vulkan(native_cmd,&finfo,p,&dispatch,&fov_res)) {
+                                    result=static_cast<NVSDK_NGX_Result>(fov_res);
+                                    handled_by_foveated=true;
+                                }
+                            }
+                            if(!handled_by_foveated) {
+                                int timing_tok=-1;
+                                if(fapi->begin_baseline_timing_vulkan) {
+                                    timing_tok=fapi->begin_baseline_timing_vulkan(native_cmd,&finfo,p,&dispatch);
+                                }
+                                result=hooks().modules[Index].evaluate(native_cmd,handle,p,callback);
+                                if(timing_tok>=0 && fapi->end_baseline_timing_vulkan) {
+                                    fapi->end_baseline_timing_vulkan(native_cmd,timing_tok);
+                                }
+                                handled_by_foveated=true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(!handled_by_foveated) {
+            result=hooks().modules[Index].evaluate(native(recording),handle,p,callback);
+        }
         if constexpr(Index<2)if(hooks().modules[Index].typed_implementation)
             PublicFeatureInvocationScope::native_completed(result);
         return public_invocation.complete(result);
@@ -1792,17 +1895,33 @@ void register_feature(Feature f,NVSDK_NGX_Handle** out,NVSDK_NGX_Result result,b
         }}
     if(previous)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|previous->identity);
     if(replaced)invalidate_dlss_motion_vector_stream_history(reinterpret_cast<std::uintptr_t>(*out));
+    if(f.type==NVSDK_NGX_Feature_SuperSampling && !public_dispatch) {
+        if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
+            foveated::SourceFeatureInfo finfo{};
+            finfo.handle_id=f.identity;
+            finfo.create_flags=f.flags;
+            finfo.flags_known=f.flags_known;
+            finfo.width=f.width;
+            finfo.height=f.height;
+            finfo.out_width=f.out_width;
+            finfo.out_height=f.out_height;
+            fapi->on_vulkan_create(&finfo);
+        }
+    }
 }
 template<unsigned Index>NVSDK_NGX_Result create1(VkDevice device,VkCommandBuffer cmd,NVSDK_NGX_Feature type,NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].create1(device,native(cmd),type,p,out);
     const auto f=creation_feature(device,type,p);
     const auto result=hooks().modules[Index].create1(device,native(cmd),type,p,out);if(p)register_feature(f,out,result,Index==3);return result;
 }
 template<unsigned Index>NVSDK_NGX_Result create(VkCommandBuffer cmd,NVSDK_NGX_Feature type,NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].create(native(cmd),type,p,out);
     const auto device=device_for(cmd);
     const auto f=creation_feature(device,type,p);
     const auto result=hooks().modules[Index].create(native(cmd),type,p,out);if(p)register_feature(f,out,result,Index==3);return result;
 }
 template<unsigned Index>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].release(handle);
     Feature f{};std::shared_ptr<PublicFeatureLifetime> public_lifetime;
     {std::scoped_lock lock(hooks().mutex);auto it=hooks().features.find(handle);if(it!=hooks().features.end())f=it->second;
         if constexpr(Index==3)if(const auto found=hooks().public_lifetimes.find(handle);found!=hooks().public_lifetimes.end())public_lifetime=found->second;}
@@ -1819,6 +1938,10 @@ template<unsigned Index>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
             if(f.identity&&!raw_reused)retire_dlss_motion_vector_stream(reinterpret_cast<std::uintptr_t>(handle));}
         if(public_lifetime)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|public_lifetime->identity);
         if(f.identity)neural_rendering::retire_handle(f.identity);
+        if(f.identity&&!raw_reused) {
+            foveated::erase_stream_eye(reinterpret_cast<std::uintptr_t>(handle));
+            if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_release)fapi->on_vulkan_release(f.identity);
+        }
     }
     return result;
 }

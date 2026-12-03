@@ -320,6 +320,18 @@ void test_dynamic_eye_tracking_math() {
     erase_stream_eye(kStreamL);
     erase_stream_eye(kStreamR);
     expect(lookup_stream_eye(kStreamL) == -1 && lookup_stream_eye(kStreamR) == -1, "erased stream returns -1");
+
+    // 7. Side-by-side stereo input/output subrect right-eye detection (e.g. Ready or Not depth atlas).
+    expect(!subrects_indicate_right_eye(0, 4340, 0, 2952, 0, 0, 2952),
+        "all-zero subrects are not flagged as right eye (DRS-safe)");
+    expect(subrects_indicate_right_eye(0, 4340, 0, 2952, 2952, 0, 2952),
+        "non-zero depth subrect base X identifies right eye");
+    expect(subrects_indicate_right_eye(0, 4340, 2952, 2952, 0, 0, 2952),
+        "non-zero color subrect base X identifies right eye");
+    expect(subrects_indicate_right_eye(4340, 4340, 0, 2952, 0, 0, 2952),
+        "non-zero output subrect base X identifies right eye");
+    expect(!subrects_indicate_right_eye(0, 4340, 16, 2952, 0, 0, 2952),
+        "small viewport padding offset (< render_w/2) does not falsely trigger right eye");
 }
 
 } // namespace

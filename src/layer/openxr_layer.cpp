@@ -7297,6 +7297,7 @@ XrResult layer_create_session_impl(
                 const auto* binding = reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(next);
                 state->vulkan_binding = {binding->instance, binding->physicalDevice,
                     binding->device, binding->queueFamilyIndex, binding->queueIndex};
+                xrfg::native_vulkan::note_session_binding(state->vulkan_binding);
                 probe_vulkan_interop_support(*binding);
                 state->graphics_binding = SessionGraphicsBinding::vulkan;
                 binding_structure_type = next->type;
@@ -9794,6 +9795,12 @@ XrResult release_swapchain_image_locked(
                     pending_motion_vectors = xrfg::resolve_d3d11_dlss_guides(
                         state->enumerated_d3d11_images[*candidate_index].Get(),
                         state->session->d3d12_queue.Get());
+                const int proj_eye = state->session->luke_afw_enabled ? -1 :
+                    state->projection_eye.load(std::memory_order_relaxed);
+                if (pending_motion_vectors && pending_motion_vectors->eye_count == 1 &&
+                    pending_motion_vectors->eyes[0] && (proj_eye == 0 || proj_eye == 1)) {
+                    xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, proj_eye);
+                }
                 // No receipt reached the image: the game copied each eye's
                 // DLSS output into its half of one side-by-side image (Ready
                 // or Not with VRO), and only whole-resource copies carry a

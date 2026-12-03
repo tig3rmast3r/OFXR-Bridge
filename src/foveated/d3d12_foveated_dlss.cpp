@@ -644,6 +644,9 @@ struct EngineState {
     std::unordered_map<std::uint32_t, SourceFeatureInfo> source_features;
     std::unordered_map<std::uint32_t, int> handle_eye_assignment;
     int next_auto_eye{0};
+    std::uint32_t last_eye_assign_out_w{};
+    std::uint32_t last_eye_assign_out_h{};
+    bool sbs_input_atlas_seen{};
 
     std::unordered_map<std::uint64_t, EyeLane> lanes;
     std::deque<RetiredItem> retired;
@@ -1237,10 +1240,39 @@ bool d3d12_evaluate(
                             (render_w >= render_h * 2u) && ((render_w % 2u) == 0u);
         const int eye_count = is_sbs ? 2 : 1;
 
+        const auto xr_geom = current_xr_eye_geometry();
+        const int create_flags = meta.flags_known
+            ? meta.create_flags
+            : (NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
+        const int perf_quality = meta.perf_quality_known
+            ? meta.perf_quality
+            : infer_perf_quality(is_sbs ? (render_w / 2u) : render_w, is_sbs ? (out_w / 2u) : out_w);
+
         int single_eye_slot = 0;
         if (!is_sbs) {
-            if (meta.eye_hint == 0 || meta.eye_hint == 1) {
-                single_eye_slot = meta.eye_hint;
+            if (out_w != s.last_eye_assign_out_w || out_h != s.last_eye_assign_out_h) {
+                s.last_eye_assign_out_w = out_w;
+                s.last_eye_assign_out_h = out_h;
+                s.next_auto_eye = 0;
+                s.sbs_input_atlas_seen = false;
+            }
+            const bool mv_low_res_eye = (create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+            const bool is_right_subrect = subrects_indicate_right_eye(
+                o_sub_x, out_w, c_sub_x, render_w, d_sub_x, m_sub_x, mv_low_res_eye ? render_w : out_w);
+            if (is_right_subrect) s.sbs_input_atlas_seen = true;
+            int explicit_eye = (meta.eye_hint == 0 || meta.eye_hint == 1) ? meta.eye_hint : -1;
+            std::uint64_t bind_source = (explicit_eye >= 0) ? 1u : 0u;
+            if (explicit_eye < 0) {
+                if (is_right_subrect) {
+                    explicit_eye = 1;
+                    bind_source = 2u;
+                } else if (s.sbs_input_atlas_seen) {
+                    explicit_eye = 0;
+                    bind_source = 2u;
+                }
+            }
+            if (explicit_eye >= 0) {
+                single_eye_slot = explicit_eye;
                 auto it = s.handle_eye_assignment.find(meta.handle_id);
                 if (it == s.handle_eye_assignment.end() || it->second != single_eye_slot) {
                     if (it != s.handle_eye_assignment.end()) {
@@ -1253,10 +1285,8 @@ bool d3d12_evaluate(
                         }
                     }
                     s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
-                    diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), 1u);
+                    diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), bind_source);
                 }
-            } else if (o_sub_x > 0u) {
-                single_eye_slot = 1;
             } else {
                 auto it = s.handle_eye_assignment.find(meta.handle_id);
                 if (it == s.handle_eye_assignment.end()) {
@@ -1269,14 +1299,6 @@ bool d3d12_evaluate(
                 }
             }
         }
-
-        const auto xr_geom = current_xr_eye_geometry();
-        const int create_flags = meta.flags_known
-            ? meta.create_flags
-            : (NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_IsHDR);
-        const int perf_quality = meta.perf_quality_known
-            ? meta.perf_quality
-            : infer_perf_quality(is_sbs ? (render_w / 2u) : render_w, is_sbs ? (out_w / 2u) : out_w);
 
         const ULONGLONG now_ms = GetTickCount64();
         record_dlss_eval_interval(s);

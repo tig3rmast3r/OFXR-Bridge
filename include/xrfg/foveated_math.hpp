@@ -707,4 +707,19 @@ struct FoveatedGainSummary {
     return out;
 }
 
+// Detects whether a single-eye DLSS evaluation is explicitly reading/writing the
+// right-eye half of a side-by-side stereo atlas (Output, Color, Depth, or MV).
+// Safe against DRS (which always starts at sub_x == 0): only a non-zero horizontal
+// subrect offset (>= half the subrect width) triggers right-eye detection.
+[[nodiscard]] inline bool subrects_indicate_right_eye(
+    std::uint32_t o_sub_x, std::uint32_t out_w,
+    std::uint32_t c_sub_x, std::uint32_t render_w,
+    std::uint32_t d_sub_x, std::uint32_t m_sub_x, std::uint32_t mv_w) noexcept {
+    if (o_sub_x > 0u && out_w > 0u && o_sub_x >= out_w / 2u) return true;
+    if (c_sub_x > 0u && render_w > 0u && c_sub_x >= render_w / 2u) return true;
+    if (d_sub_x > 0u && render_w > 0u && d_sub_x >= render_w / 2u) return true;
+    if (m_sub_x > 0u && mv_w > 0u && m_sub_x >= mv_w / 2u) return true;
+    return false;
+}
+
 } // namespace xrfg::foveated

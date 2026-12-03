@@ -47,4 +47,45 @@ void d3d12_end_baseline_timing(
     int slot_token) noexcept;
 void d3d12_shutdown() noexcept;
 
+// Implemented in d3d11_foveated_dlss.cpp; bridged into the exported ApiV1.
+void d3d11_configure(const RuntimeConfig* config) noexcept;
+void d3d11_query_status(RuntimeTelemetry* out) noexcept;
+void d3d11_on_create(const SourceFeatureInfo* info) noexcept;
+void d3d11_on_release(std::uint32_t handle_id) noexcept;
+bool d3d11_evaluate(
+    ID3D11DeviceContext* context,
+    const SourceFeatureInfo* info,
+    const NVSDK_NGX_Parameter* caller_params,
+    const D3D11NgxDispatch* ngx,
+    int* out_ngx_result) noexcept;
+int d3d11_begin_baseline_timing(
+    ID3D11DeviceContext* context,
+    const SourceFeatureInfo* info,
+    const NVSDK_NGX_Parameter* caller_params) noexcept;
+void d3d11_end_baseline_timing(
+    ID3D11DeviceContext* context,
+    int slot_token) noexcept;
+void d3d11_shutdown() noexcept;
+
+// Implemented in vulkan_foveated_dlss.cpp; bridged into the exported ApiV1.
+void vulkan_configure(const RuntimeConfig* config) noexcept;
+void vulkan_query_status(RuntimeTelemetry* out) noexcept;
+void vulkan_on_create(const SourceFeatureInfo* info) noexcept;
+void vulkan_on_release(std::uint32_t handle_id) noexcept;
+bool vulkan_evaluate(
+    VkCommandBuffer_T* cmd,
+    const SourceFeatureInfo* info,
+    const NVSDK_NGX_Parameter* caller_params,
+    const VulkanNgxDispatch* ngx,
+    int* out_ngx_result) noexcept;
+int vulkan_begin_baseline_timing(
+    VkCommandBuffer_T* cmd,
+    const SourceFeatureInfo* info,
+    const NVSDK_NGX_Parameter* caller_params,
+    const VulkanNgxDispatch* ngx) noexcept;
+void vulkan_end_baseline_timing(
+    VkCommandBuffer_T* cmd,
+    int slot_token) noexcept;
+void vulkan_shutdown() noexcept;
+
 } // namespace xrfg::foveated

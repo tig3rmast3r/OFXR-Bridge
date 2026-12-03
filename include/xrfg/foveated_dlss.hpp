@@ -3,12 +3,17 @@
 #include <cstdint>
 
 struct ID3D12GraphicsCommandList;
+struct ID3D11DeviceContext;
+struct VkInstance_T;
+struct VkPhysicalDevice_T;
+struct VkDevice_T;
+struct VkCommandBuffer_T;
 struct NVSDK_NGX_Handle;
 struct NVSDK_NGX_Parameter;
 
 namespace xrfg::foveated {
 
-inline constexpr std::uint32_t kApiVersion = 1u;
+inline constexpr std::uint32_t kApiVersion = 2u;
 
 // Plain-data runtime configuration pushed from OFXR-Bridge to the foveated layer DLL.
 struct RuntimeConfig {
@@ -71,6 +76,34 @@ struct D3D12NgxDispatch {
     ReleaseFn release{};
 };
 
+struct D3D11NgxDispatch {
+    using CreateFn = int (*)(ID3D11DeviceContext*, int, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using EvaluateFn = int (*)(ID3D11DeviceContext*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+    using ReleaseFn = int (*)(NVSDK_NGX_Handle*);
+
+    CreateFn create{};
+    EvaluateFn evaluate{};
+    ReleaseFn release{};
+};
+
+struct VulkanNgxDispatch {
+    using CreateFn = int (*)(VkCommandBuffer_T*, int, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using Create1Fn = int (*)(VkDevice_T*, VkCommandBuffer_T*, int, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    using EvaluateFn = int (*)(VkCommandBuffer_T*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+    using ReleaseFn = int (*)(NVSDK_NGX_Handle*);
+
+    VkInstance_T* instance{};
+    VkPhysicalDevice_T* physical_device{};
+    VkDevice_T* device{};
+    void* vk_get_instance_proc_addr{}; // PFN_vkGetInstanceProcAddr
+    void* vk_get_device_proc_addr{};   // PFN_vkGetDeviceProcAddr
+
+    CreateFn create{};
+    Create1Fn create1{};
+    EvaluateFn evaluate{};
+    ReleaseFn release{};
+};
+
 // Immutable metadata about the game's original DLSS SR feature handle.
 struct SourceFeatureInfo {
     std::uint32_t handle_id{};
@@ -126,6 +159,39 @@ struct ApiV1 {
         const NVSDK_NGX_Parameter* caller_params) noexcept;
     void (*end_baseline_timing_d3d12)(
         ID3D12GraphicsCommandList* list,
+        int slot_token) noexcept;
+
+    void (*on_d3d11_create)(const SourceFeatureInfo* info) noexcept;
+    void (*on_d3d11_release)(std::uint32_t handle_id) noexcept;
+    bool (*evaluate_d3d11)(
+        ID3D11DeviceContext* context,
+        const SourceFeatureInfo* info,
+        const NVSDK_NGX_Parameter* caller_params,
+        const D3D11NgxDispatch* ngx,
+        int* out_ngx_result) noexcept;
+    int (*begin_baseline_timing_d3d11)(
+        ID3D11DeviceContext* context,
+        const SourceFeatureInfo* info,
+        const NVSDK_NGX_Parameter* caller_params) noexcept;
+    void (*end_baseline_timing_d3d11)(
+        ID3D11DeviceContext* context,
+        int slot_token) noexcept;
+
+    void (*on_vulkan_create)(const SourceFeatureInfo* info) noexcept;
+    void (*on_vulkan_release)(std::uint32_t handle_id) noexcept;
+    bool (*evaluate_vulkan)(
+        VkCommandBuffer_T* cmd,
+        const SourceFeatureInfo* info,
+        const NVSDK_NGX_Parameter* caller_params,
+        const VulkanNgxDispatch* ngx,
+        int* out_ngx_result) noexcept;
+    int (*begin_baseline_timing_vulkan)(
+        VkCommandBuffer_T* cmd,
+        const SourceFeatureInfo* info,
+        const NVSDK_NGX_Parameter* caller_params,
+        const VulkanNgxDispatch* ngx) noexcept;
+    void (*end_baseline_timing_vulkan)(
+        VkCommandBuffer_T* cmd,
         int slot_token) noexcept;
 
     void (*shutdown)() noexcept;

@@ -756,9 +756,42 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
     }
 }
 
+void api_configure(const RuntimeConfig* config) noexcept {
+    d3d12_configure(config);
+    d3d11_configure(config);
+    vulkan_configure(config);
+    set_eye_tracking_requested(config && config->enabled && config->mode == 1);
+}
+
 void api_query_status(RuntimeTelemetry* out) noexcept {
     if (!out || out->size < sizeof(RuntimeTelemetry)) return;
-    d3d12_query_status(out);
+    RuntimeTelemetry d12{}, d11{}, vk{};
+    d12.size = sizeof(RuntimeTelemetry);
+    d11.size = sizeof(RuntimeTelemetry);
+    vk.size = sizeof(RuntimeTelemetry);
+    d3d12_query_status(&d12);
+    d3d11_query_status(&d11);
+    vulkan_query_status(&vk);
+
+    // Pick whichever graphics backend is actively running (or most recently evaluated).
+    const RuntimeTelemetry* best = &d12;
+    auto prefer = [&](const RuntimeTelemetry& cand) {
+        if (cand.active && !best->active) { best = &cand; return; }
+        if (cand.active == best->active) {
+            if (cand.evaluations > best->evaluations) { best = &cand; return; }
+            if (cand.evaluations == best->evaluations && cand.fallback && !best->fallback) {
+                best = &cand;
+                return;
+            }
+            if (cand.evaluations == best->evaluations && !best->message[0] && cand.message[0]) {
+                best = &cand;
+            }
+        }
+    };
+    prefer(d11);
+    prefer(vk);
+    *out = *best;
+
     const auto geom = current_xr_eye_geometry();
     out->layer_loaded = true;
     out->optical_center_valid = geom.optical[0].valid || geom.optical[1].valid;
@@ -767,7 +800,7 @@ void api_query_status(RuntimeTelemetry* out) noexcept {
     const bool fresh_gaze = geom.gaze.valid && geom.gaze_sample_ms != 0 &&
                             now >= geom.gaze_sample_ms && (now - geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
     if (!out->active && fresh_gaze) {
-        // Also reflect live eye tracking & gaze position when previewing before D3D12 DLSS runs.
+        // Also reflect live eye tracking & gaze position when previewing before DLSS runs.
         out->eye_tracking_active = true;
         const EyeProjectionInfo empty_proj{};
         const auto uv = project_gaze_to_eye_uv(
@@ -779,17 +812,33 @@ void api_query_status(RuntimeTelemetry* out) noexcept {
     }
 }
 
+void api_shutdown() noexcept {
+    d3d12_shutdown();
+    d3d11_shutdown();
+    vulkan_shutdown();
+}
+
 const ApiV1 kExportedApi{
     kApiVersion,
     sizeof(ApiV1),
-    &d3d12_configure,
+    &api_configure,
     &api_query_status,
     &d3d12_on_create,
     &d3d12_on_release,
     &d3d12_evaluate,
     &d3d12_begin_baseline_timing,
     &d3d12_end_baseline_timing,
-    &d3d12_shutdown,
+    &d3d11_on_create,
+    &d3d11_on_release,
+    &d3d11_evaluate,
+    &d3d11_begin_baseline_timing,
+    &d3d11_end_baseline_timing,
+    &vulkan_on_create,
+    &vulkan_on_release,
+    &vulkan_evaluate,
+    &vulkan_begin_baseline_timing,
+    &vulkan_end_baseline_timing,
+    &api_shutdown,
 };
 
 } // namespace

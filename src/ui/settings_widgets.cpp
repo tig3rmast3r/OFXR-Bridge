@@ -1121,7 +1121,7 @@ bool foveated_section(Panel& p) {
     bool changed=false;
     title(p,"Foveated DLSS");
     changed|=toggle_row(p,"Enable Foveated DLSS","Enable Foveated DLSS",draft.foveated_enabled,
-        {"Foveated DLSS","Splits D3D12 DLSS Super Resolution into a high-quality center box and a lower-cost periphery pass. Runs in the companion XR_APILAYER_OFXR_foveated layer; off by default."});
+        {"Foveated DLSS","Splits D3D12, D3D11, and Vulkan DLSS Super Resolution into a high-quality center box and a lower-cost periphery pass. Runs in the companion XR_APILAYER_OFXR_foveated layer; off by default."});
 
     // Standout Live Gain Card (real GPU timestamp timing when active; instant workload estimate while tuning).
     {
@@ -1197,13 +1197,13 @@ bool foveated_section(Panel& p) {
         }
         ImGui::Dummy(ImVec2(card_w, card_h + 4.F));
         label_help(p, {"Foveated DLSS Gain",
-            "Measures real D3D12 GPU timestamps of the full baseline DLSS pass vs the foveated split-pass (pack + center + periphery + composite), and estimates the resulting FPS gain from current frame time."},
+            "Measures real GPU timestamps of the full baseline DLSS pass vs the foveated split-pass (pack + center + periphery + composite), and estimates the resulting FPS gain from current frame time."},
             pos, {pos.x + card_w, pos.y + card_h});
     }
 
     if(draft.foveated_enabled) {
         if(!state.connected)
-            notice(p,Tone::idle,"Waiting for an OpenXR game with D3D12 DLSS Super Resolution");
+            notice(p,Tone::idle,"Waiting for an OpenXR game with DLSS Super Resolution (D3D12 / D3D11 / Vulkan)");
         else if(!rt.foveated_layer_loaded)
             notice(p,Tone::warn,"Foveated companion layer is not loaded in this game. Restart the game while OFXR is armed.");
         else if(rt.foveated_fallback)
