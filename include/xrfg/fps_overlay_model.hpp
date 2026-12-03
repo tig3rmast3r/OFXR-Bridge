@@ -24,6 +24,9 @@ struct FpsSnapshot {
     bool aer_eye_equivalents{};
     bool aer_all_mixed{};
     EyeIdentitySource eye_identity_source{};
+    bool foveated_active{};
+    int foveated_gain_pct{};
+    bool foveated_gain_is_fps{};
 };
 
 // Caller serializes access. Fixed storage, monotonic wall-clock measurements;

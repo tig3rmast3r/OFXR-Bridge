@@ -76,6 +76,12 @@ Status status();
 // root signatures, root arguments, PSO, and descriptor heaps after its passes.
 void observe_command_list(ID3D12GraphicsCommandList* list) noexcept;
 void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept;
+// Execute a callback while preserving and restoring the command list's tracked
+// compute/descriptor-heap bindings (reused by companion foveated compute passes).
+bool run_with_preserved_command_list_state(
+    ID3D12GraphicsCommandList* list,
+    bool (*fn)(void*) noexcept,
+    void* context) noexcept;
 // Call only after application-owned NR recording/submission has quiesced.
 void shutdown();
 void request_capture(unsigned int frames);

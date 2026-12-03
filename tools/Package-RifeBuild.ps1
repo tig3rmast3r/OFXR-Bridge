@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1190,
+    [int]$Version=1191,
     [string]$SourceDir,
     [string]$CrtSource,
     [switch]$StandaloneInstaller
@@ -77,6 +77,7 @@ if($actualOverlay.Count -ne $overlayFiles.Count){throw 'Unlisted files exist in 
 $binaries=[ordered]@{
     'OFXRBridgeTray.exe'='OFXRBridgeTray.exe'
     'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll'='XR_APILAYER_XRFrameBridge_diagnostic.dll'
+    'ofxr/XR_APILAYER_OFXR_foveated.dll'='XR_APILAYER_OFXR_foveated.dll'
     'ofxr/OFXR_vulkan_queue_layer.dll'='OFXR_vulkan_queue_layer.dll'
     'ofxr/nvngx.dll_dlssg.dll'='nvngx.dll_dlssg.dll'
     'ofxr/nvngx.dll_dlssnr.dll'='nvngx.dll_dlssnr.dll'

@@ -1,5 +1,6 @@
 #include <type_traits>
 #include "xrfg/openxr_fps_overlay.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/benchmark_log.hpp"
 #include "xrfg/two_frame_capture.hpp"
@@ -1201,6 +1202,27 @@ struct OpenXrFpsOverlay::Impl {
         auto snapshot = counter.snapshot(now);
         snapshot.afw_active = afw_active;
         snapshot.eye_identity_source = recent_eye_identity();
+        {
+            const auto ui_state = autonomous::snapshot();
+            const auto& rt = ui_state.runtime;
+            const auto& ds = ui_state.desired;
+            if (ds.foveated_enabled && rt.foveated_active) {
+                const float fallback_frame_ms = (snapshot.real_fps > 1.0f) ? (1000.0f / snapshot.real_fps) : 0.0f;
+                const auto gain = foveated::compute_foveated_gain(
+                    rt.foveated_gpu_timing_valid, rt.foveated_baseline_ms, rt.foveated_dlss_ms,
+                    rt.foveated_passes_per_frame, rt.foveated_eval_interval_ms, fallback_frame_ms,
+                    ds.foveated_center_width, ds.foveated_center_height, ds.foveated_history_guard,
+                    ds.foveated_center_preset, ds.foveated_periphery_preset, ds.foveated_periphery_scale);
+                snapshot.foveated_active = true;
+                if (gain.fps_gain_valid) {
+                    snapshot.foveated_gain_is_fps = true;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.est_fps_gain_pct));
+                } else {
+                    snapshot.foveated_gain_is_fps = false;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.dlss_reduction_pct));
+                }
+            }
+        }
         if (delivery && !luke_scene_measurement) {
             if (const auto measured = delivery->delivered_fps(now)) {
                 // A compositor also counts copied B slots. Its delivery rate

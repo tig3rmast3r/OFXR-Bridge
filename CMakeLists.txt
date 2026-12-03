@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1190.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1191.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -2479,6 +2479,7 @@ if(XRFG_BUILD_TESTS AND XRFG_TEST_NVIDIA_ROUTE STREQUAL "djules")
 endif()
 
 include(cmake/neural_rendering.cmake)
+include(cmake/foveated_rendering.cmake)
 include(cmake/vulkan_contracts.cmake)
 include(cmake/ingress_contracts.cmake)
 include(cmake/autonomous_ui.cmake)
@@ -2524,10 +2525,11 @@ if(XRFG_BUILD_LAYER AND TARGET OFXRBridgeTray)
       VERBATIM)
   add_dependencies(xrfg_bundle_x86_layer OFXRBridgeTray)
   target_compile_definitions(OFXRBridgeTray PRIVATE XRFG_NATIVE_DLSSG)
-  add_dependencies(OFXRBridgeTray OFXR_vulkan_queue_layer xrfg_neural_forwarder)
+  add_dependencies(OFXRBridgeTray OFXR_vulkan_queue_layer xrfg_neural_forwarder XR_APILAYER_OFXR_foveated)
   add_dependencies(OFXRBridgeTray xrfg_dlssg_forwarder)
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xrfg_dlssg_forwarder>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx.dll_dlssg.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:OFXR_vulkan_queue_layer>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/OFXR_vulkan_queue_layer.dll")
+  add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:XR_APILAYER_OFXR_foveated>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/XR_APILAYER_OFXR_foveated.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${XRFG_DLSSG_RUNTIME}" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx_dlssg.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xrfg_neural_forwarder>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx.dll_dlssnr.dll")
   foreach(runtime_file "${XRFG_FSR_RUNTIME}" "${XRFG_AFW_RUNTIME}")

@@ -622,6 +622,27 @@ std::string build_implicit_layer_manifest(
            "}\n";
 }
 
+std::string build_foveated_layer_manifest(
+    const std::filesystem::path& layer_dll,
+    std::uint32_t implementation_version) {
+    const std::string escaped_path = escape_json(wide_to_utf8(
+        std::filesystem::absolute(layer_dll).lexically_normal().native()));
+    return "{\n"
+           "  \"file_format_version\": \"1.0.0\",\n"
+           "  \"api_layer\": {\n"
+           "    \"name\": \"XR_APILAYER_OFXR_foveated\",\n"
+           "    \"library_path\": \"" + escaped_path + "\",\n"
+           "    \"api_version\": \"1.0\",\n"
+           "    \"implementation_version\": \"" +
+           std::to_string(implementation_version) + "\",\n"
+           "    \"description\": \"OFXR-BRIDGE 0.4.0 (v" +
+           std::to_string(implementation_version) +
+           ") companion foveated DLSS layer\",\n"
+           "    \"disable_environment\": \"OFXR_DISABLE_FOVEATED_LAYER\"\n"
+           "  }\n"
+           "}\n";
+}
+
 std::string build_runtime_ini(
     const LauncherSettings& settings,
     unsigned max_file_mb,

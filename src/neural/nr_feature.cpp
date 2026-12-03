@@ -3117,6 +3117,21 @@ void observe_command_list(ID3D12GraphicsCommandList* list) noexcept {
 void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept {
     DlssNr::OnCommandListReset(list, initial_state);
 }
+bool run_with_preserved_command_list_state(
+    ID3D12GraphicsCommandList* list,
+    bool (*fn)(void*) noexcept,
+    void* context) noexcept {
+    if (!fn) return false;
+    if (!list) return fn(context);
+    try {
+        auto native = DlssNr::NrNativeCommandList(list);
+        if (native) DlssNr::CommandListStateTracker::instance().observe(native.Get());
+        DlssNr::CommandListStateTracker::Scope guard(list, native.Get(), nullptr);
+        return fn(context);
+    } catch (...) {
+        return false;
+    }
+}
 void shutdown(){DlssNr::Shutdown();}
 void request_capture(unsigned int frames) {
     std::scoped_lock lock(DlssNr::g_nrMutex);DlssNr::RequestCapture(frames);

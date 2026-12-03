@@ -279,9 +279,11 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     std::filesystem::path* manifest,
     std::filesystem::path* vulkan_manifest,
     std::filesystem::path* x86_manifest,
+    std::filesystem::path* foveated_manifest,
     std::wstring* error) {
     if (vulkan_manifest) vulkan_manifest->clear();
     if (x86_manifest) x86_manifest->clear();
+    if (foveated_manifest) foveated_manifest->clear();
     try {
         const auto source_dll = state.executable_directory / L"ofxr" /
             L"XR_APILAYER_XRFrameBridge_diagnostic.dll";
@@ -398,6 +400,27 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                 *x86_manifest = generated_x86_manifest;
             }
         }
+        // Companion Foveated DLSS OpenXR layer: always armed alongside OFXR-Bridge
+        // as a zero-overhead passthrough when disabled.
+        const auto source_foveated_dll = state.executable_directory / L"ofxr" /
+            xrfg::implicit_layer::kFoveatedLayerDllName;
+        if (foveated_manifest && std::filesystem::is_regular_file(source_foveated_dll)) {
+            const auto runtime_foveated_dll = directory / xrfg::implicit_layer::kFoveatedLayerDllName;
+            const auto generated_foveated_manifest =
+                xrfg::implicit_layer::foveated_manifest_for(generated_manifest);
+            std::wstring fov_error;
+            if (!xrfg::standalone::install_runtime_layer_dll(source_foveated_dll, runtime_foveated_dll)) {
+                log_lifecycle(state.local_directory, L"foveated-layer",
+                    last_error_message(L"Installing the foveated layer"));
+            } else if (!write_text_atomic(generated_foveated_manifest,
+                           xrfg::standalone::build_foveated_layer_manifest(
+                               runtime_foveated_dll, kImplementationVersion),
+                           &fov_error)) {
+                log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+            } else {
+                *foveated_manifest = generated_foveated_manifest;
+            }
+        }
         return true;
     } catch (...) {
         if (error) *error = L"Unable to prepare the manual OpenXR layer.";
@@ -425,6 +448,22 @@ void register_x86_manifest(
     std::wstring ignored;
     static_cast<void>(xrfg::implicit_layer::retire_manifest(
         x86_manifest, scope, &ignored, state.registry_subkey));
+}
+
+void register_foveated_manifest(
+    const AppState& state,
+    const std::filesystem::path& foveated_manifest,
+    xrfg::implicit_layer::RegistryScope scope) {
+    if (foveated_manifest.empty()) return;
+    std::wstring fov_error;
+    if (xrfg::implicit_layer::register_manifest(
+            foveated_manifest, scope, &fov_error, state.registry_subkey)) {
+        return;
+    }
+    log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+    std::wstring ignored;
+    static_cast<void>(xrfg::implicit_layer::retire_manifest(
+        foveated_manifest, scope, &ignored, state.registry_subkey));
 }
 
 [[nodiscard]] bool spawn_cleanup_helper(
@@ -518,6 +557,19 @@ void register_x86_manifest(
                 *error += xrfg::implicit_layer::registry_scope_name(scope);
                 *error += L" (32-bit): ";
                 *error += x86_detail;
+            }
+        }
+        // Companion Foveated DLSS layer's registrations, in the OpenXR key.
+        std::wstring fov_detail;
+        if (!xrfg::implicit_layer::cleanup_owned_registrations(
+                state.local_directory, scope, &fov_detail, state.registry_subkey,
+                xrfg::implicit_layer::kFoveatedManifestPrefix)) {
+            success = false;
+            if (error) {
+                if (!error->empty()) *error += L"\r\n";
+                *error += xrfg::implicit_layer::registry_scope_name(scope);
+                *error += L" (Foveated): ";
+                *error += fov_detail;
             }
         }
     }
@@ -649,8 +701,9 @@ void close_pause_signal(AppState& state) {
     std::filesystem::path manifest;
     std::filesystem::path vulkan_manifest;
     std::filesystem::path x86_manifest;
+    std::filesystem::path foveated_manifest;
     const auto scope = xrfg::implicit_layer::preferred_registry_scope();
-    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, error) ||
+    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, &foveated_manifest, error) ||
         !xrfg::implicit_layer::register_manifest(
             manifest, scope, error, state.registry_subkey) ||
         (!vulkan_manifest.empty() &&
@@ -671,6 +724,7 @@ void close_pause_signal(AppState& state) {
                 log_lifecycle(state.local_directory, L"arm-failure-cleanup", cleanup_error);
         }
         if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         if (state.arm_signal) {
             SetEvent(state.arm_signal);
             CloseHandle(state.arm_signal);
@@ -679,10 +733,11 @@ void close_pause_signal(AppState& state) {
         close_pause_signal(state);
         return false;
     }
-    // The 32-bit manifest is registered only once the helper runs, which
-    // retires it with the arm.
+    // The 32-bit and foveated manifests are registered only once the helper
+    // runs, which retires them with the arm.
     if (!spawn_cleanup_helper(state, manifest, scope, error, vulkan_manifest)) {
         if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         std::wstring ignored;
         if (!vulkan_manifest.empty()) {
             static_cast<void>(xrfg::implicit_layer::retire_manifest(
@@ -700,6 +755,7 @@ void close_pause_signal(AppState& state) {
         return false;
     }
     register_x86_manifest(state, x86_manifest, scope);
+    register_foveated_manifest(state, foveated_manifest, scope);
     state.armed = true;
     register_pause_hotkey(state);
     state.armed_manifest = manifest;
@@ -1617,6 +1673,22 @@ LRESULT CALLBACK window_procedure(
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
                 *error += x86_error;
+            }
+        }
+    }
+    // Companion Foveated DLSS manifest, if this arm created one.
+    const auto foveated_manifest = xrfg::implicit_layer::foveated_manifest_for(manifest);
+    if (xrfg::implicit_layer::owned_registration_path(
+            foveated_manifest, local_directory, xrfg::implicit_layer::kFoveatedManifestPrefix) &&
+        (xrfg::implicit_layer::manifest_registered(foveated_manifest, scope, registry_subkey) ||
+         std::filesystem::exists(foveated_manifest))) {
+        std::wstring fov_error;
+        if (!xrfg::implicit_layer::retire_manifest(
+                foveated_manifest, scope, &fov_error, registry_subkey)) {
+            retired = false;
+            if (error) {
+                if (!error->empty()) *error += L"\r\n";
+                *error += fov_error;
             }
         }
     }

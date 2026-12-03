@@ -1,0 +1,3 @@
+EXPORTS
+    xrNegotiateLoaderApiLayerInterface
+    OFXR_GetFoveatedApiV1

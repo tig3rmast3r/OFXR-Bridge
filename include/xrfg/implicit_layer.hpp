@@ -67,6 +67,14 @@ inline constexpr wchar_t kX86BundleDirectory[] = L"ofxr_x86";
 [[nodiscard]] std::filesystem::path x86_manifest_for(
     const std::filesystem::path& manifest);
 
+// Companion OpenXR implicit layer for Foveated DLSS Super Resolution.
+// Armed beside the main OFXR layer as a zero-overhead passthrough when
+// disabled, sharing the arm's lifecycle and cleanup watchdog.
+inline constexpr wchar_t kFoveatedManifestPrefix[] = L"XR_APILAYER_OFXRBridge_foveated-";
+inline constexpr wchar_t kFoveatedLayerDllName[] = L"XR_APILAYER_OFXR_foveated.dll";
+[[nodiscard]] std::filesystem::path foveated_manifest_for(
+    const std::filesystem::path& manifest);
+
 enum class RegistryScope {
     current_user,
     local_machine,

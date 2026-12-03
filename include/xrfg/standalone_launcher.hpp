@@ -178,6 +178,10 @@ Keybinds runtime_keybinds(const LauncherSettings& settings);
     const std::filesystem::path& layer_dll,
     std::uint32_t implementation_version);
 
+[[nodiscard]] std::string build_foveated_layer_manifest(
+    const std::filesystem::path& layer_dll,
+    std::uint32_t implementation_version);
+
 // Diagnostics knobs the tray has no UI for. The runtime INI is their source of
 // truth: arming used to regenerate the whole file from LauncherSettings with
 // these two hardcoded, so a hand-edited value survived until the next arm and

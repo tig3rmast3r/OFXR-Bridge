@@ -1,5 +1,6 @@
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/elliott_meter.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/benchmark_suite.hpp"
 #include "xrfg/fps_overlay_model.hpp"
 #include <algorithm>
@@ -243,6 +244,20 @@ public:
                 pixels_[static_cast<std::size_t>(row) * width_ + x] = color;
     }
 
+    void badge_box(int x0, int y0, int x1, int y1, Rgba fill_rgba, Rgba edge_rgba) {
+        const std::uint32_t fill = pack(fill_rgba);
+        const std::uint32_t edge = pack(edge_rgba);
+        const int cy0 = std::max(y0, 0), cy1 = std::min(y1, height_);
+        const int cx0 = std::max(x0, 0), cx1 = std::min(x1, width_);
+        for (int py = cy0; py < cy1; ++py) {
+            const bool border_y = (py < y0 + 2 || py >= y1 - 2);
+            for (int px = cx0; px < cx1; ++px) {
+                const bool border = border_y || (px < x0 + 2 || px >= x1 - 2);
+                pixels_[static_cast<std::size_t>(py) * width_ + px] = border ? edge : fill;
+            }
+        }
+    }
+
     // Draws ASCII text with its top-left corner at (x, y), clipped to the
     // canvas; anything outside printable ASCII draws as '?'. Returns where
     // the next character would go.
@@ -377,7 +392,43 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const auto aer_source=autonomous::interface_aer_source_text(state);
     const auto identity_source=autonomous::interface_eye_identity_text(state,now_ms);
     const auto benchmark=elliott_benchmark_text(state,now_ms);
-    const int rows_top=214+(benchmark.empty()?0:28), line_height=22;
+    const bool show_foveated_gain = state.desired.foveated_enabled && fresh && r.foveated_active;
+    std::string foveated_banner;
+    bool foveated_positive = true;
+    if (show_foveated_gain) {
+        const float fallback_frame_ms = (current && m.rates_valid && rates.real > 1.0F)
+            ? (1000.0F / rates.real) : 0.0F;
+        const auto gain = foveated::compute_foveated_gain(
+            r.foveated_gpu_timing_valid, r.foveated_baseline_ms, r.foveated_dlss_ms,
+            r.foveated_passes_per_frame, r.foveated_eval_interval_ms, fallback_frame_ms,
+            state.desired.foveated_center_width, state.desired.foveated_center_height,
+            state.desired.foveated_history_guard,
+            state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
+            state.desired.foveated_periphery_scale);
+        foveated_positive = gain.dlss_reduction_pct >= 0.0F;
+        char fb[128]{};
+        if (gain.gpu_measured && gain.fps_gain_valid) {
+            std::snprintf(fb, sizeof(fb), "FOVEATED GAIN  %+d%% FPS  |  %s%d%% DLSS (%.1f vs %.1fms, %+.1fms)",
+                static_cast<int>(std::lround(gain.est_fps_gain_pct)),
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms, -gain.saved_ms_per_frame);
+        } else if (gain.gpu_measured) {
+            std::snprintf(fb, sizeof(fb), "FOVEATED GAIN  %s%d%% DLSS  (%.1f vs %.1f ms)",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+        } else {
+            std::snprintf(fb, sizeof(fb), "FOVEATED  %s%d%% EST. DLSS WORK  (%s / %s)",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))),
+                foveated::center_preset_short_name(state.desired.foveated_center_preset),
+                foveated::periphery_preset_short_name(state.desired.foveated_periphery_preset));
+        }
+        foveated_banner = fb;
+    }
+    const int foveated_band_h = show_foveated_gain ? 40 : 0;
+    const int rows_top=214+(benchmark.empty()?0:28)+foveated_band_h, line_height=22;
     const int count=std::min<int>(int(vector_rows.size()+status_rows.size()+1+aer_rows.size()+
         !aer_source.empty()+!identity_source.empty()+(nr_model_missing?1:0)),
         (h-rows_top-8)/line_height);
@@ -417,7 +468,18 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
         c.text(centre-8*label_scale*int(std::string_view(n.label).size())/2,i<4?100:184,n.label,label_scale,PanelTone::dim);
     }
     c.rule(margin,w-margin,124,2);c.rule(margin,w-margin,206,2);
-    if(!benchmark.empty())c.text(margin,214,benchmark,body,PanelTone::accent);
+    int banner_y = 214;
+    if(!benchmark.empty()){c.text(margin,banner_y,benchmark,body,PanelTone::accent);banner_y+=28;}
+    if(show_foveated_gain && !foveated_banner.empty()) {
+        const Rgba fill = foveated_positive ? Rgba{14, 52, 44, 240} : Rgba{64, 46, 16, 240};
+        const Rgba edge = foveated_positive ? Rgba{92, 224, 142, 255} : Rgba{255, 192, 72, 255};
+        c.badge_box(margin, banner_y, w - margin, banner_y + 34, fill, edge);
+        const int max_cols_body = (w - 2 * margin - 24) / (8 * body);
+        const int fscale = int(foveated_banner.size()) <= max_cols_body ? body : 1;
+        const int text_y = banner_y + (34 - 8 * fscale) / 2;
+        const int text_x = margin + 12;
+        c.text(text_x, text_y, foveated_banner, fscale, foveated_positive ? PanelTone::good : PanelTone::warn);
+    }
     int y=rows_top, drawn=0;
     const auto rows=[&](const char* label,const auto& pieces){
         if(drawn>=count)return;

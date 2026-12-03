@@ -2,6 +2,7 @@
 #include "xrfg/autonomous_control.hpp"
 #include "xrfg/uevr_osr.hpp"
 #include "xrfg/embedded_control.hpp"
+#include "xrfg/foveated_bridge.hpp"
 #include "xrfg/neural_rendering.hpp"
 #include <mutex>
 #include <cstdio>
@@ -100,6 +101,22 @@ inline void apply_runtime_settings() {
     n.compare_split=s.nr_compare_split; n.compare_zoom=s.nr_compare_zoom;
     n.compare_swap=s.nr_compare_swap;
     neural_rendering::configure(n);
+    foveated::RuntimeConfig fv{};
+    fv.enabled = s.foveated_enabled;
+    fv.mode = s.foveated_mode;
+    fv.center_width = s.foveated_center_width;
+    fv.center_height = s.foveated_center_height;
+    fv.offset_x = s.foveated_offset_x;
+    fv.offset_y = s.foveated_offset_y;
+    fv.transition = s.foveated_transition;
+    fv.history_guard = s.foveated_history_guard;
+    fv.center_preset = s.foveated_center_preset;
+    fv.periphery_preset = s.foveated_periphery_preset;
+    fv.periphery_scale = s.foveated_periphery_scale;
+    fv.debug_box = s.foveated_debug_box;
+    fv.use_optical_center = s.foveated_use_optical_center;
+    fv.diagnostics = s.diagnostics;
+    foveated::configure_if_loaded(fv);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
     applied=incoming.revision;
     applied_runtime_revision.store(applied,std::memory_order_release);
@@ -156,6 +173,27 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.logging_active=bridge_flight_logger().enabled();
     out.vulkan_capture_suspended=vulkan_detected && !native_vulkan::luke_vulkan_process();
     out.nr_evaluations=nr.evaluations;
+    const auto fv=foveated::query_status_if_loaded();
+    out.foveated_layer_loaded=fv.layer_loaded;
+    out.foveated_active=fv.active;
+    out.foveated_fallback=fv.fallback;
+    out.foveated_optical_center_valid=fv.optical_center_valid;
+    out.foveated_eye_tracking_supported=fv.eye_tracking_supported;
+    out.foveated_driver_override=fv.driver_override;
+    out.foveated_eye_width=fv.eye_width;
+    out.foveated_eye_height=fv.eye_height;
+    out.foveated_center_width_px=fv.center_width_px;
+    out.foveated_center_height_px=fv.center_height_px;
+    out.foveated_periph_width_px=fv.periph_width_px;
+    out.foveated_periph_height_px=fv.periph_height_px;
+    out.foveated_evaluations=fv.evaluations;
+    out.foveated_gpu_timing_valid=fv.gpu_timing_valid;
+    out.foveated_baseline_valid=fv.baseline_valid;
+    out.foveated_baseline_ms=fv.dlss_baseline_ms;
+    out.foveated_dlss_ms=fv.dlss_foveated_ms;
+    out.foveated_passes_per_frame=fv.passes_per_frame;
+    out.foveated_eval_interval_ms=fv.dlss_eval_interval_ms;
+    snprintf(out.foveated_message,sizeof(out.foveated_message),"%s",fv.message);
     if (nr.enabled && !nr.reason.empty()) snprintf(out.message,sizeof(out.message),"%s",nr.reason.c_str());
     const auto ingress=native_ingress::statistics();
     if(ingress.luke&&(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled())) {

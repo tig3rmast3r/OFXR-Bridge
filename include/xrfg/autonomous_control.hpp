@@ -120,6 +120,20 @@ struct Settings {
     bool profiles_initialized{}; // legacy flat profile migration
     bool luke_shared_swapchains{true}; // INI-only startup policy: share compatible final native outputs
     bool nr_second_pass{}; // optional second NR evaluation, sharing the current model settings
+    // Foveated DLSS Super Resolution (companion layer XR_APILAYER_OFXR_foveated.dll).
+    bool foveated_enabled{}; // default off: zero runtime overhead and zero regression risk
+    int foveated_mode{}; // 0 = Fixed, 1 = Dynamic (Phase 2 eye tracking)
+    float foveated_center_width{0.45F}; // 0.20 .. 0.90 of eye width
+    float foveated_center_height{0.45F}; // 0.20 .. 0.90 of eye height
+    float foveated_offset_x{0.0F}; // -0.25 .. 0.25 (mirrored horizontally per eye)
+    float foveated_offset_y{0.0F}; // -0.25 .. 0.25
+    float foveated_transition{0.10F}; // 0.02 .. 0.25 feather width fraction
+    float foveated_history_guard{0.06F}; // 0.00 .. 0.15 extra evaluated margin per side
+    int foveated_center_preset{4}; // 0=Game, 1=E, 2=F, 3=J, 4=K, 5=L, 6=M
+    int foveated_periphery_preset{2}; // 0=Off(Bilinear), 1=Game, 2=E, 3=F, 4=J, 5=K, 6=L, 7=M
+    int foveated_periphery_scale{50}; // 50, 67, 75, or 100
+    bool foveated_debug_box{}; // draw center-box outline in headset for tuning
+    bool foveated_use_optical_center{true}; // anchor box to OpenXR asymmetric FOV optical center
     bool operator==(const Settings&) const = default;
 };
 
@@ -214,6 +228,27 @@ struct RuntimeStatus {
     std::int64_t pacing_allowance_ns{};
     bool aer_input_warning{}; // manual AER enabled, input unrecognized after the detection delay
     std::uint32_t uevr_blocker_mask{}; // actionable UEVR settings blocking OSR / per-eye guides / AER
+    // Companion foveated DLSS layer status (appended at end to preserve IPC offsets).
+    bool foveated_layer_loaded{};
+    bool foveated_active{};
+    bool foveated_fallback{};
+    bool foveated_optical_center_valid{};
+    bool foveated_eye_tracking_supported{};
+    bool foveated_driver_override{};
+    std::uint32_t foveated_eye_width{};
+    std::uint32_t foveated_eye_height{};
+    std::uint32_t foveated_center_width_px{};
+    std::uint32_t foveated_center_height_px{};
+    std::uint32_t foveated_periph_width_px{};
+    std::uint32_t foveated_periph_height_px{};
+    std::uint64_t foveated_evaluations{};
+    bool foveated_gpu_timing_valid{};
+    bool foveated_baseline_valid{};
+    float foveated_baseline_ms{};
+    float foveated_dlss_ms{};
+    std::uint32_t foveated_passes_per_frame{1u};
+    float foveated_eval_interval_ms{};
+    char foveated_message[128]{};
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
