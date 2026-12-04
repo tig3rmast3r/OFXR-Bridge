@@ -37,7 +37,62 @@ struct HandleEyeBinding {
     int last_eye{};
     bool explicit_seen{};
     std::uint8_t logged_mask{}; // bit 0 = eye 0 logged, bit 1 = eye 1 logged
+    std::uint32_t out_w{};
+    std::uint32_t out_h{};
 };
+
+// Choose an eye slot (0 = Left, 1 = Right) for a newly observed single-eye DLSS
+// handle when no explicit eye hint is available. Prefers an eye slot not already
+// occupied by another live handle at the same output resolution so mid-session
+// handle recreation (e.g. handle 5 released and replaced by handle 9 while handle 7
+// stays alive on eye 1) never collides both eyes onto the same optical center.
+template <typename BindingMap>
+[[nodiscard]] inline int pick_auto_eye_slot(
+    const BindingMap& bindings,
+    std::uint32_t handle_id,
+    std::uint32_t out_w,
+    std::uint32_t out_h,
+    int& next_auto_eye) noexcept {
+    bool eye0_used = false;
+    bool eye1_used = false;
+    for (const auto& [other_id, b] : bindings) {
+        if (other_id == handle_id) continue;
+        if (b.out_w != out_w || b.out_h != out_h) continue;
+        if (b.last_eye == 0) eye0_used = true;
+        else if (b.last_eye == 1) eye1_used = true;
+    }
+    int chosen = 0;
+    if (!eye0_used && eye1_used) {
+        chosen = 0;
+    } else if (eye0_used && !eye1_used) {
+        chosen = 1;
+    } else if (!eye0_used && !eye1_used) {
+        chosen = 0;
+    } else {
+        chosen = next_auto_eye & 1;
+    }
+    next_auto_eye = (chosen + 1) & 1;
+    return chosen;
+}
+
+// Infer physical eye (0 = Left, 1 = Right, -1 = unknown) directly from NGX
+// ViewToClip matrix when supplied by the game (e.g. DLSS-RR / RE9).
+[[nodiscard]] inline int infer_eye_from_ngx_params(
+    const NVSDK_NGX_Parameter* caller_params,
+    const XrEyeGeometry& xr_geom) noexcept {
+    if (!caller_params) return -1;
+    void* v2c = nullptr;
+    if (!NVSDK_NGX_SUCCEED(caller_params->Get(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, &v2c)) || !v2c) {
+        return -1;
+    }
+    const EyeOpticalCenter left_oc = xr_geom.fov[0].valid
+        ? optical_center_from_fov(xr_geom.fov[0].left, xr_geom.fov[0].right, xr_geom.fov[0].up, xr_geom.fov[0].down)
+        : xr_geom.optical[0];
+    const EyeOpticalCenter right_oc = xr_geom.fov[1].valid
+        ? optical_center_from_fov(xr_geom.fov[1].left, xr_geom.fov[1].right, xr_geom.fov[1].up, xr_geom.fov[1].down)
+        : xr_geom.optical[1];
+    return infer_eye_from_projection_matrix(static_cast<const float*>(v2c), left_oc, right_oc);
+}
 
 // ---- Shared shader constant layouts (must match HLSL & SPIR-V) --------------
 

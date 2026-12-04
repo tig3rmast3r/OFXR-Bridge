@@ -303,6 +303,48 @@ struct EyeProjectionInfo {
     return out;
 }
 
+// Infer physical eye (0 = Left, 1 = Right, -1 = symmetric/ambiguous) directly from
+// a per-evaluation ViewToClip projection matrix by comparing its horizontal optical
+// center against the OpenXR per-eye FOV optical centers (or 0.5 asymmetry fallback).
+// Gives exact per-frame eye identity even on shared single-handle stereo titles
+// (e.g. REFramework / RE9 DLSS-RR alternating both eyes on one handle).
+[[nodiscard]] inline int infer_eye_from_projection_matrix(
+    const float view_to_clip[16],
+    const EyeOpticalCenter& left_fov_optical,
+    const EyeOpticalCenter& right_fov_optical) noexcept {
+    if (!view_to_clip) return -1;
+    std::array<float, 16> m{};
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(view_to_clip[i])) return -1;
+        m[i] = view_to_clip[i];
+    }
+    // Extract optical u supporting both row-vector DX layout (ndc_x = m[8] / m[11])
+    // and column-vector row-major layout (ndc_x = m[2] / m[14], e.g. RE Engine).
+    EyeOpticalCenter proj_oc = optical_center_from_projection(m);
+    const bool row_vec_has_shift = proj_oc.valid && std::fabs(proj_oc.u - 0.5f) > 0.005f;
+    if (!row_vec_has_shift && std::fabs(m[14]) > 0.5f && std::fabs(m[2]) > 1e-4f) {
+        const double ndc_x = static_cast<double>(m[2]) / static_cast<double>(m[14]);
+        const double u = (ndc_x + 1.0) * 0.5;
+        if (std::isfinite(u) && u >= 0.15 && u <= 0.85) {
+            proj_oc.u = static_cast<float>(u);
+            proj_oc.v = 0.5f;
+            proj_oc.valid = true;
+        }
+    }
+    if (!proj_oc.valid) return -1;
+    if (left_fov_optical.valid && right_fov_optical.valid &&
+        std::fabs(left_fov_optical.u - right_fov_optical.u) > 0.01f) {
+        const float dl = std::fabs(proj_oc.u - left_fov_optical.u);
+        const float dr = std::fabs(proj_oc.u - right_fov_optical.u);
+        if (dl + 0.005f < dr) return 0;
+        if (dr + 0.005f < dl) return 1;
+        return -1;
+    }
+    if (proj_oc.u > 0.51f) return 0;
+    if (proj_oc.u < 0.49f) return 1;
+    return -1;
+}
+
 // Extract both the straight-ahead optical center and horizontal/vertical focal
 // lengths (|m00 / m23|, |m11 / m23|) from a row-vector perspective projection matrix.
 [[nodiscard]] inline EyeProjectionInfo projection_info_from_matrix(

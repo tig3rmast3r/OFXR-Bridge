@@ -385,6 +385,10 @@ struct DlssMotionVectorSet {
     // double-wide (2 * W_eye x H_eye) packed motion buffer (e.g. PureDark
     // FixedFoveatedUpscaling in Skyrim VR / Fallout 4 VR).
     bool foveated_packed_match{};
+    // True only when eye identity was proven directly by GPU resource identity,
+    // distinct SBS input offsets, or camera geometry (never by pixel-voting
+    // eye_orders heuristics, which can misfire during fades/loading screens).
+    bool eye_identity_exact{};
     // Validated UEVR whole-colour extent. Keep the native grids intact for
     // any N1 composition; apply the XR crop only at consumer placement.
     std::array<std::uint32_t,2> uevr_aer_image_extent{};

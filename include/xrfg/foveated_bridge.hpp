@@ -95,12 +95,25 @@ inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
 // between OpenXR eye/guide resolution (openxr_layer / uevr_afr_osr) and the NGX
 // SR evaluation boundary (ngx_guide_capture) so asymmetric XrFovf optical centers
 // and canted gaze rays never swap Left and Right eye DLSS handles.
+//
+// Only exact guide-matched eye identities are recorded here; if a single shared
+// DLSS stream is observed rendering both eye 0 and eye 1 (e.g. REFramework AFR),
+// lookup_stream_eye returns -1 rather than returning the just-released eye
+// (which would invert Left and Right on the next evaluation).
 struct StreamEyeRegistry {
     std::mutex mutex;
-    std::unordered_map<std::uint64_t, int> exact_stream_eye;
-    std::unordered_map<std::uint64_t, int> release_stream_eye;
-    std::atomic_uint64_t last_eval_stream{0};
-    std::atomic_uint64_t last_eval_ms{0};
+    std::unordered_map<std::uint64_t, std::uint8_t> exact_stream_eye_mask;
+    // Tracks recently evaluated DLSS streams + swapchain eye releases so a
+    // confirmed single-handle alternating stereo game (e.g. REFramework AFR)
+    // can predict the *next* eye (1 - last_released_eye) without ever touching
+    // multi-handle Native Stereo titles (e.g. RE3, Stellar Blade / UEVR).
+    std::unordered_map<std::uint64_t, std::uint64_t> recent_eval_ms;
+    std::uint64_t eval_count{};
+    int last_released_eye{-1};
+    std::uint8_t released_eye_mask{};
+    std::uint64_t release_seq{};
+    std::uint64_t last_predicted_release_seq{};
+    int last_predicted_eye{-1};
 };
 
 inline StreamEyeRegistry& stream_eye_registry() noexcept {
@@ -111,45 +124,72 @@ inline StreamEyeRegistry& stream_eye_registry() noexcept {
 inline void note_dlss_stream_eval(std::uint64_t stream) noexcept {
     if (!stream) return;
     auto& r = stream_eye_registry();
-    r.last_eval_stream.store(stream, std::memory_order_release);
-    r.last_eval_ms.store(GetTickCount64(), std::memory_order_release);
+    const std::uint64_t now = GetTickCount64();
+    std::scoped_lock lock(r.mutex);
+    r.recent_eval_ms[stream] = now;
+    ++r.eval_count;
+    // Prune streams idle for > 2000 ms so a replaced stream doesn't linger.
+    for (auto it = r.recent_eval_ms.begin(); it != r.recent_eval_ms.end();) {
+        if (now >= it->second && (now - it->second) > 2000u) {
+            it = r.recent_eval_ms.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+inline void note_swapchain_eye_release(int eye) noexcept {
+    if (eye != 0 && eye != 1) return;
+    auto& r = stream_eye_registry();
+    std::scoped_lock lock(r.mutex);
+    r.last_released_eye = eye;
+    r.released_eye_mask |= static_cast<std::uint8_t>(1u << eye);
+    ++r.release_seq;
 }
 
 inline void report_stream_eye_exact(std::uint64_t stream, int eye) noexcept {
     if (!stream || (eye != 0 && eye != 1)) return;
     auto& r = stream_eye_registry();
     std::scoped_lock lock(r.mutex);
-    r.exact_stream_eye[stream] = eye;
-}
-
-inline void report_swapchain_eye_release(int eye) noexcept {
-    if (eye != 0 && eye != 1) return;
-    auto& r = stream_eye_registry();
-    const std::uint64_t stream = r.last_eval_stream.load(std::memory_order_acquire);
-    const std::uint64_t eval_ms = r.last_eval_ms.load(std::memory_order_acquire);
-    const ULONGLONG now = GetTickCount64();
-    if (!stream || !eval_ms || now < eval_ms || (now - eval_ms) > 100u) return;
-    std::scoped_lock lock(r.mutex);
-    r.release_stream_eye[stream] = eye;
+    r.exact_stream_eye_mask[stream] |= static_cast<std::uint8_t>(1u << eye);
 }
 
 inline void erase_stream_eye(std::uint64_t stream) noexcept {
     if (!stream) return;
     auto& r = stream_eye_registry();
     std::scoped_lock lock(r.mutex);
-    r.exact_stream_eye.erase(stream);
-    r.release_stream_eye.erase(stream);
+    r.exact_stream_eye_mask.erase(stream);
+    r.recent_eval_ms.erase(stream);
 }
 
-[[nodiscard]] inline int lookup_stream_eye(std::uint64_t stream) noexcept {
+[[nodiscard]] inline int lookup_stream_eye(std::uint64_t stream, bool allow_single_stream_afr = false) noexcept {
     if (!stream) return -1;
     auto& r = stream_eye_registry();
     std::scoped_lock lock(r.mutex);
-    if (const auto it = r.exact_stream_eye.find(stream); it != r.exact_stream_eye.end()) {
-        return it->second;
+    bool shared_exact = false;
+    if (const auto it = r.exact_stream_eye_mask.find(stream); it != r.exact_stream_eye_mask.end()) {
+        if (it->second == 1u) return 0;
+        if (it->second == 2u) return 1;
+        shared_exact = (it->second == 3u);
     }
-    if (const auto it = r.release_stream_eye.find(stream); it != r.release_stream_eye.end()) {
-        return it->second;
+    // Single-handle stereo fallback (e.g. REFramework / RE9 alternating eyes on one handle):
+    // only engages when exactly 1 active DLSS stream exists (or this stream was explicitly
+    // observed on both eyes) AND OpenXR has released both eye 0 and eye 1.
+    // After eye E finishes releasing, the *next* evaluation is (1 - E) (un-inverted).
+    // If two evaluations occur before the next release, flip from the previous predicted eye.
+    if (allow_single_stream_afr && r.released_eye_mask == 3u &&
+        (r.last_released_eye == 0 || r.last_released_eye == 1) &&
+        (shared_exact || (r.recent_eval_ms.size() == 1u &&
+                          r.recent_eval_ms.find(stream) != r.recent_eval_ms.end() &&
+                          r.eval_count >= 8u))) {
+        int next_eye = 1 - r.last_released_eye;
+        if (r.release_seq == r.last_predicted_release_seq &&
+            (r.last_predicted_eye == 0 || r.last_predicted_eye == 1)) {
+            next_eye = 1 - r.last_predicted_eye;
+        }
+        r.last_predicted_release_seq = r.release_seq;
+        r.last_predicted_eye = next_eye;
+        return next_eye;
     }
     return -1;
 }

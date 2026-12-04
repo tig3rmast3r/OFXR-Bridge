@@ -1001,16 +1001,21 @@ bool d3d11_evaluate(
             const bool is_right_subrect = subrects_indicate_right_eye(
                 o_sub_x, out_w, c_sub_x, render_w, d_sub_x, m_sub_x, mv_low_res ? render_w : out_w);
             if (is_right_subrect) s.sbs_input_atlas_seen = true;
-            int explicit_eye = (meta.eye_hint == 0 || meta.eye_hint == 1) ? meta.eye_hint : -1;
-            std::uint64_t bind_source = (explicit_eye >= 0) ? 1u : 0u;
-            if (explicit_eye < 0) {
-                if (is_right_subrect) {
-                    explicit_eye = 1;
-                    bind_source = 2u;
-                } else if (s.sbs_input_atlas_seen) {
-                    explicit_eye = 0;
-                    bind_source = 2u;
-                }
+            const int proj_eye = common::infer_eye_from_ngx_params(caller_params, xr_geom);
+            int explicit_eye = -1;
+            std::uint64_t bind_source = 0u;
+            if (proj_eye == 0 || proj_eye == 1) {
+                explicit_eye = proj_eye;
+                bind_source = 3u;
+            } else if (meta.eye_hint == 0 || meta.eye_hint == 1) {
+                explicit_eye = meta.eye_hint;
+                bind_source = 1u;
+            } else if (is_right_subrect) {
+                explicit_eye = 1;
+                bind_source = 2u;
+            } else if (s.sbs_input_atlas_seen) {
+                explicit_eye = 0;
+                bind_source = 2u;
             }
             if (explicit_eye >= 0) {
                 single_eye_slot = explicit_eye;
@@ -1034,6 +1039,8 @@ bool d3d11_evaluate(
                 }
                 binding.last_eye = single_eye_slot;
                 binding.explicit_seen = true;
+                binding.out_w = out_w;
+                binding.out_h = out_h;
                 const std::uint8_t bit = static_cast<std::uint8_t>(1u << single_eye_slot);
                 if ((binding.logged_mask & bit) == 0u) {
                     binding.logged_mask |= bit;
@@ -1043,12 +1050,15 @@ bool d3d11_evaluate(
             } else {
                 auto it = s.handle_eye_assignment.find(meta.handle_id);
                 if (it == s.handle_eye_assignment.end()) {
-                    single_eye_slot = s.next_auto_eye & 1;
-                    s.next_auto_eye = (s.next_auto_eye + 1) & 1;
-                    s.handle_eye_assignment[meta.handle_id] = common::HandleEyeBinding{single_eye_slot, false, 0u};
+                    single_eye_slot = common::pick_auto_eye_slot(
+                        s.handle_eye_assignment, meta.handle_id, out_w, out_h, s.next_auto_eye);
+                    s.handle_eye_assignment[meta.handle_id] =
+                        common::HandleEyeBinding{single_eye_slot, false, 0u, out_w, out_h};
                     s.diag.log(kD3D11DiagLogFile, "eye_hint_bound", meta.handle_id,
                         static_cast<std::uint64_t>(single_eye_slot), 0u);
                 } else {
+                    it->second.out_w = out_w;
+                    it->second.out_h = out_h;
                     single_eye_slot = it->second.last_eye;
                 }
             }

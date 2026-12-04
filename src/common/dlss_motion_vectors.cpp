@@ -2748,6 +2748,9 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             auto result = std::make_shared<DlssMotionVectorSet>();
             result->eye_count = 1;
             result->eyes[0] = std::move(frame);
+            result->eye_identity_exact = !untold && !shared_stream &&
+                candidates.size() == 2 &&
+                input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame);
             if (alternate && alternate->stream != chosen->stream && synchronize(alternate)) {
                 result->alternate = std::move(alternate);
                 result->resolved_eye = eye;
@@ -2787,6 +2790,8 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
                 auto result = std::make_shared<DlssMotionVectorSet>();
                 result->eye_count = 1;
                 result->eyes[0] = candidates[static_cast<std::size_t>(eye)].frame;
+                result->eye_identity_exact =
+                    input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame);
                 ++state.statistics.matched;
                 return result;
             }
@@ -2955,6 +2960,7 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
         result->eye_count = eye_count;
         result->array_guides_in_eye_order = array_stereo;
         result->foveated_packed_match = foveated_packed_stereo;
+        result->eye_identity_exact = direct_match || foveated_single_eye;
         const auto build_packed_eye = [&](std::uint32_t source_eye, std::uint32_t output_half) {
             auto frame = std::make_shared<DlssMotionVectorFrame>(*candidates[source_eye].frame);
             if (aligned_packed_stereo) {

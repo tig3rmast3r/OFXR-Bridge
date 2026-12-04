@@ -10218,9 +10218,9 @@ XrResult release_swapchain_image_locked(
                 state->luke_released_identity = state->session->luke_fresh_only ? luke_identity : std::nullopt;
                 if (state->session->luke_fresh_only) state->luke_captured_source = luke_identity;
                 state->luke_released_duplicate = false;
-                const int released_eye = state->projection_eye.load(std::memory_order_relaxed);
-                if (released_eye == 0 || released_eye == 1) {
-                    xrfg::foveated::report_swapchain_eye_release(released_eye);
+                const int released_eye_hint = state->projection_eye.load(std::memory_order_relaxed);
+                if (released_eye_hint == 0 || released_eye_hint == 1) {
+                    xrfg::foveated::note_swapchain_eye_release(released_eye_hint);
                 }
                 commit_capture = pending_capture &&
                                  pending_capture->source_index == released_index;
@@ -10254,7 +10254,9 @@ XrResult release_swapchain_image_locked(
                 state->release_publication = release_publication;
                 const int released_eye = state->projection_eye.load(std::memory_order_relaxed);
                 if (released_eye == 0 || released_eye == 1) {
-                    if (pending_motion_vectors && pending_motion_vectors->eye_count == 1 &&
+                    if (pending_motion_vectors && pending_motion_vectors->eye_identity_exact &&
+                        !pending_motion_vectors->alternate &&
+                        pending_motion_vectors->eye_count == 1 &&
                         pending_motion_vectors->eyes[0] && pending_motion_vectors->eyes[0]->stream) {
                         xrfg::foveated::report_stream_eye_exact(pending_motion_vectors->eyes[0]->stream, released_eye);
                     }
@@ -13435,7 +13437,8 @@ void refresh_release_bound_projection_guides(
         for (std::size_t eye = 0; eye < chains.size(); ++eye)
             if (chains[eye] && releases[eye] && !resolved[eye]) resolved[eye] = resolve_eye(eye, false);
         for (std::size_t eye = 0; eye < resolved.size(); ++eye) {
-            if (resolved[eye] && resolved[eye]->eye_count == 1 &&
+            if (resolved[eye] && resolved[eye]->eye_identity_exact &&
+                !resolved[eye]->alternate && resolved[eye]->eye_count == 1 &&
                 resolved[eye]->eyes[0] && resolved[eye]->eyes[0]->stream) {
                 xrfg::foveated::report_stream_eye_exact(resolved[eye]->eyes[0]->stream, static_cast<int>(eye));
             }

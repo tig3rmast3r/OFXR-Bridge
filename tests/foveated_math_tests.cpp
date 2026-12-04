@@ -353,16 +353,56 @@ void test_dynamic_eye_tracking_math() {
     // 6. Stream -> physical eye registry (prevents Left/Right optical-center swap on UEVR / native VR).
     constexpr std::uint64_t kStreamR = 0x2806739F0ull;
     constexpr std::uint64_t kStreamL = 0x285034410ull;
+    constexpr std::uint64_t kStreamShared = 0x290000100ull;
     expect(lookup_stream_eye(kStreamR) == -1, "unknown stream returns -1");
-    note_dlss_stream_eval(kStreamR);
-    report_swapchain_eye_release(1);
-    expect(lookup_stream_eye(kStreamR) == 1, "swapchain release fallback binds stream to right eye");
     report_stream_eye_exact(kStreamL, 0);
     report_stream_eye_exact(kStreamR, 1);
     expect(lookup_stream_eye(kStreamL) == 0 && lookup_stream_eye(kStreamR) == 1, "exact stream eye lookup");
+    // Shared single-handle stereo stream seen on both eyes returns -1 without AFR opt-in,
+    // and predicts exact un-inverted next eye (1 - last_released_eye) when AFR opt-in is active.
+    report_stream_eye_exact(kStreamShared, 0);
+    expect(lookup_stream_eye(kStreamShared) == 0, "single eye exact report binds initially");
+    report_stream_eye_exact(kStreamShared, 1);
+    expect(lookup_stream_eye(kStreamShared, false) == -1, "shared 1-handle stream without AFR opt-in returns -1");
+    note_swapchain_eye_release(0);
+    note_swapchain_eye_release(1);
+    expect(lookup_stream_eye(kStreamShared, true) == 0, "after eye 1 releases, next 1-handle AFR eval is eye 0");
+    note_swapchain_eye_release(0);
+    expect(lookup_stream_eye(kStreamShared, true) == 1, "after eye 0 releases, next 1-handle AFR eval is eye 1");
     erase_stream_eye(kStreamL);
     erase_stream_eye(kStreamR);
+    erase_stream_eye(kStreamShared);
     expect(lookup_stream_eye(kStreamL) == -1 && lookup_stream_eye(kStreamR) == -1, "erased stream returns -1");
+
+    // 6b. Infer physical eye directly from asymmetric ViewToClip matrix (row-vector DX & column-vector RE Engine).
+    {
+        const EyeOpticalCenter xr_l{0.543f, 0.489f, true};
+        const EyeOpticalCenter xr_r{0.456f, 0.489f, true};
+        // Row-vector DX perspective: ndc_x = proj[8] / proj[11]; u = (ndc_x + 1) * 0.5 -> proj[8] = (2u - 1) * proj[11].
+        float m_left[16]{};
+        m_left[0] = 0.8f; m_left[5] = 0.8f; m_left[11] = 1.0f; m_left[8] = 2.0f * 0.543f - 1.0f;
+        float m_right[16]{};
+        m_right[0] = 0.8f; m_right[5] = 0.8f; m_right[11] = 1.0f; m_right[8] = 2.0f * 0.456f - 1.0f;
+        float m_sym[16]{};
+        m_sym[0] = 0.8f; m_sym[5] = 0.8f; m_sym[11] = 1.0f; m_sym[8] = 0.0f;
+        // Column-vector row-major perspective (e.g. RE Engine): proj[14] = -1, proj[11] = near (0.1), proj[2] = -(2u - 1).
+        float m_col_left[16]{};
+        m_col_left[0] = 0.8f; m_col_left[5] = 0.8f; m_col_left[11] = 0.1f; m_col_left[14] = -1.0f;
+        m_col_left[2] = -(2.0f * 0.543f - 1.0f);
+        float m_col_right[16]{};
+        m_col_right[0] = 0.8f; m_col_right[5] = 0.8f; m_col_right[11] = 0.1f; m_col_right[14] = -1.0f;
+        m_col_right[2] = -(2.0f * 0.456f - 1.0f);
+        expect(infer_eye_from_projection_matrix(m_left, xr_l, xr_r) == 0,
+            "asymmetric row-vector ViewToClip identifies left eye");
+        expect(infer_eye_from_projection_matrix(m_right, xr_l, xr_r) == 1,
+            "asymmetric row-vector ViewToClip identifies right eye");
+        expect(infer_eye_from_projection_matrix(m_col_left, xr_l, xr_r) == 0,
+            "asymmetric column-vector ViewToClip identifies left eye");
+        expect(infer_eye_from_projection_matrix(m_col_right, xr_l, xr_r) == 1,
+            "asymmetric column-vector ViewToClip identifies right eye");
+        expect(infer_eye_from_projection_matrix(m_sym, xr_l, xr_r) == -1,
+            "symmetric ViewToClip stays ambiguous (-1)");
+    }
 
     // 7. Side-by-side stereo input/output subrect right-eye detection (e.g. Ready or Not depth atlas).
     expect(!subrects_indicate_right_eye(0, 4340, 0, 2952, 0, 0, 2952),

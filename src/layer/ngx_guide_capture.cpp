@@ -1505,8 +1505,8 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     info.out_width = meta.out_width;
     info.out_height = meta.out_height;
     info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
-    info.eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h)) : -1;
     info.luke_detected = native_ingress::luke_detected();
+    info.eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h), !info.luke_detected) : -1;
     if (info.luke_detected) {
         const auto cam = native_ingress::streamline_camera::current(false);
         if (cam.valid) {
