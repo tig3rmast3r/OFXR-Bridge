@@ -1554,6 +1554,7 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
         ID3D12Resource* depth;
         ID3D12Resource* motion;
         unsigned int width, height, guideWidth, guideHeight;
+        bool hdr;
         float mvScaleX, mvScaleY;
         const NrConfiguration& cfg;
         void first_readable() {
@@ -1590,7 +1591,7 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
                 NrFlightTrace::Write("NR_MODEL_PASS2", list, receipt);
             }
             DredScope stage(list, L"OFXR NR independent second model");
-            const auto result = EvaluateNrCaptured(nr.captureSerial,handle,nr.captureBeforeSr,2,cfg,device,FormatCanHoldLinearHdr(nr.colorCopy->GetDesc().Format),
+            const auto result = EvaluateNrCaptured(nr.captureSerial,handle,nr.captureBeforeSr,2,cfg,device,hdr,
                 list, second.feature, parameters, nr.secondClamp,
                 depth, motion, second.output, width, height, guideWidth, guideHeight,
                 nr.guideDepthInverted ? 1 : 0, second.reset ? 1 : 0,
@@ -1605,7 +1606,7 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
             return true;
         }
     } operations{nr, device, second, sourceHandleId, list, parameters, depth, motion,
-        workWidth, workHeight, guideWidth, guideHeight, mvScaleX, mvScaleY, cfg};
+        workWidth, workHeight, guideWidth, guideHeight, hdr, mvScaleX, mvScaleY, cfg};
     nr.secondSucceeded = DlssNr::RunOptionalSecondPass(true, operations);
     return nr.secondSucceeded;
 }
@@ -3363,18 +3364,19 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
 
     if (nr.output == nullptr) {
         nr.output = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
-        nr.colorCopy = CreateScratch(req.device, scratchFormat, width, height);
-        nr.hdrCopy = CreateScratch(req.device, scratchFormat, width, height);
         nr.workWidth = workWidth;
         nr.workHeight = workHeight;
     }
+    if (isHdrBuffer && !nr.colorCopy) nr.colorCopy = CreateScratch(req.device, scratchFormat, width, height);
+    if (isHdrBuffer && !nr.hdrCopy) nr.hdrCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (reduced && !nr.colorSmall) nr.colorSmall = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
     if (!nr.colorRegion) nr.colorRegion = CreateScratch(req.device, scratchFormat, width, height);
     if (!nr.resolveCopy) nr.resolveCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (fovea.active && !nr.foveaFeatherCopy) nr.foveaFeatherCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (!nr.depthSmall) nr.depthSmall = CreateScratch(req.device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
     if (!nr.motionSmall) nr.motionSmall = CreateScratch(req.device, DXGI_FORMAT_R32G32_FLOAT, workWidth, workHeight);
-    if (!nr.output || !nr.colorCopy || !nr.hdrCopy || !nr.colorRegion || !nr.resolveCopy ||
+    if (!nr.output || !nr.colorRegion || !nr.resolveCopy ||
+        (isHdrBuffer && (!nr.colorCopy || !nr.hdrCopy)) ||
         !nr.depthSmall || !nr.motionSmall || (reduced && !nr.colorSmall) ||
         (fovea.active && !nr.foveaFeatherCopy)) {
         return false;
@@ -3514,32 +3516,39 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_SOURCE, req.target_state, L"post-tonemap source restore");
     Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap staging ready");
 
-    // 2. Encode (Passthrough=1 for sRGB/UNORM finished frames -> exact copy; HDR encode only for FP16 swapchains).
+    // 2. Encode linear HDR buffers; SDR/UNORM swapchains use nr.colorRegion directly
+    // (skipping the passthrough Encode compute pass and saving 2 full-size textures/eye).
     float autoExposureMin = 1.0f;
     const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, scratchFormat, autoExposureMin);
-    if (!PrepareNrExposure(nr, sourceHandleId, req.device, cmdList, nr.colorRegion, autoExposure, autoExposureMin)) {
-        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
-        cmdList->Close();
-        return false;
-    }
     const float whitePoint = cfg.DlssNrWhitePointScale.value_or_default();
-    DlssNrConstants encodeParams{};
-    encodeParams.Mode = DlssNrMode_Encode;
-    encodeParams.Passthrough = isHdrBuffer ? 0u : 1u;
-    encodeParams.WhitePoint = whitePoint;
-    encodeParams.Width = width;
-    encodeParams.Height = height;
-    const bool encoded = nr.compose->Dispatch(cmdList, encodeParams, nr.colorRegion, nullptr, nullptr, nullptr,
-        autoExposure ? nr.exposure : nullptr, nr.colorCopy, nr.hdrCopy);
-    Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
-    if (!encoded) {
-        cmdList->Close();
-        return false;
+    ID3D12Resource* encodedColor = nr.colorRegion;
+    ID3D12Resource* originalColor = nr.colorRegion;
+    if (isHdrBuffer) {
+        if (!PrepareNrExposure(nr, sourceHandleId, req.device, cmdList, nr.colorRegion, autoExposure, autoExposureMin)) {
+            Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+            cmdList->Close();
+            return false;
+        }
+        DlssNrConstants encodeParams{};
+        encodeParams.Mode = DlssNrMode_Encode;
+        encodeParams.Passthrough = 0u;
+        encodeParams.WhitePoint = whitePoint;
+        encodeParams.Width = width;
+        encodeParams.Height = height;
+        const bool encoded = nr.compose->Dispatch(cmdList, encodeParams, nr.colorRegion, nullptr, nullptr, nullptr,
+            autoExposure ? nr.exposure : nullptr, nr.colorCopy, nr.hdrCopy);
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+        if (!encoded) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap color ready");
+        Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap hdr ready");
+        encodedColor = nr.colorCopy;
+        originalColor = nr.hdrCopy;
     }
-    Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap color ready");
-    Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap hdr ready");
 
-    ID3D12Resource* modelInput = nr.colorCopy;
+    ID3D12Resource* modelInput = encodedColor;
     if (reduced && nr.colorSmall) {
         DlssNrConstants down{};
         down.Mode = DlssNrMode_Downsample;
@@ -3640,7 +3649,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap model ready");
-        const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, nr.hdrCopy, nr.motionSmall,
+        const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, originalColor, nr.motionSmall,
             autoExposure ? nr.exposure : nullptr, nr.resolveCopy, nullptr);
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap model restore");
 
@@ -3655,7 +3664,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
                 fp.TransferStrength = fovea.featherU;
                 fp.ColourStrength = fovea.featherV;
                 fp.DebugView = fovea.elliptical ? 1u : 0u;
-                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, originalColor,
                     nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
                 Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap feather restore");
                 if (feathered) copySrc = nr.foveaFeatherCopy;
@@ -3692,12 +3701,16 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
 
     Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small depth restore");
     Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small motion restore");
-    Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap hdr restore");
     if (reduced && nr.colorSmall)
         Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap downsample restore");
-    Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap color restore");
-    if (autoExposure)
-        Barrier(cmdList, nr.exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap exposure restore");
+    if (isHdrBuffer) {
+        Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap hdr restore");
+        Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap color restore");
+        if (autoExposure)
+            Barrier(cmdList, nr.exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap exposure restore");
+    } else {
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+    }
 
     return submitPostList(applied);
 }
