@@ -65,11 +65,13 @@ struct SessionRecord {
     bool app_called_sync_actions{};
     bool lazy_attach_attempted{};
     bool view_orient_probed{};
+    bool standalone_synced{};
     XrSpace gaze_space{XR_NULL_HANDLE};
     XrSpace view_space{XR_NULL_HANDLE};
     std::uint64_t end_frame_count{};
     std::uint64_t frame_counter{1u};
     std::uint64_t last_synced_frame{};
+    std::uint64_t last_app_sync_frame{};
 };
 
 struct LayerGlobals {
@@ -127,6 +129,10 @@ std::filesystem::path current_layer_directory() noexcept {
 
 void recompute_optical_centers_locked() noexcept {
     const bool use_cant = globals().geometry.eye_orient_valid && !globals().projection_views_parallel;
+    if (globals().geometry.eye_orient_valid) globals().geometry.gaze_diag_flags |= (1u << 6);
+    else globals().geometry.gaze_diag_flags &= ~(1u << 6);
+    if (globals().projection_views_parallel) globals().geometry.gaze_diag_flags |= (1u << 7);
+    else globals().geometry.gaze_diag_flags &= ~(1u << 7);
     for (int e = 0; e < 2; ++e) {
         const auto idx = static_cast<std::size_t>(e);
         if (!globals().geometry.fov[idx].valid) continue;
@@ -317,25 +323,57 @@ void poll_eye_gaze_if_needed(
         }
     }
 
-    if (!rec.gaze_attached) return;
+    // Track whether the app is actively syncing its own OpenXR action sets.
+    // Per OpenXR 1.0, xrSyncActions replaces the active action set list — so if
+    // the app is calling xrSyncActions (motion controllers active), we piggyback
+    // inside fov_sync_actions and never call standalone xrSyncActions.
+    // However, gamepad-only UEVR / REFramework titles often attach controller
+    // action sets at startup and then never call xrSyncActions when no motion
+    // controllers are active; after 30 frames without an app sync we sync our
+    // gaze action set ourselves (and immediately yield back if the app syncs).
+    const bool app_synced_recently =
+        rec.app_called_sync_actions &&
+        rec.frame_counter >= rec.last_app_sync_frame &&
+        (rec.frame_counter - rec.last_app_sync_frame) < 30u;
 
-    // Only call standalone xrSyncActions for controller-less apps that never
-    // sync action sets themselves. Per OpenXR 1.0, xrSyncActions replaces the
-    // active action set list for the session — calling it with only our gaze
-    // set on a game with motion controllers deactivates all controller buttons!
-    // For apps with controllers, gaze_action_set is piggybacked inside fov_sync_actions.
-    if (!app_uses_openxr_actions &&
+    auto publish_diag = [&](XrResult locate_res, XrSpaceLocationFlags loc_flags) noexcept {
+        std::scoped_lock glock(globals().mutex);
+        std::uint32_t flags = 0u;
+        if (d.eye_gaze_ext_enabled) flags |= (1u << 0);
+        if (rec.system_supports_gaze) flags |= (1u << 1);
+        if (rec.gaze_attached) flags |= (1u << 2);
+        if (rec.app_attached_action_sets) flags |= (1u << 3);
+        if (app_synced_recently) flags |= (1u << 4);
+        if (rec.standalone_synced) flags |= (1u << 5);
+        if (globals().geometry.eye_orient_valid) flags |= (1u << 6);
+        if (globals().projection_views_parallel) flags |= (1u << 7);
+        globals().geometry.gaze_diag_flags = flags;
+        globals().geometry.gaze_last_locate_result = static_cast<std::int32_t>(locate_res);
+        globals().geometry.gaze_last_location_flags = static_cast<std::uint64_t>(loc_flags);
+    };
+
+    if (!rec.gaze_attached) {
+        publish_diag(XR_ERROR_ACTIONSET_NOT_ATTACHED, 0);
+        return;
+    }
+
+    if (!app_synced_recently && (!app_uses_openxr_actions || rec.end_frame_count >= 30u) &&
         rec.last_synced_frame != rec.frame_counter && d.sync_actions && d.gaze_action_set != XR_NULL_HANDLE) {
         XrActiveActionSet active{d.gaze_action_set, XR_NULL_PATH};
         XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
         si.countActiveActionSets = 1;
         si.activeActionSets = &active;
-        static_cast<void>(d.sync_actions(session, &si));
+        if (XR_SUCCEEDED(d.sync_actions(session, &si))) {
+            rec.standalone_synced = true;
+        }
         rec.last_synced_frame = rec.frame_counter;
+    } else if (app_synced_recently) {
+        rec.standalone_synced = false;
     }
 
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     const XrResult lr = d.locate_space(rec.gaze_space, rec.view_space, display_time, &loc);
+    publish_diag(lr, loc.locationFlags);
     if (XR_SUCCEEDED(lr) && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
         const bool tracked = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0;
         const GazeRay ray = gaze_direction_from_quaternion(
@@ -574,6 +612,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_sync_actions(
         {
             std::scoped_lock lock(rec->mutex);
             rec->app_called_sync_actions = true;
+            rec->last_app_sync_frame = rec->frame_counter;
             if (sync_info &&
                 globals().eye_tracking_requested.load(std::memory_order_acquire) &&
                 d.gaze_action_set != XR_NULL_HANDLE) {

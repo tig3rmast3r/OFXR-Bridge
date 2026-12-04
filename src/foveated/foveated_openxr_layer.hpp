@@ -18,6 +18,12 @@ struct XrEyeGeometry {
     bool eye_tracking_supported{};
     GazeRay gaze{};
     std::uint64_t gaze_sample_ms{};
+    // Diagnostic snapshot for ofxr-foveated-*.log (when diagnostics=1):
+    // bits: 0=ext_enabled, 1=sys_supports_gaze, 2=gaze_attached, 3=app_attached,
+    //       4=app_synced_recently, 5=standalone_synced, 6=eye_orient_valid, 7=proj_parallel
+    std::uint32_t gaze_diag_flags{};
+    std::int32_t gaze_last_locate_result{};
+    std::uint64_t gaze_last_location_flags{};
 };
 
 // Thread-safe snapshot of the latest OpenXR eye geometry & live gaze captured by

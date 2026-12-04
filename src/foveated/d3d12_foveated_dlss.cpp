@@ -705,6 +705,8 @@ struct EngineState {
     float foveated_ms{};
     float dlss_eval_interval_ms{};
     std::uint32_t passes_per_frame{1u};
+    std::uint64_t last_xr_diag_sig{};
+    std::uint32_t xr_diag_logged{};
     bool timing_logged_once{};
     std::string message;
     FILE* log_file{};
@@ -2047,6 +2049,26 @@ bool d3d12_evaluate(
                 (base_us << 32) | (fov_us & 0xffffffffull),
                 (int_us << 32) | ((std::uint64_t(s.baseline_ring_count) & 0xffffull) << 16) | (s.foveated_ring_count & 0xffffull),
                 (std::uint64_t(s.timed_render_w_q) << 32) | s.timed_out_w);
+        }
+        if (s.config.diagnostics && s.xr_diag_logged < 8u) {
+            const auto yaw_centideg = [](const std::array<float, 4>& q) -> std::int32_t {
+                const double siny = 2.0 * (double(q[3]) * q[1] + double(q[0]) * q[2]);
+                const double cosy = 1.0 - 2.0 * (double(q[1]) * q[1] + double(q[2]) * q[2]);
+                return static_cast<std::int32_t>(std::lround(std::atan2(siny, cosy) * (18000.0 / 3.141592653589793)));
+            };
+            const std::uint64_t b_val =
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(xr_geom.gaze_last_locate_result)) << 32) |
+                (xr_geom.gaze_last_location_flags & 0xffffffffull);
+            const std::uint64_t c_val = xr_geom.eye_orient_valid
+                ? ((static_cast<std::uint64_t>(static_cast<std::uint32_t>(yaw_centideg(xr_geom.eye_orient_view[0]))) << 32) |
+                   static_cast<std::uint32_t>(yaw_centideg(xr_geom.eye_orient_view[1])))
+                : 0ull;
+            const std::uint64_t sig = (static_cast<std::uint64_t>(xr_geom.gaze_diag_flags) << 40) ^ b_val ^ (c_val << 1);
+            if (s.xr_diag_logged == 0u || sig != s.last_xr_diag_sig) {
+                s.last_xr_diag_sig = sig;
+                ++s.xr_diag_logged;
+                diag_log(s, "foveated_xr_state", xr_geom.gaze_diag_flags, b_val, c_val);
+            }
         }
         if (s.config.diagnostics && s.config.mode == 1 && (s.foveated_evals <= 4 || s.foveated_evals % 300 == 0)) {
             const auto gu_milli = static_cast<std::uint64_t>(std::clamp(s.gaze_u, 0.0f, 1.0f) * 1000.0f);
