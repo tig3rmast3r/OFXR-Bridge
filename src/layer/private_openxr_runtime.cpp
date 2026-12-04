@@ -104,6 +104,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::optional<unsigned> completed_ui;
         std::uint64_t ui_publications{};
         bool optional_ui{};
+        bool unshared_d11_depth{};
         unsigned cursor{};
         unsigned consumers{}; // retain the real XR chain until every native End finishes
         unsigned replay_users{};
@@ -589,8 +590,13 @@ struct PrivateOpenXrRuntime::Impl {
                     if(view.next) {
                         auto* ext=static_cast<const XrCompositionLayerDepthInfoKHR*>(view.next);
                         if(ext->type!=XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR || ext->next)return XR_ERROR_LAYER_INVALID;
-                        copy.depths[v]=*ext;view.next=&copy.depths[v];
-                        result=take(ext->subImage.swapchain);if(XR_FAILED(result))return result;
+                        const auto depth_chain=chains.find(ext->subImage.swapchain);
+                        if(depth_chain!=chains.end() && depth_chain->second->unshared_d11_depth) {
+                            view.next=nullptr;
+                        } else {
+                            copy.depths[v]=*ext;view.next=&copy.depths[v];
+                            result=take(ext->subImage.swapchain);if(XR_FAILED(result))return result;
+                        }
                     }
                 }
                 p.views=copy.views.data();copy.value=p;break;
@@ -3087,6 +3093,9 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
             desc.MipLevels=info->mipCount;
             desc.MiscFlags&=~D3D11_RESOURCE_MISC_GENERATE_MIPS;
         }
+        const bool is_depth_chain=
+            (info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)!=0 ||
+            (desc.BindFlags&D3D11_BIND_DEPTH_STENCIL)!=0;
         if(s.delivery_device11.Get()!=s.device11.Get()) {
             desc.MiscFlags&=~(D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
             desc.MiscFlags|=D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
@@ -3107,6 +3116,17 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
                     (std::int64_t(desc.Width)<<32)|desc.Height,(std::int64_t(info->mipCount)<<32)|info->createFlags);
             }
             if(FAILED(made))made=s.device11->CreateTexture2D(&desc,nullptr,&image.d11);
+            // D3D11 rejects SHARED_NTHANDLE on depth-stencil textures. Keep the
+            // game's depth swapchain alive on the game device as unshared and
+            // omit optional XrCompositionLayerDepthInfoKHR on split delivery.
+            if(FAILED(made) && is_depth_chain && (&image==chain->images.data()) &&
+               s.delivery_device11.Get()!=s.device11.Get() &&
+               (desc.MiscFlags&D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
+                desc.MiscFlags&=~(D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE|
+                    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
+                made=s.device11->CreateTexture2D(&desc,nullptr,&image.d11);
+                if(SUCCEEDED(made))chain->unshared_d11_depth=true;
+            }
             if(FAILED(made))break;
         }
     }

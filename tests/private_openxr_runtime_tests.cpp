@@ -390,7 +390,7 @@ struct Fixture {
             D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;ComPtr<ID3D12Resource> texture;
             ok(f.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain.state,nullptr,IID_PPV_ARGS(&texture)),"fake runtime real D12 image");chain.d12.push_back(std::move(texture));
         } else {
-            D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.ArraySize=info->arraySize;desc.MipLevels=f.native_force_single_mip?1u:std::max(1u,info->mipCount);desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;ComPtr<ID3D11Texture2D> texture;ok(f.device11->CreateTexture2D(&desc,nullptr,&texture),"fake runtime real D11 image");chain.d11.push_back(std::move(texture));
+            D3D11_TEXTURE2D_DESC desc{};desc.Width=info->width;desc.Height=info->height;desc.ArraySize=info->arraySize;desc.MipLevels=f.native_force_single_mip?1u:std::max(1u,info->mipCount);desc.Format=static_cast<DXGI_FORMAT>(info->format);desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=depth?(D3D11_BIND_DEPTH_STENCIL|((info->usageFlags&XR_SWAPCHAIN_USAGE_SAMPLED_BIT)?D3D11_BIND_SHADER_RESOURCE:0U)):(D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE);ComPtr<ID3D11Texture2D> texture;ok(f.device11->CreateTexture2D(&desc,nullptr,&texture),"fake runtime real D11 image");chain.d11.push_back(std::move(texture));
         }
         return XR_SUCCESS;
     }
@@ -3152,7 +3152,92 @@ void independent_superseded_expiry_test(bool d12) {
     independent_fixture_mode=false;
 }
 
+void independent_d11_depth_swapchain_test() {
+    independent_fixture_mode=true;independent_fixture_d11_delivery=true;
+    {
+        Fixture f(false,true,{},false,true,false,8);f.throttled=false;
+        const auto color=f.make_chain();
+
+        const auto make_depth=[&](DXGI_FORMAT format,XrSwapchainUsageFlags usage) {
+            XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            info.format=format;
+            info.width=info.height=4;
+            info.arraySize=info.faceCount=info.mipCount=info.sampleCount=1;
+            info.usageFlags=usage;
+            XrSwapchain handle{};
+            xr_ok(f.transport->create_swapchain(&info,&handle,D3D12_RESOURCE_STATE_DEPTH_WRITE,3),
+                "split D11 depth swapchain creation");
+            std::array<XrSwapchainImageD3D11KHR,3> images;
+            for(auto& img:images)img={XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR};
+            unsigned count{};
+            xr_ok(f.transport->enumerate_images(handle,3,&count,
+                reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())),"enumerate split D11 depth");
+            check(count==3 && images[0].texture!=nullptr,"split D11 depth images created");
+            ComPtr<ID3D11Device> owner;
+            images[0].texture->GetDevice(&owner);
+            check(owner.Get()==f.source_device11.Get(),"depth texture lives on game D11 device");
+            return handle;
+        };
+
+        const auto depth_d24=make_depth(DXGI_FORMAT_D24_UNORM_S8_UINT,
+            XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        const auto depth_typeless=make_depth(DXGI_FORMAT_R32G8X24_TYPELESS,
+            XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|XR_SWAPCHAIN_USAGE_SAMPLED_BIT);
+
+        // Acquire/wait/release the depth swapchain just as a DX11 app/UEVR does.
+        unsigned depth_index{};
+        XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wt{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};wt.timeout=XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xr_ok(f.transport->acquire_image(depth_typeless,&acq,&depth_index),"acquire D11 depth");
+        xr_ok(f.transport->wait_image(depth_typeless,&wt),"wait D11 depth");
+        xr_ok(f.transport->release_image(depth_typeless,&rel),"release D11 depth");
+
+        bool saw_stripped_depth=false;
+        f.inspect_layers=[&](const XrFrameEndInfo* info) {
+            if(!info || !info->layerCount)return;
+            auto* proj=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[0]);
+            if(proj->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION && proj->viewCount==1) {
+                check(proj->views[0].next==nullptr,"unshared D11 depth hint omitted on split delivery");
+                saw_stripped_depth=true;
+            }
+        };
+
+        f.unblock();
+        f.write(color,144);
+        f.begin_virtual();
+        XrCompositionLayerDepthInfoKHR depth_info{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+        depth_info.subImage={depth_typeless,{{0,0},{4,4}},0};
+        depth_info.minDepth=0.0f;depth_info.maxDepth=1.0f;depth_info.nearZ=0.1f;depth_info.farZ=100.0f;
+        XrCompositionLayerProjectionView view{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        view.next=&depth_info;
+        view.subImage={color,{{0,0},{1,1}},0};
+        view.pose.orientation.w=1.0f;
+        view.pose.position.x=3.0f;
+        XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        proj.space=reinterpret_cast<XrSpace>(9);
+        proj.viewCount=1;proj.views=&view;
+        const XrCompositionLayerBaseHeader* layer=reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+        XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
+        end_info.displayTime=1;
+        end_info.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        end_info.layerCount=1;end_info.layers=&layer;
+        xr_ok(f.transport->end_frame(&end_info),"submit color + unshared D11 depth");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"split D11 depth frame drains");
+        check(saw_stripped_depth,"native end saw stripped unshared D11 depth");
+        check(f.pixels==std::vector<unsigned>({144}) && f.positions==std::vector<float>({3.0f}),
+            "split D11 color pixels/pose delivered cleanly alongside depth swapchain");
+        xr_ok(f.transport->destroy_swapchain(depth_typeless),"destroy typeless depth");
+        xr_ok(f.transport->destroy_swapchain(depth_d24),"destroy D24S8 depth");
+        xr_ok(f.transport->destroy_swapchain(color),"destroy color");
+    }
+    independent_fixture_d11_delivery=false;independent_fixture_mode=false;
+    std::puts("Independent split D3D11 depth swapchain creation and delivery PASS");
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}

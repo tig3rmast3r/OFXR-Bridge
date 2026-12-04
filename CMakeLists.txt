@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1231.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1232.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1001,6 +1001,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_private_independent_steamvr_idle PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_superseded_expiry COMMAND xrfg_private_openxr_runtime_tests independent-superseded-expiry)
         set_tests_properties(xrfg_private_independent_superseded_expiry PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_d11_depth_swapchain COMMAND xrfg_private_openxr_runtime_tests independent-d11-depth-swapchain)
+        set_tests_properties(xrfg_private_independent_d11_depth_swapchain PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_d11_pair_copies COMMAND xrfg_private_openxr_runtime_tests independent-d11-pair-copies)
         add_test(NAME xrfg_private_d11_binding_context_handoff COMMAND xrfg_private_openxr_runtime_tests d11-binding-context-handoff)
         add_test(NAME xrfg_private_d11_early_begin COMMAND xrfg_private_openxr_runtime_tests d11-early-begin)
