@@ -1233,6 +1233,14 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         std::puts("OSR fresh/held terminal metadata, unchanged source/orientation/FOV/time and legacy PASS");return 0;
     }
     if(route=="status-multiplier-contract") {
+        const auto startup_ini=current_layer_directory()/L"ofxr_bridge.ini";
+        struct StartupRestore {
+            std::filesystem::path p;bool existed{};std::string bytes;
+            StartupRestore(std::filesystem::path path):p(path),existed(std::filesystem::exists(path)) {
+                if(existed){std::ifstream f(p,std::ios::binary);bytes.assign(std::istreambuf_iterator<char>(f),{});}
+            }
+            ~StartupRestore(){if(existed){std::ofstream f(p,std::ios::binary);f<<bytes;}else{std::error_code e;std::filesystem::remove(p,e);}WritePrivateProfileStringW(nullptr,nullptr,nullptr,p.c_str());}
+        } startup_restore(startup_ini);
         xrfg_fixture::ControlProfile profile(true);
         auto desired=xrfg::autonomous::snapshot().desired;
         desired.advanced_mode=true;desired.independent_pacing=true;desired.enabled=true;
@@ -1285,6 +1293,20 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                 djules_triple_active(*created)==(cap.second>2U),
                 "Independent DLSS-G 4X must clamp to native_dlss_generated_frames + 1");
         }
+        created->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
+        created->nvidia_options.ofr=true;
+        created->nvidia_options.rife_multiplier=2;
+        created->independent_aer_double_requested=true;
+        created->independent_aer_double_unavailable=false;
+        check(native_frame_multiplier(*created)==2U && published_frame_multiplier(*created)==4U,
+            "Independent AER 4X must publish 4 while keeping stage-1 native_frame_multiplier at 2");
+        created->independent_aer_double_unavailable=true;
+        check(published_frame_multiplier(*created)==2U,
+            "Unavailable Independent AER 4X must fall back to 2 in published status");
+        created->independent_aer_double_unavailable=false;
+        created->independent_aer_double_requested=false;
+        check(published_frame_multiplier(*created)==2U,
+            "Independent AER 2X must publish 2");
         xr_ok(layer_destroy_session_impl(handle),"session cleanup");
         {std::scoped_lock lock(g_state_mutex);g_instances.clear();}
         std::puts("Status multiplier contract PASS");
@@ -3276,6 +3298,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                 check(!state->independent_aer_double,"direct AER 4X must not allocate the second-stage optical-flow helper");
                 check(direct_aer4->paired_frames>2 && direct_aer4->generated_midpoints>2 &&
                     xrfg::embedded::independent_aer_double_state==2,"direct 4X AER never generated actual coherent quarter-step stereo pairs");
+                check(xrfg::autonomous::snapshot().runtime.frame_multiplier==4U,"direct 4X AER must report frame_multiplier=4 in runtime status");
                 std::printf("AER4 direct paired=%llu midpoints=%llu final outputs=%u expired=%llu expected=%u\n",
                     direct_aer4->paired_frames,direct_aer4->generated_midpoints,f.real_ends.load(),expired,expected);
             } else {
@@ -3283,6 +3306,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                 std::fprintf(stderr,"AER4 state helper=%u hr=%08x ordinal=%llu selected=%u mapped=%u\n",unsigned(bool(stage)),stage?unsigned(stage->failure):0,stage?stage->ordinal:0,unsigned(xrfg::autonomous::generation_multiplier(xrfg::autonomous::snapshot().desired)),unsigned(xrfg::embedded::snapshot().desired.independent_aer_double));
                 check(stage && SUCCEEDED(stage->failure) && stage->ordinal>2 &&
                     xrfg::embedded::independent_aer_double_state==2,"4X AER never generated actual coherent stereo midpoints");
+                check(xrfg::autonomous::snapshot().runtime.frame_multiplier==4U,"4X AER must report frame_multiplier=4 in runtime status");
                 std::printf("AER4 accepted coherent endpoints=%llu final outputs=%u expired=%llu expected=%u\n",stage->ordinal,f.real_ends.load(),expired,expected);
             }
         }

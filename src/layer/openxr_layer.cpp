@@ -2299,6 +2299,17 @@ void observe_optical_memory_pressure(SessionState& state,std::uint64_t usage,std
 unsigned native_frame_multiplier(const SessionState& state) noexcept {
     return rife_frames(state)>2?rife_frames(state):djules_triple_active(state)?3U:2U;
 }
+// Effective output multiplier published to RuntimeStatus / status.json.
+// Independent AER 4X doubles coherent pairs (directly or in a second stage)
+// while keeping stage-1 native_frame_multiplier() at 2X.
+[[nodiscard]] unsigned published_frame_multiplier(const SessionState& state) noexcept {
+    if (state.independent_pacing && state.nvidia_options.ofr &&
+        state.independent_aer_double_requested && !state.afw_only &&
+        !state.independent_aer_double_unavailable.load(std::memory_order_relaxed)) {
+        return 4U;
+    }
+    return native_frame_multiplier(state);
+}
 bool independent_osr_optical_pair(const SessionState& state) {
     if(!state.independent_pacing || !state.menu_enabled || !state.luke_afw_enabled || state.afw_only ||
         !state.dispatch->steamvr_runtime || state.nvidia_options.ofr || state.nvidia_options.rife_model>=0 ||
@@ -7824,7 +7835,7 @@ XrResult layer_create_session_impl(
         state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,0,session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),0,0,0,0,native_frame_multiplier(*state));
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,0,session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),0,0,0,0,published_frame_multiplier(*state));
     return result;
 }
 
@@ -20807,7 +20818,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire)); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
