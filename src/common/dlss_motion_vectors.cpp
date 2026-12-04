@@ -285,8 +285,7 @@ bool interleaved_frames(const DlssMotionVectorFrame& current,
 std::uint32_t invalid_bits(const DlssMotionVectorPublication& publication) noexcept {
     const auto& vulkan_output = publication.vulkan_output_extent;
     const bool native_marker = vulkan_output && vulkan_output->width && vulkan_output->height &&
-        publication.protect_snapshot_lifetime && !publication.snapshot_output &&
-        !publication.direct_output_receipt;
+        !publication.snapshot_output && !publication.direct_output_receipt;
     if (publication.stream == 0 || (!publication.output && !native_marker) ||
         publication.motion_vectors == nullptr ||
         publication.producer_queue == nullptr ||
@@ -422,6 +421,20 @@ HRESULT snapshot_resource(
     }
 
     D3D12_RESOURCE_DESC description = source->GetDesc();
+    const bool copy_mip0_only =
+        description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        description.DepthOrArraySize == 1 &&
+        description.SampleDesc.Count == 1 &&
+        description.MipLevels > 1 &&
+        !(description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    if (copy_mip0_only) {
+        description.MipLevels = 1;
+    }
+    // Snapshots are read-only copies (SRV / copy source); never allocate
+    // unnecessary RT/UAV metadata or compression tables, while preserving
+    // ALLOW_DEPTH_STENCIL required by D3D12 for depth-stencil formats.
+    description.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     // The observed NGX SR/RR MotionVectors input has the documented float-XY
     // contract. Dead Space allocates that field as RG16_TYPELESS. Preserve its
     // bits in the existing owned copy using the compatible RG16_FLOAT format;
@@ -451,12 +464,13 @@ HRESULT snapshot_resource(
         for (std::size_t index = 0; index < capacity; ++index) {
             auto& slot = snapshots[index];
             if (!reusable(slot)) continue;
-            if (index >= 4 && slot.last_adaptive_publication &&
+            const bool is_compatible = compatible(slot);
+            if ((index >= 4 || !is_compatible) && slot.resource && slot.last_adaptive_publication &&
                 adaptive_publication - slot.last_adaptive_publication >= kGuideOverflowIdlePublications) {
                 slot = {};
                 continue;
             }
-            if (selected == capacity && compatible(slot)) selected = index;
+            if (selected == capacity && is_compatible) selected = index;
         }
     }
     if (selected == capacity && adaptive_history) {
@@ -534,7 +548,19 @@ HRESULT snapshot_resource(
     if (before_count != 0) {
         producer_command_list->ResourceBarrier(before_count, before.data());
     }
-    producer_command_list->CopyResource(slot.resource.Get(), source);
+    if (copy_mip0_only) {
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = slot.resource.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = source;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0;
+        producer_command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    } else {
+        producer_command_list->CopyResource(slot.resource.Get(), source);
+    }
 
     std::array<D3D12_RESOURCE_BARRIER, 2> after{};
     UINT after_count = 0;
@@ -748,7 +774,7 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
         std::shared_ptr<DlssSnapshotRetention> motion_retention, depth_retention;
         const bool retain_snapshots=publication.protect_snapshot_lifetime || publication.direct_output_receipt;
         const std::size_t retained_capacity=publication.direct_output_receipt ? 6 : kSnapshotSlotCount;
-        const auto adaptive_publication = publication.raw_motion_variable_interval ? state.next_publication : 0;
+        const auto adaptive_publication = retain_snapshots ? state.next_publication : 0;
         auto* adaptive_history = adaptive_publication && publication.protect_snapshot_lifetime ? &stream : nullptr;
         const auto snapshot_motion=[&] { return snapshot_resource(stream.snapshots, stream.next_snapshot,
                 publication.motion_vectors, publication.resource_state,
