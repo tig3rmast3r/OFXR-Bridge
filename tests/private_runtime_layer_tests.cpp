@@ -1271,6 +1271,20 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         created->native_dlss_generated_frames=3;
         check(rife_frames(*created)==3U && djules_triple_active(*created) && native_frame_multiplier(*created)==3U,
             "Independent DLSS-G 3X must resolve to 3X instead of falling back to 2X");
+        for(const std::pair<std::uint32_t,unsigned> cap:{std::pair{0U,2U},std::pair{1U,2U},std::pair{2U,3U},std::pair{3U,3U}}) {
+            created->nvidia_options.rife_multiplier=3;
+            created->native_dlss_generated_frames=cap.first;
+            check(rife_frames(*created)==cap.second && native_frame_multiplier(*created)==cap.second &&
+                djules_triple_active(*created)==(cap.second>2U),
+                "Independent DLSS-G 3X must clamp to native_dlss_generated_frames + 1");
+        }
+        for(const std::pair<std::uint32_t,unsigned> cap:{std::pair{0U,2U},std::pair{1U,2U},std::pair{2U,3U},std::pair{3U,4U}}) {
+            created->nvidia_options.rife_multiplier=4;
+            created->native_dlss_generated_frames=cap.first;
+            check(rife_frames(*created)==cap.second && native_frame_multiplier(*created)==cap.second &&
+                djules_triple_active(*created)==(cap.second>2U),
+                "Independent DLSS-G 4X must clamp to native_dlss_generated_frames + 1");
+        }
         xr_ok(layer_destroy_session_impl(handle),"session cleanup");
         {std::scoped_lock lock(g_state_mutex);g_instances.clear();}
         std::puts("Status multiplier contract PASS");

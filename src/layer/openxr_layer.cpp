@@ -2138,8 +2138,14 @@ unsigned rife_benchmark_max_multiplier(const SessionState& state) noexcept {
     return 2;
 }
 unsigned rife_frames(const SessionState& state) noexcept {
-    return ordered_multiframe(state) && rife_multiframe_capable(state)
-        ? static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier,2,4)):2U;
+    if (!ordered_multiframe(state) || !rife_multiframe_capable(state)) return 2U;
+    unsigned factor = static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier, 2, 4));
+    if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss) {
+        const unsigned max_factor = state.native_dlss_generated_frames
+            ? std::min(state.native_dlss_generated_frames + 1U, 4U) : 2U;
+        factor = std::min(factor, max_factor);
+    }
+    return factor;
 }
 // RIFE owns its temporal history independently of the output descriptor.
 // Publish completed B without waiting for the next application source. This
