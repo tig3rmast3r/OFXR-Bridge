@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1216,
+    [int]$Version=1217,
     [string]$SourceDir,
     [string]$CrtSource,
     [switch]$StandaloneInstaller

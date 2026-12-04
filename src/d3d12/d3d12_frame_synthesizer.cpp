@@ -1036,14 +1036,6 @@ struct D3D12FrameSynthesizer::Impl {
         std::array<std::array<float, 4>, kMaxReprojectionViews> fovea_uv_bounds{};
         std::array<bool, kMaxReprojectionViews> fovea_uv_valid{};
         std::array<int, kMaxReprojectionViews> fovea_physical_eye{};
-        // Hybrid's depth search: the midpoint splat (0.2 V555) and precomputed
-        // 1-bit silhouette-graze mask (R8_UINT).
-        ComPtr<ID3D12Resource> depth_splat;
-        UINT depth_splat_width{}, depth_splat_height{}, depth_splat_slices{};
-        D3D12_RESOURCE_STATES depth_splat_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-        ComPtr<ID3D12Resource> graze_mask;
-        UINT graze_mask_width{}, graze_mask_height{}, graze_mask_slices{};
-        D3D12_RESOURCE_STATES graze_mask_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         D3D12RamTiming<5> ram_gpu;
         UINT64 ram_source_identity{}, ram_source_serial{};
         bool ram_pair{};
@@ -1184,6 +1176,20 @@ struct D3D12FrameSynthesizer::Impl {
     ComPtr<ID3D12PipelineState> depth_splat_clear_pipeline;
     ComPtr<ID3D12PipelineState> depth_splat_build_pipeline;
     std::array<std::atomic<std::uint64_t>, kMaxReprojectionViews> depth_splat_recorded{};
+    // Hybrid's depth search: one midpoint splat (0.2 V555) and precomputed
+    // 1-bit silhouette-graze mask (R8_UINT) shared across work slots on the
+    // single FIFO synthesis queue (like still_mask), cutting 3x scratch to 1x.
+    ComPtr<ID3D12Resource> depth_splat;
+    UINT depth_splat_width{}, depth_splat_height{}, depth_splat_slices{};
+    D3D12_RESOURCE_STATES depth_splat_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> graze_mask;
+    UINT graze_mask_width{}, graze_mask_height{}, graze_mask_slices{};
+    D3D12_RESOURCE_STATES graze_mask_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    struct RetiredSplatResource {
+        ComPtr<ID3D12Resource> resource;
+        std::uint64_t fence_value{};
+    };
+    std::vector<RetiredSplatResource> retired_splat_resources;
     // 0.2 V546: the eye-order measurement and its verdict, copied into the
     // slot's eye_order_readback.
     ComPtr<ID3D12PipelineState> eye_order_clear_pipeline;
@@ -4061,10 +4067,50 @@ struct D3D12FrameSynthesizer::Impl {
     // on `list` before the pair's draws, which find it at t9 of the eye's
     // block, a slice per synthetic output. The guides' vectors and depth are
     // readable. Per eye the flags its draws carry, 0 where there is none.
+    void drain_retired_splat_resources() noexcept {
+        if (retired_splat_resources.empty() || !fence) return;
+        const auto completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            retired_splat_resources.clear();
+            return;
+        }
+        std::erase_if(retired_splat_resources, [&](const RetiredSplatResource& item) {
+            return item.fence_value <= completed;
+        });
+    }
+
+    void retire_splat_resource(ComPtr<ID3D12Resource>& resource) noexcept {
+        if (!resource) return;
+        const auto completed = fence ? fence->GetCompletedValue() : last_submitted_fence_value;
+        if (completed != UINT64_MAX && completed < last_submitted_fence_value) {
+            try {
+                retired_splat_resources.push_back({std::move(resource), last_submitted_fence_value});
+                return;
+            } catch (...) {}
+        }
+        resource.Reset();
+    }
+
+    void release_depth_splat_if_disabled() noexcept {
+        drain_retired_splat_resources();
+        if (depth_search_requested()) return;
+        if (depth_splat) {
+            retire_splat_resource(depth_splat);
+            depth_splat_width = depth_splat_height = depth_splat_slices = 0;
+            depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        if (graze_mask) {
+            retire_splat_resource(graze_mask);
+            graze_mask_width = graze_mask_height = graze_mask_slices = 0;
+            graze_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+    }
+
     [[nodiscard]] std::array<UINT, kMaxReprojectionViews> record_depth_splat(
         WorkSlot& slot, ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
         const SynthesisParameters& draw_parameters,
         std::span<const D3D12ReprojectionView> target_views) noexcept {
+        drain_retired_splat_resources();
         std::array<UINT, kMaxReprojectionViews> flags{};
         if (!depth_splat_clear_pipeline || !depth_splat_build_pipeline) return flags;
         struct EyeSplat {
@@ -4134,13 +4180,13 @@ struct D3D12FrameSynthesizer::Impl {
             built[eye] = true;
         }
         if (slice_count == 0) return flags;
-        if (!slot.depth_splat || slot.depth_splat_width < width ||
-            slot.depth_splat_height < height || slot.depth_splat_slices != slice_count) {
+        if (!depth_splat || depth_splat_width < width ||
+            depth_splat_height < height || depth_splat_slices != slice_count) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
             D3D12_RESOURCE_DESC texture{};
             texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texture.Width = std::max(width, slot.depth_splat_width);
-            texture.Height = std::max(height, slot.depth_splat_height);
+            texture.Width = std::max(width, depth_splat_width);
+            texture.Height = std::max(height, depth_splat_height);
             texture.DepthOrArraySize = static_cast<UINT16>(slice_count);
             texture.MipLevels = 1;
             texture.Format = DXGI_FORMAT_R32_UINT;
@@ -4152,19 +4198,20 @@ struct D3D12FrameSynthesizer::Impl {
                 return flags;
             }
             splat->SetName(L"OFXR Depth Splat");
-            slot.depth_splat = std::move(splat);
-            slot.depth_splat_width = static_cast<UINT>(texture.Width);
-            slot.depth_splat_height = texture.Height;
-            slot.depth_splat_slices = texture.DepthOrArraySize;
-            slot.depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            retire_splat_resource(depth_splat);
+            depth_splat = std::move(splat);
+            depth_splat_width = static_cast<UINT>(texture.Width);
+            depth_splat_height = texture.Height;
+            depth_splat_slices = texture.DepthOrArraySize;
+            depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
-        if (!slot.graze_mask || slot.graze_mask_width < width ||
-            slot.graze_mask_height < height || slot.graze_mask_slices != graze_slice_count) {
+        if (!graze_mask || graze_mask_width < width ||
+            graze_mask_height < height || graze_mask_slices != graze_slice_count) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
             D3D12_RESOURCE_DESC texture{};
             texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texture.Width = std::max(width, slot.graze_mask_width);
-            texture.Height = std::max(height, slot.graze_mask_height);
+            texture.Width = std::max(width, graze_mask_width);
+            texture.Height = std::max(height, graze_mask_height);
             texture.DepthOrArraySize = static_cast<UINT16>(graze_slice_count);
             texture.MipLevels = 1;
             texture.Format = DXGI_FORMAT_R8_UINT;
@@ -4176,11 +4223,12 @@ struct D3D12FrameSynthesizer::Impl {
                 return flags;
             }
             mask->SetName(L"OFXR Graze Mask");
-            slot.graze_mask = std::move(mask);
-            slot.graze_mask_width = static_cast<UINT>(texture.Width);
-            slot.graze_mask_height = texture.Height;
-            slot.graze_mask_slices = texture.DepthOrArraySize;
-            slot.graze_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            retire_splat_resource(graze_mask);
+            graze_mask = std::move(mask);
+            graze_mask_width = static_cast<UINT>(texture.Width);
+            graze_mask_height = texture.Height;
+            graze_mask_slices = texture.DepthOrArraySize;
+            graze_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
 
         const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
@@ -4200,7 +4248,7 @@ struct D3D12FrameSynthesizer::Impl {
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             // The draw's t9: this eye's slices (one per output plus Frame A,
             // doubled when a foveated inset depth bank is present), or nothing.
-            auto* resource = built[eye] ? slot.depth_splat.Get() : nullptr;
+            auto* resource = built[eye] ? depth_splat.Get() : nullptr;
             const UINT eye_slices = built[eye] ? eyes[eye].slices : slices_per_eye;
             eye_view.Texture2DArray.FirstArraySlice = eyes[eye].first_slice;
             eye_view.Texture2DArray.ArraySize = eye_slices;
@@ -4212,7 +4260,7 @@ struct D3D12FrameSynthesizer::Impl {
                 offset_cpu_handle(cpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount,
                     descriptor_increment));
             // The draw's t14 and compute's u1: this eye's precomputed graze mask.
-            auto* graze_resource = built[eye] ? slot.graze_mask.Get() : nullptr;
+            auto* graze_resource = built[eye] ? graze_mask.Get() : nullptr;
             const UINT g_slices = built[eye] ? eyes[eye].graze_slices : 1U;
             graze_view.Texture2DArray.FirstArraySlice = eyes[eye].graze_first_slice;
             graze_view.Texture2DArray.ArraySize = g_slices;
@@ -4228,13 +4276,13 @@ struct D3D12FrameSynthesizer::Impl {
         dred_marker(list, "OFXR depth splat begin");
         std::array<D3D12_RESOURCE_BARRIER, 2> to_uav{};
         UINT to_uav_count = 0;
-        if (slot.depth_splat_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            to_uav[to_uav_count++] = transition_barrier(slot.depth_splat.Get(),
-                slot.depth_splat_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (depth_splat_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            to_uav[to_uav_count++] = transition_barrier(depth_splat.Get(),
+                depth_splat_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (slot.graze_mask_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            to_uav[to_uav_count++] = transition_barrier(slot.graze_mask.Get(),
-                slot.graze_mask_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (graze_mask_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            to_uav[to_uav_count++] = transition_barrier(graze_mask.Get(),
+                graze_mask_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
         if (to_uav_count > 0) {
             list->ResourceBarrier(to_uav_count, to_uav.data());
@@ -4285,7 +4333,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
         D3D12_RESOURCE_BARRIER cleared{};
         cleared.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        cleared.UAV.pResource = slot.depth_splat.Get();
+        cleared.UAV.pResource = depth_splat.Get();
         list->ResourceBarrier(1, &cleared);
         list->SetPipelineState(depth_splat_build_pipeline.Get());
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
@@ -4314,13 +4362,13 @@ struct D3D12FrameSynthesizer::Impl {
                 (eyes[eye].has_inset ? kDepthSplatInsetFlag : 0U);
         }
         const std::array<D3D12_RESOURCE_BARRIER, 2> readable{
-            transition_barrier(slot.depth_splat.Get(),
+            transition_barrier(depth_splat.Get(),
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState),
-            transition_barrier(slot.graze_mask.Get(),
+            transition_barrier(graze_mask.Get(),
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState)};
         list->ResourceBarrier(static_cast<UINT>(readable.size()), readable.data());
-        slot.depth_splat_state = kShaderReadState;
-        slot.graze_mask_state = kShaderReadState;
+        depth_splat_state = kShaderReadState;
+        graze_mask_state = kShaderReadState;
         dred_marker(list, "OFXR depth splat complete");
         // 867, a synthesizer's first splat for an eye and whenever its grid
         // or its layout changes: a the eye << 48 | columns << 20 | rows,
@@ -4330,10 +4378,10 @@ struct D3D12FrameSynthesizer::Impl {
             const std::uint64_t a = (static_cast<std::uint64_t>(eye) << 48U) |
                 (static_cast<std::uint64_t>(eyes[eye].columns & 0xFFFFFU) << 20U) |
                 (eyes[eye].rows & 0xFFFFFU);
-            const std::uint64_t key = (a << 8U) | (outputs << 4U) | slot.depth_splat_slices;
+            const std::uint64_t key = (a << 8U) | (outputs << 4U) | depth_splat_slices;
             if (depth_splat_recorded[eye].exchange(key + 1U, std::memory_order_relaxed) == key + 1U) continue;
             bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 867, a,
-                outputs, slot.depth_splat_slices);
+                outputs, depth_splat_slices);
         }
         return flags;
     }
@@ -6416,6 +6464,7 @@ struct D3D12FrameSynthesizer::Impl {
         };
         motion_barriers(synthesis, true);
         // Hybrid's depth search: the guides' depth readable, the splat built.
+        release_depth_splat_if_disabled();
         const bool depth_search = guides && depth_search_requested();
         if (depth_search) guide_depth_barriers(synthesis, *guides, true);
         const auto depth_splat = depth_search
@@ -7092,6 +7141,7 @@ struct D3D12FrameSynthesizer::Impl {
         };
         motion_barriers(true);
         // Hybrid's depth search: the guides' depth readable, the splat built.
+        release_depth_splat_if_disabled();
         const bool depth_search = guides && depth_search_requested();
         if (depth_search) guide_depth_barriers(slot.command_list.Get(), *guides, true);
         const auto depth_splat = depth_search
@@ -9008,6 +9058,7 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             synthesis_enabled = false;
         }
+        retired_splat_resources.clear();
         return result;
     }
 };
