@@ -408,9 +408,13 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
             state.desired.foveated_history_guard,
             state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
             state.desired.foveated_periphery_scale);
-        foveated_positive = gain.dlss_reduction_pct >= 0.0F;
+        foveated_positive = gain.dlss_reduction_pct >= 0.0F || gain.transformer_upgrade_over_cnn;
         char fb[128]{};
-        if (gain.gpu_measured && gain.fps_gain_valid) {
+        if (gain.gpu_measured && gain.transformer_upgrade_over_cnn) {
+            std::snprintf(fb, sizeof(fb), "FOVEATED TRANSFORMER %s  (%+.2fms vs CNN: %.2f vs %.2fms)",
+                foveated::center_preset_short_name(state.desired.foveated_center_preset),
+                -gain.saved_ms_per_frame, gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+        } else if (gain.gpu_measured && gain.fps_gain_valid) {
             std::snprintf(fb, sizeof(fb), "FOVEATED GAIN  %+d%% FPS  |  %s%d%% DLSS (%.1f vs %.1fms, %+.1fms)",
                 static_cast<int>(std::lround(gain.est_fps_gain_pct)),
                 gain.dlss_reduction_pct >= 0.0F ? "-" : "+",

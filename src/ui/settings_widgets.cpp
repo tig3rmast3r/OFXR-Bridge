@@ -1135,25 +1135,33 @@ bool foveated_section(Panel& p) {
             draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
             draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
         const bool positive = gain.dlss_reduction_pct >= 0.0F;
+        const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
         const bool live_measured = gain.gpu_measured;
         const float card_w = ImGui::GetContentRegionAvail().x;
         const float card_h = p.compact ? 74.F : std::round(68.F * p.scale);
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         auto* list = ImGui::GetWindowDrawList();
         const ImU32 fill = live_measured
-            ? (positive ? rgb(0x10332b) : p.c.warn_soft)
+            ? (positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft))
             : (draft.foveated_enabled ? p.c.accent_soft : p.c.raised);
         const ImU32 edge = live_measured
-            ? (positive ? p.c.ok : p.c.warn)
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
             : (draft.foveated_enabled ? p.c.accent : p.c.line);
         const ImU32 hero_col = live_measured
-            ? (positive ? p.c.ok : p.c.warn)
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
             : (positive ? p.c.accent : p.c.warn);
         list->AddRectFilled(pos, {pos.x + card_w, pos.y + card_h}, fill, kCardRadius);
         list->AddRect(pos, {pos.x + card_w, pos.y + card_h}, edge, kCardRadius, 0, p.m.border * 1.5F);
 
         char hero[48]{}, sub1[112]{}, sub2[112]{};
-        if (live_measured && gain.fps_gain_valid) {
+        if (live_measured && cnn_upgrade) {
+            std::snprintf(hero, sizeof(hero), "DLSS %s",
+                xrfg::foveated::center_preset_short_name(draft.foveated_center_preset));
+            std::snprintf(sub1, sizeof(sub1), "Transformer center (%+.2f ms vs CNN baseline)",
+                -gain.saved_ms_per_frame);
+            std::snprintf(sub2, sizeof(sub2), "Measured %.2f ms vs %.2f ms  |  Lower-cost Transformer upgrade",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+        } else if (live_measured && gain.fps_gain_valid) {
             std::snprintf(hero, sizeof(hero), "%+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
             std::snprintf(sub1, sizeof(sub1), "DLSS GPU time: %.2f ms vs %.2f ms (%s%d%%)",
                 gain.dlss_foveated_ms, gain.dlss_baseline_ms,
@@ -1314,6 +1322,20 @@ bool foveated_section(Panel& p) {
         label_help(p,{"Foveal box preview",live_gaze
             ? "Solid green box: live eye-tracked center region. Dashed box: evaluated region including the history guard margin."
             : "Solid box: visible center region. Dashed box: evaluated region including the history guard margin."},eye_min,eye_max);
+    }
+
+    int size_preset = xrfg::foveated::match_box_size_preset(draft.foveated_center_width, draft.foveated_center_height);
+    if(segmented(p,"Size preset","Center box size preset",size_preset,{
+            {"Tight (32%)",false,{"Tight (32%)","32% × 32% foveal region (~10% eye pixels). Ideal for Dynamic eye tracking to maximize GPU savings."}},
+            {"Balanced (45%)",false,{"Balanced (45%)","45% × 45% foveal region (~20% eye pixels). Default sweet spot for Fixed foveated rendering."}},
+            {"Wide (60%)",false,{"Wide (60%)","60% × 60% foveal region (~36% eye pixels). Generous sweet spot for wide-FOV Fixed mode."}}},
+        {"Size preset",draft.foveated_mode==1
+            ? "One-click center size presets. Tight (32%) is recommended for Dynamic eye tracking."
+            : "One-click center size presets. Drag Width or Height below for custom aspect ratios."})) {
+        const float frac = xrfg::foveated::box_size_preset_fraction(size_preset);
+        draft.foveated_center_width = frac;
+        draft.foveated_center_height = frac;
+        changed = true;
     }
 
     int width_pct=static_cast<int>(std::lround(draft.foveated_center_width*100.F));
@@ -1895,13 +1917,18 @@ void status_pane(Panel& p) {
                 state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
                 state.desired.foveated_periphery_scale);
             const bool positive = gain.dlss_reduction_pct >= 0.0F;
+            const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
             const float pill_h = p.compact ? 48.F : std::round(44.F * p.scale);
             const ImVec2 ppos = ImGui::GetCursorScreenPos();
             auto* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? rgb(0x10332b) : p.c.warn_soft, kCardRadius);
-            dl->AddRect(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? p.c.ok : p.c.warn, kCardRadius, 0, p.m.border * 1.5F);
+            dl->AddRectFilled(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft), kCardRadius);
+            dl->AddRect(ppos, {ppos.x + width, ppos.y + pill_h}, positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn), kCardRadius, 0, p.m.border * 1.5F);
             char hline[48]{}, dline[64]{};
-            if (gain.gpu_measured && gain.fps_gain_valid) {
+            if (gain.gpu_measured && cnn_upgrade) {
+                std::snprintf(hline, sizeof(hline), "FOVEATED DLSS %s",
+                    xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset));
+                std::snprintf(dline, sizeof(dline), "Transformer (%+.2fms vs CNN)", -gain.saved_ms_per_frame);
+            } else if (gain.gpu_measured && gain.fps_gain_valid) {
                 std::snprintf(hline, sizeof(hline), "FOVEATED %+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
                 std::snprintf(dline, sizeof(dline), "%s%d%% DLSS  (%.1fms saved)",
                     gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
@@ -1919,7 +1946,7 @@ void status_pane(Panel& p) {
             }
             {
                 FaceScope mono(face_mono, p.m.body);
-                dl->AddText({ppos.x + 10.F * p.scale, ppos.y + 6.F * p.scale}, positive ? p.c.ok : p.c.warn, hline);
+                dl->AddText({ppos.x + 10.F * p.scale, ppos.y + 6.F * p.scale}, positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn), hline);
             }
             {
                 FaceScope reg(face_sans, p.m.label * 0.92F);
@@ -1949,7 +1976,11 @@ void status_pane(Panel& p) {
                     state.desired.foveated_center_preset, state.desired.foveated_periphery_preset,
                     state.desired.foveated_periphery_scale);
                 char gbuf[128]{};
-                if (gain.gpu_measured && gain.fps_gain_valid) {
+                if (gain.gpu_measured && gain.transformer_upgrade_over_cnn) {
+                    std::snprintf(gbuf, sizeof(gbuf), "Foveated: Transformer %s center (%+.2fms vs CNN)",
+                        xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset),
+                        -gain.saved_ms_per_frame);
+                } else if (gain.gpu_measured && gain.fps_gain_valid) {
                     std::snprintf(gbuf, sizeof(gbuf), "Foveated: %+d%% FPS (%s%d%% DLSS, %.1fms saved)",
                         static_cast<int>(std::lround(gain.est_fps_gain_pct)),
                         gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
@@ -1967,7 +1998,7 @@ void status_pane(Panel& p) {
                         xrfg::foveated::center_preset_short_name(state.desired.foveated_center_preset),
                         xrfg::foveated::periphery_preset_short_name(state.desired.foveated_periphery_preset));
                 }
-                lines.push_back({gain.dlss_reduction_pct >= 0.0F ? Tone::ok : Tone::warn, gbuf});
+                lines.push_back({(gain.dlss_reduction_pct >= 0.0F || gain.transformer_upgrade_over_cnn) ? Tone::ok : Tone::warn, gbuf});
             } else lines.push_back({Tone::idle,"Foveated: waiting for DLSS"});
         }
         if (const auto identity = interface_eye_identity_text(state,now); !identity.empty())
@@ -2042,7 +2073,12 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
                 draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
                 draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
             char sb[40]{};
-            if(g.fps_gain_valid)
+            if(g.transformer_upgrade_over_cnn)
+                std::snprintf(sb, sizeof(sb), "%s/%s (%+.1fms)",
+                    xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
+                    xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset),
+                    -g.saved_ms_per_frame);
+            else if(g.fps_gain_valid)
                 std::snprintf(sb, sizeof(sb), "%+d%%  %s/%s", static_cast<int>(std::lround(g.est_fps_gain_pct)),
                     xrfg::foveated::center_preset_short_name(draft.foveated_center_preset),
                     xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset));

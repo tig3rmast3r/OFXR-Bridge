@@ -85,6 +85,14 @@ void test_presets() {
     expect(sanitize_periphery_scale(67) == 67, "scale 67");
     expect(sanitize_periphery_scale(75) == 75, "scale 75");
     expect(sanitize_periphery_scale(100) == 100, "scale 100");
+
+    expect(match_box_size_preset(0.32f, 0.32f) == 0, "Tight preset match");
+    expect(match_box_size_preset(0.45f, 0.45f) == 1, "Balanced preset match");
+    expect(match_box_size_preset(0.60f, 0.60f) == 2, "Wide preset match");
+    expect(match_box_size_preset(0.50f, 0.40f) == -1, "Custom aspect returns -1");
+    expect(near(box_size_preset_fraction(0), 0.32f), "Tight fraction 0.32");
+    expect(center_preset_is_transformer(4) && center_preset_is_transformer(6), "K and M are Transformer");
+    expect(!center_preset_is_transformer(1) && !center_preset_is_transformer(2), "E and F are CNN");
 }
 
 void test_single_eye_and_sbs_layout() {
@@ -203,6 +211,14 @@ void test_gains_and_overlays() {
     const auto g_stereo = compute_foveated_gain(true, 3.0f, 1.5f, 2u, 11.11f, 0.0f, 0.45f, 0.45f, 0.06f, 4, 2, 67);
     expect(near(g_stereo.saved_ms_per_frame, 3.0f, 0.01f), "native stereo saves 3.0ms/frame");
     expect(near(g_stereo.est_fps_gain_pct, 13.50f, 0.2f), "native stereo est FPS gain ~13.5%");
+    expect(!g_stereo.transformer_upgrade_over_cnn, "positive gain is not flagged as cnn-upgrade cost");
+
+    // Skyrim VR CNN->Transformer upgrade case: fast 0.40ms CNN baseline vs 0.48ms Transformer K center + 50% E periphery
+    const auto g_cnn_up = compute_foveated_gain(true, 0.40f, 0.48f, 2u, 11.11f, 0.0f, 0.45f, 0.45f, 0.06f, 4, 2, 50);
+    expect(g_cnn_up.gpu_measured && g_cnn_up.transformer_upgrade_over_cnn, "CNN->Transformer center upgrade detected");
+    // Same timing with CNN center (E) is a real regression, NOT a Transformer upgrade
+    const auto g_cnn_reg = compute_foveated_gain(true, 0.40f, 0.48f, 2u, 11.11f, 0.0f, 0.45f, 0.45f, 0.06f, 1, 2, 50);
+    expect(!g_cnn_reg.transformer_upgrade_over_cnn, "CNN center slower than baseline is not flagged as Transformer upgrade");
 
     // Corner FPS overlay renders cleanly with foveated gain badge (non-empty, non-zero pixels)
     xrfg::FpsSnapshot snap{};

@@ -71,6 +71,35 @@ inline constexpr int kPeripheryPresetCount = 8;
     return center_preset_short_name(preset - 1);
 }
 
+[[nodiscard]] constexpr bool center_preset_is_transformer(int preset) noexcept {
+    // J (3), K (4), L (5), M (6) are NVIDIA Transformer DLSS presets.
+    return preset >= 3 && preset <= 6;
+}
+
+// Quick center-box size presets (square proportions for one-click tuning).
+// Tight (32%) is optimized for Dynamic eye tracking; Balanced (45%) and Wide (60%) suit Fixed mode.
+inline constexpr int kBoxSizePresetCount = 3;
+
+[[nodiscard]] constexpr float box_size_preset_fraction(int preset_index) noexcept {
+    switch (preset_index) {
+    case 0: return 0.32f; // Tight (Dynamic eye tracking)
+    case 1: return 0.45f; // Balanced (default Fixed)
+    case 2: return 0.60f; // Wide
+    default: return 0.45f;
+    }
+}
+
+// Returns 0 (Tight), 1 (Balanced), 2 (Wide), or -1 if custom width/height sliders are used.
+[[nodiscard]] inline int match_box_size_preset(float width, float height) noexcept {
+    for (int i = 0; i < kBoxSizePresetCount; ++i) {
+        const float f = box_size_preset_fraction(i);
+        if (std::fabs(width - f) <= 0.015f && std::fabs(height - f) <= 0.015f) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 // Allowed periphery resolution scale percentages.
 [[nodiscard]] constexpr int sanitize_periphery_scale(int scale) noexcept {
     if (scale <= 41) return 33;
@@ -663,6 +692,7 @@ struct FoveatedGainSummary {
     float saved_ms_per_frame{}; // estimated ms saved per rendered game frame
     bool fps_gain_valid{};      // true when saved_ms and real DLSS/game interval are valid
     float est_fps_gain_pct{};   // estimated % FPS gain = saved_per_pass / dlss_eval_interval_ms * 100
+    bool transformer_upgrade_over_cnn{}; // true when center is Transformer (J/K/L/M) over a fast CNN baseline
 };
 
 // Compute live measured (or estimated) DLSS & FPS gain.
@@ -681,6 +711,9 @@ struct FoveatedGainSummary {
     float center_width, float center_height, float history_guard,
     int center_preset, int periphery_preset, int periphery_scale) noexcept {
     FoveatedGainSummary out{};
+    const float theoretical_reduction = estimate_dlss_workload_reduction_pct(
+        center_width, center_height, history_guard,
+        center_preset, periphery_preset, periphery_scale);
     if (gpu_timing_valid && std::isfinite(baseline_ms) && std::isfinite(foveated_ms) &&
         baseline_ms > 0.05f && foveated_ms > 0.01f) {
         out.gpu_measured = true;
@@ -691,6 +724,16 @@ struct FoveatedGainSummary {
             saved_per_pass / baseline_ms * 100.0f, -99.0f, 99.0f);
         const float passes = static_cast<float>(std::clamp(passes_per_frame, 1u, 2u));
         out.saved_ms_per_frame = saved_per_pass * passes;
+        // When the foveated geometry saves significant work vs full-eye Transformer (>20%)
+        // yet measured foveated time slightly exceeds a fast game baseline, the game's
+        // original baseline was a lighter CNN model and the user is upgrading the fovea
+        // to Transformer quality at a fraction of full-eye Transformer cost.
+        if (saved_per_pass < 0.0f &&
+            center_preset_is_transformer(center_preset) &&
+            theoretical_reduction >= 20.0f &&
+            baseline_ms < 1.50f) {
+            out.transformer_upgrade_over_cnn = true;
+        }
         if (std::isfinite(dlss_eval_interval_ms) && dlss_eval_interval_ms > 0.5f && dlss_eval_interval_ms < 250.0f) {
             out.fps_gain_valid = true;
             out.est_fps_gain_pct = std::clamp(
