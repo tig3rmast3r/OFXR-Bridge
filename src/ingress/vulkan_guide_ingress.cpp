@@ -176,8 +176,8 @@ public:
                     destroy(slot.depth);
                     destroy_buffer(slot.buffer, slot.buffer_memory);
                 }
-                for (Shared& shared : retired_) destroy(shared);
-                for (auto& [buffer, memory] : retired_buffers_) destroy_buffer(buffer, memory);
+                for (RetiredShared& item : retired_) destroy(item.shared);
+                for (RetiredBuffer& item : retired_buffers_) destroy_buffer(item.buffer, item.memory);
             }
             if (event_ != nullptr) CloseHandle(event_);
         } catch (...) {
@@ -224,6 +224,7 @@ public:
         try {
             *staged = {};
             std::scoped_lock lock(mutex_);
+            drain_retired();
             const auto receipt=guide_recording_receipt(buffer);
             if(!receipt)return E_PENDING; // cached/unobserved or reusable command buffer
             bool available=false;
@@ -286,6 +287,7 @@ public:
     template <typename Publish>
     void flush(std::uint64_t cutoff,Publish&& publish) noexcept {
         std::scoped_lock lock(mutex_);
+        drain_retired();
         std::array<Slot*, kSlots> ready{};
         std::uint32_t count = 0;
         for (Slot& slot : slots_) if (slot.pending && slot.recording &&
@@ -346,13 +348,45 @@ private:
         memory = VK_NULL_HANDLE;
     }
 
+    struct RetiredShared {
+        Shared shared;
+        std::uint64_t retire_after{};
+    };
+    struct RetiredBuffer {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        std::uint64_t retire_after{};
+    };
+
+    void drain_retired() noexcept {
+        if ((retired_.empty() && retired_buffers_.empty()) || !done_) return;
+        const auto completed = done_->GetCompletedValue();
+        if (completed == ~std::uint64_t{0}) return;
+        for (auto it = retired_.begin(); it != retired_.end();) {
+            if (completed >= it->retire_after) {
+                destroy(it->shared);
+                it = retired_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = retired_buffers_.begin(); it != retired_buffers_.end();) {
+            if (completed >= it->retire_after) {
+                destroy_buffer(it->buffer, it->memory);
+                it = retired_buffers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     // A D3D12 shared texture, imported into the game's device.
     [[nodiscard]] HRESULT prepare(Shared& shared, DXGI_FORMAT format, VkFormat vk_format,
         std::uint32_t width, std::uint32_t height) noexcept {
         if (shared.d3d12 && shared.format == format && shared.width == width && shared.height == height) return S_OK;
-        // The old one may still be read by a copy in flight: kept until the
-        // transport goes (rare: only a resolution change).
-        if (shared.d3d12) retired_.push_back(std::move(shared));
+        // The old one may still be read by a copy in flight: release once all
+        // previously submitted D3D12 copies have completed on the GPU fence.
+        if (shared.d3d12) retired_.push_back({std::move(shared), submitted_});
         shared = {};
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -429,7 +463,7 @@ private:
     [[nodiscard]] HRESULT prepare_buffer(Slot& slot, VkDeviceSize size) noexcept {
         if (slot.buffer != VK_NULL_HANDLE && slot.buffer_size >= size) return S_OK;
         // As for an image: an old buffer may still be read by a copy in flight.
-        if (slot.buffer != VK_NULL_HANDLE) retired_buffers_.emplace_back(slot.buffer, slot.buffer_memory);
+        if (slot.buffer != VK_NULL_HANDLE) retired_buffers_.push_back({slot.buffer, slot.buffer_memory, submitted_});
         slot.buffer = VK_NULL_HANDLE;
         slot.buffer_memory = VK_NULL_HANDLE;
         const VkDevice device = vk_->binding.device;
@@ -549,8 +583,8 @@ private:
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12Fence> done_;
     std::array<Slot, kSlots> slots_{};
-    std::vector<Shared> retired_;
-    std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_buffers_;
+    std::vector<RetiredShared> retired_;
+    std::vector<RetiredBuffer> retired_buffers_;
     std::uint32_t next_{};
     std::uint64_t order_{};
     std::uint64_t submitted_{};
@@ -570,7 +604,6 @@ struct Feature {
     bool flags_known{};
     std::uint32_t width{}, height{}, out_width{}, out_height{};
     std::shared_ptr<GuideTransport> transport;
-    ComPtr<ID3D12Resource> output_placeholder;
     std::uint64_t publications{};
 };
 
@@ -687,25 +720,6 @@ void register_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_
     }
 }
 
-// A texture of the output's size: the registry matches guides to the XR image
-// by the output rectangle; the output itself is never read on this path.
-ComPtr<ID3D12Resource> output_placeholder(ID3D12Device* device, std::uint32_t width, std::uint32_t height) {
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = width;
-    desc.Height = height;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    ComPtr<ID3D12Resource> resource;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(resource.GetAddressOf())))) return {};
-    return resource;
-}
-
 void flush_transport(GuideTransport& transport,std::uint64_t cutoff) noexcept {
     transport.flush(cutoff,[](DlssMotionVectorPublication& publication) {
         try {
@@ -794,8 +808,13 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
         const std::uint32_t out_height = feature.out_height ? feature.out_height : output->Height;
         const auto output_x = get<UINT>(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
         const auto output_y = get<UINT>(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+        const std::uint64_t needed_width = std::uint64_t(output_x) + out_width;
+        const std::uint64_t needed_height = std::uint64_t(output_y) + out_height;
+        if (needed_width == 0 || needed_height == 0 || needed_width > 16384 || needed_height > 16384) {
+            record_skip(placeholder_failed);
+            return;
+        }
         std::shared_ptr<GuideTransport> transport;
-        ComPtr<ID3D12Resource> placeholder;
         {
             std::scoped_lock lock(s.mutex);
             auto found = s.features.find(handle);
@@ -805,22 +824,10 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
                 auto created = std::make_shared<GuideTransport>(api);
                 if (SUCCEEDED(created->initialize(device.Get(), queue.Get()))) stored.transport = std::move(created);
             }
-            const std::uint64_t needed_width = std::uint64_t(output_x) + out_width;
-            const std::uint64_t needed_height = std::uint64_t(output_y) + out_height;
-            if (stored.transport && needed_width <= 16384 && needed_height <= 16384 &&
-                (!stored.output_placeholder || stored.output_placeholder->GetDesc().Width < needed_width ||
-                    stored.output_placeholder->GetDesc().Height < needed_height))
-                stored.output_placeholder = output_placeholder(device.Get(),
-                    static_cast<std::uint32_t>(needed_width), static_cast<std::uint32_t>(needed_height));
             transport = stored.transport;
-            placeholder = stored.output_placeholder;
         }
         if (!transport) {
             record_skip(transport_failed);
-            return;
-        }
-        if (!placeholder) {
-            record_skip(placeholder_failed);
             return;
         }
         GuideTransport::Staged staged{};
@@ -839,11 +846,15 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
             return;
         }
         // The same fields the D3D11 ingress publishes, from the same NGX keys.
+        // Pass vulkan_output_extent instead of allocating an unused full-res placeholder texture.
         DlssMotionVectorPublication g{};
         g.stream = reinterpret_cast<std::uintptr_t>(handle);
         g.producer_queue = queue.Get();
         g.verified_producer_device = device.Get();
-        g.output = placeholder.Get();
+        g.output = nullptr;
+        g.vulkan_output_extent = DlssVulkanOutputExtent{
+            static_cast<std::uint32_t>(needed_width),
+            static_cast<std::uint32_t>(needed_height)};
         g.motion_vectors = staged.motion;
         g.depth = staged.depth;
         g.output_width = out_width;
@@ -1171,7 +1182,7 @@ void configure_guide_capture(const VulkanSessionBinding& binding, ID3D12Device* 
         if (!enabled || !device || !queue || binding.device == VK_NULL_HANDLE) {
             s.active.store(false, std::memory_order_release);
             {std::scoped_lock lock(s.mutex);for(auto& [handle,feature]:s.features)if(feature.transport) {
-                s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();
+                s.retired.push_back(std::move(feature.transport));
             }}
             if (s.recorded.exchange(0) != 0)
                 bridge_flight_logger().event(BridgeFlightOperation::vulkan_bridge, 6, 0, installed_modules(), 0);
@@ -1193,7 +1204,7 @@ void configure_guide_capture(const VulkanSessionBinding& binding, ID3D12Device* 
         {
             std::scoped_lock lock(s.mutex);
             if(s.device.Get()!=device||s.queue.Get()!=queue)for(auto& [handle,feature]:s.features)
-                if(feature.transport){s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();}
+                if(feature.transport){s.retired.push_back(std::move(feature.transport));}
             s.api = api;
             s.device = device;
             s.queue = queue;
@@ -1219,7 +1230,7 @@ void stop_guide_capture(ID3D12CommandQueue* queue) noexcept {
             s.active.store(false, std::memory_order_release);
             s.recorded.store(-1);
             for(auto& [handle,feature]:s.features)if(feature.transport) {
-                s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();
+                s.retired.push_back(std::move(feature.transport));
             }
         }
     } catch (...) {

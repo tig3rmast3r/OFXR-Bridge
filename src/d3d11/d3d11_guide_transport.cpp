@@ -231,6 +231,11 @@ HRESULT D3D11GuideTransport::copy_back(Role role, ID3D11Resource* target) noexce
     return impl_->queue->Signal(impl_->done12.Get(),++impl_->submitted);
 }
 HRESULT D3D11GuideTransport::drain() noexcept { return impl_ ? impl_->drain() : S_OK; }
+void D3D11GuideTransport::release(Role role) noexcept {
+    if (!impl_ || impl_->recording || role < 0 || role >= role_count) return;
+    if (!impl_->textures[role].d12 && !impl_->textures[role].d11) return;
+    if (SUCCEEDED(impl_->drain())) impl_->textures[role] = {};
+}
 ID3D12Resource* D3D11GuideTransport::resource(Role role) const noexcept { return impl_ && role>=0 && role<role_count ? impl_->textures[role].d12.Get() : nullptr; }
 ID3D12GraphicsCommandList* D3D11GuideTransport::list() const noexcept { return impl_ && impl_->recording ? impl_->list.Get() : nullptr; }
 ID3D12Device* D3D11GuideTransport::device() const noexcept { return impl_ ? impl_->device.Get() : nullptr; }

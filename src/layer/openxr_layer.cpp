@@ -4845,7 +4845,7 @@ create_d3d11_frame_generation_swapchains(
             std::span<ID3D11Texture2D* const>(
                 synthetic.d3d11_resources.data(),
                 synthetic.d3d11_resources.size()),
-            &interop_failure_stage, session->independent_pacing);
+            &interop_failure_stage, true);
         if (FAILED(gpu_result)) {
             if (failure_reason != nullptr) {
                 *failure_reason =

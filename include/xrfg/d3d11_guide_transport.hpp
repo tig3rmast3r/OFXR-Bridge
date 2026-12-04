@@ -18,6 +18,7 @@ public:
     HRESULT submit() noexcept;
     HRESULT copy_back(Role, ID3D11Resource*) noexcept;
     HRESULT drain() noexcept;
+    void release(Role) noexcept;
     ID3D12Resource* resource(Role) const noexcept;
     ID3D12GraphicsCommandList* list() const noexcept;
     ID3D12Device* device() const noexcept;

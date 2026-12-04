@@ -1282,14 +1282,15 @@ std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
     // A preceding neural capture can leave input-color backing in this slot.
     // Retire it before the new recording takes a lease, after earlier
     // recordings and both transport fences have released the slot.
-    if (rdr2_camera_process() && s->surfaces[color].buffer && !s->recording_leases &&
+    if (s->surfaces[color].buffer && !s->recording_leases &&
         !neural_rendering::status().enabled) {
         destroy_surface(*d,s->surfaces[color]);
     }
     for(auto r:{motion,depth,output}) {
         const auto& image=capture->parameters->images[r].resolved.Resource.ImageViewInfo;auto& target=s->surfaces[r];
-        // RDR2's native marker needs the exact VkImage receipt, not a color mirror.
-        if(!(r==output&&rdr2_camera_process())&&!target.buffer&&FAILED(surface(*d,target,image,r)))return fail(11,r);
+        // Native marker stamps the VkImage directly and needs no output mirror;
+        // fallback paths allocate output_surface lazily only if required.
+        if(r!=output&&!target.buffer&&FAILED(surface(*d,target,image,r)))return fail(11,r);
         target.source=image;
     }
     s->submitted_phases=0;for(unsigned r=0;r<role_count;++r)s->native_before[r]=s->surfaces[r].native_used;
@@ -1690,7 +1691,7 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         }
     }
     const auto nr=neural_rendering::status();const bool pre_nr=nr.enabled&&nr.before_sr;
-    const bool lazy_public_output=original_capture&&rdr2_camera_process();
+    const bool lazy_public_output=original_capture!=nullptr;
     for(unsigned r=0;r<role_count;++r){auto& target=s->surfaces[r];const auto& image=resources[r]->Resource.ImageViewInfo;
         // The original evaluation still owns its Vulkan input color. An
         // OFXR mirror is only needed when neural rendering can consume it.

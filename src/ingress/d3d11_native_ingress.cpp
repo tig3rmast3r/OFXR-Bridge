@@ -360,12 +360,18 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     if(!output||!motion||(!depth_texture&&luke_detected())) {
         note(3,S_OK,(output?1U:0U)|(motion?2U:0U)|(depth_texture?4U:0U));return raw();
     }
+    const auto nr_state=neural_rendering::status();
+    const bool need_pre_nr=color && nr_state.enabled && nr_state.before_sr;
+    const bool need_post_nr=nr_state.enabled && !nr_state.before_sr;
+    if(!need_pre_nr && t.resource(D3D11GuideTransport::color)!=nullptr) {
+        t.release(D3D11GuideTransport::color);
+    }
     if(const auto hr=t.begin();FAILED(hr)){note(4,hr);return raw();}
     const auto fail=[&]{(void)t.submit();return raw();};
     if(const auto hr=t.copy(D3D11GuideTransport::motion,motion.Get());FAILED(hr)){note(5,hr,describe(motion.Get()));return fail();}
     const HRESULT depth_result=depth_texture?t.copy(D3D11GuideTransport::depth,depth_texture.Get()):E_POINTER;
     if(FAILED(depth_result)&&luke_detected()){note(6,depth_result,describe(depth_texture.Get()));return fail();}
-    if(color)if(const auto hr=t.copy(D3D11GuideTransport::color,color.Get());FAILED(hr)){note(7,hr,describe(color.Get()));return fail();}
+    if(need_pre_nr)if(const auto hr=t.copy(D3D11GuideTransport::color,color.Get());FAILED(hr)){note(7,hr,describe(color.Get()));return fail();}
     Parameters shadow(p,&t,SUCCEEDED(depth_result));
     DlssMotionVectorPublication g{};g.stream=reinterpret_cast<std::uintptr_t>(handle);
     g.producer_queue=queue.Get();g.verified_producer_device=device.Get();
@@ -441,11 +447,13 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         if(depth_slot)capture_log("d3d11_stream_depth_slot",pack(reported_depth[0],reported_depth[1]),
             pack(reported_depth[2],reported_depth[3]),pack(g.depth_x,g.depth_y));
     }
-    nr_guides(t,true);
-    if(color)neural_rendering::before_sr(f->identity,t.list(),&shadow,queue.Get());
-    nr_guides(t,false);
+    if(need_pre_nr) {
+        nr_guides(t,true);
+        neural_rendering::before_sr(f->identity,t.list(),&shadow,queue.Get());
+        nr_guides(t,false);
+    }
     if(const auto hr=t.submit();FAILED(hr)){if(daysgone_packet)note(12,hr);return raw();}
-    if(color)if(const auto hr=t.copy_back(D3D11GuideTransport::color,color.Get());FAILED(hr)){
+    if(need_pre_nr)if(const auto hr=t.copy_back(D3D11GuideTransport::color,color.Get());FAILED(hr)){
         if(daysgone_packet)note(13,hr);return raw();
     }
     unsigned render_probe_before{},render_probe_after{};
@@ -465,11 +473,13 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     // 9 refused; 10 published with depth (detail: depth's flags and format,
     // unpacked if packed); 11 published without (hr: why the depth failed).
     note(!frame?9:g.depth?10:11,depth_result,describe(depth_texture.Get()));
-    nr_guides(t,true);
-    barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    neural_rendering::after_sr(f->identity,t.list(),&shadow,queue.Get());
-    barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
-    nr_guides(t,false);
+    if(need_post_nr) {
+        nr_guides(t,true);
+        barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        neural_rendering::after_sr(f->identity,t.list(),&shadow,queue.Get());
+        barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        nr_guides(t,false);
+    }
     const auto reconstruction_mode=embedded::afw_snapshot().desired.mode;
     const bool mark_origin=!daysgone_packet&&frame&&g.protect_snapshot_lifetime&&reconstruction_mode!=0&&!nested_evaluation;
     LukeColorOriginRect origin_rectangle{};
@@ -499,7 +509,10 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         }
     }
     const auto submitted=t.submit();
-    const auto copied_back=SUCCEEDED(submitted)?t.copy_back(D3D11GuideTransport::output,output.Get()):submitted;
+    const bool need_output_copyback=need_post_nr || (mark_origin && SUCCEEDED(origin_result));
+    const auto copied_back=SUCCEEDED(submitted)
+        ?(need_output_copyback ? t.copy_back(D3D11GuideTransport::output,output.Get()) : S_OK)
+        :submitted;
     std::uint32_t handoff=FAILED(submitted)?1:FAILED(copied_back)?2:!frame?3:0;
     const auto handoff_result=FAILED(submitted)?submitted:copied_back;
     if(SUCCEEDED(submitted)&&SUCCEEDED(copied_back)&&frame) {
