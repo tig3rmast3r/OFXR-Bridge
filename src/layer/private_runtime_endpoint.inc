@@ -94,7 +94,8 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     options.independent_pacing=state->independent_pacing;
     options.director_enabled=state->menu_enabled && xrfg::embedded::snapshot().desired.pacing_mode!=0;
     options.clean_bypass=all_image_effects_off();
-    options.share_source_native_sink=original->pimax_runtime;
+    options.share_source_native_sink=true;
+    options.hold_shared_sink_until_end=original->pimax_runtime;
     options.capacity=xrfg::embedded::snapshot().desired.increase_buffer?3:2;
     options.adaptive_buffer=original->steamvr_runtime;
     options.native_frame_contract=original->steamvr_runtime;

@@ -4247,11 +4247,11 @@ void destroy_frame_generation_swapchains(
                     : D3D12_RESOURCE_STATE_DEPTH_WRITE;
 }
 
-// Independent real/generated endpoints own distinct native publication sinks.
-// The first coherent AER endpoint can be delivered before its peer is ready;
-// this is the fixed policy for both stereo and AER, not a saved game setting.
-bool separate_native_publications(const SessionState& session) noexcept {
-    return session.independent_pacing && !(session.dispatch && session.dispatch->pimax_runtime);
+// All runtimes under PrivateOpenXrRuntime share each application color
+// swapchain's native sink on lane 0 across real and generated publications,
+// avoiding extra runtime swapchains and their compositor VRAM overhead.
+bool separate_native_publications(const SessionState& /*session*/) noexcept {
+    return false;
 }
 
 struct CreatedPrivateSwapchain {

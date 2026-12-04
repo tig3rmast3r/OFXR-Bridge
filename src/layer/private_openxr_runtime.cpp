@@ -479,8 +479,8 @@ struct PrivateOpenXrRuntime::Impl {
                  if(!target->acquired) {
                      if(endpoint.pending_target==target)endpoint.pending_target.reset();
                      if(endpoint.latest_target==target)endpoint.latest_target.reset();
-                 } else if(options.share_source_native_sink && target->released) {
-                     // Shared-sink runtimes (Pimax OpenXR) recycle the just-released
+                 } else if(options.hold_shared_sink_until_end && target->released) {
+                     // Runtimes like Pimax OpenXR recycle the just-released
                      // image index if Acquire runs before EndFrame consumes it. Hold
                      // pending_target until this packet retires after real.end().
                      if(endpoint.pending_target==target)endpoint.pending_target.reset();
@@ -913,7 +913,7 @@ struct PrivateOpenXrRuntime::Impl {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             const auto result=options.real.release(endpoint.handle,&release);if(XR_FAILED(result))return result;
             {std::scoped_lock lock(mutex);target->released=true;++endpoint.release_serial;
-             if(!options.share_source_native_sink && endpoint.pending_target==target)endpoint.pending_target.reset();}
+             if(!options.hold_shared_sink_until_end && endpoint.pending_target==target)endpoint.pending_target.reset();}
             changed.notify_all();
         }
         return XR_SUCCESS;
@@ -1338,7 +1338,7 @@ struct PrivateOpenXrRuntime::Impl {
     // this head waits for its physical End slot. Keep it in the FIFO: no later
     // packet may replace the last-released native image before its own turn.
     bool release_independent_head_before(std::int64_t boundary,std::int64_t begin_lead,bool& early_begin) {
-        if(options.share_source_native_sink)return sleep_until(boundary,1'250'000);
+        if(options.hold_shared_sink_until_end)return sleep_until(boundary,1'250'000);
         while(!stopping) {
             std::shared_ptr<Packet> head;
             {std::scoped_lock lock(mutex);

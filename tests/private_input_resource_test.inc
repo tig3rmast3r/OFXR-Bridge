@@ -35,9 +35,10 @@ static int private_depth_trim_test() {
     chain->d3d12_history=history;std::weak_ptr<xrfg::D3D12SwapchainHistory> retired=history;history.reset();
     ok(reconcile_depth_history_for_route(*chain),"retire inherited depth ring");
     check(retired.expired() && !chain->d3d12_history,"inherited depth snapshots retained");
-    state->private_runtime.reset();check(!omit_native_depth_history(*state),"native legacy route changed");
-    state->private_runtime=f.transport;state->luke_afw_enabled=true;check(!omit_native_depth_history(*state),"Luke legacy route changed");
-    state->luke_afw_enabled=false;state->graphics_binding=SessionGraphicsBinding::d3d11;check(!omit_native_depth_history(*state),"D11 legacy route changed");
+    state->private_runtime.reset();check(omit_native_depth_history(*state),"native legacy route omits unused depth history");
+    state->private_runtime=f.transport;state->independent_pacing=true;check(omit_native_depth_history(*state),"Independent pacing omits unused depth history");
+    state->independent_pacing=false;state->luke_afw_enabled=true;check(omit_native_depth_history(*state),"Luke route omits unused depth history");
+    state->luke_afw_enabled=false;state->graphics_binding=SessionGraphicsBinding::d3d11;check(omit_native_depth_history(*state),"D11 route omits unused depth history");
     {std::scoped_lock lock(g_state_mutex);g_swapchains.erase(chain->handle);}
     std::printf("Private depth: no unused history, exact native guide source, inherited GPU ring retirement PASS\n");return 0;
 }

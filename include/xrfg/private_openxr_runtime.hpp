@@ -151,10 +151,13 @@ public:
         // newer game commands at End. Admission/work budget is selected separately.
         bool d11_release_readiness{};
         bool clean_bypass{}; // all image effects off: preserve native delivery without optional retiming
-        // Pimax OpenXR allocates persistent internal copies per real XrSwapchain.
         // Share each eligible application color swapchain's native sink across
         // both real and generated publication lanes so OFXR adds zero native sinks.
         bool share_source_native_sink{};
+        // Pimax OpenXR recycles the just-released image index if Acquire runs
+        // before EndFrame consumes it. Hold endpoint.pending_target until
+        // retire() (after real.end() returns) and skip early head release.
+        bool hold_shared_sink_until_end{};
     };
     explicit PrivateOpenXrRuntime(Options);
     ~PrivateOpenXrRuntime();
