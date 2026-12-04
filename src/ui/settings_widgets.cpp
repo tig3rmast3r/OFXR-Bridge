@@ -1272,7 +1272,7 @@ bool foveated_section(Panel& p) {
         ui.scale_editing|=ImGui::IsItemActive();
     }
 
-    group_title(p,"Center box");
+    group_title(p,"Foveal region");
     // Compact visual preview of the foveal box inside a single eye frame.
     // In Dynamic mode with live eye tracking, the preview box & crosshair follow your gaze!
     {
@@ -1324,6 +1324,9 @@ bool foveated_section(Panel& p) {
             : "Solid box: visible center region. Dashed box: evaluated region including the history guard margin."},eye_min,eye_max);
     }
 
+    changed|=toggle_row(p,"Show box outline","Show foveated box",draft.foveated_debug_box,
+        {"Show box outline","Draws a thin cyan border around the foveal region in the headset to help tune size, position, and mask shape."});
+
     int size_preset = xrfg::foveated::match_box_size_preset(draft.foveated_center_width, draft.foveated_center_height);
     if(segmented(p,"Size preset","Center box size preset",size_preset,{
             {"Tight (32%)",false,{"Tight (32%)","32% × 32% foveal region (~10% eye pixels). Ideal for Dynamic eye tracking to maximize GPU savings."}},
@@ -1374,8 +1377,17 @@ bool foveated_section(Panel& p) {
     }
     ui.scale_editing|=ImGui::IsItemActive();
 
+    int mask_shape=draft.foveated_elliptical_mask ? 1 : 0;
+    if(segmented(p,"Mask shape","Mask shape",mask_shape,{
+            {"Rectangle",false,{"Rectangular mask","Full rectangular foveal region with feathered edges. Keeps crisp corner coverage."}},
+            {"Ellipse",false,{"Elliptical mask","Lens-shaped elliptical blend mask that rounds off box corners to soften transitions in VR optics."}}},
+        {"Mask shape","Choose between a full rectangular foveal box or a lens-shaped elliptical feathered mask."})) {
+        draft.foveated_elliptical_mask=(mask_shape==1);
+        changed=true;
+    }
+
     int trans_pct=static_cast<int>(std::lround(draft.foveated_transition*100.F));
-    if(slider_int(p,"Edge blend","Edge blend",trans_pct,2,25,"%d%%",{"Edge blend","Soft transition width at the center box border to hide the seam against the periphery."})) {
+    if(slider_int(p,"Edge blend","Edge blend",trans_pct,2,25,"%d%%",{"Edge blend","Soft transition width at the foveal border to hide the seam against the periphery."})) {
         draft.foveated_transition=trans_pct/100.F;
         changed=true;
     }
@@ -1416,19 +1428,15 @@ bool foveated_section(Panel& p) {
         }
     }
 
-    group_title(p,"Alignment and debug");
-    changed|=toggle_row(p,"Foveated Neural Rendering","Foveated NR",draft.foveated_nr,
+    group_title(p,"Additional performance optimizations");
+    changed|=toggle_row(p,"Neural Rendering (DLSS NR)","Foveated NR",draft.foveated_nr,
         {"Foveated Neural Rendering","When both Foveated and Neural Rendering (DLSS NR) are enabled, runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75%."});
-    changed|=toggle_row(p,"Foveated Hybrid / OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
-        {"Foveated Hybrid / OSR warp","Keeps full-quality Hybrid depth-splat search and 9-tap OSR Catmull-Rom / wide hole fill inside the fovea while switching the outer periphery to fast 1-tap warp filtering and skipping peripheral depth-splat solves."});
-    changed|=toggle_row(p,"Elliptical feathered mask","Elliptical mask",draft.foveated_elliptical_mask,
-        {"Elliptical feathered mask","Uses a lens-shaped elliptical blend mask instead of rectangular box corners, reducing visible corner transitions in VR optics."});
-    changed|=toggle_row(p,"Show box outline","Show foveated box",draft.foveated_debug_box,
-        {"Show box outline","Draws a thin cyan border around the center box in the headset to help tune size and position."});
-    changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
-        {"Use OpenXR optical center","Centers the foveal box on each eye's asymmetric OpenXR FOV projection center instead of geometric 50%/50%."});
+    changed|=toggle_row(p,"Hybrid depth search & OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
+        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it, improving Hybrid and OSR GPU performance with no visible loss in the center."});
 
-    if(disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
+    if(draft.advanced_mode && disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
+        changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
+            {"Use OpenXR optical center","Centers the foveal box on each eye's asymmetric OpenXR FOV projection center instead of geometric 50%/50%."});
         int guard_pct=static_cast<int>(std::lround(draft.foveated_history_guard*100.F));
         if(slider_int(p,"History guard","History guard",guard_pct,0,15,"%d%%",
             {"History guard margin","Evaluates the center DLSS crop slightly larger than the displayed box to absorb leading-edge temporal disocclusion during head turns."})) {
