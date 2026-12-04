@@ -47,6 +47,7 @@ struct UevrOsrFrame {
     int mode{3};           // AFW mode: 1 other eye only, 2/3 with the eye's own previous frame
     bool debug{};
     bool lower_quality{};  // OSR quality: lower (OsrFullWarp::Inputs::lower_quality)
+    bool publish_guides{true}; // false when FG is off/AFW-only: skip allocating 24-texture guide ring
     float display_period_ms{11.111F}; // carried by the guides as the frame time
     float units_per_metre{100.0F};
 };

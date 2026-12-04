@@ -83,6 +83,7 @@ class OsrFullWarp {
     void* current_history_mapped_{};
     bool scene_initialized_{};
     bool lower_active_{};
+    bool history_allocated_{};
     std::array<Tracked, 2> history_color_{}, history_depth_{}, history_motion_{}, history_interval_{};
     std::array<OsrFullHistory, 2> history_{};
     std::array<OsrFullHistory,2> pending_{};
@@ -189,7 +190,7 @@ class OsrFullWarp {
             tracked.state = after;
         }
         void uav(ID3D12Resource* resource) {
-            if (count == list.size()) return;
+            if (!resource || count == list.size()) return;
             auto& b = list[count++];
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV; b.UAV.pResource = resource;
         }
@@ -329,11 +330,13 @@ public:
     // provider's reduced-quality expansion). A geometry or format change drops
     // the history: its frames no longer match the new images.
     HRESULT prepare(ID3D12Device* device, UINT depth_width, UINT depth_height,
-        UINT color_width, UINT color_height, DXGI_FORMAT color_format) {
+        UINT color_width, UINT color_height, DXGI_FORMAT color_format,
+        bool allocate_history = true) {
         HRESULT result = create_pipelines(device);
         if (FAILED(result)) return result;
         if (output_.resource && depth_width == depth_width_ && depth_height == depth_height_ &&
-            color_width == color_width_ && color_height == color_height_ && color_format == format_)
+            color_width == color_width_ && color_height == color_height_ && color_format == format_ &&
+            history_allocated_ == allocate_history)
             return S_OK;
         lower_map_.resource.Reset(); lower_map_.state=D3D12_RESOURCE_STATE_COMMON;
         history_ = {};
@@ -343,20 +346,33 @@ public:
         // the views are R32_UINT.
         result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, stereo_);
         if (SUCCEEDED(result)) result = create_texture(device, 9, 1, DXGI_FORMAT_R32_TYPELESS, true, scene_state_);
-        if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_splat_);
-        if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_offset_);
+        if (allocate_history) {
+            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_splat_);
+            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_TYPELESS, true, history_offset_);
+        } else {
+            history_splat_ = {};
+            history_offset_ = {};
+        }
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, color_format, true, warped_);
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, DXGI_FORMAT_R32_TYPELESS, true, resolved_);
         if (SUCCEEDED(result)) result = create_texture(device, color_width, color_height, color_format, true, output_);
-        for (unsigned eye = 0; eye < 2 && SUCCEEDED(result); ++eye) {
-            result = create_texture(device, color_width, color_height, color_format, false, history_color_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_FLOAT, false, history_depth_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, kMotionFormat, false, history_motion_[eye]);
-            if (SUCCEEDED(result)) result = create_texture(device, 1, 1, DXGI_FORMAT_R32_UINT, false, history_interval_[eye]);
+        if (allocate_history) {
+            for (unsigned eye = 0; eye < 2 && SUCCEEDED(result); ++eye) {
+                result = create_texture(device, color_width, color_height, color_format, false, history_color_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, DXGI_FORMAT_R32_FLOAT, false, history_depth_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, depth_width, depth_height, kMotionFormat, false, history_motion_[eye]);
+                if (SUCCEEDED(result)) result = create_texture(device, 1, 1, DXGI_FORMAT_R32_UINT, false, history_interval_[eye]);
+            }
+        } else {
+            history_color_ = {};
+            history_depth_ = {};
+            history_motion_ = {};
+            history_interval_ = {};
         }
         if (FAILED(result)) { output_.resource.Reset(); return result; }
         depth_width_ = depth_width; depth_height_ = depth_height;
         color_width_ = color_width; color_height_ = color_height; format_ = color_format;
+        history_allocated_ = allocate_history;
         return S_OK;
     }
 

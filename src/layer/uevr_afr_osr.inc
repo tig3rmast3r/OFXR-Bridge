@@ -1366,6 +1366,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     frame.destination_view_to_world = xrfg::uevr_multiply(eye_to_eye, frame.source_view_to_world);
     frame.same_view_to_world = xrfg::uevr_multiply(eye_to_same, frame.source_view_to_world);
     frame.relocate_same = relocated && same_image != nullptr;
+    frame.publish_guides = session.menu_enabled && !session.afw_only;
     // Head relocation and pair-world alignment remain independent of stick prediction.
     double extra_yaw = 0;
     double carried = 0;

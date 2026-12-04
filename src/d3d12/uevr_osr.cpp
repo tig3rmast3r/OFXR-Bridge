@@ -564,7 +564,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             const auto same_desc = same_destination->GetDesc();
             if (same_desc.Width != s.color_width || same_desc.Height != s.color_height ||
                 linear_format(same_desc.Format) != s.color_format) return refuse(18);
-            hr = s.osr_same.prepare(s.device.Get(), s.grid_width, s.grid_height, s.color_width, s.color_height, s.color_format);
+            hr = s.osr_same.prepare(s.device.Get(), s.grid_width, s.grid_height, s.color_width, s.color_height, s.color_format, false);
             if (FAILED(hr)) return refuse(19, hr);
         }
 
@@ -803,7 +803,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         // from this OSR's splat, the source from its relocation's.
         std::array<UINT, 2> guide_slots{};
         bool guides_recorded = false;
-        if (relocate && frame.cameras_valid && SUCCEEDED(s.ensure_guides(s.grid_width, s.grid_height))) {
+        if (frame.publish_guides && relocate && frame.cameras_valid && SUCCEEDED(s.ensure_guides(s.grid_width, s.grid_height))) {
             if (frame.reset) { s.shown_valid = {}; s.render_valid = {}; ++s.guide_epoch; }
             if (s.guide_near <= 0) s.guide_near = guide.camera_near > 0 ? guide.camera_near : 10.0F;
             const auto same_world_to_view = uevr_rigid_inverse(frame.same_view_to_world);
