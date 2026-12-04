@@ -1120,6 +1120,17 @@ bool pixel_outside_fovea(float2 pixel) {
     return outside;
 }
 
+bool uv_outside_fovea_padded(float2 uv, float extra_margin) {
+    bool outside = false;
+    const uint fflags = GameDepthRegion.Load(112);
+    if ((fflags & 1u) != 0u) {
+        const float4 bounds = asfloat(GameDepthRegion.Load4(96));
+        outside = uv.x < (bounds.x - extra_margin) || uv.y < (bounds.y - extra_margin) ||
+                  uv.x > (bounds.z + extra_margin) || uv.y > (bounds.w + extra_margin);
+    }
+    return outside;
+}
+
 // The splat's grid: the smaller of depth and the vectors. Past either's size
 // it would add memory and nothing else.
 float2 depth_splat_extent() { return min(game_depth_region().zw, GameMotionRect.zw); }
@@ -3307,6 +3318,13 @@ void BuildDepthSplat(
     float4 output_rect = inset_pass ? inset_output_rect() : game_motion_output_rect();
     float2 uv = (float2(id.xy) + 0.5) / max(extent, float2(1.0, 1.0));
     float2 pixel = output_rect.xy + uv * output_rect.zw - 0.5;
+    // When foveated synthesis is active, skip depth splat & graze work in the
+    // outer periphery (keeping a +6% UV margin so foreground motion entering
+    // the fovea border still splats cleanly).
+    if (!inset_pass && uv_outside_fovea_padded(uv, 0.06)) {
+        if (write_graze) GrazeMaskOut[uint3(id.xy, 0u)] = 0u;
+        return;
+    }
     float nearness;
     if (write_graze && same_extent) {
         nearness = gs_depth_near[gtid.y + 1u][gtid.x + 1u];

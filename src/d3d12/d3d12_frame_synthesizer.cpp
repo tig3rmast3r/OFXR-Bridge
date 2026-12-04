@@ -1033,6 +1033,9 @@ struct D3D12FrameSynthesizer::Impl {
         // Each eye's depth rectangle, read at t11: four floats an eye.
         ComPtr<ID3D12Resource> depth_regions;
         float* depth_regions_mapped{};
+        std::array<std::array<float, 4>, kMaxReprojectionViews> fovea_uv_bounds{};
+        std::array<bool, kMaxReprojectionViews> fovea_uv_valid{};
+        std::array<int, kMaxReprojectionViews> fovea_physical_eye{};
         // Hybrid's depth search: the midpoint splat (0.2 V555) and precomputed
         // 1-bit silhouette-graze mask (R8_UINT).
         ComPtr<ID3D12Resource> depth_splat;
@@ -3561,12 +3564,14 @@ struct D3D12FrameSynthesizer::Impl {
 
     [[nodiscard]] HRESULT create_game_motion_views(
         WorkSlot& slot,
-        const DlssMotionVectorSet& frames, UINT expected_eyes) noexcept {
+        const DlssMotionVectorSet& frames, UINT expected_eyes,
+        std::span<const D3D12ReprojectionView> views = {}) noexcept {
         if (frames.eye_count == 0 ||
             frames.eye_count != expected_eyes ||
             frames.eye_count > kDlssMotionVectorEyeCount) {
             return E_INVALIDARG;
         }
+        slot.fovea_uv_valid.fill(false);
         if (!slot.depth_regions) {
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -3699,19 +3704,35 @@ struct D3D12FrameSynthesizer::Impl {
                 meta[23] = 0.0F;
             }
             if (xrfg::foveated::is_synthesis_enabled()) {
+                int physical_eye = static_cast<int>(eye);
+                if (frames.eye_count == 1U && frames.resolved_eye >= 0) {
+                    physical_eye = frames.resolved_eye;
+                } else if (eye < views.size() &&
+                           views[eye].logical_eye != std::numeric_limits<std::uint32_t>::max()) {
+                    physical_eye = static_cast<int>(views[eye].logical_eye);
+                }
                 float disp[4]{};
                 float feather[2]{};
-                bool elliptical = true;
+                bool elliptical = false;
                 if (xrfg::foveated::query_eye_region_if_loaded(
-                        static_cast<int>(eye), disp, feather, &elliptical)) {
+                        physical_eye, disp, feather, &elliptical)) {
                     const float pad_u = (std::max)(feather[0] * 0.5F, 0.04F);
                     const float pad_v = (std::max)(feather[1] * 0.5F, 0.04F);
-                    meta[24] = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
-                    meta[25] = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
-                    meta[26] = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
-                    meta[27] = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                    const float u0 = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
+                    const float v0 = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
+                    const float u1 = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
+                    const float v1 = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                    meta[24] = u0;
+                    meta[25] = v0;
+                    meta[26] = u1;
+                    meta[27] = v1;
                     const std::uint32_t fovea_flags = 1U | (elliptical ? 2U : 0U);
                     std::memcpy(&meta[28], &fovea_flags, sizeof(fovea_flags));
+                    if (eye < kMaxReprojectionViews) {
+                        slot.fovea_uv_bounds[eye] = {u0, v0, u1, v1};
+                        slot.fovea_uv_valid[eye] = true;
+                        slot.fovea_physical_eye[eye] = physical_eye;
+                    }
                 }
             }
             device->CreateShaderResourceView(inset_mv_res, &inset_mv_desc,
@@ -3805,7 +3826,9 @@ struct D3D12FrameSynthesizer::Impl {
         const DlssMotionVectorFrame* guide,
         const D3D12ReprojectionView& target_view,
         UINT output,
-        UINT view_index) const noexcept {
+        UINT view_index,
+        const std::array<float, 4>* fovea_uv = nullptr,
+        int fovea_physical_eye = -1) const noexcept {
         const auto bind_pso = [&](ID3D12PipelineState* pso) noexcept {
             if (pso && pso != active_pipeline) {
                 draw_commands->SetPipelineState(pso);
@@ -3832,24 +3855,33 @@ struct D3D12FrameSynthesizer::Impl {
         draw_commands->RSSetViewports(1, &viewport);
 
         const bool has_inset = guide && usable_foveated_inset(*guide);
-        if (!has_inset || !periph_pipeline || !fov_pipeline || periph_pipeline == fov_pipeline) {
+        const bool has_fovea_split = !has_inset && fovea_uv != nullptr;
+        if ((!has_inset && !has_fovea_split) || !periph_pipeline || !fov_pipeline || periph_pipeline == fov_pipeline) {
             bind_pso(has_inset ? fov_pipeline : periph_pipeline);
             draw_commands->RSSetScissorRects(1, &eye_scissor);
             draw_commands->DrawInstanced(3, 1, 0, 0);
             return;
         }
 
-        const float min_dim = static_cast<float>(std::min(eye.width, eye.height));
-        const float margin = std::min(64.0F, min_dim * 0.125F);
         const float ex0 = static_cast<float>(eye.offset_x);
         const float ey0 = static_cast<float>(eye.offset_y);
         const float ex1 = static_cast<float>(eye.offset_x + eye.width);
         const float ey1 = static_cast<float>(eye.offset_y + eye.height);
-        const auto& r = guide->foveated_inset_output_rect;
-        const float bx0 = std::clamp(std::floor(r[0] - margin), ex0, ex1);
-        const float by0 = std::clamp(std::floor(r[1] - margin), ey0, ey1);
-        const float bx1 = std::clamp(std::ceil(r[0] + r[2] + margin), ex0, ex1);
-        const float by1 = std::clamp(std::ceil(r[1] + r[3] + margin), ey0, ey1);
+        float bx0 = ex0, by0 = ey0, bx1 = ex1, by1 = ey1;
+        if (has_inset) {
+            const float min_dim = static_cast<float>(std::min(eye.width, eye.height));
+            const float margin = std::min(64.0F, min_dim * 0.125F);
+            const auto& r = guide->foveated_inset_output_rect;
+            bx0 = std::clamp(std::floor(r[0] - margin), ex0, ex1);
+            by0 = std::clamp(std::floor(r[1] - margin), ey0, ey1);
+            bx1 = std::clamp(std::ceil(r[0] + r[2] + margin), ex0, ex1);
+            by1 = std::clamp(std::ceil(r[1] + r[3] + margin), ey0, ey1);
+        } else {
+            bx0 = std::clamp(std::floor(ex0 + (*fovea_uv)[0] * static_cast<float>(eye.width)), ex0, ex1);
+            by0 = std::clamp(std::floor(ey0 + (*fovea_uv)[1] * static_cast<float>(eye.height)), ey0, ey1);
+            bx1 = std::clamp(std::ceil(ex0 + (*fovea_uv)[2] * static_cast<float>(eye.width)), ex0, ex1);
+            by1 = std::clamp(std::ceil(ey0 + (*fovea_uv)[3] * static_cast<float>(eye.height)), ey0, ey1);
+        }
 
         D3D12_RECT fov_scissor = eye_scissor;
         if (!synthetic_camera_turned[output]) {
@@ -3942,6 +3974,24 @@ struct D3D12FrameSynthesizer::Impl {
         draw_commands->RSSetScissorRects(1, &fov_scissor);
         draw_commands->DrawInstanced(3, 1, 0, 0);
         draw_commands->RSSetScissorRects(1, &eye_scissor);
+        if (has_fovea_split && bridge_flight_logger().enabled()) {
+            const int log_eye = fovea_physical_eye == 1 ? 1 : 0;
+            static std::array<std::atomic_uint64_t, 2> last_log_ms{};
+            const std::uint64_t now = GetTickCount64();
+            std::uint64_t prev = last_log_ms[log_eye].load(std::memory_order_relaxed);
+            if (now >= prev + 1000ULL &&
+                last_log_ms[log_eye].compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+                const auto u0 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[0] * 1000.0F, 0.0F, 1000.0F));
+                const auto v0 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[1] * 1000.0F, 0.0F, 1000.0F));
+                const auto u1 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[2] * 1000.0F, 0.0F, 1000.0F));
+                const auto v1 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[3] * 1000.0F, 0.0F, 1000.0F));
+                const std::uint64_t packed_uv = (u0 << 48) | (v0 << 32) | (u1 << 16) | v1;
+                const std::uint64_t fov_w = static_cast<std::uint64_t>(fov_scissor.right - fov_scissor.left);
+                const std::uint64_t fov_h = static_cast<std::uint64_t>(fov_scissor.bottom - fov_scissor.top);
+                bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 872,
+                    static_cast<std::uint64_t>(log_eye), packed_uv, (fov_w << 32) | fov_h);
+            }
+        }
     }
 
     // The guide eye a view's composition reads.
@@ -4931,7 +4981,8 @@ struct D3D12FrameSynthesizer::Impl {
             DXGI_FORMAT_UNKNOWN, guides->eye_count);
         HRESULT result = create_game_motion_views(slot, *guides, std::min<UINT>(
             std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count),
-            kDlssMotionVectorEyeCount));
+            kDlssMotionVectorEyeCount),
+            std::span<const D3D12ReprojectionView>(current_source.views.data(), current_source.view_count));
         if (FAILED(result)) return result;
         // NVIDIA work slots also own a second command list. This route bypasses
         // OFA, but the list was reset with the slot and must still be closed
@@ -6132,7 +6183,7 @@ struct D3D12FrameSynthesizer::Impl {
             guides ? guides->eye_count : 0);
         if (guides) {
             const HRESULT views = create_game_motion_views(slot, *guides,
-                static_cast<UINT>(target_views.size()));
+                static_cast<UINT>(target_views.size()), target_views);
             if (FAILED(views)) return views;
             // A double-wide image has one NVIDIA flow for both eyes, but each
             // guide eye reads from a block of its own: give the extra blocks
@@ -6448,6 +6499,9 @@ struct D3D12FrameSynthesizer::Impl {
                 const UINT descriptor_block = guides ? guide_eye(view_index, slice) : slice;
                 const DlssMotionVectorFrame* view_guide = nullptr;
                 ID3D12PipelineState* view_periph_pso = nvidia_periph_nods_pipeline;
+                ID3D12PipelineState* view_center_pso = nvidia_fov_pipeline;
+                const std::array<float, 4>* view_fovea_uv = nullptr;
+                int view_fovea_eye = -1;
                 if (guides) {
                     // As the FidelityFX hybrid.
                     view_guide = guides->eyes[descriptor_block].get();
@@ -6458,14 +6512,24 @@ struct D3D12FrameSynthesizer::Impl {
                         eye_splat |
                         (output << kDepthSplatOutputShift);
                     const auto& eye_rect = target_views[view_index].image_rect;
+                    const bool has_inset = usable_foveated_inset(*view_guide);
                     // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
                     // keep full Depth Search inside the sharp foveated inset (+ margin)
                     // while running the lightweight no-depth shader on the 4 outer
                     // low-res peripheral strips (~85-91% of eye pixels).
-                    const bool high_res_foveated_periph = usable_foveated_inset(*view_guide) &&
+                    const bool high_res_foveated_periph = has_inset &&
                         static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
-                    view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
-                        ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+                    const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
+                        descriptor_block < kMaxReprojectionViews && slot.fovea_uv_valid[descriptor_block];
+                    if (ofxr_foveated_depth_split) {
+                        view_periph_pso = nvidia_periph_nods_pipeline;
+                        view_center_pso = nvidia_periph_depth_pipeline;
+                        view_fovea_uv = &slot.fovea_uv_bounds[descriptor_block];
+                        view_fovea_eye = slot.fovea_physical_eye[descriptor_block];
+                    } else {
+                        view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                            ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+                    }
                 }
                 const D3D12_GPU_DESCRIPTOR_HANDLE block = offset_gpu_handle(
                     gpu_start,
@@ -6492,11 +6556,13 @@ struct D3D12FrameSynthesizer::Impl {
                     draw_commands,
                     active_pipeline,
                     view_periph_pso,
-                    nvidia_fov_pipeline,
+                    view_center_pso,
                     view_guide,
                     target_views[view_index],
                     output,
-                    view_index);
+                    view_index,
+                    view_fovea_uv,
+                    view_fovea_eye);
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
@@ -6883,7 +6949,7 @@ struct D3D12FrameSynthesizer::Impl {
         create_source_views(slot, previous_resource, current_resource, DXGI_FORMAT_UNKNOWN, guides ? guides->eye_count : 0);
         if (guides) {
             const HRESULT views = create_game_motion_views(slot, *guides,
-                static_cast<UINT>(target_views.size()));
+                static_cast<UINT>(target_views.size()), target_views);
             if (FAILED(views)) return views;
             // FidelityFX's flow views exist in the first block only; each
             // eye's block needs them for the hybrid composition.
@@ -7101,6 +7167,9 @@ struct D3D12FrameSynthesizer::Impl {
                 apply_synthetic_camera(parameters, output, view_index);
                 const DlssMotionVectorFrame* view_guide = nullptr;
                 ID3D12PipelineState* view_periph_pso = ffx_periph_nods_pipeline;
+                ID3D12PipelineState* view_center_pso = ffx_fov_pipeline;
+                const std::array<float, 4>* view_fovea_uv = nullptr;
+                int view_fovea_eye = -1;
                 if (guides) {
                     // As record_game_motion_pair, but with the output
                     // rectangle packed 16 bits a value: the flow keeps its
@@ -7119,14 +7188,24 @@ struct D3D12FrameSynthesizer::Impl {
                         eye_splat |
                         (output << kDepthSplatOutputShift);
                     const auto& eye_rect = target_views[view_index].image_rect;
+                    const bool has_inset = usable_foveated_inset(*guide);
                     // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
                     // keep full Depth Search inside the sharp foveated inset (+ margin)
                     // while running the lightweight no-depth shader on the 4 outer
                     // low-res peripheral strips (~85-91% of eye pixels).
-                    const bool high_res_foveated_periph = usable_foveated_inset(*guide) &&
+                    const bool high_res_foveated_periph = has_inset &&
                         static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
-                    view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
-                        ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+                    const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
+                        eye < kMaxReprojectionViews && slot.fovea_uv_valid[eye];
+                    if (ofxr_foveated_depth_split) {
+                        view_periph_pso = ffx_periph_nods_pipeline;
+                        view_center_pso = ffx_periph_depth_pipeline;
+                        view_fovea_uv = &slot.fovea_uv_bounds[eye];
+                        view_fovea_eye = slot.fovea_physical_eye[eye];
+                    } else {
+                        view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                            ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+                    }
                 }
                 draw_commands->SetGraphicsRoot32BitConstants(
                     2,
@@ -7142,11 +7221,13 @@ struct D3D12FrameSynthesizer::Impl {
                     draw_commands,
                     active_pipeline,
                     view_periph_pso,
-                    ffx_fov_pipeline,
+                    view_center_pso,
                     view_guide,
                     target_views[view_index],
                     output,
-                    view_index);
+                    view_index,
+                    view_fovea_uv,
+                    view_fovea_eye);
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
