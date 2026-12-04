@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 122601;
+constexpr std::uint32_t kAbi = 122701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -399,6 +399,7 @@ int runtime_multiplier(const Settings& s) noexcept {
 }
 Settings sanitize(Settings value) noexcept {
     value.pacing_buffer=std::clamp(value.pacing_buffer,0,3);
+    value.pacing_priority=std::clamp(value.pacing_priority,0,1);
     value.pacing_mode=std::clamp(value.pacing_mode,0,value.advanced_mode?2:1);
     value.benchmark_csv=true;
     value.independent_acquire_fix=true; // Retain the corrected acquire path; retired A/B key is ignored.
@@ -598,7 +599,7 @@ Settings parse_settings(std::string_view text) {
         if(key=="AdvancedMode")value.advanced_mode=number!=0;
         if(key=="single_director") legacy_single_director=number!=0;
 #define READ_FIELD(name) if (key == #name) value.name = static_cast<decltype(value.name)>(number);
-        READ_FIELD(independent_pacing) READ_FIELD(independent_acquire_fix) READ_FIELD(pacing_buffer) READ_FIELD(increase_buffer) READ_FIELD(enabled) READ_FIELD(afw_only) READ_FIELD(backend) READ_FIELD(motion_vectors)
+        READ_FIELD(independent_pacing) READ_FIELD(independent_acquire_fix) READ_FIELD(pacing_buffer) READ_FIELD(pacing_priority) READ_FIELD(increase_buffer) READ_FIELD(enabled) READ_FIELD(afw_only) READ_FIELD(backend) READ_FIELD(motion_vectors)
         READ_FIELD(realvr_match_headset_aspect)
         READ_FIELD(frame_generation) READ_FIELD(rife_resolution) READ_FIELD(rife_multiplier) READ_FIELD(rife_model) READ_FIELD(hybrid_backend) READ_FIELD(preset) READ_FIELD(scale)
         READ_FIELD(pacing_mode) READ_FIELD(backward) READ_FIELD(separate_synthesis) READ_FIELD(lower_vram) READ_FIELD(prefer_fps)
@@ -658,7 +659,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     output << "[ofxr]\n" << std::setprecision(9);
     if(include_global_ui)output<<"AdvancedMode="<<value.advanced_mode<<'\n';
 #define WRITE_FIELD(name) output << #name << '=' << value.name << '\n';
-    WRITE_FIELD(independent_pacing) WRITE_FIELD(independent_acquire_fix) WRITE_FIELD(pacing_buffer) WRITE_FIELD(increase_buffer) WRITE_FIELD(enabled) WRITE_FIELD(afw_only) WRITE_FIELD(backend) WRITE_FIELD(motion_vectors)
+    WRITE_FIELD(independent_pacing) WRITE_FIELD(independent_acquire_fix) WRITE_FIELD(pacing_buffer) WRITE_FIELD(pacing_priority) WRITE_FIELD(increase_buffer) WRITE_FIELD(enabled) WRITE_FIELD(afw_only) WRITE_FIELD(backend) WRITE_FIELD(motion_vectors)
     WRITE_FIELD(realvr_match_headset_aspect)
     WRITE_FIELD(frame_generation) WRITE_FIELD(rife_resolution) WRITE_FIELD(rife_multiplier) WRITE_FIELD(rife_model) WRITE_FIELD(hybrid_backend) WRITE_FIELD(preset) WRITE_FIELD(scale)
     WRITE_FIELD(pacing_mode) WRITE_FIELD(backward) WRITE_FIELD(separate_synthesis) WRITE_FIELD(lower_vram) WRITE_FIELD(prefer_fps)
@@ -949,7 +950,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
 #undef MERGE_PROFILE
     }
 #define MERGE_FIELD(name) if (base.name != desired.name) current.name = desired.name;
-    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(r19_camera)
+    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(pacing_priority) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(r19_camera)
     MERGE_FIELD(afw_mode) MERGE_FIELD(afw_debug) MERGE_FIELD(afw_clear_before_warping)
     MERGE_FIELD(afw_ignore_motion_threshold) MERGE_FIELD(afw_depth_dilate_mode) MERGE_FIELD(afw_shading_rate)
     MERGE_FIELD(ofr_enabled) MERGE_FIELD(ofr_backend) MERGE_FIELD(ofr_scale) MERGE_FIELD(ofr_swap)
@@ -1132,7 +1133,7 @@ void csv_mib(std::ostream& stream,bool valid,std::uint64_t bytes) {
     else stream<<"N/A";
 }
 bool same_trial(const Settings& a,const Settings& b) {
-    return a.ofr_enabled==b.ofr_enabled && a.independent_acquire_fix==b.independent_acquire_fix && a.pacing_buffer==b.pacing_buffer && a.independent_pacing==b.independent_pacing && a.increase_buffer==b.increase_buffer && a.pacing_mode==b.pacing_mode && a.enabled==b.enabled && a.backend==b.backend && a.frame_generation==b.frame_generation &&
+    return a.ofr_enabled==b.ofr_enabled && a.independent_acquire_fix==b.independent_acquire_fix && a.pacing_buffer==b.pacing_buffer && a.pacing_priority==b.pacing_priority && a.independent_pacing==b.independent_pacing && a.increase_buffer==b.increase_buffer && a.pacing_mode==b.pacing_mode && a.enabled==b.enabled && a.backend==b.backend && a.frame_generation==b.frame_generation &&
         (a.frame_generation!=4 || (a.rife_resolution==b.rife_resolution && a.rife_model==b.rife_model && a.rife_multiplier==b.rife_multiplier)) &&
         a.triple_frame_gen==b.triple_frame_gen && a.frame_multiplier==b.frame_multiplier && a.prefer_fps==b.prefer_fps &&
         a.separate_synthesis==b.separate_synthesis && a.lower_vram==b.lower_vram &&

@@ -1195,6 +1195,10 @@ struct SessionState {
     bool independent_completion_busy{};
     bool independent_submission_finished{true};
     bool independent_pacing{}; // session startup latch
+    std::atomic_uint application_thread_model{0}; // 0 unknown, 1 single-threaded, 2 multi-threaded
+    std::atomic_int independent_pacing_priority{0}; // 0 Low Latency, 1 Smooth CPU
+    std::atomic<std::int64_t> independent_source_cushion{0};
+    std::mutex independent_source_pacing_mutex;
     xrfg::IndependentSourceClock independent_source_clock;
     xrfg::IndependentSourcePhase independent_source_phase;
     xrfg::IndependentBatchDeadlines independent_batch_deadlines; // presenter_mutex
@@ -3927,12 +3931,18 @@ void observe_application_frame_thread(SessionState& state, bool ending) noexcept
     auto& id = ending ? state.application_end_thread_id : state.application_wait_thread_id;
     id = GetCurrentThreadId();
     if (ending) state.application_end_thread.store(id, std::memory_order_relaxed);
-    if (!state.split_frame_loop && state.application_wait_thread_id && state.application_end_thread_id &&
-        state.application_wait_thread_id != state.application_end_thread_id) {
-        state.split_frame_loop = true;
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-            600, state.application_wait_thread_id, state.application_end_thread_id,
-            static_cast<std::uint64_t>(state.graphics_binding));
+    if (state.application_wait_thread_id && state.application_end_thread_id) {
+        if (state.split_frame_loop || state.application_wait_thread_id != state.application_end_thread_id) {
+            if (!state.split_frame_loop) {
+                state.split_frame_loop = true;
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                    600, state.application_wait_thread_id, state.application_end_thread_id,
+                    static_cast<std::uint64_t>(state.graphics_binding));
+            }
+            state.application_thread_model.store(2U, std::memory_order_release);
+        } else {
+            state.application_thread_model.store(1U, std::memory_order_release);
+        }
     }
 }
 
@@ -7226,6 +7236,7 @@ XrResult layer_create_session_impl(
     state->nvidia_options.ofr=initial_control.desired.ofr&&initial_control.desired.enabled;
     state->nvidia_options.ofr_swap=initial_control.desired.ofr_swap;
     state->independent_aer_double_requested=initial_control.desired.independent_aer_double;
+    state->independent_pacing_priority.store(initial_control.desired.pacing_priority,std::memory_order_release);
     state->nvidia_options.rife_model=initial_control.desired.rife_model;
     state->nvidia_options.rife_resolution_percent=initial_control.desired.rife_resolution;
     state->nvidia_options.rife_multiplier=initial_control.desired.rife_multiplier;
@@ -7829,6 +7840,7 @@ XrResult layer_destroy_session_impl(XrSession session) {
         report.sessions = 0;
         report.aer_input_warning=false;
         report.uevr_blocker_mask=0;
+        report.app_thread_model=0;
         xrfg::autonomous::report_runtime(report);
         xrfg::autonomous::report_interface_telemetry({});
     }
@@ -7853,6 +7865,7 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
         state->pipelined_presenter_start_requested = false;
         state->presenter_start_requested = false;
         state->split_frame_loop = false;
+        state->application_thread_model.store(0U, std::memory_order_release);
         state->presenter_restore_after_bypass = false;
         state->application_end_thread.store(0);
         state->history_capture_wait_period.store(0);
@@ -8066,6 +8079,106 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
     return result;
 }
 
+[[nodiscard]] bool independent_smooth_cpu_active(const SessionState& state) noexcept {
+    // Low Latency is always enforced for single-threaded games (or before
+    // multi-threaded Wait/End split is confirmed), regardless of settings.
+    return state.independent_pacing && state.private_runtime &&
+        state.menu_enabled && temporal_generation_requested() &&
+        state.application_thread_model.load(std::memory_order_acquire) == 2U &&
+        state.independent_pacing_priority.load(std::memory_order_acquire) == 1;
+}
+
+void pace_independent_source_appointment(SessionState& state,
+    std::unique_lock<std::mutex>* held_frame_lock,
+    std::int64_t target, std::int64_t physical, unsigned divisor,
+    bool menu_enabled, bool ofr_enabled, bool paired, bool stereo) {
+    const auto wait_for_source_appointment = [&](std::int64_t appointment) {
+        if (xrfg::interface_clock_ns() >= appointment) return;
+        // Windows condition-variable timeouts can overshoot a short
+        // source wait by an entire headset refresh. Reuse the application
+        // admission timer. Keep the previous frame free to finish.
+        if (held_frame_lock && held_frame_lock->owns_lock()) held_frame_lock->unlock();
+        {
+            std::unique_lock lock(state.presenter_mutex);
+            while (xrfg::interface_clock_ns() < appointment &&
+                   !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure))
+                state.wait_source_admission_until_locked(lock, appointment);
+        }
+        if (held_frame_lock && !held_frame_lock->owns_lock()) held_frame_lock->lock();
+    };
+    // Sample backlog at the production appointment, not while the normal
+    // rate limit is still allowing the previous batch to finish.
+    wait_for_source_appointment(target);
+    const auto load = state.private_runtime->independent_load();
+    const bool recover_aer = ofr_enabled &&
+        state.ofr_delivery.load(std::memory_order_relaxed) != 0;
+    if (menu_enabled && (!ofr_enabled || recover_aer) &&
+        divisor >= 1 && divisor <= 4 && temporal_generation_requested()) {
+        const auto observed = xrfg::interface_clock_ns();
+        std::int64_t prev_cushion{}, step{}, cushion{};
+        {
+            std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+            prev_cushion = state.independent_source_phase.cushion();
+            step = state.independent_source_phase.observe(observed, physical, divisor,
+                // Split AER counts only completed FIFO entries. Its native
+                // consumer may already own the peer: one remaining ready head
+                // can recover clear excess age, then a hysteresis band stops
+                // chasing normal copy/physical-slot jitter after settling.
+                xrfg::independent_phase_ready_count(recover_aer || stereo, load.pending, load.prepared),
+                load.ready_residence, load.delivered, load.expired, load.idle, recover_aer,
+                (paired || stereo) ? &load.pair_head : nullptr, stereo, load.starved, load.pending);
+            cushion = state.independent_source_phase.cushion();
+            state.independent_source_cushion.store(cushion, std::memory_order_relaxed);
+            if (step > 0) {
+                // Admission can finish after the planned appointment. Apply
+                // only the earned correction here and to the next appointment.
+                if (paired || stereo) target = std::max(target, observed);
+                state.independent_source_clock.postpone(step);
+                target += step;
+            } else if (step < 0) {
+                state.independent_source_clock.advance(-step, observed);
+            }
+        }
+        if (stereo) xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+            113502, (std::uint64_t(load.pending) << 32) | std::uint64_t(load.prepared), load.ready_residence,
+            step > 0 ? static_cast<std::uint64_t>(step) : 0ULL);
+        if (step > 0) {
+            auto& logger = xrfg::bridge_flight_logger();
+            if (paired && load.pair_head.binding_wait >= 0) {
+                logger.event(xrfg::BridgeFlightOperation::presenter_transition, 113510,
+                    step, load.pair_head.binding_wait, load.pair_head.entered);
+                const auto& head = load.pair_head;
+                logger.event(xrfg::BridgeFlightOperation::presenter_transition, 113511,
+                    step, std::max<std::int64_t>(0, head.entered - head.copy_queued),
+                    head.source_due > 0 ? std::max<std::int64_t>(0, head.entered - head.source_due) : 0);
+            } else if (paired) logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                113501, step, load.pair_head.entered - load.pair_head.ready, load.pair_head.entered);
+            else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
+                113500, step, load.ready_residence, load.prepared);
+        } else if (step < 0 || cushion != prev_cushion) {
+            const auto advance = step < 0 ? -step : 0;
+            xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                113512, static_cast<std::uint64_t>(advance), static_cast<std::uint64_t>(cushion), load.starved);
+        }
+    } else {
+        std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+        state.independent_source_phase.reset();
+        state.independent_source_cushion.store(0, std::memory_order_relaxed);
+    }
+    unsigned work = static_cast<unsigned>(load.pending);
+    {
+        std::scoped_lock lock(state.presenter_mutex);
+        work += static_cast<unsigned>(state.independent_outputs.size() + state.independent_sources.size() * divisor);
+        if (state.synthesis_busy) work += divisor;
+    }
+    // Source ceiling only. Missed output deadlines are discarded downstream;
+    // generation never waits to preserve an obsolete output sequence.
+    const std::int64_t recovery = 0;
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition, 98811, work, recovery, load.reserve);
+    wait_for_source_appointment(target);
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition, 98611, target, divisor, physical);
+}
+
 XrResult layer_wait_frame_impl(
     XrSession session,
     const XrFrameWaitInfo* wait_info,
@@ -8101,89 +8214,30 @@ XrResult layer_wait_frame_impl(
         const auto divisor=!state->menu_enabled?1U:state->nvidia_options.ofr
             ? (state->ofr_delivery.load()==2?2U:1U)*(aer_double?2U:1U)
             : native_frame_multiplier(*state);
-        const auto now=xrfg::interface_clock_ns();
-        auto target=state->independent_source_clock.claim(now,physical,divisor);
+        const bool smooth_cpu=independent_smooth_cpu_active(*state);
+        std::int64_t target=0;
+        if(!smooth_cpu) {
+            const auto now=xrfg::interface_clock_ns();
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            target=state->independent_source_clock.claim(now,physical,divisor);
+        }
         // End owns a previously admitted source. It must be able to transfer
         // that credit to generation while the next pipelined Wait is full.
-        const auto source_cushion=state->independent_source_phase.cushion();
+        const auto source_cushion=state->independent_source_cushion.load(std::memory_order_relaxed);
         frame_call_lock.unlock();
         const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state,source_cushion);
         frame_call_lock.lock();
         if(XR_FAILED(admitted))return admitted;
-        const auto wait_for_source_appointment = [&](std::int64_t appointment) {
-            if (xrfg::interface_clock_ns() >= appointment) return;
-            // Windows condition-variable timeouts can overshoot a short
-            // source wait by an entire headset refresh. Reuse the application
-            // admission timer. Keep the previous frame free to finish.
-            frame_call_lock.unlock();
-            {
-                std::unique_lock lock(state->presenter_mutex);
-                while (xrfg::interface_clock_ns() < appointment)
-                    state->wait_source_admission_until_locked(lock, appointment);
-            }
-            frame_call_lock.lock();
-        };
-        // Sample backlog at the production appointment, not while the normal
-        // rate limit is still allowing the previous batch to finish.
-        wait_for_source_appointment(target);
-        const auto load=state->private_runtime->independent_load();
-        const bool recover_aer=state->nvidia_options.ofr &&
-            state->ofr_delivery.load(std::memory_order_relaxed)!=0;
-        if(state->menu_enabled && (!state->nvidia_options.ofr || recover_aer) &&
-            divisor>=1 && divisor<=4 && temporal_generation_requested()) {
-            const auto observed=xrfg::interface_clock_ns();
-            const bool paired=independent_osr_optical_pair(*state);
-            const bool stereo=independent_stereo_recovery(*state);
-            const auto prev_cushion=state->independent_source_phase.cushion();
-            const auto step=state->independent_source_phase.observe(observed,physical,divisor,
-                // Split AER counts only completed FIFO entries. Its native
-                // consumer may already own the peer: one remaining ready head
-                // can recover clear excess age, then a hysteresis band stops
-                // chasing normal copy/physical-slot jitter after settling.
-                xrfg::independent_phase_ready_count(recover_aer || stereo,load.pending,load.prepared),
-                load.ready_residence,load.delivered,load.expired,load.idle,recover_aer,
-                (paired || stereo)?&load.pair_head:nullptr,stereo,load.starved,load.pending);
-            const auto cushion=state->independent_source_phase.cushion();
-            if(stereo)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                113502,(std::uint64_t(load.pending)<<32)|std::uint64_t(load.prepared),load.ready_residence,
-                step>0?static_cast<std::uint64_t>(step):0ULL);
-            if(step>0) {
-                // Admission can finish after the planned appointment. Apply
-                // only the earned correction here and to the next appointment.
-                if(paired || stereo)target=std::max(target,observed);
-                state->independent_source_clock.postpone(step);target+=step;
-                auto& logger=xrfg::bridge_flight_logger();
-                if(paired && load.pair_head.binding_wait>=0) {
-                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113510,
-                        step,load.pair_head.binding_wait,load.pair_head.entered);
-                    const auto& head=load.pair_head;
-                    logger.event(xrfg::BridgeFlightOperation::presenter_transition,113511,
-                        step,std::max<std::int64_t>(0,head.entered-head.copy_queued),
-                        head.source_due>0?std::max<std::int64_t>(0,head.entered-head.source_due):0);
-                } else if(paired)logger.event(xrfg::BridgeFlightOperation::presenter_transition,
-                    113501,step,load.pair_head.entered-load.pair_head.ready,load.pair_head.entered);
-                else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
-                    113500,step,load.ready_residence,load.prepared);
-            } else if(step<0 || cushion!=prev_cushion) {
-                const auto advance=step<0?-step:0;
-                if(advance>0)state->independent_source_clock.advance(advance,observed);
-                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                    113512,static_cast<std::uint64_t>(advance),static_cast<std::uint64_t>(cushion),load.starved);
-            }
-        } else state->independent_source_phase.reset();
-        unsigned work=static_cast<unsigned>(load.pending);
-        {std::scoped_lock lock(state->presenter_mutex);
-         work+=static_cast<unsigned>(state->independent_outputs.size()+state->independent_sources.size()*divisor);
-         if(state->synthesis_busy)work+=divisor;}
-        // Source ceiling only. Missed output deadlines are discarded downstream;
-        // generation never waits to preserve an obsolete output sequence.
-        const std::int64_t recovery=0;
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98811,work,recovery,load.reserve);
-        wait_for_source_appointment(target);
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98611,target,divisor,physical);
+        if(!smooth_cpu) {
+            pace_independent_source_appointment(*state,&frame_call_lock,target,physical,divisor,
+                state->menu_enabled,state->nvidia_options.ofr,
+                independent_osr_optical_pair(*state),independent_stereo_recovery(*state));
+        }
     } else if(state->independent_pacing && clean_bypass) {
+        std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
         state->independent_source_clock = {};
         state->independent_source_phase.reset();
+        state->independent_source_cushion.store(0, std::memory_order_relaxed);
     }
     const bool use_continuous_presenter = continuous_presenter_active(state);
     const bool adaptive_nvidia_presenter = use_continuous_presenter &&
@@ -19549,15 +19603,20 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
             return S_OK;
         }
         const bool reserve_changed=prior.pacing_buffer!=control.desired.pacing_buffer;
+        const bool priority_changed=prior.pacing_priority!=control.desired.pacing_priority;
         prior.pacing_buffer=control.desired.pacing_buffer;
-        if(reserve_changed && prior==control.desired) {
-            // Retain compatibility with older INIs without resetting generation.
-            // Independent delivery manages its allowance automatically.
+        prior.pacing_priority=control.desired.pacing_priority;
+        state->independent_pacing_priority.store(control.desired.pacing_priority,std::memory_order_release);
+        if((reserve_changed || priority_changed) && prior==control.desired) {
+            // Apply Pacing Priority (Low Latency / Smooth CPU) and legacy
+            // pacing_buffer live without resetting or draining generation.
             state->applied_generation_settings=control.desired;
             state->control_revision=control.revision;
             xrfg::embedded::applied(state->control_id,control.revision,state->menu_enabled,S_OK);
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::embedded_configuration,
-                98901,control.revision,control.desired.pacing_buffer,state->independent_pacing);
+                priority_changed?113513:98901,control.revision,
+                priority_changed?control.desired.pacing_priority:control.desired.pacing_buffer,
+                state->application_thread_model.load(std::memory_order_acquire));
             return S_OK;
         }
         const bool pacing_changed=prior.pacing_mode!=control.desired.pacing_mode;
@@ -20709,7 +20768,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire)); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,native_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
@@ -20730,6 +20789,44 @@ XrResult layer_end_frame_impl(
         state->luke_frame_guide_resolved = false;
         state->luke_frame_motion_vectors.reset();
     }
+
+    // Smooth CPU pacing (multi-threaded games only): runs on the render thread
+    // AFTER frame_call_lock unlocks and AFTER the frame is handed to synthesis,
+    // so MainThread is completely unblocked in xrWaitFrame.
+    struct SmoothCpuPacingScope {
+        const std::shared_ptr<SessionState>& state;
+        bool armed{};
+        std::int64_t physical{};
+        unsigned divisor{1};
+        bool menu_enabled{}, ofr_enabled{}, paired{}, stereo{};
+        void arm(const SessionState& s) noexcept {
+            if (!independent_smooth_cpu_active(s)) return;
+            const auto raw_period = s.history_capture_wait_period.load(std::memory_order_relaxed);
+            physical = std::clamp<std::int64_t>(raw_period > 0 ? raw_period : 11'111'111, 2'000'000, 50'000'000);
+            const bool aer_double = s.nvidia_options.ofr &&
+                xrfg::embedded::snapshot().desired.independent_aer_double &&
+                !s.independent_aer_double_unavailable;
+            divisor = !s.menu_enabled ? 1U : s.nvidia_options.ofr
+                ? (s.ofr_delivery.load() == 2 ? 2U : 1U) * (aer_double ? 2U : 1U)
+                : native_frame_multiplier(s);
+            menu_enabled = s.menu_enabled;
+            ofr_enabled = s.nvidia_options.ofr;
+            paired = independent_osr_optical_pair(s);
+            stereo = independent_stereo_recovery(s);
+            armed = true;
+        }
+        ~SmoothCpuPacingScope() {
+            if (!armed) return;
+            std::int64_t target{};
+            {
+                const auto now = xrfg::interface_clock_ns();
+                std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+                target = state->independent_source_clock.claim(now, physical, divisor);
+            }
+            pace_independent_source_appointment(*state, nullptr, target, physical, divisor,
+                menu_enabled, ofr_enabled, paired, stereo);
+        }
+    } smooth_cpu_pacing{state};
 
     // The inline second cycle releases this lock before the next app wait.
     std::unique_lock frame_call_lock(state->frame_call_mutex);
@@ -21872,7 +21969,7 @@ XrResult layer_end_frame_impl(
             remember_projection_stream(*state,current_snapshot,source_sequence);
             state->generation_failure_streak = 0;
         }
-        if(XR_SUCCEEDED(handoff)) { frame_call_lock.unlock(); delay_djules_application_release(state); }
+        if(XR_SUCCEEDED(handoff)) { smooth_cpu_pacing.arm(*state); frame_call_lock.unlock(); delay_djules_application_release(state); }
         return handoff;
     }
     if (use_continuous_presenter && !state->luke_afw_enabled) {
@@ -22517,6 +22614,7 @@ XrResult layer_end_frame_impl(
             // S/B are queued now. Allow the application to render ahead;
             // admission at its next EndFrame prevents output reuse/backlog.
             if (presenter_content_lock.owns_lock()) presenter_content_lock.unlock();
+            if (XR_SUCCEEDED(result)) smooth_cpu_pacing.arm(*state);
             frame_call_lock.unlock();
             return !state->independent_pacing && single_director_pacing(*state) ? wait_for_presenter_idle(state) : result;
         }
@@ -22536,6 +22634,7 @@ XrResult layer_end_frame_impl(
         //
         // The frame lock goes first: an application whose wait runs on another
         // thread must not be shut out of xrWaitFrame while this waits.
+        if (XR_SUCCEEDED(result)) smooth_cpu_pacing.arm(*state);
         frame_call_lock.unlock();
         if(state->independent_pacing)return result;
         if (single_director_pacing(*state)) {

@@ -19,6 +19,7 @@ struct Settings {
     bool independent_acquire_fix{true}; // temporary live V1103/V1102 private-acquire comparison
     bool independent_aer_double{}; // temporal midpoint between reconstructed stereo endpoints
     int pacing_buffer{}; // legacy local-build setting, retained for INI compatibility; automatic route ignores it
+    int pacing_priority{}; // 0 Low Latency (Default), 1 Smooth CPU (multi-threaded games only)
     bool increase_buffer{};
     int pacing_mode{2}; // 0 framework, 1 sole director, 2 framework + director
     int backend{}; // 0 FidelityFX, 1 NVIDIA legacy, 2 NVIDIA new, 3 NVIDIA djules

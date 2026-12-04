@@ -48,6 +48,7 @@ inline void apply_runtime_settings() {
     e.ofr=s.ofr_enabled;e.ofr_backend=s.ofr_backend;e.ofr_scale=s.ofr_scale;e.ofr_swap=s.ofr_swap;
     e.independent_pacing=independent;
     e.pacing_buffer=s.pacing_buffer;
+    e.pacing_priority=s.pacing_priority;
     e.independent_acquire_fix=s.independent_acquire_fix;
     e.independent_aer_double=independent && s.ofr_enabled && generation_multiplier(s)==4;
     e.pacing_mode=s.pacing_mode;
@@ -144,7 +145,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
-    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0) {
+    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0) {
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
@@ -152,6 +153,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.frame_multiplier=std::clamp(frame_multiplier,2U,4U);
     out.aer_input_warning=aer_input_warning;
     out.uevr_blocker_mask=uevr_blocker_mask;
+    out.app_thread_model=app_thread_model;
     out.dlssg_max_multiplier=native_generated_frames?std::min(native_generated_frames+1,4U):0;
     out.afw_only_session=afw_only;
     out.pacing_mode=afw_only && pacing_mode!=kIndependentPacingMode?kAfwOnlyPacingMode:pacing_mode;out.steamvr_runtime=steamvr;

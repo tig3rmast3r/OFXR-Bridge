@@ -467,6 +467,7 @@ constexpr Help kHelpResolution{"Flow resolution","Changes motion estimation only
 constexpr Help kHelpBidirectional{"Bidirectional flow","Estimates motion in both directions."};
 constexpr Help kHelpMotion{"Motion source","Optical flow, or the game's own motion vectors."};
 constexpr Help kHelpPacing{"Pacing","Framework bypasses director pacing. Director uses only the final director. Changes apply live after queued frames complete."};
+constexpr Help kHelpPacingPriority{"Pacing Priority","Low Latency (Default): prioritize latency, might cause more stutters.\nSmooth CPU: Reduces CPU stutters at the cost of ~1 frame of latency. Helps smooth stutters in MSFS 2024.\n\nOnly relevant for multi-threaded games"};
 constexpr Help kHelpPacingAdvanced{"Pacing","Framework bypasses director pacing. Director uses only the final director. Framework+director combines both. Changes apply live after queued frames complete."};
 constexpr Help kHelpBuffer{"Increase buffer","SteamVR: an adaptive timing reserve near full refresh. Framework uses 3 deliveries instead of 2; Director uses 4 instead of 3. Independent of Fast mode. Other private runtimes change capacity only. Changes apply after queued frames complete."};
 constexpr Help kHelpFast{"Fast mode","Lower VRAM and latency, may reduce performance. Uses private synthesis textures and fewer XR swapchains. No effect with Luke Ross. At 3X and 4X it keeps the output capacity they need, so the VRAM saving may be limited."};
@@ -859,6 +860,14 @@ bool generation(Panel& p) {
         notice(p,Tone::warn,"Restart the game to apply the selected delivery route.");
     }
     ImGui::BeginDisabled(!controls_enabled);
+    if(draft.independent_pacing) {
+        const bool single_threaded=state.connected && state.runtime.app_thread_model==1;
+        int priority=single_threaded ? 0 : std::clamp(draft.pacing_priority,0,1);
+        if(segmented(p,"Pacing Priority","Pacing Priority",priority,{{"Low Latency (Default)"},{"Smooth CPU"}},kHelpPacingPriority,single_threaded)) {
+            draft.pacing_priority=priority;changed=true;
+        }
+        if(single_threaded)reason(p,"disabled for single-threaded game");
+    }
     if(draft.advanced_mode && !draft.independent_pacing) {
     int pacing=framework_only ? 0 : draft.pacing_mode;
     const bool picked_pacing=draft.advanced_mode

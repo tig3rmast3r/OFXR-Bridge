@@ -51,6 +51,7 @@ struct Settings {
     bool independent_pacing{}; // startup-only; sanitize forces ON outside Advanced
     bool independent_acquire_fix{true}; // retired INI compatibility; corrected acquire is always enabled
     int pacing_buffer{}; // legacy local-build setting, retained for INI compatibility; automatic route ignores it
+    int pacing_priority{}; // 0 Low Latency (Default), 1 Smooth CPU (multi-threaded games only)
     bool increase_buffer{}; // Framework2->3; native SteamVR Director already uses3; Legacy unaffected
     int pacing_mode{1}; // 0 framework, 1 sole director, 2 framework + director
     int backend{2}; // 0 FidelityFX, 1 NVIDIA reference, 2 NVIDIA new, 3 NVIDIA djules
@@ -265,6 +266,7 @@ struct RuntimeStatus {
     float foveated_gaze_u{0.5F};
     float foveated_gaze_v{0.5F};
     char foveated_message[128]{};
+    unsigned app_thread_model{}; // 0 unknown, 1 single-threaded, 2 multi-threaded
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
