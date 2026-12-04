@@ -18,6 +18,11 @@ public:
     }
     void defer_to(std::int64_t at) noexcept {next_=std::max(next_,at+interval_);}
     void postpone(std::int64_t delta) noexcept {if(next_)next_+=std::max(std::int64_t{},delta);}
+    void advance(std::int64_t delta,std::int64_t floor=0) noexcept {
+        if(!next_ || delta<=0)return;
+        const auto target=next_-delta;
+        next_=floor>0?std::min(next_,std::max(floor,target)):target;
+    }
     void reset() noexcept {*this={};}
 };
 // Recovery uses a short evidence window, not an unbroken multi-second streak.
@@ -59,6 +64,7 @@ struct IndependentPairHead {
     std::int64_t source_due{};
     std::int64_t binding_wait{-1}; // -1 outside the ordered D3D11 binding
     std::int64_t copy_queued{};
+    std::int64_t source_ready{}; // synthesis completion QPC ns (independent of native copy sink depth)
 };
 // Explicit within-batch scheduling, carried with the source's End reservation.
 // Offsets change accounting only; spacing protection retains the current
@@ -76,38 +82,186 @@ struct IndependentRecoveryTiming {
 inline std::int64_t independent_phase_source_due(std::int64_t due,const IndependentRecoveryTiming& timing) noexcept {
     return timing.source_queued && !timing.source_overlap_only?0:due;
 }
+inline constexpr unsigned kIndependentOutputCredits=8;
 // Acquire phase from distinct, completed source heads, never the smoothed
 // residence of both outputs. Corrections consume only observed ready slack;
 // native submission, prediction and GPU ownership do not wait for acquisition.
+// Repeated consumer starvation or empty-queue idles raise the target by one
+// display refresh per escalation tier (bounded at 2P) so source-side jitter
+// stops starving delivery; sustained clean stretches where the top tier is not
+// needed step the cushion back down one refresh at a time to zero.
 class IndependentPhaseAcquisition {
     std::int64_t receipt_{},first_{},minimum_{},last_{},cooldown_due_{};
     std::uint64_t progress_{};
     unsigned heads_{};
-    void clear() noexcept {first_=minimum_=last_=0;progress_=0;heads_=0;}
+    std::int64_t advance_first_{},advance_max_{},advance_last_{};
+    std::uint64_t advance_progress_{};
+    unsigned advance_heads_{};
+    std::int64_t cushion_{},advanced_{},cushion_cooldown_until_{};
+    std::int64_t advance_start_age_{};
+    bool advance_stuck_{},in_starved_streak_{};
+    std::int64_t healthy_since_{},disturbance_window_start_{},last_disturbance_{},clean_since_{};
+    unsigned disturbances_{},starved_streak_{};
+    void clear() noexcept {
+        first_=minimum_=last_=0;progress_=0;heads_=0;
+        advance_first_=advance_max_=advance_last_=0;advance_progress_=0;advance_heads_=0;
+    }
 public:
+    std::int64_t cushion() const noexcept {return cushion_;}
     std::int64_t observe(std::int64_t now,std::int64_t p,unsigned divisor,
-        const IndependentPairHead& head,std::uint64_t fresh,bool missed) noexcept {
-        if(missed){clear();receipt_=std::max(receipt_,head.entered);return 0;}
+        const IndependentPairHead& head,std::uint64_t fresh,bool missed,
+        bool starved=false,std::int64_t elapsed=0,std::size_t pending=0) noexcept {
+        const auto base_target=p/2+2'000'000;
+        const auto max_cushion=2*p;
+        const bool pause_gap=!elapsed || elapsed>std::int64_t(divisor)*p*4 || !fresh;
+        if(pause_gap) {
+            healthy_since_=0;
+            disturbances_=0;disturbance_window_start_=0;last_disturbance_=0;
+            in_starved_streak_=false;starved_streak_=0;
+        }
+        if(missed || starved) {
+            clear();receipt_=std::max(receipt_,head.entered);
+            clean_since_=0;
+            // A real freeze/starvation slips the source clock forward and drains
+            // the active cushion; reset the rebuild epoch on the first tick of
+            // a disturbance (or on a replay), not mid-way through a starved-streak
+            // rebuild.
+            if(cushion_>0 && !advance_stuck_ && (missed || !in_starved_streak_)) {
+                advanced_=0;advance_start_age_=0;
+            }
+            // Only steady full-rate sessions (past startup/loading) may arm the cushion.
+            const bool armed=healthy_since_>0 && now-healthy_since_>=1'000'000'000LL;
+            if(!pause_gap && armed && now>=cushion_cooldown_until_) {
+                if(!disturbance_window_start_ || now-disturbance_window_start_>6'000'000'000LL) {
+                    disturbance_window_start_=now;last_disturbance_=now;disturbances_=1;
+                } else if(now-last_disturbance_>=500'000'000LL) {
+                    // Collapse adjacent frames of a single glitch (<500ms) into one disturbance.
+                    last_disturbance_=now;++disturbances_;
+                }
+                if(disturbances_>=2 && cushion_<max_cushion) {
+                    cushion_=std::min(max_cushion,cushion_+p);
+                    advance_stuck_=false;
+                    disturbances_=0;disturbance_window_start_=0;last_disturbance_=0;
+                    // Give each tier time to advance and settle before escalating further.
+                    cushion_cooldown_until_=now+4'000'000'000LL;
+                }
+            }
+            if(pause_gap){healthy_since_=0;in_starved_streak_=false;starved_streak_=0;return 0;}
+            if(missed){in_starved_streak_=false;starved_streak_=0;return 0;}
+            in_starved_streak_=true;
+            // If a freeze left headAge pinned near 0ms so every frame starves
+            // (ew > 2ms) without replaying, don't wait for a replay to break
+            // the streak: allow a bounded rebuild step after 3 starved ticks.
+            const auto target=base_target+cushion_;
+            const auto cushion_slots=static_cast<std::size_t>(std::max<std::int64_t>(0,cushion_/p));
+            const auto max_pending=std::min<std::size_t>(divisor+cushion_slots,kIndependentOutputCredits-1);
+            if(cushion_>0 && !advance_stuck_ && advanced_<target && pending<max_pending &&
+               fresh>=divisor && head.source_due>cooldown_due_) {
+                if(++starved_streak_>=3) {
+                    const auto starved_age=(head.source_ready>0 && head.source_ready<=head.entered)
+                        ? (head.entered-head.source_ready)
+                        : (head.ready>0 && head.ready<=head.entered ? head.entered-head.ready : std::int64_t{});
+                    if(advanced_>=p*3/4 && starved_age<=advance_start_age_+p/4) {
+                        advance_stuck_=true;advanced_=target;starved_streak_=0;return 0;
+                    }
+                    const auto step=std::min({p/2,std::max<std::int64_t>(0,target-starved_age),target-advanced_});
+                    starved_streak_=0;
+                    if(step>0) {
+                        if(!advanced_)advance_start_age_=starved_age;
+                        advanced_+=step;
+                        cooldown_due_=head.source_due+2*std::int64_t(divisor)*p;
+                        return -step;
+                    }
+                }
+            } else starved_streak_=0;
+            return 0;
+        }
+        in_starved_streak_=false;starved_streak_=0;
+        if(!pause_gap && fresh>=divisor && elapsed<=std::int64_t(divisor)*p*2) {
+            if(!healthy_since_)healthy_since_=now;
+        } else if(fresh<divisor) {
+            healthy_since_=0;
+        }
         if(first_)progress_+=fresh;
+        if(advance_first_)advance_progress_+=fresh;
         if(head.entered<=receipt_)return 0;
         receipt_=head.entered;
-        const auto target=p/2+2'000'000;
-        const auto age=head.entered-head.ready;
+        const auto copy_age=head.entered-head.ready;
+        const auto age=(head.source_ready>0 && head.source_ready<=head.entered)
+            ? (head.entered-head.source_ready) : copy_age;
         // A head is sampled at the next source appointment, after its copy
         // completion can be retired on a later native cycle. Allow that source
         // interval, one native cycle and ordinary quarter-refresh jitter for
         // 3X/4X. Keep the validated 2X freshness bound unchanged.
         const auto receipt_window=divisor<=2?3*p:(std::int64_t(divisor)+1)*p+p/4;
-        if(!head.source_due || head.source_due<=cooldown_due_ || !head.ready ||
-            head.ready>head.entered || head.entered>now || now-head.entered>receipt_window ||
-            age>4*p || age<=target+p/4 || !fresh) {clear();return 0;}
+        if(!head.source_due || !head.ready || head.ready>head.entered ||
+            head.entered>now || now-head.entered>receipt_window ||
+            age>4*p || !fresh) {clear();return 0;}
+        if(advance_stuck_ && age>advance_start_age_+p/2)advance_stuck_=false;
+        if(cushion_>0) {
+            // Reset the decay timer only when a frame actually dipped into the
+            // active top cushion tier (below base_target + cushion_ - p).
+            // Decay asymmetrically: shed 2P quickly (6s) once spikes ease, and
+            // hold the 1P shield longer (10s) to avoid flapping on streaming spikes.
+            const auto tier_floor=base_target+std::max<std::int64_t>(0,cushion_-p);
+            const auto decay_window=cushion_>p?6'000'000'000LL:10'000'000'000LL;
+            if(age<tier_floor) {
+                clean_since_=0;
+            } else if(!clean_since_) {
+                clean_since_=now;
+            } else if(now-clean_since_>=decay_window) {
+                cushion_=std::max<std::int64_t>(0,cushion_-p);
+                advanced_=std::min(advanced_,base_target+cushion_);
+                advance_stuck_=false;
+                clean_since_=cushion_>0?now:0;
+                clear();
+            }
+        }
+        const auto target=base_target+cushion_;
+        const auto cushion_slots=static_cast<std::size_t>(std::max<std::int64_t>(0,cushion_/p));
+        const auto max_pending=std::min<std::size_t>(divisor+cushion_slots,kIndependentOutputCredits-1);
+        if(cushion_>0 && !advance_stuck_ && advanced_<target && pending<max_pending && age<target-p/4) {
+            first_=minimum_=last_=0;progress_=0;heads_=0;
+            if(head.source_due<=cooldown_due_) {
+                advance_first_=advance_max_=advance_last_=0;advance_progress_=0;advance_heads_=0;
+                return 0;
+            }
+            if(!advance_first_ || head.entered-advance_last_>std::int64_t(divisor)*p*2) {
+                advance_first_=head.entered;advance_max_=age;advance_progress_=0;advance_heads_=0;
+            }
+            advance_max_=std::max(advance_max_,age);advance_last_=head.entered;
+            if(++advance_heads_<3)return 0;
+            const auto elapsed_adv=head.entered-advance_first_;
+            const bool full_rate=elapsed_adv>0 && advance_progress_*std::uint64_t(p)*100>=std::uint64_t(elapsed_adv)*90;
+            // If advancing ~1 refresh in this epoch still did not raise
+            // observed age by at least P/4, age is capped/stuck: stop advancing.
+            if(full_rate && advanced_>=p*3/4 && advance_max_<=advance_start_age_+p/4) {
+                advance_stuck_=true;advanced_=target;clear();return 0;
+            }
+            const auto epoch_age=advance_max_;
+            const auto step=full_rate?std::min({p/2,target-advance_max_,target-advanced_}):0;
+            clear();
+            if(step>0) {
+                if(!advanced_)advance_start_age_=epoch_age;
+                advanced_+=step;
+                cooldown_due_=head.source_due+2*std::int64_t(divisor)*p;
+                return -step;
+            }
+            return 0;
+        }
+        advance_first_=advance_max_=advance_last_=0;advance_progress_=0;advance_heads_=0;
+        // While a jitter cushion is active, widen the upper trim deadband to
+        // +P/2 so ordinary source jitter does not shave the cushion back down
+        // before it is needed; 0-cushion flights keep the original +P/4 band.
+        const auto trim_band=cushion_>0?p/2:p/4;
+        if(head.source_due<=cooldown_due_ || age<=target+trim_band) {clear();return 0;}
         if(!first_ || head.entered-last_>std::int64_t(divisor)*p*2) {
             clear();first_=head.entered;minimum_=age;
         }
         minimum_=std::min(minimum_,age);last_=head.entered;
         if(++heads_<3)return 0;
-        const auto elapsed=head.entered-first_;
-        const bool full_rate=elapsed>0 && progress_*std::uint64_t(p)*100>=std::uint64_t(elapsed)*90;
+        const auto elapsed_heads=head.entered-first_;
+        const bool full_rate=elapsed_heads>0 && progress_*std::uint64_t(p)*100>=std::uint64_t(elapsed_heads)*90;
         const auto step=full_rate?std::min(p,minimum_-target):0;
         clear();
         if(step>0)cooldown_due_=head.source_due+2*std::int64_t(divisor)*p;
@@ -121,7 +275,7 @@ public:
 // a quarter-refresh hysteresis band distinguishes extra age from steady jitter.
 class IndependentSourcePhase {
     std::int64_t period_{},last_{},trimmed_{};
-    std::uint64_t delivered_{},expired_{},idle_{};
+    std::uint64_t delivered_{},expired_{},idle_{},starved_{};
     IndependentRecoveryWindow recovery_;
     IndependentPhaseAcquisition acquisition_;
     bool split_aer_{},one_recovering_{},stereo_mode_{};
@@ -133,17 +287,19 @@ class IndependentSourcePhase {
 public:
     void reset() noexcept {*this={};}
     std::int64_t trimmed() const noexcept {return trimmed_;}
+    std::int64_t cushion() const noexcept {return acquisition_.cushion();}
     std::int64_t observe(std::int64_t now,std::int64_t physical,unsigned divisor,
         std::size_t ready,std::int64_t residence,std::uint64_t delivered,
         std::uint64_t expired,std::uint64_t idle,bool split_aer=false,
-        const IndependentPairHead* head=nullptr,bool stereo_recovery=false) noexcept {
+        const IndependentPairHead* head=nullptr,bool stereo_recovery=false,
+        std::uint64_t starved=0,std::size_t pending=0) noexcept {
         if((divisor<1 || divisor>4) || physical<2'000'000 || physical>50'000'000 || now<=0){reset();return 0;}
         const bool paired=head && divisor==2 && !split_aer && !stereo_recovery;
         const bool stereo=stereo_recovery && divisor>=2 && !split_aer && !paired;
         const bool one_ready=split_aer || stereo;
         if(period_!=physical || split_aer_!=split_aer || paired_head_mode_!=paired || stereo_mode_!=stereo ||
             (stereo && stereo_divisor_!=divisor) ||
-            delivered<delivered_ || expired<expired_ || idle<idle_) {
+            delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_) {
             reset();period_=physical;split_aer_=split_aer;
             paired_head_mode_=paired;stereo_mode_=stereo;stereo_divisor_=stereo?divisor:0;
             if(paired)last_head_=head->entered;
@@ -153,10 +309,12 @@ public:
         const auto fresh=delivered-delivered_;
         const auto lost=expired-expired_;
         const bool missed=lost || idle!=idle_;
-        delivered_=delivered;expired_=expired;idle_=idle;
+        const bool starved_now=starved!=starved_;
+        delivered_=delivered;expired_=expired;idle_=idle;starved_=starved;
         if(stereo && head) {
-            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed);
-            trimmed_+=step;return step;
+            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed,starved_now,elapsed,pending);
+            if(step>0)trimmed_+=step;
+            return step;
         }
         const bool healthy=recovery_.observe(now,physical,fresh-std::min(fresh,lost),
             stereo?125'000'000:500'000'000);
@@ -516,5 +674,4 @@ inline bool independent_delivery_budget_available(std::size_t gpu_batches,
     const auto used=gpu_batches*factor+outputs+native_pending;
     return used+factor<=2*factor+static_cast<std::size_t>(extra);
 }
-inline constexpr unsigned kIndependentOutputCredits=8;
 }

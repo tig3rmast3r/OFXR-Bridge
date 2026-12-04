@@ -224,7 +224,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::uint64_t binding_write{}; // mutex; current scoped packet on the D3D11 binding context
     std::weak_ptr<Packet> independent_preparing; // guarded by mutex
     std::atomic<std::uint64_t> independent_expired_count{};
-    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{};
+    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{};
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
     std::atomic<std::int64_t> independent_cycle_at{};
@@ -1427,10 +1427,15 @@ struct PrivateOpenXrRuntime::Impl {
                 options.trace(96,packet.sequence,std::max(std::int64_t{},entered-ready),packet.recovery.scheduled_offset);
             if(packet.phase_head || (packet.recovery.accelerated && !packet.recovery.scheduled_offset)) {
                 std::scoped_lock lock(mutex);
-                if(entered>independent_pair_head.entered)
-                    independent_pair_head={entered,std::max(ready,packet.prepared_at),
+                if(entered>independent_pair_head.entered) {
+                    const auto copy_ready=std::max(ready,packet.prepared_at);
+                    const auto synth_ready=packet.independent_available_at>0
+                        ? packet.independent_available_at : copy_ready;
+                    independent_pair_head={entered,copy_ready,
                         independent_phase_source_due(packet.independent_due,packet.recovery),
-                        d11_binding_handoff(packet)?packet.binding_wait:-1,packet.prepared_at};
+                        d11_binding_handoff(packet)?packet.binding_wait:-1,packet.prepared_at,
+                        synth_ready};
+                }
             }
         };
         std::shared_ptr<Packet> held;
@@ -1642,12 +1647,16 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                 }
                 std::shared_ptr<Packet> packet;
+                const auto ready_wait_start=clock_ns();
+                std::int64_t ready_wait_ns{};
                 while(!stopping) {
+                    bool waited_this_pass{};
                     for(;;) {
                         {std::scoped_lock lock(mutex);
                          if(stopping || !prepared.empty() || clock_ns()>=readiness_deadline)break;
                          ResetEvent(independent_ready);}
                         const auto left=readiness_deadline-clock_ns();if(left<=0)break;
+                        waited_this_pass=true;
                         // Finish within the existing native window. A coarse
                         // timer must not hide a ready image in its last 1ms.
                         const auto fine_window=readiness_deadline>cutoff?1'000'000:0;
@@ -1661,6 +1670,7 @@ struct PrivateOpenXrRuntime::Impl {
                         HANDLE wake[]={independent_ready,timer};
                         if(WaitForMultipleObjects(2,wake,FALSE,INFINITE)==WAIT_FAILED) {fail(XR_ERROR_RUNTIME_FAILURE);break;}
                     }
+                    if(waited_this_pass)ready_wait_ns=std::max(ready_wait_ns,clock_ns()-ready_wait_start);
                     {std::scoped_lock lock(mutex);
                      if(stopping || prepared.empty() || clock_ns()>=entry_deadline)break;
                      packet=std::move(prepared.front());prepared.pop_front();}
@@ -1727,6 +1737,7 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     continue;
                 }
+                if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4))++independent_starved_count;
                 // The empty-queue wake cutoff leaves time for a safe replay.
                 // A smaller final guard protects the actual native call edge;
                 // testing the exact window can pass then enter after prediction.
@@ -2450,7 +2461,7 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_misses.clear();s.independent_preparing.reset();
     s.copying.clear();s.preparer_done=false;s.copy_completion_active=false;s.d11_deferred_publications=0;
     for(auto& bank:s.copy_banks)bank.busy=false;
-    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_ready_residence=0;
+    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_starved_count=0;s.independent_ready_residence=0;
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.independent_interrupted_before=0;s.independent_reserve_limit=0;
@@ -2623,7 +2634,8 @@ PrivateOpenXrRuntime::IndependentLoad PrivateOpenXrRuntime::independent_load() c
     const auto observed=s.independent_period.load();
     const auto physical=observed>0?observed:11'111'111;
     return {s.pending,std::min(s.independent_reserve.load(),physical*cap),physical,s.independent_expired_count.load(),s.independent_cycle_at.load(),
-        s.prepared.size(),s.independent_ready_residence.load(),s.independent_delivered_count.load(),s.independent_idle_count.load(),s.independent_pair_head};
+        s.prepared.size(),s.independent_ready_residence.load(),s.independent_delivered_count.load(),s.independent_idle_count.load(),s.independent_pair_head,
+        s.independent_starved_count.load()};
 }
 XrResult PrivateOpenXrRuntime::wait_frame(const XrFrameWaitInfo* info,XrFrameState* output) {
     if(!valid(info,XR_TYPE_FRAME_WAIT_INFO) || !output || output->type!=XR_TYPE_FRAME_STATE || output->next)return XR_ERROR_VALIDATION_FAILURE;

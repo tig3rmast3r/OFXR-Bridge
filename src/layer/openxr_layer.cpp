@@ -8004,7 +8004,8 @@ void update_luke_application_clock(SessionState& state, bool recognized, bool du
 // pacing reserve delays a rendered image. Ready ownership also limits future
 // renders, so draining a surplus queue never requires a producer End to wait.
 XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor=1,
-    IndependentSourceCredit* credit=nullptr,const std::shared_ptr<SessionState>& owner={}) {
+    IndependentSourceCredit* credit=nullptr,const std::shared_ptr<SessionState>& owner={},
+    std::int64_t cushion=0) {
     // This stop flag retires the generation worker, not the OpenXR session.
     // FG-off still uses the live private endpoint and must reach predict_frame.
     const auto reserve=[&] {if(credit)credit->acquire_locked(owner);};
@@ -8030,8 +8031,14 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         // Counting unfinished GPU work again here serializes the next render
         // behind native delivery while one GPU slot is actually free.
         // Expiry allowance must not expand the reservoir of ready images.
+        // An active dynamic jitter cushion may claim extra ready credits only
+        // within the fixed output-credit pool (kIndependentOutputCredits).
+        const auto credit_headroom=delivery.period>0 && xrfg::kIndependentOutputCredits>2*divisor
+            ? std::int64_t(xrfg::kIndependentOutputCredits-2*divisor)*delivery.period
+            : std::int64_t{};
+        const auto budget_cushion=std::clamp(cushion,std::int64_t{},credit_headroom);
         return xrfg::independent_delivery_budget_available(0,state.independent_outputs.size(),
-            delivery.pending,divisor,0,delivery.period);
+            delivery.pending,divisor,budget_cushion,delivery.period);
     };
     bool generation_needed=true;
     while(!available() && !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure)) {
@@ -8098,8 +8105,9 @@ XrResult layer_wait_frame_impl(
         auto target=state->independent_source_clock.claim(now,physical,divisor);
         // End owns a previously admitted source. It must be able to transfer
         // that credit to generation while the next pipelined Wait is full.
+        const auto source_cushion=state->independent_source_phase.cushion();
         frame_call_lock.unlock();
-        const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state);
+        const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state,source_cushion);
         frame_call_lock.lock();
         if(XR_FAILED(admitted))return admitted;
         const auto wait_for_source_appointment = [&](std::int64_t appointment) {
@@ -8126,6 +8134,7 @@ XrResult layer_wait_frame_impl(
             const auto observed=xrfg::interface_clock_ns();
             const bool paired=independent_osr_optical_pair(*state);
             const bool stereo=independent_stereo_recovery(*state);
+            const auto prev_cushion=state->independent_source_phase.cushion();
             const auto step=state->independent_source_phase.observe(observed,physical,divisor,
                 // Split AER counts only completed FIFO entries. Its native
                 // consumer may already own the peer: one remaining ready head
@@ -8133,9 +8142,11 @@ XrResult layer_wait_frame_impl(
                 // chasing normal copy/physical-slot jitter after settling.
                 xrfg::independent_phase_ready_count(recover_aer || stereo,load.pending,load.prepared),
                 load.ready_residence,load.delivered,load.expired,load.idle,recover_aer,
-                (paired || stereo)?&load.pair_head:nullptr,stereo);
+                (paired || stereo)?&load.pair_head:nullptr,stereo,load.starved,load.pending);
+            const auto cushion=state->independent_source_phase.cushion();
             if(stereo)xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                113502,(std::uint64_t(load.pending)<<32)|std::uint64_t(load.prepared),load.ready_residence,step);
+                113502,(std::uint64_t(load.pending)<<32)|std::uint64_t(load.prepared),load.ready_residence,
+                step>0?static_cast<std::uint64_t>(step):0ULL);
             if(step>0) {
                 // Admission can finish after the planned appointment. Apply
                 // only the earned correction here and to the next appointment.
@@ -8153,6 +8164,11 @@ XrResult layer_wait_frame_impl(
                     113501,step,load.pair_head.entered-load.pair_head.ready,load.pair_head.entered);
                 else logger.event(xrfg::BridgeFlightOperation::presenter_transition,
                     113500,step,load.ready_residence,load.prepared);
+            } else if(step<0 || cushion!=prev_cushion) {
+                const auto advance=step<0?-step:0;
+                if(advance>0)state->independent_source_clock.advance(advance,observed);
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                    113512,static_cast<std::uint64_t>(advance),static_cast<std::uint64_t>(cushion),load.starved);
             }
         } else state->independent_source_phase.reset();
         unsigned work=static_cast<unsigned>(load.pending);
