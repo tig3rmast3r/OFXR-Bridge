@@ -1127,10 +1127,20 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         auto disabled=xrfg::autonomous::snapshot().desired;
         disabled.enabled=false;disabled.afw_mode=0;disabled.nr_enabled=false;disabled.r19_camera=true;
         check(xrfg::autonomous::request(disabled),"all image effects off");xrfg::autonomous::apply_runtime_settings();
-        check(all_image_effects_off() && !blackbar_gate(*session),"all-off disables prediction correction despite stored camera preference");
+        check(all_image_effects_off(*session) && !blackbar_gate(*session),"all-off disables prediction correction despite stored camera preference");
+        disabled.afw_mode=3;
+        check(xrfg::autonomous::request(disabled),"saved afw_mode on non-Luke session stays all-off");xrfg::autonomous::apply_runtime_settings();
+        session->luke_afw_enabled=false;session->menu_enabled=false;
+        check(all_image_effects_off(*session) && private_clean_presentation(*session),"non-Luke session ignores stored afw_mode for clean bypass");
+        session->uevr_osr_active.store(true,std::memory_order_release);
+        check(!all_image_effects_off(*session) && !private_clean_presentation(*session),"active UEVR OSR is an image effect and disables clean bypass");
+        session->uevr_osr_active.store(false,std::memory_order_release);
+        session->luke_afw_enabled=true;
+        check(!all_image_effects_off(*session),"Luke session honors afw_mode as active image effect");
+        session->luke_afw_enabled=false;disabled.afw_mode=0;
         disabled.nr_enabled=true;
         check(xrfg::autonomous::request(disabled),"NR-only is not all-off");xrfg::autonomous::apply_runtime_settings();
-        check(!all_image_effects_off(),"NR remains a real image effect while FG is disabled");
+        check(!all_image_effects_off(*session),"NR remains a real image effect while FG is disabled");
         std::puts("OFR shipping controls, effective engine, camera endpoints and physical pacing PASS");return 0;
     }
     if(route=="reconstruction-controls") {

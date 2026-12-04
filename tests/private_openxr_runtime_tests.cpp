@@ -2097,6 +2097,27 @@ void independent_late_guided_window_test() {
     }
     independent_fixture_mode=independent_fixture_late_readiness=false;period=saved_period;
 }
+void independent_clean_admission_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111;
+    independent_fixture_mode=true;
+    Fixture f(d12,true,{},false,true,false,8,false);
+    auto chain=f.make_chain();f.transport->set_clean_bypass(true);
+    f.write(chain,91);f.begin_virtual();xr_ok(f.submit(chain,1),"independent clean first input");f.wait_entered();
+    auto next=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
+        return f.transport->wait_frame(nullptr,&prediction);});
+    const bool blocked=next.wait_for(40ms)==std::future_status::timeout;
+    f.unblock();check(next.wait_for(2s)==std::future_status::ready,"independent native delivery releases next clean Wait");
+    xr_ok(next.get(),"independent clean Wait after previous native output");
+    xr_ok(f.transport->begin_frame(nullptr),"independent clean second Begin");f.write(chain,92);
+    xr_ok(f.submit(chain,2),"independent clean second input");f.wait_count(2);
+    xr_ok(f.transport->drain(),"independent clean admission drain");
+    xr_ok(f.transport->destroy_swapchain(chain),"independent clean admission destroy");
+    f.transport->stop();
+    independent_fixture_mode=false;period=saved_period;
+    check(blocked,"independent all-off backpressure belongs before next game render");
+    check(f.pixels==std::vector<unsigned>({91,92}),"independent clean admission keeps exact FIFO images");
+}
 void independent_clean_source_test(bool d12) {
     const auto saved_period=period;
     period=11'111'111;
@@ -2980,7 +3001,7 @@ int main(int argc,char** argv){
         for(bool d12:{true,false})for(bool paced:{true,false})aer_optical_handoff_test(d12,paced);
         return 0;
     }
-    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
+    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_admission_test(true);independent_clean_admission_test(false);independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
 if(argc>1 && std::string_view(argv[1])=="content-refusal"){content_refusal_paths();return 0;}
 if(argc>1 && std::string_view(argv[1])=="begin-renewal"){
     for(bool native:{false,true})for(bool director_only:{false,true}) {

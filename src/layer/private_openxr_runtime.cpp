@@ -2638,7 +2638,7 @@ XrResult PrivateOpenXrRuntime::wait_for_clean_admission() {
     {
         auto& s=*impl_;std::unique_lock lock(s.mutex);
         s.changed.wait(lock,[&]{return s.stopping || XR_FAILED(s.failure) ||
-            !s.running || s.options.independent_pacing || !s.clean_bypass.load() || s.pending==0;});
+            !s.running || !s.clean_bypass.load() || s.pending==0;});
         if(XR_FAILED(s.failure))return s.failure;
         if(!s.running || s.stopping)return XR_ERROR_SESSION_NOT_RUNNING;
     }

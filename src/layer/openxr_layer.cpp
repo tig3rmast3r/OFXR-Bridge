@@ -1396,24 +1396,32 @@ void IndependentSourceCredit::begun() const noexcept {
 
 // R20/R21 promise fixes, gated by the owner's existing live camera checkbox.
 // OFF has no history work; each toggle/configuration epoch discards stale feedback.
-bool all_image_effects_off() {
+bool all_image_effects_off(const SessionState& state) {
+    const bool afw_active = state.luke_afw_enabled &&
+        xrfg::embedded::afw_snapshot().desired.mode!=0;
+    const bool uevr_osr = state.uevr_osr_active.load(std::memory_order_acquire);
     return !xrfg::embedded::snapshot().desired.enabled &&
-        xrfg::embedded::afw_snapshot().desired.mode==0 &&
+        !afw_active &&
+        !uevr_osr &&
         !xrfg::autonomous::snapshot().desired.nr_enabled;
 }
 
 bool private_clean_presentation(const SessionState& state) {
     // Independent reconstruction keeps its image-processing policy. Resource
     // recovery changes only the generator's internal transport, never controls.
+    const bool afw_active = state.luke_afw_enabled &&
+        xrfg::embedded::afw_snapshot().desired.mode!=0;
+    const bool uevr_osr = state.uevr_osr_active.load(std::memory_order_acquire);
     const bool recovery=!state.independent_pacing && state.pressure_resources_active.load(std::memory_order_acquire) &&
-        xrfg::embedded::afw_snapshot().desired.mode==0 &&
+        !afw_active &&
+        !uevr_osr &&
         !xrfg::autonomous::snapshot().desired.nr_enabled;
-    return recovery || (all_image_effects_off() && !state.menu_enabled);
+    return recovery || (all_image_effects_off(state) && !state.menu_enabled);
 }
 
 bool blackbar_gate(SessionState& state) {
     auto& t=state.blackbar_timing;
-    const bool enabled=xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire) && !all_image_effects_off();
+    const bool enabled=xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire) && !all_image_effects_off(state);
     if (!enabled && !t.enabled.load(std::memory_order_acquire)) return false;
     std::scoped_lock lock(t.mutex);
     const auto configuration=state.djules_configuration_epoch.load();
@@ -8072,9 +8080,10 @@ XrResult layer_wait_frame_impl(
     observe_application_frame_thread(*state, false);
     seal_outlaws_initialization(*state);
     initialize_late_luke_context(state);
-    if(state->private_runtime)state->private_runtime->set_clean_bypass(private_clean_presentation(*state));
+    const bool clean_bypass = state->private_runtime && private_clean_presentation(*state);
+    if(state->private_runtime)state->private_runtime->set_clean_bypass(clean_bypass);
     XrResult result = XR_SUCCESS;
-    if(state->independent_pacing && state->private_runtime) {
+    if(state->independent_pacing && state->private_runtime && !clean_bypass) {
         XrFrameState seed{XR_TYPE_FRAME_STATE};
         const auto seeded=state->private_runtime->predict_frame(&seed);
         if(XR_FAILED(seeded))return seeded;
@@ -8156,6 +8165,9 @@ XrResult layer_wait_frame_impl(
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98811,work,recovery,load.reserve);
         wait_for_source_appointment(target);
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98611,target,divisor,physical);
+    } else if(state->independent_pacing && clean_bypass) {
+        state->independent_source_clock = {};
+        state->independent_source_phase.reset();
     }
     const bool use_continuous_presenter = continuous_presenter_active(state);
     const bool adaptive_nvidia_presenter = use_continuous_presenter &&
