@@ -86,6 +86,7 @@ inline void apply_runtime_settings() {
     if (!embedded::set_logging_setting(s.diagnostics)) return;
     neural_rendering::Settings n{};
     n.enabled=s.nr_enabled; n.before_sr=s.nr_before_sr; n.second_pass=s.nr_second_pass;
+    n.inject_point=static_cast<uint32_t>(std::clamp(s.nr_inject_point,0,2));
     n.second_pass_custom=s.nr_second_pass_custom;
     n.pass2_preset=static_cast<uint32_t>(s.nr_pass2_preset);
     n.pass2_style=static_cast<uint32_t>(s.nr_pass2_style);

@@ -11,6 +11,7 @@ namespace xrfg::neural_rendering {
 struct Settings {
     bool enabled = false;
     bool before_sr = true;
+    uint32_t inject_point = 0; // 0=Before SR, 1=After SR, 2=Post-tonemap (OpenXR)
     uint32_t preset = 0;
     float intensity = 1.f;
     uint32_t style = 0;
@@ -75,6 +76,28 @@ void before_sr(unsigned int native_handle_id, ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr);
 void after_sr(unsigned int native_handle_id, ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr);
+struct PostTonemapRequest {
+    unsigned int view_id = 0;
+    int physical_eye = -1; // 0=Left, 1=Right, -1=unknown
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12Resource* target = nullptr;
+    D3D12_RESOURCE_STATES target_state = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Resource* depth = nullptr;
+    D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    unsigned int depth_x = 0, depth_y = 0, depth_width = 0, depth_height = 0;
+    ID3D12Resource* motion = nullptr;
+    D3D12_RESOURCE_STATES motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    unsigned int motion_x = 0, motion_y = 0, motion_width = 0, motion_height = 0;
+    float mv_scale_x = 1.0f, mv_scale_y = 1.0f;
+    bool depth_inverted = false;
+    bool reset = false;
+    ID3D12Fence* guide_fence = nullptr;
+    uint64_t guide_fence_value = 0;
+    unsigned int preserve_top_rows = 0;
+};
+bool post_tonemap_active() noexcept;
+bool post_tonemap(const PostTonemapRequest& request);
 // Detach BEFORE ExecuteCommandLists, complete AFTER actual submission. The
 // detached recording serial prevents reused list pointers from stealing work.
 std::vector<SubmissionReceipt> take_submission_receipts(unsigned int count,

@@ -88,7 +88,8 @@ struct Settings {
     bool ofr_swap{}; // Reverse temporal phase, never the logical eye mapping.
     bool luke_advanced{};  // Luke Ross tab: show the provider and OSR parameters
     bool nr_enabled{};
-    bool nr_before_sr{true};
+    bool nr_before_sr{false};
+    int nr_inject_point{2}; // 0=Before SR, 1=After SR, 2=Post-tonemap (OpenXR, default)
     float nr_intensity{1.F};
     int nr_preset{};
     int nr_style{};

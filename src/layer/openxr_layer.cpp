@@ -3524,6 +3524,8 @@ void configure_session_guide_capture(const SessionState& state) {
             (!state.afw_only && temporal_generation_requested()) || selected_afw_mode()!=0));
     if(!enabled)
         xrfg::configure_dlss_motion_vector_tracking(false);
+    else if(xrfg::neural_rendering::post_tonemap_active())
+        xrfg::configure_dlss_motion_vector_tracking(true);
     xrfg::configure_ngx_guide_capture(state.d3d12_queue.Get(),enabled);
     if(state.vulkan_bridge)
         xrfg::native_vulkan::configure_guide_capture(state.vulkan_binding,state.d3d12_device.Get(),
@@ -9960,7 +9962,87 @@ XrResult release_swapchain_image_locked(
                     *candidate_index,
                     0);
             }
+            bool post_tonemap_applied = false;
             if (SUCCEEDED(capture_result)) {
+                if (xrfg::neural_rendering::post_tonemap_active() && !guide_free_layer &&
+                    state->session->d3d12_device && state->session->d3d12_queue &&
+                    (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+                    !(state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+                    !(state->create_info.createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) &&
+                    state->create_info.width >= 512 && state->create_info.height >= 512) {
+                    ID3D12Resource* nr_target = nullptr;
+                    D3D12_RESOURCE_STATES nr_target_state = D3D12_RESOURCE_STATE_COMMON;
+                    if (interop_prepared && d3d11_interop &&
+                        *candidate_index < d3d11_interop->source_images().size()) {
+                        nr_target = d3d11_interop->source_images()[*candidate_index];
+                        nr_target_state = D3D12_RESOURCE_STATE_COMMON;
+                    } else if (*candidate_index < state->enumerated_d3d12_images.size()) {
+                        nr_target = state->enumerated_d3d12_images[*candidate_index].Get();
+                        nr_target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    }
+                    if (nr_target) {
+                        std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
+                        if (pending_motion_vectors && pending_motion_vectors->eye_count >= 1 &&
+                            pending_motion_vectors->eyes[0] &&
+                            pending_motion_vectors->eyes[0]->depth &&
+                            pending_motion_vectors->eyes[0]->motion_vectors) {
+                            guide = pending_motion_vectors->eyes[0];
+                        } else if (!state->session->luke_afw_enabled) {
+                            const int proj_eye = state->projection_eye.load(std::memory_order_relaxed);
+                            auto res = xrfg::resolve_dlss_motion_vectors(
+                                nr_target, state->session->d3d12_queue.Get(), proj_eye, release_publication);
+                            if (res && res->eye_count >= 1 && res->eyes[0] &&
+                                res->eyes[0]->depth && res->eyes[0]->motion_vectors) {
+                                guide = res->eyes[0];
+                            }
+                        }
+                        if (!guide) {
+                            // Tolerates an unsubmitted in-flight latest NGX publication
+                            // (before ExecuteCommandLists stamps producer_fence) and
+                            // multi-stream games so Post-Tonemap NR never flashes off.
+                            guide = xrfg::resolve_latest_submitted_dlss_guide(
+                                state->session->d3d12_queue.Get(),
+                                state->session->d3d12_device.Get());
+                        }
+                        if (guide && guide->depth && guide->motion_vectors) {
+                            int phys_eye = -1;
+                            if (state->dlss_logical_eye_index) phys_eye = static_cast<int>(*state->dlss_logical_eye_index);
+                            else {
+                                const int pe = state->projection_eye.load(std::memory_order_relaxed);
+                                if (pe == 0 || pe == 1) phys_eye = pe;
+                            }
+                            xrfg::neural_rendering::PostTonemapRequest req{};
+                            req.view_id = 0xF0000000u | (phys_eye >= 0
+                                ? static_cast<unsigned int>(phys_eye + 1)
+                                : static_cast<unsigned int>(handle_value(state->handle) & 0xFFFFu));
+                            req.physical_eye = phys_eye;
+                            req.device = state->session->d3d12_device.Get();
+                            req.queue = state->session->d3d12_queue.Get();
+                            req.target = nr_target;
+                            req.target_state = nr_target_state;
+                            req.depth = guide->depth.Get();
+                            req.depth_state = guide->depth_resource_state;
+                            req.depth_x = guide->depth_x;
+                            req.depth_y = guide->depth_y;
+                            req.depth_width = guide->depth_width;
+                            req.depth_height = guide->depth_height;
+                            req.motion = guide->motion_vectors.Get();
+                            req.motion_state = guide->resource_state;
+                            req.motion_x = guide->motion_x;
+                            req.motion_y = guide->motion_y;
+                            req.motion_width = guide->motion_width;
+                            req.motion_height = guide->motion_height;
+                            req.mv_scale_x = guide->scale_x;
+                            req.mv_scale_y = guide->scale_y;
+                            req.depth_inverted = guide->depth_inverted;
+                            req.reset = guide->reset;
+                            req.guide_fence = guide->producer_fence.Get();
+                            req.guide_fence_value = guide->producer_fence_value;
+                            req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
+                            post_tonemap_applied = xrfg::neural_rendering::post_tonemap(req);
+                        }
+                    }
+                }
                 xrfg::TwoFrameImageInfo diagnostic_image{};
                 const bool capture_image = xrfg::two_frame_capture_active();
                 if (capture_image) {
@@ -9991,6 +10073,9 @@ XrResult release_swapchain_image_locked(
                     handle_value(state->handle),
                     *candidate_index,
                     1);
+                if (SUCCEEDED(finish_result) && post_tonemap_applied) {
+                    static_cast<void>(d3d11_interop->write_back_source(*candidate_index));
+                }
                 if (SUCCEEDED(capture_result)) capture_result = finish_result;
             }
             if (SUCCEEDED(capture_result)) {
@@ -9998,6 +10083,65 @@ XrResult release_swapchain_image_locked(
             } else if (ticket.serial != 0) {
                 history->discard(ticket);
             }
+        }
+    } else if (candidate_index && !history && xrfg::neural_rendering::post_tonemap_active() &&
+               state->session->d3d12_device && state->session->d3d12_queue &&
+               *candidate_index < state->enumerated_d3d12_images.size() &&
+               !state->panel_source && (state->diagnostic_layer_roles & 3U) != 2U &&
+               (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
+               !(state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+               !(state->create_info.createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT) &&
+               state->create_info.width >= 512 && state->create_info.height >= 512) {
+        if (!gpu_lock.owns_lock()) gpu_lock = std::unique_lock<std::mutex>(state->session->gpu_mutex);
+        ID3D12Resource* const nr_target = state->enumerated_d3d12_images[*candidate_index].Get();
+        const int proj_eye = state->projection_eye.load(std::memory_order_relaxed);
+        std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
+        if (!state->session->luke_afw_enabled) {
+            auto res = xrfg::resolve_dlss_motion_vectors(
+                nr_target, state->session->d3d12_queue.Get(), proj_eye, release_publication);
+            if (res && res->eye_count >= 1 && res->eyes[0] &&
+                res->eyes[0]->depth && res->eyes[0]->motion_vectors) {
+                guide = res->eyes[0];
+            }
+        }
+        if (!guide) {
+            guide = xrfg::resolve_latest_submitted_dlss_guide(
+                state->session->d3d12_queue.Get(),
+                state->session->d3d12_device.Get());
+        }
+        if (guide && guide->depth && guide->motion_vectors) {
+            const int phys_eye = state->dlss_logical_eye_index
+                ? static_cast<int>(*state->dlss_logical_eye_index)
+                : ((proj_eye == 0 || proj_eye == 1) ? proj_eye : -1);
+            xrfg::neural_rendering::PostTonemapRequest req{};
+            req.view_id = 0xF0000000u | (phys_eye >= 0
+                ? static_cast<unsigned int>(phys_eye + 1)
+                : static_cast<unsigned int>(handle_value(state->handle) & 0xFFFFu));
+            req.physical_eye = phys_eye;
+            req.device = state->session->d3d12_device.Get();
+            req.queue = state->session->d3d12_queue.Get();
+            req.target = nr_target;
+            req.target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            req.depth = guide->depth.Get();
+            req.depth_state = guide->depth_resource_state;
+            req.depth_x = guide->depth_x;
+            req.depth_y = guide->depth_y;
+            req.depth_width = guide->depth_width;
+            req.depth_height = guide->depth_height;
+            req.motion = guide->motion_vectors.Get();
+            req.motion_state = guide->resource_state;
+            req.motion_x = guide->motion_x;
+            req.motion_y = guide->motion_y;
+            req.motion_width = guide->motion_width;
+            req.motion_height = guide->motion_height;
+            req.mv_scale_x = guide->scale_x;
+            req.mv_scale_y = guide->scale_y;
+            req.depth_inverted = guide->depth_inverted;
+            req.reset = guide->reset;
+            req.guide_fence = guide->producer_fence.Get();
+            req.guide_fence_value = guide->producer_fence_value;
+            req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
+            static_cast<void>(xrfg::neural_rendering::post_tonemap(req));
         }
     }
 

@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 120601;
+constexpr std::uint32_t kAbi = 120701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -452,6 +452,10 @@ Settings sanitize(Settings value) noexcept {
     value.luke_osr_cover = std::clamp(value.luke_osr_cover, 0, 8);
     value.luke_osr_trim = std::clamp(value.luke_osr_trim, 0, 2);
     value.luke_osr_fill = std::clamp(value.luke_osr_fill, 1, 8);
+    value.nr_inject_point = std::clamp(value.nr_inject_point, 0, 2);
+    if (value.nr_inject_point == 0 && !value.nr_before_sr) value.nr_inject_point = 1;
+    else if (value.nr_inject_point != 0 && value.nr_before_sr) value.nr_inject_point = 0;
+    value.nr_before_sr = (value.nr_inject_point == 0);
     value.nr_intensity = bounded(value.nr_intensity, 0.F, 2.F, 1.F);
     value.nr_preset = std::clamp(value.nr_preset, 0, 3);
     value.nr_style = std::clamp(value.nr_style, 0, 2);
@@ -550,6 +554,8 @@ Settings parse_settings(std::string_view text) {
     // Before Hybrid had a flow resolution of its own, its FidelityFX flow ran
     // at a quarter per axis whatever its route said.
     bool hybrid_flow_revision_seen{};
+    bool nr_inject_point_seen{};
+    bool nr_before_sr_seen{};
     int legacy_single_director=-1;
     std::istringstream input{std::string(text)};
     std::string line;
@@ -587,6 +593,8 @@ Settings parse_settings(std::string_view text) {
         if(key=="pacing_mode") pacing_seen=true;
         if(key=="scale") flat_scale_seen=true;
         if(key=="hybrid_flow_revision") hybrid_flow_revision_seen=number>=1;
+        if(key=="nr_inject_point") nr_inject_point_seen=true;
+        if(key=="nr_before_sr") nr_before_sr_seen=true;
         if(key=="AdvancedMode")value.advanced_mode=number!=0;
         if(key=="single_director") legacy_single_director=number!=0;
 #define READ_FIELD(name) if (key == #name) value.name = static_cast<decltype(value.name)>(number);
@@ -599,7 +607,7 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(afw_ignore_motion_threshold) READ_FIELD(afw_depth_dilate_mode) READ_FIELD(afw_shading_rate)
         READ_FIELD(ofr_enabled) READ_FIELD(ofr_backend) READ_FIELD(ofr_scale) READ_FIELD(ofr_swap)
         READ_FIELD(luke_osr) READ_FIELD(luke_osr_lower_quality) READ_FIELD(luke_osr_cover) READ_FIELD(luke_osr_trim) READ_FIELD(luke_osr_fill) READ_FIELD(luke_advanced)
-        READ_FIELD(nr_enabled) READ_FIELD(nr_second_pass) READ_FIELD(nr_before_sr) READ_FIELD(nr_intensity)
+        READ_FIELD(nr_enabled) READ_FIELD(nr_second_pass) READ_FIELD(nr_before_sr) READ_FIELD(nr_inject_point) READ_FIELD(nr_intensity)
         READ_FIELD(nr_second_pass_custom) READ_FIELD(nr_pass2_preset) READ_FIELD(nr_pass2_style)
         READ_FIELD(nr_pass2_intensity) READ_FIELD(nr_pass2_local_structure) READ_FIELD(nr_pass2_local_tone)
         READ_FIELD(nr_global_tone) READ_FIELD(nr_exposure_mode)
@@ -622,6 +630,8 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(luke_shared_swapchains)
 #undef READ_FIELD
     }
+    if(nr_inject_point_seen) value.nr_before_sr = (value.nr_inject_point == 0);
+    else if(nr_before_sr_seen) value.nr_inject_point = value.nr_before_sr ? 0 : 1;
     if(value.frame_generation==4 && !flat_scale_seen)value.scale=value.generation_profiles[7].scale;
     if(!hybrid_flow_revision_seen) {
         // The resolution Hybrid ran at, not the unused one its route held.
@@ -657,7 +667,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(afw_ignore_motion_threshold) WRITE_FIELD(afw_depth_dilate_mode) WRITE_FIELD(afw_shading_rate)
     WRITE_FIELD(ofr_enabled) WRITE_FIELD(ofr_backend) WRITE_FIELD(ofr_scale) WRITE_FIELD(ofr_swap)
         WRITE_FIELD(luke_osr) WRITE_FIELD(luke_osr_lower_quality) WRITE_FIELD(luke_osr_cover) WRITE_FIELD(luke_osr_trim) WRITE_FIELD(luke_osr_fill) WRITE_FIELD(luke_advanced)
-    WRITE_FIELD(nr_enabled) WRITE_FIELD(nr_second_pass) WRITE_FIELD(nr_before_sr) WRITE_FIELD(nr_intensity)
+    WRITE_FIELD(nr_enabled) WRITE_FIELD(nr_second_pass) WRITE_FIELD(nr_before_sr) WRITE_FIELD(nr_inject_point) WRITE_FIELD(nr_intensity)
     WRITE_FIELD(nr_second_pass_custom) WRITE_FIELD(nr_pass2_preset) WRITE_FIELD(nr_pass2_style)
     WRITE_FIELD(nr_pass2_intensity) WRITE_FIELD(nr_pass2_local_structure) WRITE_FIELD(nr_pass2_local_tone)
     WRITE_FIELD(nr_global_tone) WRITE_FIELD(nr_exposure_mode)
@@ -945,7 +955,9 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     MERGE_FIELD(ofr_enabled) MERGE_FIELD(ofr_backend) MERGE_FIELD(ofr_scale) MERGE_FIELD(ofr_swap)
     MERGE_FIELD(realvr_match_headset_aspect)
         MERGE_FIELD(luke_osr) MERGE_FIELD(luke_osr_lower_quality) MERGE_FIELD(luke_osr_cover) MERGE_FIELD(luke_osr_trim) MERGE_FIELD(luke_osr_fill) MERGE_FIELD(luke_advanced)
-    MERGE_FIELD(nr_enabled) MERGE_FIELD(nr_second_pass) MERGE_FIELD(nr_before_sr) MERGE_FIELD(nr_intensity)
+    MERGE_FIELD(nr_enabled) MERGE_FIELD(nr_second_pass) MERGE_FIELD(nr_before_sr) MERGE_FIELD(nr_inject_point) MERGE_FIELD(nr_intensity)
+    if (base.nr_inject_point != desired.nr_inject_point) current.nr_before_sr = (current.nr_inject_point == 0);
+    else if (base.nr_before_sr != desired.nr_before_sr) current.nr_inject_point = desired.nr_before_sr ? 0 : 1;
     MERGE_FIELD(nr_second_pass_custom) MERGE_FIELD(nr_pass2_preset) MERGE_FIELD(nr_pass2_style)
     MERGE_FIELD(nr_pass2_intensity) MERGE_FIELD(nr_pass2_local_structure) MERGE_FIELD(nr_pass2_local_tone)
     MERGE_FIELD(nr_global_tone) MERGE_FIELD(nr_exposure_mode)

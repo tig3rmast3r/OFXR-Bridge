@@ -1086,10 +1086,13 @@ bool neural(Panel& p) {
         changed=true;
     }
     ui.scale_editing|=ImGui::IsItemActive();
-    const float half=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.5F,second=ImGui::GetCursorPosX()+half+ImGui::GetStyle().ItemSpacing.x;
-    changed|=toggle_box(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass,half);
-    ImGui::SameLine(second);
-    changed|=toggle_box(p,"Before SR","Run before super resolution",draft.nr_before_sr,kHelpBeforeSr,half);
+    if(segmented(p,"Stage","Injection stage",draft.nr_inject_point,
+        {{"Before SR"},{"After SR"},{"Post-tonemap"}},
+        {"Injection stage","Before SR runs at render resolution before upscaling. After SR runs after upscaling in linear HDR. Post-tonemap runs on the finished OpenXR eye image (RenoDX/Cheeky-style contrast and colour punch, before frame generation)."})) {
+        draft.nr_before_sr = (draft.nr_inject_point == 0);
+        changed = true;
+    }
+    changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
     if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
             {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});

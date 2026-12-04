@@ -712,6 +712,39 @@ struct D3D11D3D12SwapchainInterop::Impl {
         return S_OK;
     }
 
+    [[nodiscard]] HRESULT write_back_source(std::uint32_t source_index) noexcept {
+        if (!enabled || source_index >= source_images.size() || shared_source_pending ||
+            last_d3d12_access_value == 0) {
+            return E_INVALIDARG;
+        }
+        const bool shared_source = shared_sources.size() < source_images.size();
+        HRESULT result = d3d11_context4->Wait(native_fence11.Get(), last_d3d12_access_value);
+        if (FAILED(result)) {
+            enabled = false;
+            return result;
+        }
+        copy_mip_zero(
+            d3d11_context.Get(),
+            source_images[source_index].Get(),
+            shared_sources[shared_source ? 0 : source_index].d3d11.Get(),
+            source_description.ArraySize,
+            1,
+            source_description.MipLevels);
+        std::uint64_t complete_value = 0;
+        result = allocate_fence_value(&complete_value);
+        if (FAILED(result)) {
+            return result;
+        }
+        result = d3d11_context4->Signal(d3d11_fence.Get(), complete_value);
+        if (FAILED(result)) {
+            enabled = false;
+            return result;
+        }
+        d3d11_context4->Flush1(D3D11_CONTEXT_TYPE_ALL, nullptr);
+        last_d3d11_signal_value = complete_value;
+        return S_OK;
+    }
+
     [[nodiscard]] HRESULT configure_synthesis_queue(ID3D12CommandQueue* queue) noexcept {
         if (!enabled || !queue) return E_INVALIDARG;
         if (synthesis_queue) return queue == synthesis_queue.Get() ? S_OK : E_UNEXPECTED;
@@ -1033,6 +1066,17 @@ HRESULT D3D11D3D12SwapchainInterop::finish_capture() noexcept {
     try {
         std::scoped_lock lock(mutex_);
         return impl_ == nullptr ? E_UNEXPECTED : impl_->finish_capture();
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+HRESULT D3D11D3D12SwapchainInterop::write_back_source(
+    std::uint32_t source_index) noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_ == nullptr ? E_UNEXPECTED
+                                : impl_->write_back_source(source_index);
     } catch (...) {
         return E_FAIL;
     }

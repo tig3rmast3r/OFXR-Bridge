@@ -132,6 +132,11 @@ public:
     // copy submitted immediately before this call completes on the D3D12 queue.
     [[nodiscard]] HRESULT finish_capture() noexcept;
 
+    // Copies the D3D12-modified shared source mirror back into the application's
+    // D3D11 swapchain image on the GPU (after finish_capture) so passthrough /
+    // real / fallback frames also reflect in-place Post-Tonemap NR edits.
+    [[nodiscard]] HRESULT write_back_source(std::uint32_t source_index) noexcept;
+
     // Makes the D3D12 queue wait for any earlier D3D11 publication copy before
     // the synthesizer can reuse a shared destination.
     // Optional OFXR lane. Capture/AFW retain their original queue and timeline.

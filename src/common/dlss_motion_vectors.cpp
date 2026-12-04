@@ -3216,6 +3216,48 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_luke_alternating_guides(
     }
 }
 
+std::shared_ptr<const DlssMotionVectorFrame> resolve_latest_submitted_dlss_guide(
+    ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device) noexcept {
+    try {
+        if (!g_tracking_enabled.load(std::memory_order_acquire) ||
+            consumer_queue == nullptr) return {};
+        auto& state = registry();
+        std::scoped_lock lock(state.mutex);
+        const auto is_ready = [&](const std::shared_ptr<const DlssMotionVectorFrame>& frame) -> bool {
+            if (!frame || !frame->depth || !frame->motion_vectors) return false;
+            if (frame->producer_command_list != nullptr) return false;
+            if (same_identity(frame->producer_queue.Get(), consumer_queue)) return true;
+            if (!frame->producer_fence || frame->producer_fence_value == 0) return false;
+            if (same_device(frame->producer_fence.Get(), consumer_queue)) return true;
+            if (canonical_consumer_device && frame->producer_fence_device &&
+                d3d_owner::same(frame->producer_fence_device.Get(), canonical_consumer_device)) {
+                return true;
+            }
+            return false;
+        };
+        std::shared_ptr<const DlssMotionVectorFrame> best;
+        const auto consider = [&](const std::shared_ptr<const DlssMotionVectorFrame>& frame) {
+            if (!is_ready(frame)) return;
+            if (!best || frame->publication > best->publication) best = frame;
+        };
+        for (const auto& [unused_stream_id, stream] : state.streams) {
+            static_cast<void>(unused_stream_id);
+            consider(stream.latest);
+            consider(stream.previous);
+            consider(stream.previous2);
+            for (auto it = stream.luke_origin_history.rbegin();
+                 it != stream.luke_origin_history.rend(); ++it) {
+                if (best && (*it) && (*it)->publication <= best->publication) break;
+                consider(*it);
+            }
+        }
+        return best;
+    } catch (...) {
+        return {};
+    }
+}
+
 
 std::shared_ptr<const DlssMotionVectorFrame> resolve_luke_guide_token(
     std::uint32_t color_origin_token,

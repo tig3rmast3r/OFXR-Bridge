@@ -570,6 +570,13 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
 // even-serial closing rule. Selection does not depend on OFXR activation.
 std::shared_ptr<const DlssMotionVectorSet> resolve_luke_alternating_guides(
     ID3D12CommandQueue* consumer_queue) noexcept;
+// Best-effort submitted guide lookup for Post-Tonemap Neural Rendering.
+// Unlike resolve_luke_alternating_guides, tolerates an unsubmitted in-flight
+// latest publication (falling back to previous/previous2/origin history) and
+// multiple active NGX streams, without mutating FG guide statistics.
+std::shared_ptr<const DlssMotionVectorFrame> resolve_latest_submitted_dlss_guide(
+    ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device = nullptr) noexcept;
 // Resolves only the token recovered from Luke's actual source color, using the
 // immutable retained guide's full publication/stream/epoch metadata.
 // The returned frame pins its exact N-1 opposite-eye guide and, when retained,

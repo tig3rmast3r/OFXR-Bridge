@@ -96,6 +96,20 @@ void codec() {
             "AER effective cap retains stored ordinary multiplier preferences");
     }
     require(!desired.nr_second_pass,"second Neural Rendering pass defaults off");
+    require(desired.nr_inject_point==2 && !desired.nr_before_sr,
+        "factory Neural Rendering stage defaults to Post-tonemap");
+    require(xrfg::autonomous::parse_settings("").nr_inject_point==2 &&
+        xrfg::autonomous::parse_settings("[ofxr]\nnr_enabled=1\n").nr_inject_point==2,
+        "profiles without explicit stage default to Post-tonemap");
+    require(xrfg::autonomous::parse_settings("[ofxr]\nnr_before_sr=1\n").nr_inject_point==0 &&
+        xrfg::autonomous::parse_settings("[ofxr]\nnr_before_sr=0\n").nr_inject_point==1,
+        "legacy profiles with nr_before_sr preserve Before/After SR placement");
+    for(int stage:{0,1,2}) {
+        auto s=desired;s.nr_inject_point=stage;s.nr_before_sr=(stage==0);
+        const auto restored=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(s));
+        require(restored.nr_inject_point==stage && restored.nr_before_sr==(stage==0),
+            "all three NR injection stages persist cleanly");
+    }
     require(!xrfg::autonomous::parse_settings("[ofxr]\nnr_enabled=1\n").nr_second_pass,
         "existing profiles retain one Neural Rendering pass");
     auto second_pass=desired;second_pass.nr_second_pass=true;

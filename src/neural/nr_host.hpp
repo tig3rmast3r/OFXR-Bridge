@@ -32,6 +32,7 @@ template<class T> struct NrValue {
 };
 struct NrConfiguration {
     NrValue<bool> DlssNrEnabled{false}, DlssNrRunBeforeSr{true};
+    NrValue<uint32_t> DlssNrInjectPoint{0}; // 0=Before SR, 1=After SR, 2=Post-tonemap
     NrValue<bool> DlssNrSecondPass{false}, DlssNrSecondPassCustom{false};
     NrValue<uint32_t> DlssNrPass2Preset{0}, DlssNrPass2Style{0}, DlssNrExposureMode{0};
     NrValue<float> DlssNrPass2Intensity{1.f}, DlssNrPass2LocalStructure{1.f}, DlssNrPass2LocalTone{1.f};
