@@ -160,6 +160,18 @@ struct NrModelFeature
     float builtLocalTone = 0.0f;
     float builtSkinStructure = 0.0f;
     bool builtAutoMask = false;
+
+    // Debounce state for continuous tuning sliders so dragging Intensity /
+    // Local Structure / Local Tone doesn't rebuild the vendor feature every frame.
+    bool pendingTuningValid = false;
+    unsigned int pendingPreset = 0;
+    float pendingIntensity = 0.0f;
+    unsigned int pendingStyle = 0;
+    float pendingLocalStructure = 0.0f;
+    float pendingLocalTone = 0.0f;
+    float pendingSkinStructure = 0.0f;
+    bool pendingAutoMask = false;
+    unsigned long long pendingSinceFrame = 0;
 };
 
 struct NrPerHandle : NrModelFeature
@@ -976,7 +988,9 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     NrPerHandle& nr,
     const NrConfiguration& cfg,
     unsigned int fullW,
-    unsigned int fullH) noexcept {
+    unsigned int fullH,
+    unsigned int sourceHandleId,
+    int explicitEye = -1) noexcept {
     NrFoveatedCropPlan plan{};
     if (!cfg.DlssNrFoveated.value_or_default() ||
         cfg.DlssNrCompare.value_or_default() != 0u ||
@@ -986,13 +1000,20 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
         return plan;
     }
 
+    int eye = explicitEye;
+    if (eye != 0 && eye != 1) {
+        const int mapped = xrfg::foveated::lookup_stream_eye(sourceHandleId);
+        eye = (mapped == 1) ? 1 : 0;
+    }
+
     float disp[4]{};
     float feather[2]{};
     bool elliptical = cfg.DlssNrFoveatedElliptical.value_or_default();
-    if (!xrfg::foveated::query_eye_region_if_loaded(0, disp, feather, &elliptical)) {
+    if (!xrfg::foveated::query_eye_region_if_loaded(eye, disp, feather, &elliptical)) {
         const float bw = std::clamp(cfg.DlssNrFoveatedWidth.value_or_default(), 0.20f, 0.90f);
         const float bh = std::clamp(cfg.DlssNrFoveatedHeight.value_or_default(), 0.20f, 0.90f);
-        const float ox = std::clamp(cfg.DlssNrFoveatedOffsetX.value_or_default(), -0.25f, 0.25f);
+        const float rawOx = std::clamp(cfg.DlssNrFoveatedOffsetX.value_or_default(), -0.25f, 0.25f);
+        const float ox = (eye == 1) ? -rawOx : rawOx;
         const float oy = std::clamp(cfg.DlssNrFoveatedOffsetY.value_or_default(), -0.25f, 0.25f);
         const float cu = std::clamp(0.5f + ox, bw * 0.5f, 1.0f - bw * 0.5f);
         const float cv = std::clamp(0.5f + oy, bh * 0.5f, 1.0f - bh * 0.5f);
@@ -1172,6 +1193,55 @@ bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg)
            nr.builtAutoMask == cfg.DlssNrAutoMask.value_or_default();
 }
 
+// Returns true when tuning differs from the built feature AND has settled
+// (or changed on a discrete button like Preset/Style/AutoMask, which rebuilds immediately).
+bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg)
+{
+    if (TuningMatchesFeature(nr, cfg)) {
+        nr.pendingTuningValid = false;
+        return false;
+    }
+    const bool discreteChanged =
+        nr.builtPreset != cfg.DlssNrPreset.value_or_default() ||
+        nr.builtStyle != cfg.DlssNrStyle.value_or_default() ||
+        nr.builtAutoMask != cfg.DlssNrAutoMask.value_or_default();
+    if (discreteChanged) {
+        nr.pendingTuningValid = false;
+        return true;
+    }
+    const unsigned int preset = cfg.DlssNrPreset.value_or_default();
+    const float intensity = cfg.DlssNrIntensity.value_or_default();
+    const unsigned int style = cfg.DlssNrStyle.value_or_default();
+    const float structure = cfg.DlssNrLocalStructure.value_or_default();
+    const float tone = cfg.DlssNrLocalTone.value_or_default();
+    const float skin = cfg.DlssNrSkinStructure.value_or_default();
+    const bool autoMask = cfg.DlssNrAutoMask.value_or_default();
+    if (!nr.pendingTuningValid ||
+        nr.pendingPreset != preset ||
+        nr.pendingIntensity != intensity ||
+        nr.pendingStyle != style ||
+        nr.pendingLocalStructure != structure ||
+        nr.pendingLocalTone != tone ||
+        nr.pendingSkinStructure != skin ||
+        nr.pendingAutoMask != autoMask) {
+        nr.pendingTuningValid = true;
+        nr.pendingPreset = preset;
+        nr.pendingIntensity = intensity;
+        nr.pendingStyle = style;
+        nr.pendingLocalStructure = structure;
+        nr.pendingLocalTone = tone;
+        nr.pendingSkinStructure = skin;
+        nr.pendingAutoMask = autoMask;
+        nr.pendingSinceFrame = g_frames;
+        return false;
+    }
+    if (g_frames >= nr.pendingSinceFrame && (g_frames - nr.pendingSinceFrame) >= kSettleFrames) {
+        nr.pendingTuningValid = false;
+        return true;
+    }
+    return false;
+}
+
 void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg)
 {
     nr.builtPreset = cfg.DlssNrPreset.value_or_default();
@@ -1181,6 +1251,16 @@ void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg)
     nr.builtLocalTone = cfg.DlssNrLocalTone.value_or_default();
     nr.builtSkinStructure = cfg.DlssNrSkinStructure.value_or_default();
     nr.builtAutoMask = cfg.DlssNrAutoMask.value_or_default();
+    nr.pendingTuningValid = false;
+}
+
+void LogCreatePresetReadback(NVSDK_NGX_Parameter* createParams, unsigned int wrotePreset)
+{
+    if (!createParams) return;
+    unsigned int preset = 0;
+    const NVSDK_NGX_Result r = createParams->Get("DLSSNR.Hint.Render.Preset", &preset);
+    LOG_INFO("DLSS-NR create readback DLSSNR.Hint.Render.Preset -> {} (we wrote {}, result 0x{:X})",
+             preset, wrotePreset, (uint32_t) r);
 }
 
 bool FailSecondPass(NrPerHandle& nr, std::string reason)
@@ -1203,7 +1283,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     if (nr.second && nr.second->output) {
         const auto desc = nr.second->output->GetDesc();
         if (desc.Width != workWidth || desc.Height != workHeight || desc.Format != format ||
-            !TuningMatchesFeature(*nr.second, cfg)) ParkSecondPass(nr);
+            ShouldRebuildForTuning(*nr.second, cfg)) ParkSecondPass(nr);
     }
     if (nr.secondFailed) return SecondPassPreparation::failed;
     if (!nr.second) nr.second = std::make_unique<NrModelFeature>();
@@ -1387,9 +1467,9 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
                 list, second.feature, parameters, nr.secondClamp,
                 depth, motion, second.output, width, height, guideWidth, guideHeight,
                 nr.guideDepthInverted ? 1 : 0, second.reset ? 1 : 0,
-                cfg.DlssNrIntensity.value_or_default(), (int)cfg.DlssNrStyle.value_or_default(),
-                cfg.DlssNrLocalStructure.value_or_default(), cfg.DlssNrLocalTone.value_or_default(),
-                cfg.DlssNrSkinStructure.value_or_default(), cfg.DlssNrAutoMask.value_or_default() ? 1 : 0,
+                second.builtIntensity, (int)second.builtStyle,
+                second.builtLocalStructure, second.builtLocalTone,
+                second.builtSkinStructure, second.builtAutoMask ? 1 : 0,
                 mvScaleX, mvScaleY);
             if (result != NVSDK_NGX_Result_Success)
                 return FailSecondPass(nr, std::format("model evaluation failed (0x{:X}, {})",
@@ -1681,7 +1761,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     unsigned motionWidth=lowMotion?width:display.width;
     unsigned motionHeight=lowMotion?height:display.height;
     const auto fullPreWidth = width, fullPreHeight = height;
-    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullPreWidth, fullPreHeight);
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullPreWidth, fullPreHeight, sourceHandleId);
     DlssNr::GuideRegion foveaDepth{}, foveaMotion{};
     if (fovea.active) {
         const unsigned mxOff = static_cast<unsigned>(std::lround(
@@ -1786,7 +1866,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // effect when the feature is rebuilt. TuningMatchesFeature was written to notice that and then
     // never called, which is why every one of these controls appeared to do nothing until something
     // else -- a resolution change -- happened to force a rebuild by accident.
-    const bool tuningChanged = !TuningMatchesFeature(nr, cfg);
+    const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
     if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
     {
@@ -1906,6 +1986,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         nr.height = height;
         nr.reset = true;
         RecordBuiltTuning(nr, cfg);
+        LogCreatePresetReadback(nr.params, nr.builtPreset);
         if (cfg.DlssNrSecondPass.value_or_default())
             static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
                 submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
@@ -2119,10 +2200,10 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
             cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
-            nr.reset ? 1 : 0, cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, modelScaleX, modelScaleY);
+            nr.reset ? 1 : 0, nr.builtIntensity,
+            (int) nr.builtStyle, nr.builtLocalStructure,
+            nr.builtLocalTone, nr.builtSkinStructure,
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
     }
 
 
@@ -2404,7 +2485,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1 || !desc.DepthOrArraySize) {
         FailNrStage("unsupported output surface",sourceHandleId);device->Release();return;
     }
-    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullOutWidth, fullOutHeight);
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullOutWidth, fullOutHeight, sourceHandleId);
     const unsigned int foveaX = fovea.active ? fovea.x : 0u;
     const unsigned int foveaY = fovea.active ? fovea.y : 0u;
     if (fovea.active) {
@@ -2522,7 +2603,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     // effect when the feature is rebuilt. TuningMatchesFeature was written to notice that and then
     // never called, which is why every one of these controls appeared to do nothing until something
     // else -- a resolution change -- happened to force a rebuild by accident.
-    const bool tuningChanged = !TuningMatchesFeature(nr, cfg);
+    const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
     if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
     {
@@ -2627,6 +2708,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         nr.height = height;
         nr.reset = true;
         RecordBuiltTuning(nr, cfg);
+        LogCreatePresetReadback(nr.params, nr.builtPreset);
         if (cfg.DlssNrSecondPass.value_or_default())
             static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
                 submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
@@ -2854,10 +2936,10 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
             cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
-            nr.reset ? 1 : 0, cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, modelScaleX, modelScaleY);
+            nr.reset ? 1 : 0, nr.builtIntensity,
+            (int) nr.builtStyle, nr.builtLocalStructure,
+            nr.builtLocalTone, nr.builtSkinStructure,
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
     }
 
 

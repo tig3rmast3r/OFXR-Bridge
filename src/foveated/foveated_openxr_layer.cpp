@@ -76,6 +76,7 @@ struct LayerGlobals {
     std::unordered_map<XrInstance, std::shared_ptr<InstanceDispatch>> instances;
     std::unordered_map<XrSession, std::shared_ptr<SessionRecord>> sessions;
     XrEyeGeometry geometry{};
+    bool projection_fov_seen{};
     RuntimeConfig config{};
     std::atomic_bool layer_negotiated{false};
     std::atomic_bool eye_tracking_requested{false};
@@ -122,12 +123,19 @@ std::filesystem::path current_layer_directory() noexcept {
     }
 }
 
-void update_eye_fov(int eye, const XrFovf& fov) noexcept {
+void update_eye_fov(int eye, const XrFovf& fov, bool from_projection) noexcept {
     if (eye < 0 || eye > 1) return;
     const EyeOpticalCenter center = optical_center_from_fov(
         fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown);
     if (!center.valid) return;
     std::scoped_lock lock(globals().mutex);
+    // Once xrEndFrame has submitted real projection layers, its per-eye FOV is
+    // the authoritative projection rendered into the swapchain (e.g. Luke Ross
+    // renders symmetrically even when xrLocateViews returns an asymmetric HMD
+    // FOV). Letting xrLocateViews overwrite it back causes optical-center
+    // ping-ponging every frame.
+    if (!from_projection && globals().projection_fov_seen) return;
+    if (from_projection) globals().projection_fov_seen = true;
     globals().geometry.optical[static_cast<std::size_t>(eye)] = center;
     globals().geometry.fov[static_cast<std::size_t>(eye)] = EyeFovAngles{
         fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown, true};
@@ -413,6 +421,9 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_session(XrSession session) {
                 rec = it->second;
                 globals().sessions.erase(it);
             }
+            if (globals().sessions.empty()) {
+                globals().projection_fov_seen = false;
+            }
         }
         if (rec) cleanup_session_gaze(*rec);
         if (!rec || !rec->dispatch || !rec->dispatch->destroy_session) return XR_ERROR_HANDLE_INVALID;
@@ -562,8 +573,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_locate_views(
         if (XR_SUCCEEDED(result) && view_locate_info &&
             view_locate_info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
             views && view_count_output && *view_count_output >= 2 && view_capacity_input >= 2) {
-            update_eye_fov(0, views[0].fov);
-            update_eye_fov(1, views[1].fov);
+            update_eye_fov(0, views[0].fov, false);
+            update_eye_fov(1, views[1].fov, false);
             poll_eye_gaze_if_needed(session, *rec, view_locate_info->displayTime);
         }
         return result;
@@ -584,8 +595,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                 if (!header || header->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
                 const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(header);
                 if (proj->viewCount >= 2 && proj->views) {
-                    update_eye_fov(0, proj->views[0].fov);
-                    update_eye_fov(1, proj->views[1].fov);
+                    update_eye_fov(0, proj->views[0].fov, true);
+                    update_eye_fov(1, proj->views[1].fov, true);
                     break;
                 }
             }
