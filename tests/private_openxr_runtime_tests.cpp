@@ -2939,7 +2939,144 @@ void independent_expired_renewal_test(bool d12) {
     independent_fixture_mode=false;
 }
 
+void independent_steamvr_idle_recovery_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz SteamVR physical clock
+    independent_fixture_mode=true;
+    independent_fixture_buffer=0;
+    {
+        // Model SteamVR 90 Hz: fast xrWaitFrame, ~7P prediction horizon, physical VSync
+        // clock, and SteamVR's ~8P (89ms) xrBeginFrame penalty on XR_FRAME_DISCARDED.
+        Fixture f(d12,true,{},true,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=7*period;
+        f.unblock();
+        std::atomic_uint begin_stalls{};
+        std::atomic_bool inject_one_begin_stall{};
+        std::atomic_uint last_discards{};
+        f.begin_callback=[&](unsigned) {
+            const auto d=f.discarded_clocks.load();
+            const bool discarded=d>last_discards.exchange(d);
+            const bool injected=inject_one_begin_stall.exchange(false);
+            if(discarded || injected) {
+                ++begin_stalls;
+                std::this_thread::sleep_for(std::chrono::nanoseconds(8*period));
+            }
+        };
+        const auto chain=f.make_chain();
+
+        // 1. Seed cadence and held frame.
+        f.write(chain,40);f.begin_virtual();
+        xr_ok(f.submit(chain,1),"seed SteamVR Independent cadence");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"seed frame drains");
+        for(int i=0;i<300 && !f.replayed_ends.load();++i)std::this_thread::sleep_for(1ms);
+        check(f.replayed_ends.load()>0,"idle SteamVR session runs heartbeat replays");
+
+        // 2. Sub-target arrival racing replay_cutoff while copy holds pending_target:
+        // consumer must wait through the short copy instead of failing pin_held into
+        // an un-ended cycle and triggering SteamVR's 89ms XR_FRAME_DISCARDED stall.
+        const auto discards_before_race=f.discarded_clocks.load();
+        const auto empty_before_race=f.empty_ends.load();
+        f.preparation_callback=[](std::uint64_t){std::this_thread::sleep_for(3ms);};
+        for(unsigned k=0;k<6;++k) {
+            std::this_thread::sleep_for(28ms); // ~35 FPS sub-target at 90 Hz
+            f.write(chain,60+k*10);f.begin_virtual();
+            auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+            f.transport->set_next_independent_deadline(ns()+3*period);
+            xr_ok(f.submit(chain,float(2+k),XR_NULL_HANDLE,receipt),"sub-target frame racing replay_cutoff");
+            xr_ok(f.transport->drain(),"sub-target frame drains");
+            check(receipt->outcome.load()==1,"sub-target frame must deliver without expiring");
+        }
+        f.preparation_callback={};
+        check(f.discarded_clocks.load()==discards_before_race,
+            "sub-target arrivals racing replay_cutoff must not abandon begun cycles (XR_FRAME_DISCARDED)");
+        check(f.empty_ends.load()==empty_before_race,
+            "sub-target arrivals must not emit 0-layer black frames");
+
+        // 3. Post-expiry release_serial mismatch: force one prepared+released packet to
+        // expire so held_serials no longer matches endpoint.release_serial, then wait
+        // 30ms (~3 refreshes) before submitting a fresh frame. Consumer must hold the
+        // begun cycle within SteamVR's prediction horizon rather than discarding it.
+        const auto discards_before_exp=f.discarded_clocks.load();
+        const auto empty_before_exp=f.empty_ends.load();
+        const auto expired_before=f.transport->independent_load().expired;
+        {
+            f.write(chain,150);f.begin_virtual();
+            auto exp_receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+            // Set deadline just far enough ahead to pass prepare()/publish() and
+            // release_prepared(), then expire at consumer check.
+            f.preparation_callback=[&](std::uint64_t){std::this_thread::sleep_for(12ms);};
+            f.transport->set_next_independent_deadline(ns()+4'000'000);
+            xr_ok(f.submit(chain,20,XR_NULL_HANDLE,exp_receipt),"late packet that expires after release");
+            xr_ok(f.transport->drain(),"late packet drains");
+            f.preparation_callback={};
+        }
+        std::this_thread::sleep_for(20ms); // sub-target gap (~2 refreshes) while held cannot be replayed
+        f.write(chain,200);f.begin_virtual();
+        auto fresh_receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+        f.transport->set_next_independent_deadline(ns()+3*period);
+        xr_ok(f.submit(chain,21,XR_NULL_HANDLE,fresh_receipt),"fresh frame after post-expiry gap");
+        xr_ok(f.transport->drain(),"fresh frame after post-expiry gap drains");
+        check(fresh_receipt->outcome.load()==1,"fresh frame delivers cleanly after post-expiry gap");
+        check(f.discarded_clocks.load()==discards_before_exp,
+            "post-expiry gap within SteamVR horizon must not trigger XR_FRAME_DISCARDED stall");
+        check(f.empty_ends.load()==empty_before_exp,
+            "post-expiry gap within SteamVR horizon must not emit 0-layer black frames");
+        const auto replays_after_recover=f.replayed_ends.load();
+        for(int i=0;i<300 && f.replayed_ends.load()==replays_after_recover;++i)std::this_thread::sleep_for(1ms);
+        check(f.replayed_ends.load()>replays_after_recover,
+            "delivering a fresh frame restores heartbeat replays");
+
+        // 4. Even a >horizon (~95ms) pause with no reusable held frame must close
+        // cleanly at horizon expiry with zero XR_FRAME_DISCARDED stalls and deliver
+        // the next fresh frame immediately when the game resumes.
+        xr_ok(f.transport->destroy_swapchain(chain),"retire chain so held is unpinnable");
+        const auto chain2=f.make_chain();
+        const auto discards_before_long_pause=f.discarded_clocks.load();
+        std::this_thread::sleep_for(95ms);
+        check(f.discarded_clocks.load()==discards_before_long_pause,
+            "beyond-horizon pause with unpinnable held must not trigger XR_FRAME_DISCARDED");
+        f.write(chain2,210);f.begin_virtual();
+        auto after_pause=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+        f.transport->set_next_independent_deadline(ns()+3*period);
+        xr_ok(f.submit(chain2,22,XR_NULL_HANDLE,after_pause),"frame after beyond-horizon pause");
+        xr_ok(f.transport->drain(),"frame after beyond-horizon pause drains");
+        check(after_pause->outcome.load()==1 && f.pixels.back()==210,
+            "fresh frame delivers cleanly after beyond-horizon pause");
+
+        // 5. If xrBeginFrame itself stalls >= 2P and expires a 90 Hz prediction while
+        // held is unavailable, close the cycle immediately instead of cascading 3x 89ms.
+        xr_ok(f.transport->destroy_swapchain(chain2),"retire chain2 so held is unpinnable");
+        const auto chain3=f.make_chain();
+        const auto stalls_before_inject=begin_stalls.load();
+        const auto empty_before_inject=f.empty_ends.load();
+        inject_one_begin_stall=true;
+        for(int i=0;i<400 && f.empty_ends.load()==empty_before_inject;++i)std::this_thread::sleep_for(1ms);
+        check(f.empty_ends.load()>=empty_before_inject+1,
+            "stalled xrBeginFrame expiring prediction closes immediately via stage 56");
+        check(begin_stalls.load()-stalls_before_inject<=1,
+            "stalled xrBeginFrame must not cascade into repeated 89ms XR_FRAME_DISCARDED loops");
+        std::this_thread::sleep_for(std::chrono::nanoseconds(2*period));
+        f.write(chain3,220);f.begin_virtual();
+        auto after_stall=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+        f.transport->set_next_independent_deadline(ns()+4*period);
+        xr_ok(f.submit(chain3,23,XR_NULL_HANDLE,after_stall),"recovery frame after forced Begin stall");
+        xr_ok(f.transport->drain(),"recovery frame drains");
+        check(after_stall->outcome.load()==1 && f.pixels.back()==220,
+            "fresh frame delivers cleanly after stalled Begin recovery");
+        f.begin_callback={};
+        f.transport->stop();
+        std::printf("Independent SteamVR %s idle/expiry recovery: discards=%u empty=%u expired=%llu PASS\n",
+            d12?"D12":"D11",f.discarded_clocks.load(),f.empty_ends.load(),
+            static_cast<unsigned long long>(f.transport->independent_load().expired-expired_before));
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}

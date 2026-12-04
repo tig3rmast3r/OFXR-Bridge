@@ -1445,12 +1445,11 @@ struct PrivateOpenXrRuntime::Impl {
             held=packet;held_serials.clear();
             for(const auto& lease:packet->leases)held_serials.push_back(destination(*lease.chain).release_serial);
         };
-        const auto pin_held=[&] {
-            std::scoped_lock lock(mutex);
+        const auto held_reusable_locked=[&] {
             // Replaying OSR with a new display time would relabel an image
             // reconstructed for an older head pose. Let the compositor retain
             // its last scene until a fresh, correctly timestamped image arrives.
-            if(stopping || pending || !held || held->content_time || held->leases.size()!=held_serials.size())return false;
+            if(stopping || !prepared.empty() || !held || held->content_time || held->leases.size()!=held_serials.size())return false;
             for(std::size_t i=0;i<held->leases.size();++i) {
                 const auto& chain=held->leases[i].chain;
                 const auto found=chains.find(chain->handle);
@@ -1458,8 +1457,16 @@ struct PrivateOpenXrRuntime::Impl {
                 if(chain->destroying || found==chains.end() || found->second!=chain ||
                     endpoint.pending_target || endpoint.release_serial!=held_serials[i])return false;
             }
+            return true;
+        };
+        const auto pin_held_locked=[&] {
+            if(!held_reusable_locked())return false;
             for(const auto& lease:held->leases){++lease.chain->consumers;++destination(*lease.chain).replay_users;}
             return true;
+        };
+        const auto pin_held=[&] {
+            std::scoped_lock lock(mutex);
+            return pin_held_locked();
         };
         const auto unpin_held=[&] {
             {std::scoped_lock lock(mutex);
@@ -1512,11 +1519,13 @@ struct PrivateOpenXrRuntime::Impl {
                 auto result=clock->result;
                 if(XR_FAILED(result)){if(!stopping)fail(result);break;}
                 XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
-                const auto begin_enter=options.release_on_d11_binding_submit?clock_ns():0;
+                const auto begin_started=clock_ns();
+                const auto begin_enter=options.release_on_d11_binding_submit?begin_started:0;
                 result=options.real.begin(options.real.session,&begin);
                 if(XR_FAILED(result)){if(!stopping)fail(result);break;}
                 begun=true;
                 const auto begun_at=clock_ns();
+                const auto begin_cost=begun_at-begin_started;
                 // Start the next Wait independently of End. An early Begin
                 // must not move the next native Wait ahead of this slot.
                 if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
@@ -1529,10 +1538,10 @@ struct PrivateOpenXrRuntime::Impl {
                 // expired predicted time still closes the window immediately.
                 const auto predicted_qpc=prediction_qpc(prediction);
                 const auto window_start=early_begin?std::max(begun_at,boundary):begun_at;
-                const auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
+                auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
                 independent_cycle_at=cadence.target();
-                const auto cutoff=window-1'250'000; // wake before the final native-entry guard
-                const auto entry_deadline=window-250'000;
+                auto cutoff=window-1'250'000; // wake before the final native-entry guard
+                auto entry_deadline=window-250'000;
                 const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
                 // Blocking Wait supplies runtime pacing, but a prefetched
                 // prediction does not guarantee spacing after a late End.
@@ -1541,8 +1550,22 @@ struct PrivateOpenXrRuntime::Impl {
                 const bool use_grid=cadence.delivered() && last_wait_cost<physical/2;
                 const auto entry_checked=clock_ns();
                 const auto spaced=cadence.entry(entry_checked,use_grid);
-                const auto granted=std::max(early_begin?boundary:std::int64_t{},
+                auto granted=std::max(early_begin?boundary:std::int64_t{},
                     cadence.entry_in_window(entry_checked,use_grid,cutoff));
+                // On SteamVR (physical clock), independent_window_end caps window at
+                // window_start+P even though predicted_qpc is 6-8 refreshes ahead. If
+                // the grid appointment (granted) lands slightly past that 1P cap while
+                // predicted_qpc is still well ahead, extend window to cover granted
+                // instead of discarding this begun cycle (which triggers an 83-89ms
+                // SteamVR XR_FRAME_DISCARDED stall on the next xrBeginFrame).
+                if(granted>=cutoff && has_physical_clock && predicted_qpc &&
+                   *predicted_qpc>granted+1'250'000) {
+                    window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
+                    cutoff=window-1'250'000;
+                    entry_deadline=window-250'000;
+                    granted=std::max(early_begin?boundary:std::int64_t{},
+                        cadence.entry_in_window(entry_checked,use_grid,cutoff));
+                }
                 // A prefetched prediction may be too old for this appointment.
                 // Consume a fresh native cycle without advancing the output
                 // grid or discarding the prepared FIFO head.
@@ -1559,11 +1582,37 @@ struct PrivateOpenXrRuntime::Impl {
                     // Some runtimes (e.g. VDXR/LibOVR) do not advance their
                     // frame index or predictedDisplayTime across repeated
                     // XR_FRAME_DISCARDED cycles without an xrEndFrame, returning
-                    // prev+1ns immediately in a tight spin loop. After a bounded
-                    // discard budget (matching v1006), close the begun cycle with
-                    // a 0-layer xrEndFrame so the runtime can advance, and pace
-                    // retries to at most one refresh period.
-                    if(expired_cycles>=8 || entry_checked-expired_started>=100'000'000) {
+                    // prev+1ns immediately in a tight spin loop. On SteamVR
+                    // (physical clock), back-to-back XR_FRAME_DISCARDED calls
+                    // block inside xrBeginFrame for 6-8 refreshes (~83-89ms),
+                    // which can itself expire a 90 Hz prediction. Close cleanly
+                    // with a safe held replay when possible, or close immediately
+                    // via stage 56 once xrBeginFrame stalled >= 2P.
+                    if(has_physical_clock && prediction.shouldRender && pin_held()) {
+                        auto end=held->info;
+                        auto recovery_time=display_time(prediction);
+                        const auto prev_end=last_end_display.load();
+                        if(prev_end>0 && recovery_time<=prev_end)recovery_time=prev_end+1;
+                        end.displayTime=recovery_time;
+                        const auto entered=clock_ns();
+                        const auto end_result=options.real.end(options.real.session,&end);
+                        begun=false;
+                        unpin_held();
+                        if(XR_SUCCEEDED(end_result)) {
+                            if(recovery_time>prev_end)last_end_display=recovery_time;
+                            if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
+                        } else {
+                            held.reset();
+                            if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
+                               end_result==XR_ERROR_SESSION_NOT_RUNNING) {
+                                if(!stopping)fail(end_result);
+                                break;
+                            }
+                        }
+                        if(expired_cycles>1 && last_wait_cost<physical/2 && !sleep_until(clock_ns()+physical,1'250'000))break;
+                        continue;
+                    }
+                    if(has_physical_clock || expired_cycles>=8 || entry_checked-expired_started>=100'000'000 || begin_cost>=2*physical) {
                         XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
                         empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                         auto recovery_time=display_time(prediction);
@@ -1580,8 +1629,9 @@ struct PrivateOpenXrRuntime::Impl {
                             break;
                         }
                         if(tracing())options.trace(56,0,entry_checked-expired_started,expired_cycles);
-                        if(last_wait_cost<physical/2 && !sleep_until(clock_ns()+physical,1'250'000))break;
-                        expired_cycles=6;expired_started=clock_ns();
+                        if((!has_physical_clock || expired_cycles>1) && last_wait_cost<physical/2 &&
+                           !sleep_until(clock_ns()+physical,1'250'000))break;
+                        if(!has_physical_clock) {expired_cycles=6;expired_started=clock_ns();}
                     }
                     continue;
                 }
@@ -1649,19 +1699,36 @@ struct PrivateOpenXrRuntime::Impl {
                 std::shared_ptr<Packet> packet;
                 const auto ready_wait_start=clock_ns();
                 std::int64_t ready_wait_ns{};
+                auto wait_deadline=readiness_deadline;
+                auto active_window=window;
+                auto active_entry_deadline=entry_deadline;
+                bool idle_recorded=false;
+                bool pinned_replay=false;
                 while(!stopping) {
                     bool waited_this_pass{};
                     for(;;) {
                         {std::scoped_lock lock(mutex);
-                         if(stopping || !prepared.empty() || clock_ns()>=readiness_deadline)break;
+                         if(stopping || !prepared.empty())break;
+                         if(clock_ns()>=wait_deadline) {
+                             // replay_cutoff exists only to keep a safe heartbeat
+                             // replay inside SteamVR's compositor_render_start
+                             // margin. If held cannot be pinned right now (e.g. a
+                             // fresh packet owns pending_target and is ~0.2ms from
+                             // prepared, or held is OSR/unreusable), keep waiting
+                             // up to cutoff instead of abandoning this begun cycle.
+                             if(wait_deadline<cutoff && !held_reusable_locked()) {
+                                 wait_deadline=cutoff;
+                                 if(clock_ns()>=wait_deadline)break;
+                             } else break;
+                         }
                          ResetEvent(independent_ready);}
-                        const auto left=readiness_deadline-clock_ns();if(left<=0)break;
+                        const auto left=wait_deadline-clock_ns();if(left<=0)break;
                         waited_this_pass=true;
                         // Finish within the existing native window. A coarse
                         // timer must not hide a ready image in its last 1ms.
-                        const auto fine_window=readiness_deadline>cutoff?1'000'000:0;
+                        const auto fine_window=wait_deadline>cutoff && wait_deadline==readiness_deadline?1'000'000:0;
                         if(left<=fine_window) {
-                            while(!stopping && clock_ns()<readiness_deadline &&
+                            while(!stopping && clock_ns()<wait_deadline &&
                                   WaitForSingleObject(independent_ready,0)!=WAIT_OBJECT_0)YieldProcessor();
                             continue;
                         }
@@ -1672,7 +1739,47 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     if(waited_this_pass)ready_wait_ns=std::max(ready_wait_ns,clock_ns()-ready_wait_start);
                     {std::scoped_lock lock(mutex);
-                     if(stopping || prepared.empty() || clock_ns()>=entry_deadline)break;
+                     if(stopping)break;
+                     const auto now=clock_ns();
+                     if(now>=active_entry_deadline) {
+                         if(has_physical_clock && prediction.shouldRender && predicted_qpc &&
+                            active_entry_deadline<*predicted_qpc-250'000 && now<*predicted_qpc-250'000) {
+                             active_window=*predicted_qpc;
+                             active_entry_deadline=*predicted_qpc-250'000;
+                         } else break;
+                     }
+                     if(prepared.empty()) {
+                         const bool replay_budget=readiness_deadline==replay_cutoff || now<replay_cutoff;
+                         if(replay_budget && prediction.shouldRender && now<active_entry_deadline && pin_held_locked()) {
+                             pinned_replay=true;
+                             break;
+                         }
+                         if(wait_deadline<cutoff && now<cutoff) {
+                             wait_deadline=cutoff;
+                             continue;
+                         }
+                         // On SteamVR (physical clock), abandoning a begun cycle
+                         // without xrEndFrame triggers a 6-8 refresh (~83-89ms)
+                         // stall on the next xrBeginFrame (XR_FRAME_DISCARDED).
+                         // When held cannot be replayed (e.g. post-expiry serial
+                         // advance or OSR), keep this begun cycle open until a
+                         // fresh image arrives or the prediction horizon ends.
+                         if(has_physical_clock && prediction.shouldRender && predicted_qpc) {
+                             const auto horizon_cutoff=*predicted_qpc-1'250'000;
+                             if(wait_deadline<horizon_cutoff && now<horizon_cutoff) {
+                                 if(!idle_recorded) {
+                                     ++independent_idle_count;
+                                     if(options.trace)options.trace(68,0,now,reserve.reserve());
+                                     idle_recorded=true;
+                                 }
+                                 wait_deadline=horizon_cutoff;
+                                 active_window=*predicted_qpc;
+                                 active_entry_deadline=*predicted_qpc-250'000;
+                                 continue;
+                             }
+                         }
+                         break;
+                     }
                      packet=std::move(prepared.front());prepared.pop_front();}
                     if(readiness_deadline>cutoff && packet->prepared_at>=cutoff && tracing())
                         options.trace(106,packet->sequence,packet->prepared_at,window);
@@ -1714,19 +1821,20 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     retire_expired(packet);packet.reset();
                 }
-                if(XR_FAILED(result))break;
-                if(stopping)break;
+                if(XR_FAILED(result)){if(pinned_replay)unpin_held();break;}
+                if(stopping){if(pinned_replay)unpin_held();break;}
                 if(!packet) {
-                    ++independent_idle_count;
-                    if(options.trace)options.trace(68,0,clock_ns(),reserve.reserve());
+                    if(!idle_recorded) {
+                        ++independent_idle_count;
+                        if(options.trace)options.trace(68,0,clock_ns(),reserve.reserve());
+                    }
                     // Keep the runtime scene alive without claiming a new
                     // image. Reuse only the exact last released pixels/poses;
-                    // any pending copy, new release or destroyed owner vetoes
+                    // any pending target, new release or destroyed owner vetoes
                     // replay. Pins prevent concurrent overwrite/destruction.
                     // The extended guided window is for a fresh image only.
                     // A heartbeat must retain its original setup budget.
-                    const bool replay_budget=readiness_deadline==replay_cutoff || clock_ns()<replay_cutoff;
-                    if(replay_budget && prediction.shouldRender && clock_ns()<entry_deadline && pin_held()) {
+                    if(pinned_replay) {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
                         result=options.real.end(options.real.session,&end);begun=false;
@@ -1734,6 +1842,28 @@ struct PrivateOpenXrRuntime::Impl {
                         unpin_held();
                         if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
                         if(XR_FAILED(result))held.reset();
+                    } else if(has_physical_clock && prediction.shouldRender && predicted_qpc &&
+                              clock_ns()>=*predicted_qpc-1'250'000) {
+                        // We held this SteamVR begun cycle across its entire
+                        // prediction horizon with no fresh image and no reusable
+                        // held image. Close it cleanly before the next xrBeginFrame
+                        // so SteamVR does not stall 6-8 refreshes on XR_FRAME_DISCARDED.
+                        XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
+                        empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                        auto recovery_time=display_time(prediction);
+                        const auto prev_end=last_end_display.load();
+                        if(prev_end>0 && recovery_time<=prev_end)recovery_time=prev_end+1;
+                        empty.displayTime=recovery_time;
+                        const auto end_result=options.real.end(options.real.session,&empty);
+                        begun=false;
+                        if(XR_SUCCEEDED(end_result)) {
+                            if(recovery_time>prev_end)last_end_display=recovery_time;
+                        } else if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
+                                  end_result==XR_ERROR_SESSION_NOT_RUNNING) {
+                            if(!stopping)fail(end_result);
+                            break;
+                        }
+                        if(tracing())options.trace(56,0,clock_ns()-begun_at,0);
                     }
                     continue;
                 }
@@ -1741,7 +1871,12 @@ struct PrivateOpenXrRuntime::Impl {
                 // The empty-queue wake cutoff leaves time for a safe replay.
                 // A smaller final guard protects the actual native call edge;
                 // testing the exact window can pass then enter after prediction.
-                if(clock_ns()>=entry_deadline) {retire_expired(packet);continue;}
+                if(clock_ns()>=active_entry_deadline && has_physical_clock && prediction.shouldRender &&
+                   predicted_qpc && active_entry_deadline<*predicted_qpc-250'000) {
+                    active_window=*predicted_qpc;
+                    active_entry_deadline=*predicted_qpc-250'000;
+                }
+                if(clock_ns()>=active_entry_deadline) {retire_expired(packet);continue;}
                 auto end=packet->info;
                 // OSR has already reconstructed both eyes for content_time.
                 // SteamVR must reproject from that pose instant even when the
@@ -1804,7 +1939,7 @@ struct PrivateOpenXrRuntime::Impl {
                     options.trace(65,packet->sequence,cap,physical*cap);
                     options.trace(67,packet->sequence,packet->independent_due+reserve.reserve(),entered);
                     options.trace(71,packet->sequence,cadence.target(),cadence.lead());
-                    options.trace(72,packet->sequence,window,entered);
+                    options.trace(72,packet->sequence,active_window,entered);
                     if(packet->recovery.protect_next_output)
                         options.trace(97,packet->sequence,std::max(std::int64_t{},granted-entry_checked),use_grid?1:0);
                     if(granted<spaced)options.trace(98,packet->sequence,spaced,cutoff);
