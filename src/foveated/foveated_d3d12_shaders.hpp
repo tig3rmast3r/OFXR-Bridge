@@ -48,13 +48,14 @@ struct FoveatedPipelines {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pack_center_pso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pack_mv_full_pso;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> downsample_periph_pso;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pack_aux_pso;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> composite_rs;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> composite_pso;
 
     [[nodiscard]] bool valid() const noexcept {
         return pack_rs && pack_center_pso && pack_mv_full_pso &&
-               downsample_periph_pso && composite_rs && composite_pso;
+               downsample_periph_pso && pack_aux_pso && composite_rs && composite_pso;
     }
 };
 

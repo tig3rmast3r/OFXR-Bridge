@@ -13,13 +13,14 @@ struct FoveatedD3D11Pipelines {
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> pack_center_cs;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> pack_mv_full_cs;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> downsample_periph_cs;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> pack_aux_cs;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> composite_cs;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_sampler;
     Microsoft::WRL::ComPtr<ID3D11Buffer> pack_cb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> composite_cb;
 
     [[nodiscard]] bool valid() const noexcept {
-        return pack_center_cs && pack_mv_full_cs && downsample_periph_cs &&
+        return pack_center_cs && pack_mv_full_cs && downsample_periph_cs && pack_aux_cs &&
                composite_cs && linear_clamp_sampler && pack_cb && composite_cb;
     }
 };

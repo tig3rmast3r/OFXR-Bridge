@@ -656,7 +656,7 @@ void register_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_
         std::scoped_lock lock(s.mutex);
         s.features[handle] = f;
     }
-    if (type == NVSDK_NGX_Feature_SuperSampling) {
+    if (type == NVSDK_NGX_Feature_SuperSampling || type == NVSDK_NGX_Feature_RayReconstruction) {
         if (const auto* fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
             foveated::SourceFeatureInfo finfo{};
             finfo.handle_id = f.identity;
@@ -666,6 +666,17 @@ void register_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_
             finfo.height = f.height;
             finfo.out_width = f.out_width;
             finfo.out_height = f.out_height;
+            finfo.is_ray_reconstruction = (type == NVSDK_NGX_Feature_RayReconstruction);
+            if (finfo.is_ray_reconstruction && p) {
+                int dm = 1; UINT rm = 0, hwd = 1;
+                const bool dm_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode", &dm));
+                const bool rm_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode", &rm));
+                const bool hw_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth", &hwd));
+                finfo.rr_denoise_mode = dm;
+                finfo.rr_roughness_mode = rm;
+                finfo.rr_use_hw_depth = hwd;
+                finfo.rr_params_known = dm_ok || rm_ok || hw_ok;
+            }
             int pq{};
             if (p && NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue, &pq))) {
                 finfo.perf_quality = pq;
@@ -916,14 +927,17 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
         auto& s = state();
         std::scoped_lock lock(s.mutex);
         auto it = s.features.find(handle);
-        if (it == s.features.end() && Slot == 0 && s.modules[Slot].typed) {
-            auto recovered = creation_feature(NVSDK_NGX_Feature_SuperSampling, const_cast<NVSDK_NGX_Parameter*>(p));
+        if (it == s.features.end() && (Slot == 0 || Slot == 1) && s.modules[Slot].typed) {
+            const auto rec_type = (Slot == 0) ? NVSDK_NGX_Feature_SuperSampling : NVSDK_NGX_Feature_RayReconstruction;
+            auto recovered = creation_feature(rec_type, const_cast<NVSDK_NGX_Parameter*>(p));
             if (recovered.flags_known) {
                 recovered.identity = native_ingress::allocate_handle_key();
                 it = s.features.emplace(handle, std::move(recovered)).first;
             }
         }
-        if (it != s.features.end() && it->second.type == NVSDK_NGX_Feature_SuperSampling) {
+        if (it != s.features.end() &&
+            (it->second.type == NVSDK_NGX_Feature_SuperSampling ||
+             it->second.type == NVSDK_NGX_Feature_RayReconstruction)) {
             feature = it->second;
             is_sr = true;
         }
@@ -955,6 +969,7 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
     finfo.height = feature.height;
     finfo.out_width = feature.out_width;
     finfo.out_height = feature.out_height;
+    finfo.is_ray_reconstruction = (feature.type == NVSDK_NGX_Feature_RayReconstruction);
     finfo.luke_detected = false;
     finfo.eye_hint = foveated::lookup_stream_eye(stream_key);
 

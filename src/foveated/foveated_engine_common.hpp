@@ -6,6 +6,7 @@
 
 #include <dxgiformat.h>
 #include <nvsdk_ngx_defs.h>
+#include <nvsdk_ngx_defs_dlssd.h>
 #include <nvsdk_ngx_params.h>
 #include <windows.h>
 
@@ -178,6 +179,136 @@ static_assert(sizeof(CompositeConstants) == 24 * 4);
         return DXGI_FORMAT_B8G8R8A8_UNORM;
     default:
         return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// Generic SRV/UAV format mapping for Ray Reconstruction auxiliary 2D G-buffers
+// (albedo, normals, roughness, hit distances, ray directions, specular MV, masks).
+[[nodiscard]] inline DXGI_FORMAT srv_uav_format_for_rr_aux(DXGI_FORMAT fmt) noexcept {
+    switch (fmt) {
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:   return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:   return DXGI_FORMAT_R16G16B16A16_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_SNORM:   return DXGI_FORMAT_R16G16B16A16_SNORM;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:   return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R11G11B10_FLOAT:      return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:    return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:  return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_SNORM:       return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:  return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+    case DXGI_FORMAT_R32G32_FLOAT:         return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+    case DXGI_FORMAT_R16G16_FLOAT:         return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R16G16_UNORM:         return DXGI_FORMAT_R16G16_UNORM;
+    case DXGI_FORMAT_R16G16_SNORM:         return DXGI_FORMAT_R16G16_SNORM;
+    case DXGI_FORMAT_R8G8_TYPELESS:
+    case DXGI_FORMAT_R8G8_UNORM:           return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R8G8_SNORM:           return DXGI_FORMAT_R8G8_SNORM;
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:            return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_R16_FLOAT:            return DXGI_FORMAT_R16_FLOAT;
+    case DXGI_FORMAT_R16_UNORM:            return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_R16_SNORM:            return DXGI_FORMAT_R16_SNORM;
+    case DXGI_FORMAT_R8_TYPELESS:
+    case DXGI_FORMAT_R8_UNORM:             return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R8_SNORM:             return DXGI_FORMAT_R8_SNORM;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+struct RrAuxParamDesc {
+    const char* resource_key;
+    const char* subrect_x_key;
+    const char* subrect_y_key;
+};
+
+inline constexpr std::array<RrAuxParamDesc, 26> kRrAuxParams{{
+    {NVSDK_NGX_Parameter_DiffuseAlbedo, NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_DiffuseAlbedo_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_SpecularAlbedo, NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_SpecularAlbedo_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_GBuffer_Normals, NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_Normals_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_GBuffer_Roughness, NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_Input_Roughness_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_GBuffer_SpecularMvec, nullptr, nullptr},
+    {NVSDK_NGX_Parameter_GBuffer_Emissive, nullptr, nullptr},
+    {NVSDK_NGX_Parameter_DLSSD_ReflectedAlbedo, NVSDK_NGX_Parameter_DLSSD_ReflectedAlbedo_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ReflectedAlbedo_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance, NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_DiffuseHitDistance_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_SpecularHitDistance_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirection, NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirection_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirection_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_SpecularRayDirection, NVSDK_NGX_Parameter_DLSSD_SpecularRayDirection_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_SpecularRayDirection_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirectionHitDistance, NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirectionHitDistance_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_DiffuseRayDirectionHitDistance_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_SpecularRayDirectionHitDistance, NVSDK_NGX_Parameter_DLSSD_SpecularRayDirectionHitDistance_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_SpecularRayDirectionHitDistance_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ResponsivityMask, NVSDK_NGX_Parameter_DLSSD_ResponsivityMask_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ResponsivityMask_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_Alpha, NVSDK_NGX_Parameter_DLSSD_Alpha_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_Alpha_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles, NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorBeforeParticles_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorAfterParticles, NVSDK_NGX_Parameter_DLSSD_ColorAfterParticles_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorAfterParticles_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency, NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorAfterTransparency, NVSDK_NGX_Parameter_DLSSD_ColorAfterTransparency_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorAfterTransparency_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog, NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorBeforeFog_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ColorAfterFog, NVSDK_NGX_Parameter_DLSSD_ColorAfterFog_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ColorAfterFog_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide, NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ScreenSpaceSubsurfaceScatteringGuide_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_ScreenSpaceRefractionGuide, NVSDK_NGX_Parameter_DLSSD_ScreenSpaceRefractionGuide_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_ScreenSpaceRefractionGuide_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide, NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide_Subrect_Base_X, NVSDK_NGX_Parameter_DLSSD_DepthOfFieldGuide_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSS_TransparencyLayer, NVSDK_NGX_Parameter_DLSS_TransparencyLayer_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_TransparencyLayer_Subrect_Base_Y},
+    {NVSDK_NGX_Parameter_DLSS_DisocclusionMask, NVSDK_NGX_Parameter_DLSS_DisocclusionMask_Subrect_Base_X, NVSDK_NGX_Parameter_DLSS_DisocclusionMask_Subrect_Base_Y},
+}};
+inline constexpr std::size_t kRrAuxCount = kRrAuxParams.size();
+
+inline void apply_rr_preset_hints(NVSDK_NGX_Parameter* params, std::uint32_t ngx_rr_preset) noexcept {
+    if (!params) return;
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, ngx_rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, ngx_rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, ngx_rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, ngx_rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance, ngx_rr_preset);
+    params->Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality, ngx_rr_preset);
+}
+
+inline void copy_rr_create_params(NVSDK_NGX_Parameter* params, const SourceFeatureInfo& meta) noexcept {
+    if (!params) return;
+    params->Set(NVSDK_NGX_Parameter_DLSS_Denoise_Mode,
+        meta.rr_params_known ? meta.rr_denoise_mode : static_cast<int>(NVSDK_NGX_DLSS_Denoise_Mode_DLUnified));
+    params->Set(NVSDK_NGX_Parameter_DLSS_Roughness_Mode,
+        meta.rr_params_known ? meta.rr_roughness_mode : static_cast<std::uint32_t>(NVSDK_NGX_DLSS_Roughness_Mode_Unpacked));
+    params->Set(NVSDK_NGX_Parameter_Use_HW_Depth,
+        meta.rr_params_known ? meta.rr_use_hw_depth : static_cast<std::uint32_t>(NVSDK_NGX_DLSS_Depth_Type_HW));
+}
+
+inline void set_zero_rr_subrects(NVSDK_NGX_Parameter* dst) noexcept {
+    if (!dst) return;
+    for (const auto& aux : kRrAuxParams) {
+        if (aux.subrect_x_key) dst->Set(aux.subrect_x_key, 0u);
+        if (aux.subrect_y_key) dst->Set(aux.subrect_y_key, 0u);
+    }
+}
+
+inline void copy_rr_matrices(
+    NVSDK_NGX_Parameter* dst,
+    const NVSDK_NGX_Parameter* src,
+    float crop_u0, float crop_v0, float crop_u1, float crop_v1,
+    bool apply_crop,
+    float out_view_to_clip[16]) noexcept {
+    if (!dst || !src) return;
+    void* w2v = nullptr;
+    if (NVSDK_NGX_SUCCEED(src->Get(NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, &w2v)) && w2v) {
+        dst->Set(NVSDK_NGX_Parameter_DLSS_WORLD_TO_VIEW_MATRIX, w2v);
+    }
+    void* v2c = nullptr;
+    if (NVSDK_NGX_SUCCEED(src->Get(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, &v2c)) && v2c) {
+        if (apply_crop && out_view_to_clip) {
+            crop_projection_matrix_for_subrect(
+                static_cast<const float*>(v2c), crop_u0, crop_v0, crop_u1, crop_v1, out_view_to_clip);
+            dst->Set(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, static_cast<void*>(out_view_to_clip));
+        } else {
+            dst->Set(NVSDK_NGX_Parameter_DLSS_VIEW_TO_CLIP_MATRIX, v2c);
+        }
     }
 }
 

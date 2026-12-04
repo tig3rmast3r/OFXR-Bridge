@@ -1,4 +1,5 @@
 #include "foveated_d3d12_shaders.hpp"
+#include "foveated_engine_common.hpp"
 #include "foveated_openxr_layer.hpp"
 
 #include "xrfg/foveated_dlss.hpp"
@@ -31,7 +32,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT kHeapSlices = 128;
+constexpr UINT kHeapSlices = 256;
 constexpr UINT kDescriptorsPerSlice = 16;
 constexpr UINT kTotalDescriptors = kHeapSlices * kDescriptorsPerSlice;
 constexpr std::uint64_t kRetireDelayEvals = 24;
@@ -400,6 +401,7 @@ struct SubFeature {
     int created_flags{};
     int created_perf_quality{};
     std::uint32_t created_preset{};
+    bool created_is_rr{};
     bool needs_reset{true};
 
     TrackedTex scratch_color;
@@ -407,18 +409,20 @@ struct SubFeature {
     TrackedTex scratch_mv;
     TrackedTex scratch_bias;
     TrackedTex scratch_output;
+    std::array<TrackedTex, common::kRrAuxCount> scratch_rr_aux;
+    float cropped_view_to_clip[16]{};
 
     bool matches_contract(
         std::uint32_t in_w, std::uint32_t in_h,
         std::uint32_t out_w, std::uint32_t out_h,
-        int flags, int perf_quality, std::uint32_t preset) const noexcept {
+        int flags, int perf_quality, std::uint32_t preset, bool is_rr) const noexcept {
         // Allow DRS render dims <= created_in dims without recreating the feature.
         return handle && params &&
                in_w <= created_in_w && in_h <= created_in_h &&
                in_w >= (created_in_w / 2u) && in_h >= (created_in_h / 2u) &&
                out_w == created_out_w && out_h == created_out_h &&
                flags == created_flags && perf_quality == created_perf_quality &&
-               preset == created_preset;
+               preset == created_preset && created_is_rr == is_rr;
     }
 
     void retire(std::deque<RetiredItem>& queue, std::uint64_t eval_index) noexcept {
@@ -432,10 +436,12 @@ struct SubFeature {
         scratch_mv.retire_into(item.resources);
         scratch_bias.retire_into(item.resources);
         scratch_output.retire_into(item.resources);
+        for (auto& aux : scratch_rr_aux) aux.retire_into(item.resources);
         handle = nullptr;
         release_fn = nullptr;
         params = nullptr;
         created_in_w = created_in_h = created_out_w = created_out_h = 0;
+        created_is_rr = false;
         needs_reset = true;
         if (item.ngx_handle || item.ngx_params || !item.resources.empty()) {
             queue.push_back(std::move(item));
@@ -813,9 +819,10 @@ bool ensure_subfeature(
     bool need_input_scratch,
     bool need_bias_scratch,
     bool mv_low_res,
+    const SourceFeatureInfo& meta,
     bool* out_created = nullptr) noexcept {
     if (out_created) *out_created = false;
-    if (!sub.matches_contract(in_w, in_h, out_w, out_h, flags, perf_quality, ngx_preset)) {
+    if (!sub.matches_contract(in_w, in_h, out_w, out_h, flags, perf_quality, ngx_preset, meta.is_ray_reconstruction)) {
         if (out_created) *out_created = true;
         sub.retire(s.retired, s.eval_counter);
 
@@ -831,10 +838,18 @@ bool ensure_subfeature(
         params->Set(NVSDK_NGX_Parameter_PerfQualityValue, perf_quality);
         params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
         params->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 0);
-        apply_preset_hints(params, ngx_preset);
+        if (meta.is_ray_reconstruction) {
+            common::copy_rr_create_params(params, meta);
+            common::apply_rr_preset_hints(params, ngx_preset);
+        } else {
+            apply_preset_hints(params, ngx_preset);
+        }
 
         NVSDK_NGX_Handle* created = nullptr;
-        const int res = ngx.create(list, NVSDK_NGX_Feature_SuperSampling, params, &created);
+        const int feat_type = meta.is_ray_reconstruction
+            ? static_cast<int>(NVSDK_NGX_Feature_RayReconstruction)
+            : static_cast<int>(NVSDK_NGX_Feature_SuperSampling);
+        const int res = ngx.create(list, feat_type, params, &created);
         if (NVSDK_NGX_FAILED(res) || !created) {
             diag_log(s, "subfeature_create_failed", static_cast<std::uint32_t>(res),
                 (std::uint64_t(in_w) << 32) | in_h, (std::uint64_t(out_w) << 32) | out_h);
@@ -851,6 +866,7 @@ bool ensure_subfeature(
         sub.created_flags = flags;
         sub.created_perf_quality = perf_quality;
         sub.created_preset = ngx_preset;
+        sub.created_is_rr = meta.is_ray_reconstruction;
         sub.needs_reset = true;
         diag_log(s, "subfeature_created", ngx_preset,
             (std::uint64_t(in_w) << 32) | in_h, (std::uint64_t(out_w) << 32) | out_h);
@@ -1184,6 +1200,20 @@ bool d3d12_evaluate(
                 meta.perf_quality = it->second.perf_quality;
                 meta.perf_quality_known = true;
             }
+            if (!meta.is_ray_reconstruction && it->second.is_ray_reconstruction) {
+                meta.is_ray_reconstruction = true;
+            }
+            if (!meta.rr_params_known && it->second.rr_params_known) {
+                meta.rr_denoise_mode = it->second.rr_denoise_mode;
+                meta.rr_roughness_mode = it->second.rr_roughness_mode;
+                meta.rr_use_hw_depth = it->second.rr_use_hw_depth;
+                meta.rr_params_known = true;
+            }
+        }
+        if (meta.is_ray_reconstruction &&
+            get_or<ID3D12Resource*>(caller_params, NVSDK_NGX_Parameter_DLSSD_OutputAlpha, nullptr) != nullptr) {
+            set_fallback_status(s, "Fallback: RR OutputAlpha pass not foveated");
+            return false;
         }
 
         const bool hdr = meta.flags_known && (meta.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
@@ -1462,9 +1492,13 @@ bool d3d12_evaluate(
                 return false;
             }
 
-            const std::uint32_t center_ngx_preset = center_preset_to_ngx(lane.committed_center_preset);
+            const std::uint32_t center_ngx_preset = meta.is_ray_reconstruction
+                ? rr_center_preset_to_ngx(lane.committed_center_preset)
+                : center_preset_to_ngx(lane.committed_center_preset);
             const bool run_periph_dlss = lane.committed_periph_preset > 0;
-            const std::uint32_t periph_ngx_preset = periphery_preset_to_ngx(lane.committed_periph_preset);
+            const std::uint32_t periph_ngx_preset = meta.is_ray_reconstruction
+                ? rr_periphery_preset_to_ngx(lane.committed_periph_preset)
+                : periphery_preset_to_ngx(lane.committed_periph_preset);
 
             bool created_center = false;
             if (!ensure_subfeature(
@@ -1473,8 +1507,10 @@ bool d3d12_evaluate(
                     layout.center_out_w, layout.center_out_h,
                     create_flags, perf_quality, center_ngx_preset,
                     meta.creation_node_mask, meta.visibility_node_mask,
-                    mv_scratch_fmt, true, use_bias, mv_low_res, &created_center)) {
-                set_fallback_status(s, "Fallback: center DLSS feature creation failed");
+                    mv_scratch_fmt, true, use_bias, mv_low_res, meta, &created_center)) {
+                set_fallback_status(s, meta.is_ray_reconstruction
+                    ? "Fallback: center DLSS RR feature creation failed"
+                    : "Fallback: center DLSS feature creation failed");
                 return false;
             }
             if (created_center) lane.has_prev_crop = false;
@@ -1493,8 +1529,10 @@ bool d3d12_evaluate(
                         layout.periph_out_w, layout.periph_out_h,
                         create_flags, perf_quality, periph_ngx_preset,
                         meta.creation_node_mask, meta.visibility_node_mask,
-                        mv_scratch_fmt, periph_needs_pack, use_bias && periph_needs_pack, mv_low_res, &created_periph)) {
-                    set_fallback_status(s, "Fallback: periphery DLSS feature creation failed");
+                        mv_scratch_fmt, periph_needs_pack, use_bias && periph_needs_pack, mv_low_res, meta, &created_periph)) {
+                    set_fallback_status(s, meta.is_ray_reconstruction
+                        ? "Fallback: periphery DLSS RR feature creation failed"
+                        : "Fallback: periphery DLSS feature creation failed");
                     return false;
                 }
                 if (created_periph || lane.periph.needs_reset) any_created_or_reset = true;
@@ -1732,6 +1770,87 @@ bool d3d12_evaluate(
                 }
             }
 
+            // --- Step 2b: Optional Ray Reconstruction auxiliary G-buffer pack ---
+            auto pack_rr_aux_set = [&](SubFeature& sub, std::uint32_t dst_w, std::uint32_t dst_h,
+                                       std::uint32_t base_rel_x, std::uint32_t base_rel_y,
+                                       std::uint32_t src_ext_w, std::uint32_t src_ext_h,
+                                       bool downsample) -> bool {
+                std::vector<ComPtr<ID3D12Resource>> retire_bag;
+                for (std::size_t i = 0; i < common::kRrAuxCount; ++i) {
+                    const auto& desc = common::kRrAuxParams[i];
+                    ID3D12Resource* src_aux = get_or<ID3D12Resource*>(caller_params, desc.resource_key, nullptr);
+                    if (!src_aux) {
+                        sub.params->Set(desc.resource_key, static_cast<ID3D12Resource*>(nullptr));
+                        continue;
+                    }
+                    const auto ad = src_aux->GetDesc();
+                    if (ad.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ad.DepthOrArraySize != 1 || ad.SampleDesc.Count != 1) {
+                        return false;
+                    }
+                    const DXGI_FORMAT fmt = common::srv_uav_format_for_rr_aux(ad.Format);
+                    if (fmt == DXGI_FORMAT_UNKNOWN) return false;
+                    if (FAILED(sub.scratch_rr_aux[i].ensure(dev_out.Get(), dst_w, dst_h, fmt, retire_bag))) {
+                        return false;
+                    }
+                    sub.scratch_rr_aux[i].transition(list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+                    const std::uint32_t ax = desc.subrect_x_key ? get_or<std::uint32_t>(caller_params, desc.subrect_x_key, 0u) : c_sub_x;
+                    const std::uint32_t ay = desc.subrect_y_key ? get_or<std::uint32_t>(caller_params, desc.subrect_y_key, 0u) : c_sub_y;
+                    const UINT slice = s.dev_ctx.allocate_slice();
+                    create_tex_srv(dev_out.Get(), src_aux, fmt, s.dev_ctx.cpu_handle(slice, 0));
+                    create_null_srv(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 1), DXGI_FORMAT_R8_UNORM);
+                    create_null_srv(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 2), DXGI_FORMAT_R8_UNORM);
+                    create_null_srv(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 3), DXGI_FORMAT_R8_UNORM);
+                    create_tex_uav(dev_out.Get(), sub.scratch_rr_aux[i].resource.Get(), fmt, s.dev_ctx.cpu_handle(slice, 4));
+                    create_null_uav(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 5), DXGI_FORMAT_R8_UNORM);
+                    create_null_uav(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 6), DXGI_FORMAT_R8_UNORM);
+                    create_null_uav(dev_out.Get(), s.dev_ctx.cpu_handle(slice, 7), DXGI_FORMAT_R8_UNORM);
+
+                    PackConstants apc{};
+                    apc.dst_size[0] = dst_w;
+                    apc.dst_size[1] = dst_h;
+                    apc.src_color_origin[0] = ax + base_rel_x;
+                    apc.src_color_origin[1] = ay + base_rel_y;
+                    apc.src_color_extent[0] = src_ext_w;
+                    apc.src_color_extent[1] = src_ext_h;
+                    apc.src_color_max[0] = static_cast<std::uint32_t>(ad.Width) - 1u;
+                    apc.src_color_max[1] = static_cast<std::uint32_t>(ad.Height) - 1u;
+                    apc.flags = downsample ? 4u : 0u;
+
+                    list->SetComputeRootSignature(s.dev_ctx.pipelines.pack_rs.Get());
+                    list->SetPipelineState(s.dev_ctx.pipelines.pack_aux_pso.Get());
+                    list->SetComputeRoot32BitConstants(0, sizeof(PackConstants) / 4u, &apc, 0);
+                    list->SetComputeRootDescriptorTable(1, s.dev_ctx.gpu_handle(slice, 0));
+                    list->SetComputeRootDescriptorTable(2, s.dev_ctx.gpu_handle(slice, 4));
+                    list->Dispatch((dst_w + 7u) / 8u, (dst_h + 7u) / 8u, 1u);
+
+                    sub.scratch_rr_aux[i].transition(list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    sub.params->Set(desc.resource_key, sub.scratch_rr_aux[i].resource.Get());
+                }
+                if (!retire_bag.empty()) {
+                    RetiredItem item{};
+                    item.retire_after_eval = s.eval_counter + kRetireDelayEvals;
+                    item.resources = std::move(retire_bag);
+                    s.retired.push_back(std::move(item));
+                }
+                return true;
+            };
+
+            if (meta.is_ray_reconstruction) {
+                if (!pack_rr_aux_set(lane.center, layout.center_render_w, layout.center_render_h,
+                        rel_rx, rel_ry, layout.center_render_w, layout.center_render_h, false)) {
+                    set_fallback_status(s, "Fallback: unsupported D3D12 RR G-buffer format");
+                    return false;
+                }
+                if (run_periph_dlss && periph_needs_pack) {
+                    if (!pack_rr_aux_set(lane.periph, layout.periph_render_w, layout.periph_render_h,
+                            eye_rel_x, eye_rel_y, layout.eye_render_w, layout.eye_render_h, true)) {
+                        set_fallback_status(s, "Fallback: unsupported D3D12 periphery RR G-buffer format");
+                        return false;
+                    }
+                }
+            }
+
             // --- Step 3: Evaluate Center DLSS ---
             lane.center.scratch_color.transition(list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             lane.center.scratch_depth.transition(list, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1748,10 +1867,18 @@ bool d3d12_evaluate(
                 cp->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
                     use_bias ? lane.center.scratch_bias.resource.Get() : nullptr);
                 set_zero_subrects(cp, layout.center_render_w, layout.center_render_h);
+                if (meta.is_ray_reconstruction) {
+                    common::set_zero_rr_subrects(cp);
+                    common::copy_rr_matrices(cp, caller_params,
+                        layout.eval_u0, layout.eval_v0, layout.eval_u1, layout.eval_v1,
+                        true, lane.center.cropped_view_to_clip);
+                }
                 copy_eval_scalars(cp, caller_params, 1.0f, 1.0f, 1.0f, 1.0f, lane.center.needs_reset);
                 const int cr = ngx->evaluate(list, lane.center.handle, cp, nullptr);
                 if (NVSDK_NGX_FAILED(cr)) {
-                    set_fallback_status(s, "Fallback: center DLSS evaluation failed");
+                    set_fallback_status(s, meta.is_ray_reconstruction
+                        ? "Fallback: center DLSS RR evaluation failed"
+                        : "Fallback: center DLSS evaluation failed");
                     return false;
                 }
                 lane.center.needs_reset = false;
@@ -1775,6 +1902,19 @@ bool d3d12_evaluate(
                 pp->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask,
                     use_bias ? (periph_needs_pack ? lane.periph.scratch_bias.resource.Get() : src_bias) : nullptr);
                 set_zero_subrects(pp, layout.periph_render_w, layout.periph_render_h);
+                if (meta.is_ray_reconstruction) {
+                    if (!periph_needs_pack) {
+                        for (const auto& desc : common::kRrAuxParams) {
+                            ID3D12Resource* src_aux = get_or<ID3D12Resource*>(caller_params, desc.resource_key, nullptr);
+                            pp->Set(desc.resource_key, src_aux);
+                        }
+                    }
+                    common::set_zero_rr_subrects(pp);
+                    common::copy_rr_matrices(pp, caller_params,
+                        is_sbs ? (eye_idx == 1 ? 0.5f : 0.0f) : 0.0f, 0.0f,
+                        is_sbs ? (eye_idx == 1 ? 1.0f : 0.5f) : 1.0f, 1.0f,
+                        is_sbs, lane.periph.cropped_view_to_clip);
+                }
                 copy_eval_scalars(
                     pp, caller_params,
                     layout.periph_mv_scale_x, layout.periph_mv_scale_y,
@@ -1782,7 +1922,9 @@ bool d3d12_evaluate(
                     lane.periph.needs_reset);
                 const int pr = ngx->evaluate(list, lane.periph.handle, pp, nullptr);
                 if (NVSDK_NGX_FAILED(pr)) {
-                    set_fallback_status(s, "Fallback: periphery DLSS evaluation failed");
+                    set_fallback_status(s, meta.is_ray_reconstruction
+                        ? "Fallback: periphery DLSS RR evaluation failed"
+                        : "Fallback: periphery DLSS evaluation failed");
                     return false;
                 }
                 lane.periph.needs_reset = false;

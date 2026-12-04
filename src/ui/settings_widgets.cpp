@@ -1211,7 +1211,7 @@ bool foveated_section(Panel& p) {
 
     if(draft.foveated_enabled) {
         if(!state.connected)
-            notice(p,Tone::idle,"Waiting for an OpenXR game with DLSS Super Resolution (D3D12 / D3D11 / Vulkan)");
+            notice(p,Tone::idle,"Waiting for an OpenXR game with DLSS Super Resolution or Ray Reconstruction (D3D12 / D3D11 / Vulkan)");
         else if(!rt.foveated_layer_loaded)
             notice(p,Tone::warn,"Foveated companion layer is not loaded in this game. Restart the game while OFXR is armed.");
         else if(rt.foveated_fallback)

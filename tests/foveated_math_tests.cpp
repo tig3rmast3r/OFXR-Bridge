@@ -79,6 +79,26 @@ void test_presets() {
     expect(periphery_preset_to_ngx(1) == 0u, "periph Game == 0");
     expect(periphery_preset_to_ngx(2) == 5u, "periph E == 5");
     expect(periphery_preset_to_ngx(5) == 11u, "periph K == 11");
+    expect(rr_center_preset_to_ngx(0) == 0u, "RR Game == Default");
+    expect(rr_center_preset_to_ngx(1) == 4u, "RR E -> D");
+    expect(rr_center_preset_to_ngx(2) == 6u, "RR F -> F");
+    expect(rr_center_preset_to_ngx(4) == 5u, "RR K -> E (latest Transformer)");
+    expect(rr_periphery_preset_to_ngx(0) == 0u, "RR periph Bilinear == 0");
+    expect(rr_periphery_preset_to_ngx(2) == 4u, "RR periph E -> D");
+
+    // Verify ViewToClip projection sub-frustum crop for Ray Reconstruction:
+    // Full-eye 90 deg FOV (m[0]=1, m[5]=1, m[11]=-1), cropped to right half u=[0.5..1.0], top half v=[0.0..0.5].
+    float full_proj[16]{};
+    full_proj[0] = 1.0f;
+    full_proj[5] = 1.0f;
+    full_proj[11] = -1.0f;
+    float crop_proj[16]{};
+    crop_projection_matrix_for_subrect(full_proj, 0.5f, 0.0f, 1.0f, 0.5f, crop_proj);
+    // View ray pointing to full-eye (u=0.75, v=0.25) => (x=+0.5, y=+0.5, z=-1) should project to crop NDC (0, 0).
+    const float w_clip = (-1.0f) * crop_proj[11]; // +1.0
+    const float x_ndc = (0.5f * crop_proj[0] + (-1.0f) * crop_proj[8]) / w_clip;
+    const float y_ndc = (0.5f * crop_proj[5] + (-1.0f) * crop_proj[9]) / w_clip;
+    expect(near(x_ndc, 0.0f) && near(y_ndc, 0.0f), "RR cropped ViewToClip centers sub-frustum at NDC (0,0)");
 
     expect(sanitize_periphery_scale(33) == 33, "scale 33");
     expect(sanitize_periphery_scale(50) == 50, "scale 50");

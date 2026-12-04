@@ -114,3 +114,26 @@ void CSDownsamplePeriphery(uint3 dtid : SV_DispatchThreadID)
         DstBias[dtid.xy] = SrcBias.SampleLevel(LinearClamp, b_uv, 0.0f).x;
     }
 }
+
+// Generic single-resource 2D point crop / point downsample for Ray Reconstruction
+// auxiliary G-buffers (albedo, normals, roughness, hit distance, specular MV, masks).
+// flags bit2 (4): 0 = exact 1:1 center crop, 1 = point-sampled periphery downsample.
+[numthreads(8, 8, 1)]
+void CSPackAux2D(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= dst_size.x || dtid.y >= dst_size.y)
+        return;
+
+    uint2 pos;
+    if ((flags & 4u) == 0u)
+    {
+        pos = min(src_color_origin + dtid.xy, src_color_max);
+    }
+    else
+    {
+        const float2 uv = (float2(dtid.xy) + 0.5f) / float2(dst_size);
+        const uint2 rel = min(uint2(uv * float2(src_color_extent)), src_color_extent - 1u);
+        pos = min(src_color_origin + rel, src_color_max);
+    }
+    DstColor[dtid.xy] = SrcColor.Load(int3(pos, 0));
+}

@@ -1388,8 +1388,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
     auto raw=[&]{
         NVSDK_NGX_Result result{};
         bool handled_by_foveated=false;
-        if constexpr(Index==0) {
-            if(hooks().modules[0].typed_implementation && p && handle) {
+        if constexpr(Index==0 || Index==1) {
+            if(hooks().modules[Index].typed_implementation && p && handle) {
                 const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
                 foveated::note_dlss_stream_eval(stream_key);
                 const bool fov_on=foveated::is_enabled();
@@ -1427,6 +1427,7 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
                             finfo.height=ff.height;
                             finfo.out_width=ff.out_width;
                             finfo.out_height=ff.out_height;
+                            finfo.is_ray_reconstruction=(ff.type==NVSDK_NGX_Feature_RayReconstruction || Index==1);
                             finfo.luke_detected=native_ingress::luke_detected();
                             finfo.eye_hint=foveated::lookup_stream_eye(stream_key);
                             if(finfo.luke_detected) {
@@ -1447,10 +1448,10 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
                             dispatch.device=binding.device;
                             dispatch.vk_get_instance_proc_addr=reinterpret_cast<void*>(gipa);
                             dispatch.vk_get_device_proc_addr=reinterpret_cast<void*>(gdpa);
-                            dispatch.create=reinterpret_cast<foveated::VulkanNgxDispatch::CreateFn>(hooks().modules[0].create);
-                            dispatch.create1=reinterpret_cast<foveated::VulkanNgxDispatch::Create1Fn>(hooks().modules[0].create1);
-                            dispatch.evaluate=reinterpret_cast<foveated::VulkanNgxDispatch::EvaluateFn>(hooks().modules[0].evaluate);
-                            dispatch.release=reinterpret_cast<foveated::VulkanNgxDispatch::ReleaseFn>(hooks().modules[0].release);
+                            dispatch.create=reinterpret_cast<foveated::VulkanNgxDispatch::CreateFn>(hooks().modules[Index].create);
+                            dispatch.create1=reinterpret_cast<foveated::VulkanNgxDispatch::Create1Fn>(hooks().modules[Index].create1);
+                            dispatch.evaluate=reinterpret_cast<foveated::VulkanNgxDispatch::EvaluateFn>(hooks().modules[Index].evaluate);
+                            dispatch.release=reinterpret_cast<foveated::VulkanNgxDispatch::ReleaseFn>(hooks().modules[Index].release);
                             VkCommandBuffer native_cmd=native(recording);
                             if(fov_on && fapi->evaluate_vulkan) {
                                 int fov_res=NVSDK_NGX_Result_Fail;
@@ -1898,7 +1899,7 @@ void register_feature(Feature f,NVSDK_NGX_Handle** out,NVSDK_NGX_Result result,b
         }}
     if(previous)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|previous->identity);
     if(replaced)invalidate_dlss_motion_vector_stream_history(reinterpret_cast<std::uintptr_t>(*out));
-    if(f.type==NVSDK_NGX_Feature_SuperSampling && !public_dispatch) {
+    if((f.type==NVSDK_NGX_Feature_SuperSampling || f.type==NVSDK_NGX_Feature_RayReconstruction) && !public_dispatch) {
         if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
             foveated::SourceFeatureInfo finfo{};
             finfo.handle_id=f.identity;
@@ -1908,6 +1909,7 @@ void register_feature(Feature f,NVSDK_NGX_Handle** out,NVSDK_NGX_Result result,b
             finfo.height=f.height;
             finfo.out_width=f.out_width;
             finfo.out_height=f.out_height;
+            finfo.is_ray_reconstruction=(f.type==NVSDK_NGX_Feature_RayReconstruction);
             fapi->on_vulkan_create(&finfo);
         }
     }

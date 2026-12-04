@@ -5,6 +5,7 @@ if(NOT XRFG_X86 AND XRFG_BUILD_LAYER)
     set(XRFG_FOVEATED_PACK_CENTER_HEADER "${XRFG_GENERATED_SHADER_DIR}/foveated_pack_center_shader.hpp")
     set(XRFG_FOVEATED_PACK_MV_FULL_HEADER "${XRFG_GENERATED_SHADER_DIR}/foveated_pack_mv_full_shader.hpp")
     set(XRFG_FOVEATED_DOWNSAMPLE_PERIPH_HEADER "${XRFG_GENERATED_SHADER_DIR}/foveated_downsample_periphery_shader.hpp")
+    set(XRFG_FOVEATED_PACK_AUX_HEADER "${XRFG_GENERATED_SHADER_DIR}/foveated_pack_aux_shader.hpp")
     set(XRFG_FOVEATED_COMPOSITE_HEADER "${XRFG_GENERATED_SHADER_DIR}/foveated_composite_shader.hpp")
 
     add_custom_command(
@@ -38,6 +39,16 @@ if(NOT XRFG_X86 AND XRFG_BUILD_LAYER)
         VERBATIM)
 
     add_custom_command(
+        OUTPUT "${XRFG_FOVEATED_PACK_AUX_HEADER}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${XRFG_GENERATED_SHADER_DIR}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_0 /E CSPackAux2D
+            /Fh "${XRFG_FOVEATED_PACK_AUX_HEADER}"
+            /Vn g_xrfg_foveated_pack_aux_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/foveated/foveated_pack.hlsl"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/foveated/foveated_pack.hlsl"
+        VERBATIM)
+
+    add_custom_command(
         OUTPUT "${XRFG_FOVEATED_COMPOSITE_HEADER}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${XRFG_GENERATED_SHADER_DIR}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_0 /E CSCompositeFoveated
@@ -53,6 +64,7 @@ if(NOT XRFG_X86 AND XRFG_BUILD_LAYER)
         "${XRFG_FOVEATED_PACK_CENTER_HEADER}"
         "${XRFG_FOVEATED_PACK_MV_FULL_HEADER}"
         "${XRFG_FOVEATED_DOWNSAMPLE_PERIPH_HEADER}"
+        "${XRFG_FOVEATED_PACK_AUX_HEADER}"
         "${XRFG_FOVEATED_COMPOSITE_HEADER}")
     target_include_directories(xrfg_foveated_shaders PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"

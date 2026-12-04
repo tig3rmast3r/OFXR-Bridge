@@ -77,6 +77,8 @@ struct VkDispatch {
     PFN_vkCmdPushConstants cmd_push_constants{};
     PFN_vkCmdDispatch cmd_dispatch{};
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier{};
+    PFN_vkCmdCopyImage cmd_copy_image{};
+    PFN_vkCmdBlitImage cmd_blit_image{};
     PFN_vkCmdResetQueryPool cmd_reset_query_pool{};
     PFN_vkCmdWriteTimestamp cmd_write_timestamp{};
 
@@ -147,6 +149,8 @@ struct VkDispatch {
                load_dev(cmd_push_constants, "vkCmdPushConstants") &&
                load_dev(cmd_dispatch, "vkCmdDispatch") &&
                load_dev(cmd_pipeline_barrier, "vkCmdPipelineBarrier") &&
+               load_dev(cmd_copy_image, "vkCmdCopyImage") &&
+               load_dev(cmd_blit_image, "vkCmdBlitImage") &&
                load_dev(cmd_reset_query_pool, "vkCmdResetQueryPool") &&
                load_dev(cmd_write_timestamp, "vkCmdWriteTimestamp");
     }
@@ -240,7 +244,8 @@ struct VkScratchImage {
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
@@ -348,6 +353,7 @@ struct VkSubFeature {
     int created_flags{};
     int created_perf_quality{};
     std::uint32_t created_preset{};
+    bool created_is_rr{};
     bool needs_reset{true};
 
     VkScratchImage scratch_color;
@@ -355,6 +361,8 @@ struct VkSubFeature {
     VkScratchImage scratch_mv;
     VkScratchImage scratch_bias;
     VkScratchImage scratch_output;
+    std::array<VkScratchImage, kRrAuxCount> scratch_rr_aux;
+    float cropped_view_to_clip[16]{};
 
     bool matches_contract(
         std::uint32_t in_w,
@@ -363,19 +371,24 @@ struct VkSubFeature {
         std::uint32_t out_h,
         int flags,
         int perf_quality,
-        std::uint32_t preset) const noexcept {
+        std::uint32_t preset,
+        bool is_rr) const noexcept {
         return handle && params &&
                created_in_w == in_w && created_in_h == in_h &&
                created_out_w == out_w && created_out_h == out_h &&
                created_flags == flags && created_perf_quality == perf_quality &&
-               created_preset == preset;
+               created_preset == preset && created_is_rr == is_rr;
     }
 
     void retire(std::vector<VkRetiredItem>& queue, std::uint64_t current_eval) noexcept {
+        bool any_rr = false;
+        for (const auto& aux : scratch_rr_aux) {
+            if (aux.image != VK_NULL_HANDLE) { any_rr = true; break; }
+        }
         if (!handle && !params &&
             scratch_color.image == VK_NULL_HANDLE && scratch_depth.image == VK_NULL_HANDLE &&
             scratch_mv.image == VK_NULL_HANDLE && scratch_bias.image == VK_NULL_HANDLE &&
-            scratch_output.image == VK_NULL_HANDLE) {
+            scratch_output.image == VK_NULL_HANDLE && !any_rr) {
             return;
         }
         VkRetiredItem item{};
@@ -394,6 +407,7 @@ struct VkSubFeature {
         push_img(scratch_mv);
         push_img(scratch_bias);
         push_img(scratch_output);
+        for (auto& aux : scratch_rr_aux) push_img(aux);
         queue.push_back(std::move(item));
 
         handle = nullptr;
@@ -402,6 +416,7 @@ struct VkSubFeature {
         created_in_w = created_in_h = created_out_w = created_out_h = 0;
         created_flags = created_perf_quality = 0;
         created_preset = 0;
+        created_is_rr = false;
         needs_reset = true;
     }
 };
@@ -879,8 +894,9 @@ bool ensure_subfeature(
     bool need_input_scratch,
     bool mv_low_res,
     bool need_bias_scratch,
+    const SourceFeatureInfo& meta,
     bool* out_created = nullptr) noexcept {
-    if (!sub.matches_contract(in_w, in_h, out_w, out_h, flags, perf_quality, ngx_preset)) {
+    if (!sub.matches_contract(in_w, in_h, out_w, out_h, flags, perf_quality, ngx_preset, meta.is_ray_reconstruction)) {
         if (out_created) *out_created = true;
         sub.retire(s.retired, s.eval_counter);
 
@@ -894,12 +910,20 @@ bool ensure_subfeature(
         params->Set(NVSDK_NGX_Parameter_PerfQualityValue, perf_quality);
         params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
         params->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 0);
-        apply_preset_hints(params, ngx_preset);
+        if (meta.is_ray_reconstruction) {
+            copy_rr_create_params(params, meta);
+            apply_rr_preset_hints(params, ngx_preset);
+        } else {
+            apply_preset_hints(params, ngx_preset);
+        }
 
         NVSDK_NGX_Handle* created = nullptr;
+        const int feat_type = meta.is_ray_reconstruction
+            ? static_cast<int>(NVSDK_NGX_Feature_RayReconstruction)
+            : static_cast<int>(NVSDK_NGX_Feature_SuperSampling);
         const int res = ngx.create1
-            ? ngx.create1(ngx.device, cmd, NVSDK_NGX_Feature_SuperSampling, params, &created)
-            : (ngx.create ? ngx.create(cmd, NVSDK_NGX_Feature_SuperSampling, params, &created) : NVSDK_NGX_Result_Fail);
+            ? ngx.create1(ngx.device, cmd, feat_type, params, &created)
+            : (ngx.create ? ngx.create(cmd, feat_type, params, &created) : NVSDK_NGX_Result_Fail);
         if (NVSDK_NGX_FAILED(res) || !created) {
             s.diag.log(kVkDiagLogFile, "subfeature_create_failed", static_cast<std::uint32_t>(res),
                 (std::uint64_t(in_w) << 32) | in_h, (std::uint64_t(out_w) << 32) | out_h);
@@ -916,6 +940,7 @@ bool ensure_subfeature(
         sub.created_flags = flags;
         sub.created_perf_quality = perf_quality;
         sub.created_preset = ngx_preset;
+        sub.created_is_rr = meta.is_ray_reconstruction;
         sub.needs_reset = true;
         s.diag.log(kVkDiagLogFile, "subfeature_created", ngx_preset,
             (std::uint64_t(in_w) << 32) | in_h, (std::uint64_t(out_w) << 32) | out_h);
@@ -1208,7 +1233,21 @@ bool vulkan_evaluate(
                     meta.perf_quality = it->second.perf_quality;
                     meta.perf_quality_known = true;
                 }
+                if (!meta.is_ray_reconstruction && it->second.is_ray_reconstruction) {
+                    meta.is_ray_reconstruction = true;
+                }
+                if (!meta.rr_params_known && it->second.rr_params_known) {
+                    meta.rr_denoise_mode = it->second.rr_denoise_mode;
+                    meta.rr_roughness_mode = it->second.rr_roughness_mode;
+                    meta.rr_use_hw_depth = it->second.rr_use_hw_depth;
+                    meta.rr_params_known = true;
+                }
             }
+        }
+        if (meta.is_ray_reconstruction &&
+            get_vk_resource(caller_params, NVSDK_NGX_Parameter_DLSSD_OutputAlpha) != nullptr) {
+            set_fallback_status(s, "Fallback: Vulkan RR OutputAlpha pass not foveated");
+            return false;
         }
 
         const auto* color_res = get_vk_resource(caller_params, NVSDK_NGX_Parameter_Color);
@@ -1377,8 +1416,12 @@ bool vulkan_evaluate(
                 s.gaze_v = plan.gaze_v;
             }
 
-            const std::uint32_t center_ngx_preset = center_preset_to_ngx(lane.debounce.committed_center_preset);
-            const std::uint32_t periph_ngx_preset = periphery_preset_to_ngx(lane.debounce.committed_periph_preset);
+            const std::uint32_t center_ngx_preset = meta.is_ray_reconstruction
+                ? rr_center_preset_to_ngx(lane.debounce.committed_center_preset)
+                : center_preset_to_ngx(lane.debounce.committed_center_preset);
+            const std::uint32_t periph_ngx_preset = meta.is_ray_reconstruction
+                ? rr_periphery_preset_to_ngx(lane.debounce.committed_periph_preset)
+                : periphery_preset_to_ngx(lane.debounce.committed_periph_preset);
             const bool run_periph_dlss = (lane.debounce.committed_periph_preset > 0);
             const bool periph_needs_pack =
                 run_periph_dlss &&
@@ -1392,8 +1435,10 @@ bool vulkan_evaluate(
                     plan.layout.center_render_w, plan.layout.center_render_h,
                     plan.layout.center_out_w, plan.layout.center_out_h,
                     create_flags, perf_quality, center_ngx_preset,
-                    true, mv_low_res, has_bias, &center_created)) {
-                set_fallback_status(s, "Fallback: Vulkan center DLSS sub-feature creation failed");
+                    true, mv_low_res, has_bias, meta, &center_created)) {
+                set_fallback_status(s, meta.is_ray_reconstruction
+                    ? "Fallback: Vulkan center DLSS RR sub-feature creation failed"
+                    : "Fallback: Vulkan center DLSS sub-feature creation failed");
                 return false;
             }
             if (center_created) lane.debounce.has_prev_layout = false;
@@ -1406,8 +1451,10 @@ bool vulkan_evaluate(
                         plan.layout.periph_render_w, plan.layout.periph_render_h,
                         plan.layout.periph_out_w, plan.layout.periph_out_h,
                         create_flags, perf_quality, periph_ngx_preset,
-                        periph_needs_pack, mv_low_res, has_bias && periph_needs_pack, &periph_created)) {
-                    set_fallback_status(s, "Fallback: Vulkan periphery DLSS sub-feature creation failed");
+                        periph_needs_pack, mv_low_res, has_bias && periph_needs_pack, meta, &periph_created)) {
+                    set_fallback_status(s, meta.is_ray_reconstruction
+                        ? "Fallback: Vulkan periphery DLSS RR sub-feature creation failed"
+                        : "Fallback: Vulkan periphery DLSS sub-feature creation failed");
                     return false;
                 }
                 if (periph_created || lane.periph.needs_reset) any_created_or_reset = true;
@@ -1578,7 +1625,99 @@ bool vulkan_evaluate(
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-            // 2) Evaluate Center DLSS SR.
+            // 1b) Optional Ray Reconstruction auxiliary G-buffer transfer (exact 1:1 copy or nearest blit).
+            auto pack_vk_rr_aux = [&](VkSubFeature& sub, std::uint32_t dst_w, std::uint32_t dst_h,
+                                      std::uint32_t base_rel_x, std::uint32_t base_rel_y,
+                                      std::uint32_t src_ext_w, std::uint32_t src_ext_h,
+                                      bool downsample) -> bool {
+                std::vector<VkScratchImage> retire_bag;
+                for (std::size_t i = 0; i < kRrAuxCount; ++i) {
+                    const auto& desc = kRrAuxParams[i];
+                    const auto* src_aux = get_vk_resource(caller_params, desc.resource_key);
+                    if (!src_aux) {
+                        sub.params->Set(desc.resource_key, static_cast<void*>(nullptr));
+                        continue;
+                    }
+                    const auto& ai = src_aux->Resource.ImageViewInfo;
+                    if (ai.Image == VK_NULL_HANDLE || ai.Format == VK_FORMAT_UNDEFINED) return false;
+                    if (!sub.scratch_rr_aux[i].ensure(s.dev_ctx.vk, dst_w, dst_h, ai.Format, false, retire_bag)) {
+                        return false;
+                    }
+                    const VkImageLayout src_orig = src_aux->ReadWrite
+                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    const VkImageAspectFlags aspect = barrier_aspect_for_vk_format(ai.Format);
+                    const std::uint32_t ax = desc.subrect_x_key ? get_or<std::uint32_t>(caller_params, desc.subrect_x_key, 0u) : c_sub_x;
+                    const std::uint32_t ay = desc.subrect_y_key ? get_or<std::uint32_t>(caller_params, desc.subrect_y_key, 0u) : c_sub_y;
+
+                    VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    to_src.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    to_src.oldLayout = src_orig;
+                    to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    to_src.image = ai.Image;
+                    to_src.subresourceRange = {aspect, ai.SubresourceRange.baseMipLevel, 1, ai.SubresourceRange.baseArrayLayer, 1};
+                    s.dev_ctx.vk.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+
+                    sub.scratch_rr_aux[i].transition(s.dev_ctx.vk, cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+
+                    if (!downsample) {
+                        VkImageCopy region{};
+                        region.srcSubresource = {sampled_aspect_for_vk_format(ai.Format), ai.SubresourceRange.baseMipLevel, ai.SubresourceRange.baseArrayLayer, 1};
+                        region.srcOffset = {static_cast<std::int32_t>(ax + base_rel_x), static_cast<std::int32_t>(ay + base_rel_y), 0};
+                        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        region.dstOffset = {0, 0, 0};
+                        region.extent = {dst_w, dst_h, 1};
+                        s.dev_ctx.vk.cmd_copy_image(cmd, ai.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            sub.scratch_rr_aux[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                    } else {
+                        VkImageBlit blit{};
+                        blit.srcSubresource = {sampled_aspect_for_vk_format(ai.Format), ai.SubresourceRange.baseMipLevel, ai.SubresourceRange.baseArrayLayer, 1};
+                        blit.srcOffsets[0] = {static_cast<std::int32_t>(ax + base_rel_x), static_cast<std::int32_t>(ay + base_rel_y), 0};
+                        blit.srcOffsets[1] = {static_cast<std::int32_t>(ax + base_rel_x + src_ext_w), static_cast<std::int32_t>(ay + base_rel_y + src_ext_h), 1};
+                        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                        blit.dstOffsets[0] = {0, 0, 0};
+                        blit.dstOffsets[1] = {static_cast<std::int32_t>(dst_w), static_cast<std::int32_t>(dst_h), 1};
+                        s.dev_ctx.vk.cmd_blit_image(cmd, ai.Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            sub.scratch_rr_aux[i].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                    }
+
+                    VkImageMemoryBarrier back_src = to_src;
+                    back_src.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    back_src.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    back_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    back_src.newLayout = src_orig;
+                    s.dev_ctx.vk.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &back_src);
+
+                    sub.scratch_rr_aux[i].transition(s.dev_ctx.vk, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                    sub.params->Set(desc.resource_key, static_cast<void*>(&sub.scratch_rr_aux[i].ngx_res));
+                }
+                if (!retire_bag.empty()) {
+                    VkRetiredItem item{};
+                    item.retire_after_eval = s.eval_counter + kRetireDelayEvals;
+                    item.images = std::move(retire_bag);
+                    s.retired.push_back(std::move(item));
+                }
+                return true;
+            };
+
+            if (meta.is_ray_reconstruction) {
+                if (!pack_vk_rr_aux(lane.center, layout.center_render_w, layout.center_render_h,
+                        rel_rx, rel_ry, layout.center_render_w, layout.center_render_h, false)) {
+                    s.dev_ctx.end_timing(cmd, fov_timing_tok);
+                    set_fallback_status(s, "Fallback: unsupported Vulkan RR G-buffer image");
+                    return false;
+                }
+            }
+
+            // 2) Evaluate Center DLSS SR / RR.
             NVSDK_NGX_Parameter* cp = lane.center.params;
             cp->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&lane.center.scratch_color.ngx_res));
             cp->Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(&lane.center.scratch_depth.ngx_res));
@@ -1589,13 +1728,21 @@ bool vulkan_evaluate(
             cp->Set(NVSDK_NGX_Parameter_ExposureTexture, exposure_ptr);
             copy_eval_scalars_common(cp, caller_params, 1.0f, 1.0f, 1.0f, 1.0f, lane.center.needs_reset);
             set_zero_subrects(cp, layout.center_render_w, layout.center_render_h);
+            if (meta.is_ray_reconstruction) {
+                set_zero_rr_subrects(cp);
+                copy_rr_matrices(cp, caller_params,
+                    layout.eval_u0, layout.eval_v0, layout.eval_u1, layout.eval_v1,
+                    true, lane.center.cropped_view_to_clip);
+            }
 
             const int c_res = ngx->evaluate(cmd_raw, lane.center.handle, cp, nullptr);
             if (NVSDK_NGX_FAILED(c_res)) {
                 s.dev_ctx.end_timing(cmd, fov_timing_tok);
                 s.diag.log(kVkDiagLogFile, "center_eval_failed", static_cast<std::uint32_t>(c_res),
                     meta.handle_id, static_cast<std::uint64_t>(prep.eye_idx));
-                set_fallback_status(s, "Fallback: Vulkan center DLSS evaluation failed");
+                set_fallback_status(s, meta.is_ray_reconstruction
+                    ? "Fallback: Vulkan center DLSS RR evaluation failed"
+                    : "Fallback: Vulkan center DLSS evaluation failed");
                 return false;
             }
             lane.center.needs_reset = false;
@@ -1712,6 +1859,15 @@ bool vulkan_evaluate(
                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
                     }
 
+                    if (meta.is_ray_reconstruction) {
+                        if (!pack_vk_rr_aux(lane.periph, layout.periph_render_w, layout.periph_render_h,
+                                eye_rel_x, eye_rel_y, eye_render_w, eye_render_h, true)) {
+                            s.dev_ctx.end_timing(cmd, fov_timing_tok);
+                            set_fallback_status(s, "Fallback: unsupported Vulkan periphery RR G-buffer image");
+                            return false;
+                        }
+                    }
+
                     pp->Set(NVSDK_NGX_Parameter_Color, static_cast<void*>(&lane.periph.scratch_color.ngx_res));
                     pp->Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(&lane.periph.scratch_depth.ngx_res));
                     pp->Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<void*>(&lane.periph.scratch_mv.ngx_res));
@@ -1720,6 +1876,12 @@ bool vulkan_evaluate(
                     copy_eval_scalars_common(pp, caller_params, p_scale_x, p_scale_y, p_scale_x, p_scale_y, lane.periph.needs_reset);
                     set_zero_subrects(pp, layout.periph_render_w, layout.periph_render_h);
                 } else {
+                    if (meta.is_ray_reconstruction) {
+                        for (const auto& desc : kRrAuxParams) {
+                            const auto* src_aux = get_vk_resource(caller_params, desc.resource_key);
+                            pp->Set(desc.resource_key, const_cast<NVSDK_NGX_Resource_VK*>(src_aux));
+                        }
+                    }
                     pp->Set(NVSDK_NGX_Parameter_Color, const_cast<NVSDK_NGX_Resource_VK*>(color_res));
                     pp->Set(NVSDK_NGX_Parameter_Depth, const_cast<NVSDK_NGX_Resource_VK*>(depth_res));
                     pp->Set(NVSDK_NGX_Parameter_MotionVectors, const_cast<NVSDK_NGX_Resource_VK*>(mv_res));
@@ -1727,6 +1889,13 @@ bool vulkan_evaluate(
                         use_bias ? const_cast<NVSDK_NGX_Resource_VK*>(bias_res) : nullptr);
                     copy_eval_scalars_common(pp, caller_params, 1.0f, 1.0f, 1.0f, 1.0f, lane.periph.needs_reset);
                     set_zero_subrects(pp, eye_render_w, eye_render_h);
+                }
+                if (meta.is_ray_reconstruction) {
+                    set_zero_rr_subrects(pp);
+                    copy_rr_matrices(pp, caller_params,
+                        is_sbs ? (prep.eye_idx == 1 ? 0.5f : 0.0f) : 0.0f, 0.0f,
+                        is_sbs ? (prep.eye_idx == 1 ? 1.0f : 0.5f) : 1.0f, 1.0f,
+                        is_sbs, lane.periph.cropped_view_to_clip);
                 }
 
                 lane.periph.scratch_output.transition(s.dev_ctx.vk, cmd, VK_IMAGE_LAYOUT_GENERAL,

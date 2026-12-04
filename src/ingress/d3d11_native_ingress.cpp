@@ -168,7 +168,7 @@ template<unsigned Slot>NVSDK_NGX_Result create(ID3D11DeviceContext* context,NVSD
         capture_log("d3d11_feature_create",pack(Slot,static_cast<std::uint32_t>(type)),static_cast<std::uint32_t>(f->flags),
             pack(f->width,f->height),pack(f->out_width,f->out_height));
         std::scoped_lock lock(registry().mutex);registry().features[*output]=f;
-        if(type==NVSDK_NGX_Feature_SuperSampling) {
+        if(type==NVSDK_NGX_Feature_SuperSampling || type==NVSDK_NGX_Feature_RayReconstruction) {
             if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_create) {
                 foveated::SourceFeatureInfo finfo{};
                 finfo.handle_id=f->identity;
@@ -178,6 +178,17 @@ template<unsigned Slot>NVSDK_NGX_Result create(ID3D11DeviceContext* context,NVSD
                 finfo.height=f->height;
                 finfo.out_width=f->out_width;
                 finfo.out_height=f->out_height;
+                finfo.is_ray_reconstruction=(type==NVSDK_NGX_Feature_RayReconstruction);
+                if(finfo.is_ray_reconstruction) {
+                    int dm=1; UINT rm=0, hwd=1;
+                    const bool dm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode",&dm));
+                    const bool rm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode",&rm));
+                    const bool hw_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth",&hwd));
+                    finfo.rr_denoise_mode=dm;
+                    finfo.rr_roughness_mode=rm;
+                    finfo.rr_use_hw_depth=hwd;
+                    finfo.rr_params_known=dm_ok||rm_ok||hw_ok;
+                }
                 int pq{};
                 if(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue,&pq))) {
                     finfo.perf_quality=pq;finfo.perf_quality_known=true;
@@ -209,7 +220,7 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     struct Scope{Scope(){++depth;}~Scope(){--depth;}} scope;
     if(depth!=1){if(Slot==outer_module)nested_evaluation=true;return raw_original();}outer_module=Slot;nested_evaluation=false;
     auto raw=[&]() -> NVSDK_NGX_Result {
-        if(f->type!=NVSDK_NGX_Feature_SuperSampling)return raw_original();
+        if(f->type!=NVSDK_NGX_Feature_SuperSampling && f->type!=NVSDK_NGX_Feature_RayReconstruction)return raw_original();
         const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
         foveated::note_dlss_stream_eval(stream_key);
         const bool fov_on=foveated::is_enabled();
@@ -227,6 +238,7 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         finfo.height=f->height;
         finfo.out_width=f->out_width;
         finfo.out_height=f->out_height;
+        finfo.is_ray_reconstruction=(f->type==NVSDK_NGX_Feature_RayReconstruction);
         finfo.luke_detected=luke_detected();
         finfo.eye_hint=foveated::lookup_stream_eye(stream_key);
         if(finfo.luke_detected) {

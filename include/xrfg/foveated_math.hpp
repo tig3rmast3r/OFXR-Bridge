@@ -54,6 +54,48 @@ inline constexpr int kPeripheryPresetCount = 8;
     return center_preset_to_ngx(preset - 1);
 }
 
+// Convert CenterPreset index to NVSDK_NGX_RayReconstruction_Hint_Render_Preset value.
+// RR presets: 0=Default, 4=D (Transformer), 5=E (Latest Transformer), 6=F (Default RR2).
+[[nodiscard]] constexpr std::uint32_t rr_center_preset_to_ngx(int preset) noexcept {
+    switch (preset) {
+    case 1: return 4u;  // E -> RR D (Transformer)
+    case 2: return 6u;  // F -> RR F (RR2)
+    case 3:             // J -> RR E (Latest Transformer)
+    case 4:             // K -> RR E
+    case 5:             // L -> RR E
+    case 6: return 5u;  // M -> RR E
+    default: return 0u; // Game default
+    }
+}
+
+[[nodiscard]] constexpr std::uint32_t rr_periphery_preset_to_ngx(int preset) noexcept {
+    if (preset <= 1) return 0u;
+    return rr_center_preset_to_ngx(preset - 1);
+}
+
+// Adjust a 4x4 ViewToClip projection matrix (row-vector DX / col-major GL layout)
+// for a normalized UV crop window [u0..u1] x [v0..v1] inside the full eye.
+inline void crop_projection_matrix_for_subrect(
+    const float in_m[16],
+    float u0, float v0, float u1, float v1,
+    float out_m[16]) noexcept {
+    for (int i = 0; i < 16; ++i) out_m[i] = in_m[i];
+    const float du = u1 - u0;
+    const float dv = v1 - v0;
+    if (!(du > 1e-4f) || !(dv > 1e-4f)) return;
+    const float sx = 1.0f / du;
+    const float sy = 1.0f / dv;
+    const float tx = -(u0 + u1 - 1.0f) * sx;
+    const float ty = -(1.0f - (v0 + v1)) * sy;
+    // Column 0 (x_clip) and column 1 (y_clip) in row-vector / col-major storage:
+    // x_clip' = sx * x_clip + tx * w_clip; y_clip' = sy * y_clip + ty * w_clip.
+    for (int r = 0; r < 4; ++r) {
+        const float w_term = in_m[r * 4 + 3];
+        out_m[r * 4 + 0] = in_m[r * 4 + 0] * sx + w_term * tx;
+        out_m[r * 4 + 1] = in_m[r * 4 + 1] * sy + w_term * ty;
+    }
+}
+
 [[nodiscard]] constexpr const char* center_preset_short_name(int preset) noexcept {
     switch (preset) {
     case 1: return "E";

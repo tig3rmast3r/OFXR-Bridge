@@ -2,6 +2,7 @@
 
 #include "foveated_composite_shader.hpp"
 #include "foveated_downsample_periphery_shader.hpp"
+#include "foveated_pack_aux_shader.hpp"
 #include "foveated_pack_center_shader.hpp"
 #include "foveated_pack_mv_full_shader.hpp"
 
@@ -32,6 +33,13 @@ HRESULT create_foveated_d3d11_pipelines(
         sizeof(g_xrfg_foveated_downsample_periphery_shader),
         nullptr,
         out.downsample_periph_cs.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    hr = device->CreateComputeShader(
+        g_xrfg_foveated_pack_aux_shader,
+        sizeof(g_xrfg_foveated_pack_aux_shader),
+        nullptr,
+        out.pack_aux_cs.GetAddressOf());
     if (FAILED(hr)) return hr;
 
     hr = device->CreateComputeShader(

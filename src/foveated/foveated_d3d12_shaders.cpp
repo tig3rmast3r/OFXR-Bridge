@@ -2,6 +2,7 @@
 
 #include "foveated_composite_shader.hpp"
 #include "foveated_downsample_periphery_shader.hpp"
+#include "foveated_pack_aux_shader.hpp"
 #include "foveated_pack_center_shader.hpp"
 #include "foveated_pack_mv_full_shader.hpp"
 
@@ -120,6 +121,12 @@ HRESULT create_foveated_pipelines(
         device, out.pack_rs.Get(),
         g_xrfg_foveated_downsample_periphery_shader, sizeof(g_xrfg_foveated_downsample_periphery_shader),
         out.downsample_periph_pso);
+    if (FAILED(hr)) return hr;
+
+    hr = create_compute_pso(
+        device, out.pack_rs.Get(),
+        g_xrfg_foveated_pack_aux_shader, sizeof(g_xrfg_foveated_pack_aux_shader),
+        out.pack_aux_pso);
     if (FAILED(hr)) return hr;
 
     hr = create_root_signature(device, sizeof(CompositeConstants) / 4u, 2u, 1u, out.composite_rs);

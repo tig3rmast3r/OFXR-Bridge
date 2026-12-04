@@ -126,6 +126,11 @@ struct SourceFeatureInfo {
     bool dlss_focal_valid{};   // exact horizontal/vertical focal lengths from game's DLSS view_to_clip
     float dlss_focal_x{};
     float dlss_focal_y{};
+    bool is_ray_reconstruction{};   // true for NVSDK_NGX_Feature_RayReconstruction (nvngx_dlssd.dll)
+    int rr_denoise_mode{1};         // NVSDK_NGX_Parameter_DLSS_Denoise_Mode (1 = DLUnified)
+    std::uint32_t rr_roughness_mode{}; // NVSDK_NGX_Parameter_DLSS_Roughness_Mode (0 = unpacked, 1 = packed)
+    std::uint32_t rr_use_hw_depth{1u}; // NVSDK_NGX_Parameter_Use_HW_Depth (0 = linear, 1 = HW depth)
+    bool rr_params_known{};
 };
 
 // Exported C-ABI table retrieved from XR_APILAYER_OFXR_foveated.dll via

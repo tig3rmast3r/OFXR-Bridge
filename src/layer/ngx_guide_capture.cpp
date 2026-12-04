@@ -1483,11 +1483,13 @@ template<UINT slot> int foveated_ngx_release(NVSDK_NGX_Handle* handle) {
 }
 template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* h, const Feature& meta, const NVSDK_NGX_Parameter* p, NVSDK_NGX_Result& out_result) noexcept {
-    if (meta.type == NVSDK_NGX_Feature_SuperSampling && h) {
+    const bool foveated_eligible =
+        meta.type == NVSDK_NGX_Feature_SuperSampling || meta.type == NVSDK_NGX_Feature_RayReconstruction;
+    if (foveated_eligible && h) {
         foveated::note_dlss_stream_eval(reinterpret_cast<std::uint64_t>(h));
     }
     if (!foveated::is_enabled()) return false;
-    if (meta.type != NVSDK_NGX_Feature_SuperSampling) return false;
+    if (!foveated_eligible) return false;
     if (state().modules[slot].replacement_implementation) return false;
     const auto* api = foveated::resolve_api();
     if (!api || !api->evaluate_d3d12) return false;
@@ -1502,6 +1504,7 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     info.height = meta.height;
     info.out_width = meta.out_width;
     info.out_height = meta.out_height;
+    info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
     info.eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h)) : -1;
     info.luke_detected = native_ingress::luke_detected();
     if (info.luke_detected) {
@@ -1555,7 +1558,7 @@ struct FoveatedBaselineTimingScope {
     FoveatedBaselineTimingScope(ID3D12GraphicsCommandList* l, const Feature& meta,
         const NVSDK_NGX_Parameter* p, bool active_slot) noexcept {
         if (!active_slot || !l || !p || !foveated::was_ever_enabled()) return;
-        if (meta.type != NVSDK_NGX_Feature_SuperSampling) return;
+        if (meta.type != NVSDK_NGX_Feature_SuperSampling && meta.type != NVSDK_NGX_Feature_RayReconstruction) return;
         const auto* a = foveated::resolve_api();
         if (!a || !a->begin_baseline_timing_d3d12 || !a->end_baseline_timing_d3d12) return;
         foveated::SourceFeatureInfo info{};
@@ -1564,6 +1567,7 @@ struct FoveatedBaselineTimingScope {
         info.height = meta.height;
         info.out_width = meta.out_width;
         info.out_height = meta.out_height;
+        info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
         token = a->begin_baseline_timing_d3d12(l, &info, p);
         if (token >= 0) { api = a; list = l; }
     }
@@ -1614,7 +1618,8 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
         }
         log("feature",reinterpret_cast<UINT64>(*out),f.flags,(UINT64(f.width)<<32)|f.height,
             (UINT64(f.out_width)<<32)|f.out_height);
-        if(id==NVSDK_NGX_Feature_SuperSampling && !state().modules[slot].replacement_implementation) {
+        if((id==NVSDK_NGX_Feature_SuperSampling || id==NVSDK_NGX_Feature_RayReconstruction) &&
+            !state().modules[slot].replacement_implementation) {
             if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_create) {
                 foveated::SourceFeatureInfo finfo{};
                 finfo.handle_id=f.identity;
@@ -1624,6 +1629,17 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
                 finfo.height=f.height;
                 finfo.out_width=f.out_width;
                 finfo.out_height=f.out_height;
+                finfo.is_ray_reconstruction=(id==NVSDK_NGX_Feature_RayReconstruction);
+                if(finfo.is_ray_reconstruction) {
+                    int dm=1; UINT rm=0, hwd=1;
+                    const bool dm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode",&dm));
+                    const bool rm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode",&rm));
+                    const bool hw_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth",&hwd));
+                    finfo.rr_denoise_mode=dm;
+                    finfo.rr_roughness_mode=rm;
+                    finfo.rr_use_hw_depth=hwd;
+                    finfo.rr_params_known=dm_ok||rm_ok||hw_ok;
+                }
                 int pq{};
                 if(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue,&pq))) {
                     finfo.perf_quality=pq;finfo.perf_quality_known=true;
