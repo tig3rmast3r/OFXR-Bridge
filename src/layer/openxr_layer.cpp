@@ -4226,12 +4226,10 @@ void destroy_frame_generation_swapchains(
 }
 
 // Projection synthesis consumes color history; native depth guides retain
-// their own source resources and capture path. Ordinary private D12 does not
-// consume a second temporal ring of depth copies, regardless of flow backend.
-[[nodiscard]] bool omit_native_depth_history(const SessionState& session) noexcept {
-    return session.nvidia_new_route || (!session.independent_pacing && session.private_runtime && session.dispatch->steamvr_runtime &&
-        session.graphics_binding==SessionGraphicsBinding::d3d12 && !session.luke_afw_enabled &&
-        !session.d3d11_bridge && !session.vulkan_bridge);
+// their own source resources and capture path. No route or runtime consumes
+// a second temporal ring of depth copies.
+[[nodiscard]] bool omit_native_depth_history(const SessionState& /*session*/) noexcept {
+    return true;
 }
 
 [[nodiscard]] std::optional<D3D12_RESOURCE_STATES> required_release_state(
@@ -4536,6 +4534,9 @@ create_d3d12_frame_generation_swapchains(
         private_info.next = nullptr;
         private_info.usageFlags |=
             XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        // Synthesis and publication write only mip 0. Keeping unused lower mips
+        // adds ~33% VRAM across private rings, staging textures, and native sinks.
+        private_info.mipCount = 1;
         XrResult refusal = XR_SUCCESS;
         if (!create_current_ring(state, private_info, &current, &refusal,
                 state->session->luke_afw_enabled ? kCurrentSlotCount + 1 :
@@ -5464,9 +5465,14 @@ void finish_session_generation_creation(const std::shared_ptr<SessionState>& ses
             log_swapchain_eligibility(state, reason, detail, auxiliary);
             return !budget_refusal(reason);
         }
+        bool drop_composition_capture = false;
         {
             std::scoped_lock lock(state->mutex);
             state->frame_generation = std::move(candidate);
+            drop_composition_capture = !state->composition_referenced && state->composition_capture != nullptr;
+        }
+        if (drop_composition_capture) {
+            destroy_composition_capture(state);
         }
         state->generation_eligible_pending = false;
         state->generation_refusal = SwapchainEligibilityReason::ready;
@@ -9522,8 +9528,18 @@ XrResult layer_wait_swapchain_image_impl(
 // once at startup is also available when EndFrame first identifies it.
 [[nodiscard]] HRESULT capture_composition_image(
     const std::shared_ptr<SwapchainState>& state, std::uint32_t index) {
-    if (state->frame_generation && !state->composition_referenced && state->composition_capture)
-        state->composition_capture->valid = false;
+    if (state->frame_generation && !state->composition_referenced && state->composition_capture) {
+        auto& capture = *state->composition_capture;
+        capture.valid = false;
+        const bool no_outputs = !capture.public_output &&
+            std::none_of(capture.outputs.begin(), capture.outputs.end(),
+                [](const auto& slot) { return static_cast<bool>(slot); });
+        const bool d11_done = !capture.fence || capture.fence->GetCompletedValue() >= capture.fence_value;
+        const bool d12_done = !capture.fence12 || capture.fence12->GetCompletedValue() >= capture.fence_value;
+        if (no_outputs && d11_done && d12_done) {
+            state->composition_capture.reset();
+        }
+    }
     if ((state->session->graphics_binding != SessionGraphicsBinding::d3d11 &&
          state->session->graphics_binding != SessionGraphicsBinding::d3d12) ||
         (state->frame_generation && !state->composition_referenced) ||

@@ -119,6 +119,7 @@ struct D3D12SwapchainHistory::Impl {
     HANDLE busy_timer{};
     std::vector<HistorySlot> slots;
     D3D12_RESOURCE_DESC history_description{};
+    UINT16 source_mip_levels{1};
     D3D12_RESOURCE_STATES release_state{};
     std::uint64_t next_serial{1};
     std::uint64_t next_fence_value{1};
@@ -267,7 +268,13 @@ struct D3D12SwapchainHistory::Impl {
         queue = input_queue;
         release_state = input_release_state;
 
+        source_mip_levels = source_description.MipLevels;
         history_description = source_description;
+        // Synthesis and publication only consume mip 0; drop unused lower mips
+        // (~33% VRAM) so history and 1-mip generation destinations stay aligned.
+        if (history_description.SampleDesc.Count == 1) {
+            history_description.MipLevels = 1;
+        }
         history_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             history_description.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
         // Enumeration validates the source contract; it is not permission to
@@ -584,7 +591,22 @@ struct D3D12SwapchainHistory::Impl {
             static_cast<UINT>(before_copy.size()),
             before_copy.data());
         dred_marker(slot.capture_list.Get(), "OFXR history copy");
-        slot.capture_list->CopyResource(slot.resource.Get(), source);
+        if (source_mip_levels == history_description.MipLevels) {
+            slot.capture_list->CopyResource(slot.resource.Get(), source);
+        } else {
+            const UINT slices = std::max<UINT>(1U, history_description.DepthOrArraySize);
+            for (UINT slice = 0; slice < slices; ++slice) {
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = slot.resource.Get();
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = slice;
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = source;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.SubresourceIndex = slice * source_mip_levels;
+                slot.capture_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+        }
 
         const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
             transition_barrier(source, D3D12_RESOURCE_STATE_COPY_SOURCE, release_state),

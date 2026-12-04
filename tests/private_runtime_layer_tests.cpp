@@ -2326,10 +2326,10 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
             xrfg::autonomous::apply_runtime_settings();ok(apply_embedded_control(state),"Independent worker stop/start keeps XR session");
         }
         if(independent_offon && state->nvidia_options.ofr && (n==8 || n==10)) {
-            check(separate_native_publications(*state),"AER always retains separate native publications");
+            check(!separate_native_publications(*state),"AER shares native publication sink on lane 0");
             const auto app=find_swapchain(chain);
-            check(app && app->frame_generation && app->frame_generation->separate_native_publications,
-                "active AER generation owns separate native publication resources after off/on");
+            check(app && app->frame_generation && !app->frame_generation->separate_native_publications,
+                "active AER generation uses shared native publication lane after off/on");
         }
         if(hfw_offon && (n==6 || n==7)) {
             auto desired=xrfg::autonomous::snapshot().desired;desired.enabled=n==7;
