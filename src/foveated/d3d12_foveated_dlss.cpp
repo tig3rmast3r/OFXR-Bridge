@@ -48,6 +48,7 @@ DXGI_FORMAT srv_format_for_color(DXGI_FORMAT fmt, bool hdr) noexcept {
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return hdr ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
     case DXGI_FORMAT_R11G11B10_FLOAT:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
     case DXGI_FORMAT_R10G10B10A2_UNORM:
@@ -91,15 +92,31 @@ DXGI_FORMAT srv_format_for_mv(DXGI_FORMAT fmt) noexcept {
     case DXGI_FORMAT_R16G16_TYPELESS:
     case DXGI_FORMAT_R16G16_FLOAT:
         return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R16G16_SNORM:
+        return DXGI_FORMAT_R16G16_SNORM;
+    case DXGI_FORMAT_R16G16_UNORM:
+        return DXGI_FORMAT_R16G16_UNORM;
     case DXGI_FORMAT_R32G32_TYPELESS:
     case DXGI_FORMAT_R32G32_FLOAT:
         return DXGI_FORMAT_R32G32_FLOAT;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+        return DXGI_FORMAT_R16G16B16A16_SNORM;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+        return DXGI_FORMAT_R16G16B16A16_UNORM;
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
         return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case DXGI_FORMAT_R8G8_SNORM:
+        return DXGI_FORMAT_R8G8_SNORM;
+    case DXGI_FORMAT_R8G8_UNORM:
+        return DXGI_FORMAT_R8G8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+        return DXGI_FORMAT_R8G8B8A8_SNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
@@ -134,6 +151,8 @@ DXGI_FORMAT uav_format_for_output(DXGI_FORMAT fmt, bool hdr) noexcept {
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+        return DXGI_FORMAT_R16G16B16A16_UNORM;
     case DXGI_FORMAT_R11G11B10_FLOAT:
         return DXGI_FORMAT_R11G11B10_FLOAT;
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
@@ -962,10 +981,14 @@ void set_zero_subrects(
 }
 
 void set_fallback_status(EngineState& s, const char* reason) noexcept {
+    const std::string next_msg = reason ? reason : "Fallback to original DLSS";
+    const bool changed = !s.fallback || s.message != next_msg;
     s.fallback = true;
     s.active = false;
-    s.message = reason ? reason : "Fallback to original DLSS";
-    diag_log(s, "fallback", s.eval_counter);
+    s.message = next_msg;
+    if (changed) {
+        diag_log(s, "fallback", s.eval_counter);
+    }
 }
 
 void record_dlss_eval_interval(EngineState& s) noexcept {
@@ -1232,11 +1255,19 @@ bool d3d12_evaluate(
 
         if (c_srv_fmt == DXGI_FORMAT_UNKNOWN || d_srv_fmt == DXGI_FORMAT_UNKNOWN ||
             m_srv_fmt == DXGI_FORMAT_UNKNOWN || o_uav_fmt == DXGI_FORMAT_UNKNOWN) {
+            if (!s.fallback || s.message != "Fallback: unsupported DLSS input/output DXGI format") {
+                diag_log(s, "unsupported_formats",
+                    (static_cast<std::uint64_t>(c_desc.Format) << 32) | static_cast<std::uint64_t>(d_desc.Format),
+                    (static_cast<std::uint64_t>(m_desc.Format) << 32) | static_cast<std::uint64_t>(o_desc.Format),
+                    hdr ? 1u : 0u);
+            }
             set_fallback_status(s, "Fallback: unsupported DLSS input/output DXGI format");
             return false;
         }
         const DXGI_FORMAT mv_scratch_fmt =
-            (m_srv_fmt == DXGI_FORMAT_R32G32_FLOAT || m_srv_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT)
+            (m_srv_fmt == DXGI_FORMAT_R32G32_FLOAT || m_srv_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+             m_srv_fmt == DXGI_FORMAT_R16G16_SNORM || m_srv_fmt == DXGI_FORMAT_R16G16_UNORM ||
+             m_srv_fmt == DXGI_FORMAT_R16G16B16A16_SNORM || m_srv_fmt == DXGI_FORMAT_R16G16B16A16_UNORM)
                 ? DXGI_FORMAT_R32G32_FLOAT
                 : DXGI_FORMAT_R16G16_FLOAT;
 

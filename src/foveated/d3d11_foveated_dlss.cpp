@@ -935,11 +935,19 @@ bool d3d11_evaluate(
 
         if (c_srv_fmt == DXGI_FORMAT_UNKNOWN || d_srv_fmt == DXGI_FORMAT_UNKNOWN ||
             m_srv_fmt == DXGI_FORMAT_UNKNOWN || o_uav_fmt == DXGI_FORMAT_UNKNOWN) {
+            if (!s.fallback || s.message != "Fallback: unsupported D3D11 DLSS input/output DXGI format") {
+                s.diag.log(kD3D11DiagLogFile, "unsupported_formats",
+                    (static_cast<std::uint64_t>(c_desc.Format) << 32) | static_cast<std::uint64_t>(d_desc.Format),
+                    (static_cast<std::uint64_t>(m_desc.Format) << 32) | static_cast<std::uint64_t>(o_desc.Format),
+                    0u);
+            }
             set_fallback_status(s, "Fallback: unsupported D3D11 DLSS input/output DXGI format");
             return false;
         }
         const DXGI_FORMAT mv_scratch_fmt =
-            (m_srv_fmt == DXGI_FORMAT_R32G32_FLOAT || m_srv_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT)
+            (m_srv_fmt == DXGI_FORMAT_R32G32_FLOAT || m_srv_fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+             m_srv_fmt == DXGI_FORMAT_R16G16_SNORM || m_srv_fmt == DXGI_FORMAT_R16G16_UNORM ||
+             m_srv_fmt == DXGI_FORMAT_R16G16B16A16_SNORM || m_srv_fmt == DXGI_FORMAT_R16G16B16A16_UNORM)
                 ? DXGI_FORMAT_R32G32_FLOAT
                 : DXGI_FORMAT_R16G16_FLOAT;
 
