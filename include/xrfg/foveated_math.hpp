@@ -215,6 +215,67 @@ struct EyeProjectionInfo {
     return out;
 }
 
+// Rotate a 3D vector by the inverse (conjugate) of unit quaternion q = (qx, qy, qz, qw),
+// transforming a VIEW-space ray into a canted eye's local view space.
+[[nodiscard]] inline std::array<float, 3> rotate_vec_by_conj_quaternion(
+    float vx, float vy, float vz,
+    float qx, float qy, float qz, float qw) noexcept {
+    const double n2 = double(qx) * qx + double(qy) * qy + double(qz) * qz + double(qw) * qw;
+    if (!(n2 > 1e-6)) return {vx, vy, vz};
+    const double inv_n = 1.0 / std::sqrt(n2);
+    // Conjugate quaternion q* = (-x, -y, -z, w)
+    const double x = -qx * inv_n, y = -qy * inv_n, z = -qz * inv_n, w = qw * inv_n;
+    // v' = v + 2 * cross(q_xyz, cross(q_xyz, v) + w * v)
+    const double tx = 2.0 * (y * vz - z * vy);
+    const double ty = 2.0 * (z * vx - x * vz);
+    const double tz = 2.0 * (x * vy - y * vx);
+    return {
+        static_cast<float>(vx + w * tx + (y * tz - z * ty)),
+        static_cast<float>(vy + w * ty + (z * tx - x * tz)),
+        static_cast<float>(vz + w * tz + (x * ty - y * tx))
+    };
+}
+
+// Compute the straight-ahead (head-forward (0, 0, -1) in VIEW space) optical center
+// in normalized D3D texture UV [0, 1]^2 for one eye, accounting for canted display
+// orientation (eye_orient_xyzw = XrView::pose.orientation relative to VIEW space).
+// On parallel HMDs (identity quaternion) this matches optical_center_from_fov; on
+// canted HMDs (Pimax, Sboys3 driver with large rotation), rotating (0, 0, -1) by
+// conjugate(eye_orient_xyzw) places both eyes' Fixed foveated boxes on the exact same
+// straight-ahead world point so they fuse into one single rectangle.
+[[nodiscard]] inline EyeOpticalCenter optical_center_from_fov_and_orientation(
+    const EyeFovAngles& fov,
+    const std::array<float, 4>& eye_orient_xyzw,
+    bool has_eye_orient) noexcept {
+    if (!fov.valid) return {};
+    if (!has_eye_orient) {
+        return optical_center_from_fov(fov.left, fov.right, fov.up, fov.down);
+    }
+    const auto local_ray = rotate_vec_by_conj_quaternion(
+        0.0f, 0.0f, -1.0f,
+        eye_orient_xyzw[0], eye_orient_xyzw[1], eye_orient_xyzw[2], eye_orient_xyzw[3]);
+    if (!(local_ray[2] < -0.05f)) {
+        return optical_center_from_fov(fov.left, fov.right, fov.up, fov.down);
+    }
+    const float tx = local_ray[0] / -local_ray[2];
+    const float ty = local_ray[1] / -local_ray[2];
+    const float tan_l = std::tan(fov.left);
+    const float tan_r = std::tan(fov.right);
+    const float tan_u = std::tan(fov.up);
+    const float tan_d = std::tan(fov.down);
+    const float denom_x = tan_r - tan_l;
+    const float denom_y = tan_u - tan_d;
+    if (!(denom_x > 1e-4f) || !(denom_y > 1e-4f)) return {};
+    const float u = (tx - tan_l) / denom_x;
+    const float v = (tan_u - ty) / denom_y;
+    if (!std::isfinite(u) || !std::isfinite(v)) return {};
+    EyeOpticalCenter out{};
+    out.u = std::clamp(u, 0.05f, 0.95f);
+    out.v = std::clamp(v, 0.05f, 0.95f);
+    out.valid = true;
+    return out;
+}
+
 // Compute the exact DLSS-buffer optical center (straight-ahead ray tan=0) from
 // a row-vector perspective projection matrix (m[0]=focal_x, m[5]=focal_y,
 // m[8]=center_x, m[9]=center_y, m[3]/m[7]=perspective, m[11]=forward_w).
@@ -289,27 +350,6 @@ struct EyeProjectionInfo {
     out.valid = true;
     out.tracked = tracked;
     return out;
-}
-
-// Rotate a 3D vector by the inverse (conjugate) of unit quaternion q = (qx, qy, qz, qw),
-// transforming a VIEW-space gaze ray into a canted eye's local view space.
-[[nodiscard]] inline std::array<float, 3> rotate_vec_by_conj_quaternion(
-    float vx, float vy, float vz,
-    float qx, float qy, float qz, float qw) noexcept {
-    const double n2 = double(qx) * qx + double(qy) * qy + double(qz) * qz + double(qw) * qw;
-    if (!(n2 > 1e-6)) return {vx, vy, vz};
-    const double inv_n = 1.0 / std::sqrt(n2);
-    // Conjugate quaternion q* = (-x, -y, -z, w)
-    const double x = -qx * inv_n, y = -qy * inv_n, z = -qz * inv_n, w = qw * inv_n;
-    // v' = v + 2 * cross(q_xyz, cross(q_xyz, v) + w * v)
-    const double tx = 2.0 * (y * vz - z * vy);
-    const double ty = 2.0 * (z * vx - x * vz);
-    const double tz = 2.0 * (x * vy - y * vx);
-    return {
-        static_cast<float>(vx + w * tx + (y * tz - z * ty)),
-        static_cast<float>(vy + w * ty + (z * tx - x * tz)),
-        static_cast<float>(vz + w * tz + (x * ty - y * tx))
-    };
 }
 
 // Project a VIEW-space gaze ray into normalized D3D texture UV [0, 1]^2 inside one eye's

@@ -375,6 +375,26 @@ void test_dynamic_eye_tracking_math() {
         "non-zero output subrect base X identifies right eye");
     expect(!subrects_indicate_right_eye(0, 4340, 16, 2952, 0, 0, 2952),
         "small viewport padding offset (< render_w/2) does not falsely trigger right eye");
+
+    // 8. Canted-display Fixed-mode optical center fusion (Pimax / Sboys3 large rotation).
+    {
+        const EyeFovAngles sym{-0.80f, 0.80f, 0.70f, -0.70f, true};
+        const std::array<float, 4> ident{0.0f, 0.0f, 0.0f, 1.0f};
+        const auto flat = optical_center_from_fov_and_orientation(sym, ident, true);
+        expect(flat.valid && near(flat.u, 0.5f, 1e-4f) && near(flat.v, 0.5f, 1e-4f),
+            "uncanted identity orientation preserves (0.5, 0.5) optical center");
+
+        // Left eye canted outward +15 deg yaw around +Y; right eye canted -15 deg yaw.
+        const float half_rad = 15.0f * 0.5f * 3.14159265f / 180.0f;
+        const std::array<float, 4> q_left{0.0f, std::sin(half_rad), 0.0f, std::cos(half_rad)};
+        const std::array<float, 4> q_right{0.0f, -std::sin(half_rad), 0.0f, std::cos(half_rad)};
+        const auto oc_l = optical_center_from_fov_and_orientation(sym, q_left, true);
+        const auto oc_r = optical_center_from_fov_and_orientation(sym, q_right, true);
+        expect(oc_l.valid && oc_r.valid && oc_l.u > 0.60f && oc_r.u < 0.40f && near(oc_l.u + oc_r.u, 1.0f, 1e-4f),
+            "canted +/-15 deg displays shift both Fixed optical centers inward to fuse straight ahead");
+        expect(near(oc_l.v, 0.5f, 1e-4f) && near(oc_r.v, 0.5f, 1e-4f),
+            "pure yaw cant preserves vertical optical center");
+    }
 }
 
 } // namespace

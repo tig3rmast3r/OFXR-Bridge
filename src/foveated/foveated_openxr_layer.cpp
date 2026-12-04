@@ -8,6 +8,7 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -77,6 +78,7 @@ struct LayerGlobals {
     std::unordered_map<XrSession, std::shared_ptr<SessionRecord>> sessions;
     XrEyeGeometry geometry{};
     bool projection_fov_seen{};
+    bool projection_views_parallel{};
     RuntimeConfig config{};
     std::atomic_bool layer_negotiated{false};
     std::atomic_bool eye_tracking_requested{false};
@@ -123,11 +125,26 @@ std::filesystem::path current_layer_directory() noexcept {
     }
 }
 
+void recompute_optical_centers_locked() noexcept {
+    const bool use_cant = globals().geometry.eye_orient_valid && !globals().projection_views_parallel;
+    for (int e = 0; e < 2; ++e) {
+        const auto idx = static_cast<std::size_t>(e);
+        if (!globals().geometry.fov[idx].valid) continue;
+        const EyeOpticalCenter center = optical_center_from_fov_and_orientation(
+            globals().geometry.fov[idx],
+            globals().geometry.eye_orient_view[idx],
+            use_cant);
+        if (center.valid) {
+            globals().geometry.optical[idx] = center;
+        }
+    }
+}
+
 void update_eye_fov(int eye, const XrFovf& fov, bool from_projection) noexcept {
     if (eye < 0 || eye > 1) return;
-    const EyeOpticalCenter center = optical_center_from_fov(
+    const EyeOpticalCenter raw = optical_center_from_fov(
         fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown);
-    if (!center.valid) return;
+    if (!raw.valid) return;
     std::scoped_lock lock(globals().mutex);
     // Once xrEndFrame has submitted real projection layers, its per-eye FOV is
     // the authoritative projection rendered into the swapchain (e.g. Luke Ross
@@ -136,9 +153,25 @@ void update_eye_fov(int eye, const XrFovf& fov, bool from_projection) noexcept {
     // ping-ponging every frame.
     if (!from_projection && globals().projection_fov_seen) return;
     if (from_projection) globals().projection_fov_seen = true;
-    globals().geometry.optical[static_cast<std::size_t>(eye)] = center;
     globals().geometry.fov[static_cast<std::size_t>(eye)] = EyeFovAngles{
         fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown, true};
+    recompute_optical_centers_locked();
+}
+
+void update_projection_parallel_hint(const XrQuaternionf& q0, const XrQuaternionf& q1) noexcept {
+    const double n0 = std::sqrt(double(q0.x)*q0.x + double(q0.y)*q0.y + double(q0.z)*q0.z + double(q0.w)*q0.w);
+    const double n1 = std::sqrt(double(q1.x)*q1.x + double(q1.y)*q1.y + double(q1.z)*q1.z + double(q1.w)*q1.w);
+    if (!(n0 > 1e-4) || !(n1 > 1e-4)) return;
+    const double dot = std::abs(
+        (double(q0.x)*q1.x + double(q0.y)*q1.y + double(q0.z)*q1.z + double(q0.w)*q1.w) / (n0 * n1));
+    // |dot(q0, q1)| > 0.9999 corresponds to < ~1.6 deg relative cant between eyes
+    // (parallel-projection rendering such as Luke Ross or parallel-projection mode).
+    const bool parallel = (dot > 0.9999);
+    std::scoped_lock lock(globals().mutex);
+    if (globals().projection_views_parallel != parallel) {
+        globals().projection_views_parallel = parallel;
+        recompute_optical_centers_locked();
+    }
 }
 
 std::shared_ptr<InstanceDispatch> find_instance(XrInstance instance) noexcept {
@@ -207,7 +240,7 @@ void cleanup_session_gaze(SessionRecord& rec) noexcept {
     }
 }
 
-void probe_static_view_orientations(
+void probe_static_view_orientations_locked(
     XrSession session,
     SessionRecord& rec,
     XrTime display_time) noexcept {
@@ -215,7 +248,6 @@ void probe_static_view_orientations(
         rec.view_space == XR_NULL_HANDLE || !rec.dispatch || !rec.dispatch->locate_views) {
         return;
     }
-    rec.view_orient_probed = true;
     XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
     li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     li.displayTime = display_time;
@@ -225,13 +257,24 @@ void probe_static_view_orientations(
     uint32_t count = 0;
     if (XR_SUCCEEDED(rec.dispatch->locate_views(session, &li, &vs, 2, &count, views)) && count >= 2 &&
         (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0) {
+        rec.view_orient_probed = true;
         std::scoped_lock glock(globals().mutex);
         for (int e = 0; e < 2; ++e) {
             const auto& q = views[e].pose.orientation;
             globals().geometry.eye_orient_view[static_cast<std::size_t>(e)] = {q.x, q.y, q.z, q.w};
         }
         globals().geometry.eye_orient_valid = true;
+        recompute_optical_centers_locked();
     }
+}
+
+void ensure_static_view_orientations(
+    XrSession session,
+    SessionRecord& rec,
+    XrTime display_time) noexcept {
+    if (display_time <= 0) return;
+    std::scoped_lock lock(rec.mutex);
+    probe_static_view_orientations_locked(session, rec, display_time);
 }
 
 void poll_eye_gaze_if_needed(
@@ -252,7 +295,7 @@ void poll_eye_gaze_if_needed(
     }
 
     // Cache static canted eye orientations relative to VIEW space once.
-    probe_static_view_orientations(session, rec, display_time);
+    probe_static_view_orientations_locked(session, rec, display_time);
 
     // Non-controller apps (e.g. Luke Ross R.E.A.L. VR) never call
     // xrSuggestInteractionProfileBindings or xrAttachSessionActionSets.
@@ -380,24 +423,29 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_session(
                 }
             }
 
+            // Always create VIEW reference space so Fixed mode can also probe static
+            // canted eye orientations (e.g. Pimax / Sboys3 large rotation) even when
+            // eye tracking is unsupported or disabled.
+            if (dispatch->create_reference_space) {
+                XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+                rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+                rsci.poseInReferenceSpace.orientation.w = 1.0f;
+                static_cast<void>(dispatch->create_reference_space(*session, &rsci, &rec->view_space));
+            }
+
             if (system_supports_gaze &&
                 dispatch->gaze_action != XR_NULL_HANDLE &&
                 dispatch->create_action_space &&
-                dispatch->create_reference_space) {
+                rec->view_space != XR_NULL_HANDLE) {
                 XrActionSpaceCreateInfo asci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
                 asci.action = dispatch->gaze_action;
                 asci.subactionPath = XR_NULL_PATH;
                 asci.poseInActionSpace.orientation.w = 1.0f;
 
-                XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-                rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-                rsci.poseInReferenceSpace.orientation.w = 1.0f;
-
-                if (XR_SUCCEEDED(dispatch->create_action_space(*session, &asci, &rec->gaze_space)) &&
-                    XR_SUCCEEDED(dispatch->create_reference_space(*session, &rsci, &rec->view_space))) {
+                if (XR_SUCCEEDED(dispatch->create_action_space(*session, &asci, &rec->gaze_space))) {
                     rec->system_supports_gaze = true;
                 } else {
-                    cleanup_session_gaze(*rec);
+                    rec->gaze_space = XR_NULL_HANDLE;
                 }
             }
 
@@ -423,6 +471,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_session(XrSession session) {
             }
             if (globals().sessions.empty()) {
                 globals().projection_fov_seen = false;
+                globals().projection_views_parallel = false;
             }
         }
         if (rec) cleanup_session_gaze(*rec);
@@ -575,6 +624,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_locate_views(
             views && view_count_output && *view_count_output >= 2 && view_capacity_input >= 2) {
             update_eye_fov(0, views[0].fov, false);
             update_eye_fov(1, views[1].fov, false);
+            ensure_static_view_orientations(session, *rec, view_locate_info->displayTime);
             poll_eye_gaze_if_needed(session, *rec, view_locate_info->displayTime);
         }
         return result;
@@ -595,6 +645,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                 if (!header || header->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
                 const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(header);
                 if (proj->viewCount >= 2 && proj->views) {
+                    update_projection_parallel_hint(proj->views[0].pose.orientation, proj->views[1].pose.orientation);
                     update_eye_fov(0, proj->views[0].fov, true);
                     update_eye_fov(1, proj->views[1].fov, true);
                     break;
@@ -602,6 +653,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
             }
         }
         if (frame_end_info && frame_end_info->displayTime > 0) {
+            ensure_static_view_orientations(session, *rec, frame_end_info->displayTime);
             poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
         }
         {
@@ -764,6 +816,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySession", dispatch->destroy_session));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrLocateViews", dispatch->locate_views));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrEndFrame", dispatch->end_frame));
+        static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateReferenceSpace", dispatch->create_reference_space));
+        static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySpace", dispatch->destroy_space));
 
         if (eye_gaze_ext_enabled) {
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrStringToPath", dispatch->string_to_path));
@@ -772,8 +826,6 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateAction", dispatch->create_action));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroyAction", dispatch->destroy_action));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateActionSpace", dispatch->create_action_space));
-            static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateReferenceSpace", dispatch->create_reference_space));
-            static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySpace", dispatch->destroy_space));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrSuggestInteractionProfileBindings", dispatch->suggest_bindings));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrAttachSessionActionSets", dispatch->attach_action_sets));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrSyncActions", dispatch->sync_actions));
