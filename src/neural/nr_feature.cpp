@@ -256,6 +256,18 @@ struct NrPerHandle : NrModelFeature
     Microsoft::WRL::ComPtr<ID3D12Fence> postFence;
     HANDLE postFenceEvent = nullptr;
     std::uint64_t postFenceValue = 0;
+
+    // Rolling CPU stage timings (microseconds) for Post-tonemap NR diagnostics.
+    struct PostCpuTiming {
+        std::uint64_t samples = 0;
+        std::uint64_t fenceUs = 0;
+        std::uint64_t prepUs = 0;
+        std::uint64_t preUs = 0;
+        std::uint64_t eval1Us = 0;
+        std::uint64_t eval2Us = 0;
+        std::uint64_t postUs = 0;
+        std::uint64_t submitUs = 0;
+    } postCpu{};
 };
 
 NrRuntime g_runtime;
@@ -3283,6 +3295,23 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     NrPerHandle& nr = g_nrByHandle[sourceHandleId];
     BindNrDevice(nr, req.device);
 
+    static const double qpcToUs = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return freq.QuadPart > 0 ? (1000000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    auto qpcNow = []() noexcept -> std::int64_t {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return t.QuadPart;
+    };
+    auto elapsedUs = [](std::int64_t start, std::int64_t end) noexcept -> std::uint64_t {
+        return (end > start && qpcToUs > 0.0)
+            ? static_cast<std::uint64_t>(static_cast<double>(end - start) * qpcToUs + 0.5)
+            : 0u;
+    };
+    const std::int64_t tStart = qpcNow();
+
     auto& postSlot = nr.postSlots[nr.postSlotCursor];
     if (nr.postFence && postSlot.fenceValue != 0) {
         const std::uint64_t completed = nr.postFence->GetCompletedValue();
@@ -3308,6 +3337,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
             }
         }
     }
+    const std::int64_t tAfterFence = qpcNow();
 
     if (!EnsureForwarder()) {
         g_runtime.failed = true;
@@ -3502,6 +3532,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     NrCodecRecording codecRecording(nr.compose);
     ++g_frames;
     TickNrRetired();
+    const std::int64_t tAfterPrep = qpcNow();
 
     // 1. Copy the active eye region from the finished OpenXR swapchain into nr.colorRegion.
     Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap source copy");
@@ -3605,6 +3636,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
 
     const float modelScaleX = DlssNr::GuideScale(req.mv_scale_x, workWidth, std::max(1u, resizeGuides.MotionWidth));
     const float modelScaleY = DlssNr::GuideScale(req.mv_scale_y, workHeight, std::max(1u, resizeGuides.MotionHeight));
+    const std::int64_t tAfterPre = qpcNow();
 
     NVSDK_NGX_Parameter* const evaluateParams = EvaluateParamsForCommandList(nr, cmdList, req.device);
     if (!evaluateParams) {
@@ -3620,6 +3652,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         nr.reset ? 1 : 0, nr.builtIntensity, (int)nr.builtStyle,
         nr.builtLocalStructure, nr.builtLocalTone, nr.builtSkinStructure,
         nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
+    const std::int64_t tAfterEval1 = qpcNow();
 
     bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
     ID3D12Resource* finalModelOutput = nr.output;
@@ -3630,6 +3663,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         if (secondAccepted) finalModelOutput = nr.second->output;
     }
     nr.reset = false;
+    const std::int64_t tAfterEval2 = qpcNow();
 
     bool applied = false;
     if (result == NVSDK_NGX_Result_Success && secondAccepted) {
@@ -3685,11 +3719,6 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
                 applied = true;
                 ++g_successfulEvaluations;
                 ++nr.resolvedFrames;
-                if (NrFlightTrace::Enabled() && (nr.resolvedFrames <= 4 || nr.resolvedFrames % 128 == 0)) {
-                    LOG_INFO("NR_POST_TONEMAP resolved view={:X} eye={} count={} crop={}x{} origin={},{} work={}x{} fmt={} hdr={} second={}",
-                             sourceHandleId, req.physical_eye, nr.resolvedFrames, width, height, foveaX, foveaY,
-                             workWidth, workHeight, (int)targetDesc.Format, isHdrBuffer, cfg.DlssNrSecondPass.value_or_default());
-                }
             }
         }
     } else if (result != NVSDK_NGX_Result_Success) {
@@ -3712,7 +3741,36 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
     }
 
-    return submitPostList(applied);
+    const std::int64_t tBeforeSubmit = qpcNow();
+    const bool submitted = submitPostList(applied);
+    const std::int64_t tAfterSubmit = qpcNow();
+    if (applied && submitted) {
+        ++nr.postCpu.samples;
+        nr.postCpu.fenceUs += elapsedUs(tStart, tAfterFence);
+        nr.postCpu.prepUs += elapsedUs(tAfterFence, tAfterPrep);
+        nr.postCpu.preUs += elapsedUs(tAfterPrep, tAfterPre);
+        nr.postCpu.eval1Us += elapsedUs(tAfterPre, tAfterEval1);
+        nr.postCpu.eval2Us += elapsedUs(tAfterEval1, tAfterEval2);
+        nr.postCpu.postUs += elapsedUs(tAfterEval2, tBeforeSubmit);
+        nr.postCpu.submitUs += elapsedUs(tBeforeSubmit, tAfterSubmit);
+        if (NrFlightTrace::Enabled() && (nr.resolvedFrames <= 4 || nr.resolvedFrames % 128 == 0)) {
+            const std::uint64_t n = std::max<std::uint64_t>(1, nr.postCpu.samples);
+            const std::uint64_t fUs = nr.postCpu.fenceUs / n;
+            const std::uint64_t prUs = nr.postCpu.prepUs / n;
+            const std::uint64_t pUs = nr.postCpu.preUs / n;
+            const std::uint64_t e1Us = nr.postCpu.eval1Us / n;
+            const std::uint64_t e2Us = nr.postCpu.eval2Us / n;
+            const std::uint64_t poUs = nr.postCpu.postUs / n;
+            const std::uint64_t sUs = nr.postCpu.submitUs / n;
+            const std::uint64_t totUs = fUs + prUs + pUs + e1Us + e2Us + poUs + sUs;
+            LOG_INFO("NR_POST_TONEMAP resolved view={:X} eye={} count={} crop={}x{} origin={},{} work={}x{} fmt={} hdr={} second={} cpu_us={}(fence={},prep={},pre={},eval1={},eval2={},post={},submit={}) bindings={}",
+                     sourceHandleId, req.physical_eye, nr.resolvedFrames, width, height, foveaX, foveaY,
+                     workWidth, workHeight, (int)targetDesc.Format, isHdrBuffer, cfg.DlssNrSecondPass.value_or_default(),
+                     totUs, fUs, prUs, pUs, e1Us, e2Us, poUs, sUs, nr.compose->bindings_created());
+            nr.postCpu = {};
+        }
+    }
+    return submitted;
 }
 
 

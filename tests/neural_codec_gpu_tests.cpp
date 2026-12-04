@@ -222,6 +222,66 @@ int main()try {
         rb_out->Unmap(0, &empty);
         verified += 2;
     }
+    // Verify constant-only ROI changes (simulating foveated gaze movement) reuse the cached
+    // descriptor binding via the root-CBV constant ring without creating new heaps/buffers.
+    {
+        auto guideDesc = texture;
+        guideDesc.Width = guideDesc.Height = 4;
+        std::array<ComPtr<ID3D12Resource>, 2> guides, reads;
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> layouts{};
+        std::array<UINT64, 2> lengths{};
+        for (unsigned i = 0; i < 2; ++i) {
+            guideDesc.Format = i ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32_FLOAT;
+            demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &guideDesc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&guides[i])));
+            device->GetCopyableFootprints(&guideDesc, 0, 1, 0, &layouts[i], &rows, &rowbytes, &lengths[i]);
+            auto rb = buffer;
+            rb.Width = lengths[i];
+            demand(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &rb,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&reads[i])));
+        }
+        const uint64_t bindingsBefore = codec.bindings_created();
+        const std::array<std::pair<UINT, UINT>, 4> shifts{{{0u, 0u}, {1u, 2u}, {3u, 1u}, {2u, 3u}}};
+        for (const auto [ox, oy] : shifts) {
+            demand(allocator->Reset());
+            demand(list->Reset(allocator.Get(), nullptr));
+            codec.begin_recording();
+            DlssNrConstants c{};
+            c.Mode = DlssNrMode_ResizePrivateGuides;
+            c.Width = c.Height = 4;
+            c.DepthX = ox; c.DepthY = oy; c.DepthWidth = 4; c.DepthHeight = 4;
+            c.MotionX = ox; c.MotionY = oy; c.MotionWidth = 4; c.MotionHeight = 4;
+            if (!codec.Dispatch(list.Get(), c, patterned.Get(), patterned.Get(), nullptr, nullptr, nullptr, guides[0].Get(), guides[1].Get()))
+                throw std::runtime_error("shifted ROI guide dispatch");
+            for (unsigned i = 0; i < 2; ++i) {
+                transition(list.Get(), guides[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                D3D12_TEXTURE_COPY_LOCATION dst{reads[i].Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, layouts[i]};
+                D3D12_TEXTURE_COPY_LOCATION src{guides[i].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                transition(list.Get(), guides[i].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            demand(list->Close());
+            codec.end_recording();
+            queue->ExecuteCommandLists(1, submitted);
+            demand(queue->Signal(fence.Get(), ++serial));
+            event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            demand(fence->SetEventOnCompletion(serial, event));
+            waited = WaitForSingleObject(event, 10000);
+            CloseHandle(event);
+            if (waited != WAIT_OBJECT_0) throw std::runtime_error("shifted ROI GPU retirement");
+            for (unsigned i = 0; i < 2; ++i) {
+                D3D12_RANGE range{0, size_t(lengths[i])};
+                demand(reads[i]->Map(0, &range, &mapped));
+                const auto* actual = reinterpret_cast<const float*>(static_cast<const char*>(mapped) + layouts[i].Offset);
+                if (actual[0] != float(ox + 10 * oy) || (i && actual[1] != float(100 + oy) - float(ox)))
+                    throw std::runtime_error("shifted ROI root-CBV constants did not apply");
+                reads[i]->Unmap(0, &empty);
+                ++verified;
+            }
+        }
+        if (codec.bindings_created() != bindingsBefore + 1)
+            throw std::runtime_error("constant-only ROI shifts must reuse the cached descriptor binding");
+    }
     unsigned errors{};
     if(messages)for(UINT64 i=0;i<messages->GetNumStoredMessages();++i) {
         SIZE_T size{};messages->GetMessage(i,nullptr,&size);std::vector<char> storage(size);
