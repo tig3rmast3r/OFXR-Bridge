@@ -19,6 +19,7 @@
 
 #include "nr_codec.hpp"
 #include "DlssNr_Capture.h"
+#include "xrfg/foveated_bridge.hpp"
 #include "xrfg/two_frame_capture.hpp"
 
 
@@ -191,6 +192,10 @@ struct NrPerHandle : NrModelFeature
 
     // Pre-SR Color is not necessarily UAV-capable. Resolve there and copy back only the active rect.
     ID3D12Resource* resolveCopy = nullptr;
+    ID3D12Resource* foveaFeatherCopy = nullptr;
+    unsigned int foveaLockedX = 0;
+    unsigned int foveaLockedY = 0;
+    bool foveaLockedValid = false;
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
@@ -874,7 +879,7 @@ void ReleaseSurfacesIfFormatChanged(NrPerHandle& nr, DXGI_FORMAT needed)
     ParkSecondPass(nr);
 
     for (ID3D12Resource** r :
-         { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.resolveCopy })
+         { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.resolveCopy, &nr.foveaFeatherCopy })
         ParkNrResource(*r);
 
     nr.exposureInitialized=false;
@@ -956,20 +961,116 @@ struct MatchedNrGuides {
   Barrier(list,motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR small motion reusable");
  }}
 };
+struct NrFoveatedCropPlan {
+    bool active{};
+    unsigned int x{};
+    unsigned int y{};
+    unsigned int w{};
+    unsigned int h{};
+    float featherU{0.10f};
+    float featherV{0.10f};
+    bool elliptical{true};
+};
+
+NrFoveatedCropPlan ComputeNrFoveatedCrop(
+    NrPerHandle& nr,
+    const NrConfiguration& cfg,
+    unsigned int fullW,
+    unsigned int fullH) noexcept {
+    NrFoveatedCropPlan plan{};
+    if (!cfg.DlssNrFoveated.value_or_default() ||
+        cfg.DlssNrCompare.value_or_default() != 0u ||
+        cfg.DlssNrDebugView.value_or_default() != 0u ||
+        fullW < 512u || fullH < 512u || fullW >= fullH * 2u) {
+        nr.foveaLockedValid = false;
+        return plan;
+    }
+
+    float disp[4]{};
+    float feather[2]{};
+    bool elliptical = cfg.DlssNrFoveatedElliptical.value_or_default();
+    if (!xrfg::foveated::query_eye_region_if_loaded(0, disp, feather, &elliptical)) {
+        const float bw = std::clamp(cfg.DlssNrFoveatedWidth.value_or_default(), 0.20f, 0.90f);
+        const float bh = std::clamp(cfg.DlssNrFoveatedHeight.value_or_default(), 0.20f, 0.90f);
+        const float ox = std::clamp(cfg.DlssNrFoveatedOffsetX.value_or_default(), -0.25f, 0.25f);
+        const float oy = std::clamp(cfg.DlssNrFoveatedOffsetY.value_or_default(), -0.25f, 0.25f);
+        const float cu = std::clamp(0.5f + ox, bw * 0.5f, 1.0f - bw * 0.5f);
+        const float cv = std::clamp(0.5f + oy, bh * 0.5f, 1.0f - bh * 0.5f);
+        disp[0] = std::max(0.0f, cu - bw * 0.5f);
+        disp[1] = std::max(0.0f, cv - bh * 0.5f);
+        disp[2] = std::min(1.0f, cu + bw * 0.5f);
+        disp[3] = std::min(1.0f, cv + bh * 0.5f);
+        const float tr = std::clamp(cfg.DlssNrFoveatedTransition.value_or_default(), 0.02f, 0.25f);
+        feather[0] = tr * (disp[2] - disp[0]);
+        feather[1] = tr * (disp[3] - disp[1]);
+    }
+
+    const float spanU = std::clamp(disp[2] - disp[0], 0.20f, 1.0f);
+    const float spanV = std::clamp(disp[3] - disp[1], 0.20f, 1.0f);
+    unsigned int cw = static_cast<unsigned int>(std::lround(spanU * static_cast<float>(fullW)));
+    unsigned int ch = static_cast<unsigned int>(std::lround(spanV * static_cast<float>(fullH)));
+    cw = std::clamp((cw + 15u) & ~15u, 256u, fullW);
+    ch = std::clamp((ch + 15u) & ~15u, 256u, fullH);
+    if (cw >= (fullW * 9u) / 10u && ch >= (fullH * 9u) / 10u) {
+        nr.foveaLockedValid = false;
+        return plan;
+    }
+
+    unsigned int cx = static_cast<unsigned int>(std::lround(disp[0] * static_cast<float>(fullW)));
+    unsigned int cy = static_cast<unsigned int>(std::lround(disp[1] * static_cast<float>(fullH)));
+    cx = (cx + 8u) & ~15u;
+    cy = (cy + 8u) & ~15u;
+    if (cx + cw > fullW) cx = fullW - cw;
+    if (cy + ch > fullH) cy = fullH - ch;
+
+    // 64 px hysteresis deadzone preserves NR temporal history during eye-tracker micro-jitter
+    // while following genuine gaze saccades.
+    if (nr.foveaLockedValid &&
+        nr.foveaLockedX + cw <= fullW && nr.foveaLockedY + ch <= fullH) {
+        const unsigned int dx = (cx > nr.foveaLockedX) ? (cx - nr.foveaLockedX) : (nr.foveaLockedX - cx);
+        const unsigned int dy = (cy > nr.foveaLockedY) ? (cy - nr.foveaLockedY) : (nr.foveaLockedY - cy);
+        if (dx < 64u && dy < 64u) {
+            cx = nr.foveaLockedX;
+            cy = nr.foveaLockedY;
+        } else {
+            nr.foveaLockedX = cx;
+            nr.foveaLockedY = cy;
+        }
+    } else {
+        nr.foveaLockedX = cx;
+        nr.foveaLockedY = cy;
+        nr.foveaLockedValid = true;
+    }
+
+    plan.active = true;
+    plan.x = cx;
+    plan.y = cy;
+    plan.w = cw;
+    plan.h = ch;
+    plan.featherU = std::clamp(feather[0] / std::max(spanU, 0.05f), 0.04f, 0.40f);
+    plan.featherV = std::clamp(feather[1] / std::max(spanV, 0.05f), 0.04f, 0.40f);
+    plan.elliptical = elliptical;
+    return plan;
+}
+
 bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCommandList* list,
  const NVSDK_NGX_Parameter* params,unsigned renderWidth,unsigned renderHeight,
  unsigned outputWidth,unsigned outputHeight,unsigned workWidth,unsigned workHeight,unsigned flags,
  bool reduced,ID3D12Resource*& depth,ID3D12Resource*& motion,unsigned& suppliedWidth,unsigned& suppliedHeight,
- float& scaleX,float& scaleY,MatchedNrGuides& restore) {
+ float& scaleX,float& scaleY,MatchedNrGuides& restore,
+ const DlssNr::GuideRegion* overrideDepth=nullptr,const DlssNr::GuideRegion* overrideMotion=nullptr) {
  const auto get=[&](const char* name){unsigned v{};params->Get(name,&v);return v;};
  const bool low=(flags&NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)!=0;
- const unsigned referenceW=low?renderWidth:outputWidth,referenceH=low?renderHeight:outputHeight;
- const DlssNr::GuideRegion d{get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y),renderWidth,renderHeight};
- const DlssNr::GuideRegion m{get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y),referenceW,referenceH};
+ const unsigned referenceW=overrideMotion ? overrideMotion->width : (low?renderWidth:outputWidth);
+ const unsigned referenceH=overrideMotion ? overrideMotion->height : (low?renderHeight:outputHeight);
+ const DlssNr::GuideRegion d=overrideDepth ? *overrideDepth
+     : DlssNr::GuideRegion{get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y),renderWidth,renderHeight};
+ const DlssNr::GuideRegion m=overrideMotion ? *overrideMotion
+     : DlssNr::GuideRegion{get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y),referenceW,referenceH};
  const auto dd=depth->GetDesc(),md=motion->GetDesc();
  if(!DlssNr::GuideFits(d,dd.Width,dd.Height)||!DlssNr::GuideFits(m,md.Width,md.Height))return false;
  suppliedWidth=m.width;suppliedHeight=m.height;
- if(reduced || d.x || d.y || m.x || m.y) {
+ if(reduced || overrideDepth || overrideMotion || d.x || d.y || m.x || m.y) {
   for(auto resource:{&nr.depthSmall,&nr.motionSmall})if(*resource) {
    const auto desc=(*resource)->GetDesc();if(desc.Width!=workWidth||desc.Height!=workHeight)ParkNrResource(*resource);
   }
@@ -1549,8 +1650,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     const auto active = BeforeSrExtent({guideWidth, guideHeight}, hasRenderSubrect, generic,
                                        {allocationWidth, allocationHeight});
-    const auto width = active.width;
-    const auto height = active.height;
+    unsigned int width = active.width;
+    unsigned int height = active.height;
     guideWidth = width;
     guideHeight = height;
 
@@ -1559,15 +1660,15 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // Each native DLSS handle owns a view and its own temporal history. Colour,
     // depth and motion can occupy DIFFERENT regions of shared 2D atlases.
     const auto origin=[&](const char* key){unsigned v{};params->Get(key,&v);return v;};
-    const unsigned colorX=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
-    const unsigned colorY=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+    unsigned colorX=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+    unsigned colorY=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
     const auto depthDesc=depth->GetDesc(),motionDesc=motion->GetDesc();
     const auto separate2D=[](const D3D12_RESOURCE_DESC& d){return
         d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize==1 && d.SampleDesc.Count==1;};
-    const unsigned depthX=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
-    const unsigned depthY=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
-    const unsigned motionX=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
-    const unsigned motionY=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
+    unsigned depthX=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+    unsigned depthY=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+    unsigned motionX=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+    unsigned motionY=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
     const bool lowMotion=(createFlags&NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)!=0;
     const auto outputDesc=srOutput?srOutput->GetDesc():desc;
     unsigned declaredOutputWidth{},declaredOutputHeight{};
@@ -1577,8 +1678,35 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         {unsigned(outputDesc.Width),outputDesc.Height});
     const unsigned outputX=origin(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
     const unsigned outputY=origin(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
-    const unsigned motionWidth=lowMotion?width:display.width;
-    const unsigned motionHeight=lowMotion?height:display.height;
+    unsigned motionWidth=lowMotion?width:display.width;
+    unsigned motionHeight=lowMotion?height:display.height;
+    const auto fullPreWidth = width, fullPreHeight = height;
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullPreWidth, fullPreHeight);
+    DlssNr::GuideRegion foveaDepth{}, foveaMotion{};
+    if (fovea.active) {
+        const unsigned mxOff = static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.x) * static_cast<double>(motionWidth) / static_cast<double>(fullPreWidth)));
+        const unsigned myOff = static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.y) * static_cast<double>(motionHeight) / static_cast<double>(fullPreHeight)));
+        const unsigned mwCrop = std::max(1u, static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.w) * static_cast<double>(motionWidth) / static_cast<double>(fullPreWidth))));
+        const unsigned mhCrop = std::max(1u, static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.h) * static_cast<double>(motionHeight) / static_cast<double>(fullPreHeight))));
+        colorX += fovea.x;
+        colorY += fovea.y;
+        depthX += fovea.x;
+        depthY += fovea.y;
+        motionX += mxOff;
+        motionY += myOff;
+        width = fovea.w;
+        height = fovea.h;
+        guideWidth = fovea.w;
+        guideHeight = fovea.h;
+        motionWidth = mwCrop;
+        motionHeight = mhCrop;
+        foveaDepth = {depthX, depthY, fovea.w, fovea.h};
+        foveaMotion = {motionX, motionY, motionWidth, motionHeight};
+    }
     const std::array<unsigned,6> origins{colorX,colorY,depthX,depthY,motionX,motionY};
     if(!nr.inputOriginsKnown || nr.inputOrigins!=origins) {nr.reset=true;nr.inputOrigins=origins;nr.inputOriginsKnown=true;}
     const auto guide2D=[](const D3D12_RESOURCE_DESC& d){return d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize>=1 && d.SampleDesc.Count==1;};
@@ -1595,8 +1723,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             motionDesc.Width,motionDesc.Height,motionX,motionY,motionDesc.DepthOrArraySize);
         device->Release();return;
     }
-    const bool colorRegion= colorX!=0 || colorY!=0;
-    const bool directTarget=targetSupportsUav && !colorRegion;
+    const bool colorRegion= fovea.active || colorX!=0 || colorY!=0;
+    const bool directTarget=targetSupportsUav && !colorRegion && !fovea.active;
 
     // The game states its depth convention in the flags it created its own feature with, so there is no
     // reason to assume one.
@@ -1679,8 +1807,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             ParkNrResource(nr.hdrCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
-            ParkNrResource(nr.resolveCopy);
         }
     }
 
@@ -1702,8 +1830,12 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     if (!directTarget && nr.resolveCopy == nullptr)
         nr.resolveCopy = CreateScratch(device, desc.Format, width, height);
 
+    if (fovea.active && nr.foveaFeatherCopy == nullptr)
+        nr.foveaFeatherCopy = CreateScratch(device, desc.Format, width, height);
+
     if (nr.output == nullptr || nr.colorCopy == nullptr || nr.hdrCopy == nullptr || (colorRegion && nr.colorRegion==nullptr) ||
-        (reduced && nr.colorSmall == nullptr) || (!directTarget && nr.resolveCopy == nullptr))
+        (reduced && nr.colorSmall == nullptr) || (!directTarget && nr.resolveCopy == nullptr) ||
+        (fovea.active && nr.foveaFeatherCopy == nullptr))
     {
         g_runtime.failed = true;
         g_runtime.reason = "OFXR-BRIDGE V449 pre-SR scratch allocation failed";
@@ -1953,7 +2085,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     unsigned modelGuideWidth{},modelGuideHeight{};float modelScaleX{},modelScaleY{};
     if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,display.width,display.height,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
-        modelScaleX,modelScaleY,matchedGuides)) {
+        modelScaleX,modelScaleY,matchedGuides,
+        fovea.active ? &foveaDepth : nullptr, fovea.active ? &foveaMotion : nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
@@ -2093,12 +2226,29 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         }
         else
         {
-            Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ID3D12Resource* copySrc = nr.resolveCopy;
+            if (fovea.active && nr.foveaFeatherCopy != nullptr) {
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-fovea-feather-src");
+                DlssNrConstants fp{};
+                fp.Mode = DlssNrMode_FoveatedFeather;
+                fp.Width = width;
+                fp.Height = height;
+                fp.TransferStrength = fovea.featherU;
+                fp.ColourStrength = fovea.featherV;
+                fp.DebugView = fovea.elliptical ? 1u : 0u;
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
+                    nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"pre-SR-fovea-feather-src-restore");
+                if (feathered) copySrc = nr.foveaFeatherCopy;
+            }
+            Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE, L"pre-SR-resolve-copy-source");
             Barrier(cmdList, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COPY_DEST, L"pre-SR-resolve-copy-target");
             D3D12_TEXTURE_COPY_LOCATION src {};
-            src.pResource = nr.resolveCopy;
+            src.pResource = copySrc;
             src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             D3D12_TEXTURE_COPY_LOCATION dst {};
             dst.pResource = target;
@@ -2107,7 +2257,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             cmdList->CopyTextureRegion(&dst, colorX, colorY, 0, &src, &rect);
             Barrier(cmdList, target, D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-resolve-copy-target-restore");
-            Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"pre-SR-resolve-copy-source-restore");
         }
 
@@ -2247,12 +2397,22 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     DlssNr::CommandListStateTracker::Scope commandListStateScope(cmdList, submissionList.Get(), &restoreSummary);
 
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
-    const auto width = (unsigned int) desc.Width;
-    const auto height = desc.Height;
+    const auto fullOutWidth = (unsigned int) desc.Width;
+    const auto fullOutHeight = desc.Height;
+    unsigned int width = fullOutWidth;
+    unsigned int height = fullOutHeight;
     if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1 || !desc.DepthOrArraySize) {
         FailNrStage("unsupported output surface",sourceHandleId);device->Release();return;
     }
-    const bool stagedOutput=desc.DepthOrArraySize!=1 || (desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullOutWidth, fullOutHeight);
+    const unsigned int foveaX = fovea.active ? fovea.x : 0u;
+    const unsigned int foveaY = fovea.active ? fovea.y : 0u;
+    if (fovea.active) {
+        width = fovea.w;
+        height = fovea.h;
+    }
+    const bool stagedOutput = fovea.active || desc.DepthOrArraySize!=1 ||
+        (desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
         !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
     // Depth and motion vectors are the upscaler's inputs and so are at render resolution, while colour
@@ -2382,6 +2542,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
             ParkNrResource(nr.hdrCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
         }
     }
@@ -2399,7 +2560,8 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         nr.colorSmall = CreateScratch(device, desc.Format, workWidth, workHeight);
     if(stagedOutput && !nr.colorRegion)nr.colorRegion=CreateScratch(device,desc.Format,width,height);
     if(stagedOutput && !nr.resolveCopy)nr.resolveCopy=CreateScratch(device,desc.Format,width,height);
-    if(stagedOutput && (!nr.colorRegion || !nr.resolveCopy)){FailNrStage("output staging allocation",sourceHandleId);device->Release();return;}
+    if(fovea.active && !nr.foveaFeatherCopy)nr.foveaFeatherCopy=CreateScratch(device,desc.Format,width,height);
+    if((stagedOutput && (!nr.colorRegion || !nr.resolveCopy)) || (fovea.active && !nr.foveaFeatherCopy)){FailNrStage("output staging allocation",sourceHandleId);device->Release();return;}
 
 
     if (nr.output != nullptr && nr.colorCopy != nullptr && nr.hdrCopy != nullptr &&
@@ -2573,7 +2735,12 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST,L"NR output staging write");
         D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=target;to.pResource=nr.colorRegion;
         from.Type=to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if (fovea.active) {
+            const D3D12_BOX box{foveaX, foveaY, 0, foveaX + width, foveaY + height, 1};
+            cmdList->CopyTextureRegion(&to,0,0,0,&from,&box);
+        } else {
+            cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        }
         Barrier(cmdList,target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output source restore",0);
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR output staging ready");
         encodeSource=nr.colorRegion;
@@ -2630,9 +2797,31 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
     MatchedNrGuides matchedGuides;
     unsigned modelGuideWidth{},modelGuideHeight{};float modelScaleX{},modelScaleY{};
-    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,width,height,
+    DlssNr::GuideRegion afterFoveaDepth{}, afterFoveaMotion{};
+    if (fovea.active) {
+        const auto getU = [&](const char* k){ unsigned v{}; params->Get(k, &v); return v; };
+        const bool lowM = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        const unsigned refMw = lowM ? guideWidth : fullOutWidth;
+        const unsigned refMh = lowM ? guideHeight : fullOutHeight;
+        const unsigned dxBase = getU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+        const unsigned dyBase = getU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+        const unsigned mxBase = getU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+        const unsigned myBase = getU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
+        const unsigned dxOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaX) * guideWidth / fullOutWidth));
+        const unsigned dyOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaY) * guideHeight / fullOutHeight));
+        const unsigned dwCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(width) * guideWidth / fullOutWidth)));
+        const unsigned dhCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(height) * guideHeight / fullOutHeight)));
+        const unsigned mxOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaX) * refMw / fullOutWidth));
+        const unsigned myOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaY) * refMh / fullOutHeight));
+        const unsigned mwCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(width) * refMw / fullOutWidth)));
+        const unsigned mhCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(height) * refMh / fullOutHeight)));
+        afterFoveaDepth = {dxBase + dxOff, dyBase + dyOff, dwCrop, dhCrop};
+        afterFoveaMotion = {mxBase + mxOff, myBase + myOff, mwCrop, mhCrop};
+    }
+    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,fullOutWidth,fullOutHeight,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
-        modelScaleX,modelScaleY,matchedGuides)) {
+        modelScaleX,modelScaleY,matchedGuides,
+        fovea.active ? &afterFoveaDepth : nullptr, fovea.active ? &afterFoveaMotion : nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
@@ -2758,13 +2947,35 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
         if(!resolved){FailNrStage("post-SR resolve",sourceHandleId);device->Release();return;}
         if(stagedOutput) {
-            Barrier(cmdList,nr.resolveCopy,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR output resolve copy");
+            ID3D12Resource* copySrc = nr.resolveCopy;
+            if (fovea.active && nr.foveaFeatherCopy != nullptr) {
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-SR-fovea-feather-src");
+                DlssNrConstants fp{};
+                fp.Mode = DlssNrMode_FoveatedFeather;
+                fp.Width = width;
+                fp.Height = height;
+                fp.TransferStrength = fovea.featherU;
+                fp.ColourStrength = fovea.featherV;
+                fp.DebugView = fovea.elliptical ? 1u : 0u;
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
+                    nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-SR-fovea-feather-src-restore");
+                if (feathered) copySrc = nr.foveaFeatherCopy;
+            }
+            Barrier(cmdList,copySrc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR output resolve copy");
             Barrier(cmdList,target,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST,L"NR output target copy",0);
-            D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=nr.resolveCopy;to.pResource=target;
+            D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=copySrc;to.pResource=target;
             from.Type=to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            if (fovea.active) {
+                const D3D12_BOX rect{0, 0, 0, width, height, 1};
+                cmdList->CopyTextureRegion(&to, foveaX, foveaY, 0, &from, &rect);
+            } else {
+                cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            }
             Barrier(cmdList,target,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output target restored",0);
-            Barrier(cmdList,nr.resolveCopy,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output resolve reusable");
+            Barrier(cmdList,copySrc,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output resolve reusable");
         }
         ++g_successfulEvaluations;MarkSuccessfulNrEvaluation();
         NrCaptureImage(nr.captureSerial,sourceHandleId,"nr_resolved_color",device,cmdList,target,
@@ -3068,6 +3279,13 @@ void configure(const Settings& settings) {
     c.DlssNrCompareSwap=settings.compare_swap;
     c.DlssNrWorkingScale=std::clamp(settings.working_scale,.25f,1.f);
     c.DlssNrWhitePointScale=std::max(.001f,settings.white_point_scale);
+    c.DlssNrFoveated=settings.foveated_enabled;
+    c.DlssNrFoveatedWidth=std::clamp(settings.foveated_width,.20f,.90f);
+    c.DlssNrFoveatedHeight=std::clamp(settings.foveated_height,.20f,.90f);
+    c.DlssNrFoveatedOffsetX=std::clamp(settings.foveated_offset_x,-.25f,.25f);
+    c.DlssNrFoveatedOffsetY=std::clamp(settings.foveated_offset_y,-.25f,.25f);
+    c.DlssNrFoveatedTransition=std::clamp(settings.foveated_transition,.02f,.25f);
+    c.DlssNrFoveatedElliptical=settings.foveated_elliptical;
     c.LogToFile=settings.diagnostic_logging;
     NrFlightTrace::SetEnabled(settings.diagnostic_logging);
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);

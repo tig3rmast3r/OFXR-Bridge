@@ -163,6 +163,65 @@ int main()try {
             reads[i]->Unmap(0,&empty);
         }
     }
+    // Verify Foveated NR elliptical feathering shader: corner = pure original, center = pure resolved.
+    {
+        auto res_tex = create(D3D12_RESOURCE_STATE_COPY_DEST);
+        auto orig_tex = create(D3D12_RESOURCE_STATE_COPY_DEST);
+        auto out_tex = create(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> up_res, up_orig, rb_out;
+        demand(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up_res)));
+        demand(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&up_orig)));
+        demand(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb_out)));
+        const std::array<float,4> px_res{0.f, 1.f, 0.f, 1.f}, px_orig{1.f, 0.f, 0.f, 1.f};
+        demand(up_res->Map(0, &empty, &mapped));
+        for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x)
+            memcpy(static_cast<char*>(mapped)+footprint.Offset+y*footprint.Footprint.RowPitch+x*sizeof(px_res), px_res.data(), sizeof(px_res));
+        up_res->Unmap(0, nullptr);
+        demand(up_orig->Map(0, &empty, &mapped));
+        for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x)
+            memcpy(static_cast<char*>(mapped)+footprint.Offset+y*footprint.Footprint.RowPitch+x*sizeof(px_orig), px_orig.data(), sizeof(px_orig));
+        up_orig->Unmap(0, nullptr);
+
+        demand(allocator->Reset());demand(list->Reset(allocator.Get(), nullptr));
+        codec.begin_recording();
+        D3D12_TEXTURE_COPY_LOCATION s1{up_res.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint};
+        D3D12_TEXTURE_COPY_LOCATION d1{res_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        list->CopyTextureRegion(&d1, 0, 0, 0, &s1, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION s2{up_orig.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint};
+        D3D12_TEXTURE_COPY_LOCATION d2{orig_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        list->CopyTextureRegion(&d2, 0, 0, 0, &s2, nullptr);
+        transition(list.Get(), res_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(list.Get(), orig_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        DlssNrConstants fp{};
+        fp.Mode = DlssNrMode_FoveatedFeather;
+        fp.Width = width;
+        fp.Height = height;
+        fp.TransferStrength = 0.15f;
+        fp.ColourStrength = 0.15f;
+        fp.DebugView = 1u; // elliptical
+        if(!codec.Dispatch(list.Get(), fp, res_tex.Get(), nullptr, orig_tex.Get(), nullptr, nullptr, out_tex.Get(), nullptr))
+            throw std::runtime_error("foveated feather dispatch");
+        transition(list.Get(), out_tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION rdst{rb_out.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, footprint};
+        D3D12_TEXTURE_COPY_LOCATION rsrc{out_tex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        list->CopyTextureRegion(&rdst, 0, 0, 0, &rsrc, nullptr);
+        demand(list->Close());codec.end_recording();queue->ExecuteCommandLists(1, submitted);
+        demand(queue->Signal(fence.Get(), ++serial));
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);demand(fence->SetEventOnCompletion(serial, event));
+        waited = WaitForSingleObject(event, 10000);CloseHandle(event);if(waited!=WAIT_OBJECT_0)throw std::runtime_error("feather GPU retirement");
+
+        D3D12_RANGE range{0, size_t(bytes)};demand(rb_out->Map(0, &range, &mapped));
+        auto at = [&](UINT x, UINT y) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(mapped) + footprint.Offset + y * footprint.Footprint.RowPitch + x * 16);
+        };
+        const float* corner = at(0, 0);
+        const float* center = at(width / 2, height / 2);
+        if (corner[0] < 0.99f || corner[1] > 0.01f) throw std::runtime_error("foveated feather corner must match untouched original");
+        if (center[1] < 0.99f || center[0] > 0.01f) throw std::runtime_error("foveated feather center must match NR resolved output");
+        rb_out->Unmap(0, &empty);
+        verified += 2;
+    }
     unsigned errors{};
     if(messages)for(UINT64 i=0;i<messages->GetNumStoredMessages();++i) {
         SIZE_T size{};messages->GetMessage(i,nullptr,&size);std::vector<char> storage(size);

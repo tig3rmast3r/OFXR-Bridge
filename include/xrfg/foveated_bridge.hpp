@@ -67,6 +67,17 @@ inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
     return out;
 }
 
+[[nodiscard]] inline bool query_eye_region_if_loaded(
+    int eye_index,
+    float out_disp_bounds[4],
+    float out_feather_uv[2],
+    bool* out_elliptical) noexcept {
+    if (const auto* api = resolve_api(); api && api->query_eye_region) {
+        return api->query_eye_region(eye_index, out_disp_bounds, out_feather_uv, out_elliptical);
+    }
+    return false;
+}
+
 // Process-local DLSS stream -> physical eye (0 = Left, 1 = Right) registry shared
 // between OpenXR eye/guide resolution (openxr_layer / uevr_afr_osr) and the NGX
 // SR evaluation boundary (ngx_guide_capture) so asymmetric XrFovf optical centers

@@ -4,6 +4,7 @@
 #include "DlssNr_Shader.h"
 #include "NrResizeGuides.h"
 #include "NrClampEncoded.h"
+#include "NrFoveatedFeather.h"
 #include "NrExposure.h"
 #include <d3dcompiler.h>
 
@@ -132,6 +133,17 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* list,const DlssNrConstants
         pipeline.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
         if(FAILED(_device->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&_clampPipelineState))))return false;
     }
+    if(constants.Mode==DlssNrMode_FoveatedFeather && !_featherPipelineState) {
+        if(_featherAttempted)return false;
+        _featherAttempted=true;
+        ComPtr<ID3DBlob> shader,errors;
+        if(FAILED(D3DCompile(kNrFoveatedFeatherShader,sizeof(kNrFoveatedFeatherShader)-1,
+            "NR foveated feather",nullptr,nullptr,"main","cs_5_0",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&shader,&errors)))return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};pipeline.pRootSignature=_rootSignature.Get();
+        pipeline.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
+        if(FAILED(_device->CreateComputePipelineState(&pipeline,IID_PPV_ARGS(&_featherPipelineState))))return false;
+    }
     for(auto& candidate:_bindings)if(candidate->matches(constants,reads,writes)){binding=candidate.get();break;}
     if(!binding) {
         auto candidate=std::make_unique<DispatchBinding>();candidate->constants=constants;
@@ -199,6 +211,7 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* list,const DlssNrConstants
     }
     list->SetComputeRootSignature(_rootSignature.Get());
     list->SetPipelineState(constants.Mode==DlssNrMode_ClampEncoded?_clampPipelineState.Get():
+        constants.Mode==DlssNrMode_FoveatedFeather?_featherPipelineState.Get():
         constants.Mode==DlssNrMode_ResizePrivateGuides?_guidePipelineState.Get():
         constants.Mode==DlssNrMode_MeasureExposure?_exposurePipelineState.Get():_pipelineState.Get());
     list->SetComputeRootDescriptorTable(0,binding->heap->GetGPUDescriptorHandleForHeapStart());

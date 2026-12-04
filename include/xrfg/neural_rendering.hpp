@@ -31,6 +31,13 @@ struct Settings {
     bool diagnostic_logging = false;
     bool crash_debug = false;
     bool second_pass = false;
+    bool foveated_enabled = false;
+    float foveated_width = 0.45f;
+    float foveated_height = 0.45f;
+    float foveated_offset_x = 0.0f;
+    float foveated_offset_y = 0.0f;
+    float foveated_transition = 0.10f;
+    bool foveated_elliptical = true;
 };
 struct SubmissionReceipt {
     unsigned int handle = 0;

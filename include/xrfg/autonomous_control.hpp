@@ -136,6 +136,7 @@ struct Settings {
     bool foveated_use_optical_center{true}; // anchor box to OpenXR asymmetric FOV optical center
     float foveated_gaze_smoothing{0.35F}; // 0.00..0.90 Dynamic mode fixation smoothing (saccades stay instant)
     bool foveated_elliptical_mask{true}; // elliptical feathered lens mask instead of sharp rectangular corners
+    bool foveated_nr{true}; // crop Neural Rendering (DLSS NR) to the foveal region when both are enabled
     bool operator==(const Settings&) const = default;
 };
 

@@ -1417,6 +1417,8 @@ bool foveated_section(Panel& p) {
     }
 
     group_title(p,"Alignment and debug");
+    changed|=toggle_row(p,"Foveated Neural Rendering","Foveated NR",draft.foveated_nr,
+        {"Foveated Neural Rendering","When both Foveated and Neural Rendering (DLSS NR) are enabled, runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75%."});
     changed|=toggle_row(p,"Elliptical feathered mask","Elliptical mask",draft.foveated_elliptical_mask,
         {"Elliptical feathered mask","Uses a lens-shaped elliptical blend mask instead of rectangular box corners, reducing visible corner transitions in VR optics."});
     changed|=toggle_row(p,"Show box outline","Show foveated box",draft.foveated_debug_box,

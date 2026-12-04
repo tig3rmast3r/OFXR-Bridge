@@ -73,6 +73,7 @@ struct LayerGlobals {
     std::unordered_map<XrInstance, std::shared_ptr<InstanceDispatch>> instances;
     std::unordered_map<XrSession, std::shared_ptr<SessionRecord>> sessions;
     XrEyeGeometry geometry{};
+    RuntimeConfig config{};
     std::atomic_bool layer_negotiated{false};
     std::atomic_bool eye_tracking_requested{false};
 };
@@ -757,6 +758,10 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
 }
 
 void api_configure(const RuntimeConfig* config) noexcept {
+    if (config && config->size >= sizeof(RuntimeConfig)) {
+        std::scoped_lock lock(globals().mutex);
+        globals().config = *config;
+    }
     d3d12_configure(config);
     d3d11_configure(config);
     vulkan_configure(config);
@@ -818,6 +823,66 @@ void api_shutdown() noexcept {
     vulkan_shutdown();
 }
 
+bool api_query_eye_region(
+    int eye_index,
+    float out_disp_bounds[4],
+    float out_feather_uv[2],
+    bool* out_elliptical) noexcept {
+    if (!out_disp_bounds || !out_feather_uv) return false;
+    RuntimeConfig cfg{};
+    XrEyeGeometry geom{};
+    {
+        std::scoped_lock lock(globals().mutex);
+        cfg = globals().config;
+        geom = globals().geometry;
+    }
+    if (!cfg.enabled) return false;
+    const int eye = (eye_index == 1) ? 1 : 0;
+    const float bw = std::clamp(cfg.center_width, 0.20f, 0.90f);
+    const float bh = std::clamp(cfg.center_height, 0.20f, 0.90f);
+    const float trans = std::clamp(cfg.transition, 0.02f, 0.25f);
+    const float off_x = std::clamp(cfg.offset_x, -0.25f, 0.25f);
+    const float off_y = std::clamp(cfg.offset_y, -0.25f, 0.25f);
+    const auto& opt = geom.optical[static_cast<std::size_t>(eye)];
+    float cu = (cfg.use_optical_center && opt.valid) ? opt.u : 0.5f;
+    float cv = (cfg.use_optical_center && opt.valid) ? opt.v : 0.5f;
+
+    if (cfg.mode == 1) {
+        const ULONGLONG now = GetTickCount64();
+        const bool fresh_gaze = geom.gaze.valid && geom.gaze.tracked &&
+            geom.gaze_sample_ms != 0 && now >= geom.gaze_sample_ms &&
+            (now - geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
+        if (fresh_gaze) {
+            const EyeProjectionInfo empty_proj{};
+            const auto uv = project_gaze_to_eye_uv(
+                geom.gaze, geom.fov[static_cast<std::size_t>(eye)],
+                geom.eye_orient_view[static_cast<std::size_t>(eye)],
+                geom.eye_orient_valid, false, empty_proj);
+            if (uv.valid) {
+                cu = std::clamp(uv.u + off_x, 0.05f, 0.95f);
+                cv = std::clamp(uv.v + off_y, 0.05f, 0.95f);
+            }
+        }
+    } else {
+        const float signed_x = (eye == 0) ? off_x : -off_x;
+        cu = std::clamp(cu + signed_x, 0.05f, 0.95f);
+        cv = std::clamp(cv + off_y, 0.05f, 0.95f);
+    }
+
+    const float half_w = bw * 0.5f;
+    const float half_h = bh * 0.5f;
+    cu = std::clamp(cu, half_w, 1.0f - half_w);
+    cv = std::clamp(cv, half_h, 1.0f - half_h);
+    out_disp_bounds[0] = std::max(0.0f, cu - half_w);
+    out_disp_bounds[1] = std::max(0.0f, cv - half_h);
+    out_disp_bounds[2] = std::min(1.0f, cu + half_w);
+    out_disp_bounds[3] = std::min(1.0f, cv + half_h);
+    out_feather_uv[0] = std::clamp(trans * (out_disp_bounds[2] - out_disp_bounds[0]), 0.002f, 0.45f * (out_disp_bounds[2] - out_disp_bounds[0]));
+    out_feather_uv[1] = std::clamp(trans * (out_disp_bounds[3] - out_disp_bounds[1]), 0.002f, 0.45f * (out_disp_bounds[3] - out_disp_bounds[1]));
+    if (out_elliptical) *out_elliptical = cfg.elliptical_mask;
+    return true;
+}
+
 const ApiV1 kExportedApi{
     kApiVersion,
     sizeof(ApiV1),
@@ -839,6 +904,7 @@ const ApiV1 kExportedApi{
     &vulkan_begin_baseline_timing,
     &vulkan_end_baseline_timing,
     &api_shutdown,
+    &api_query_eye_region,
 };
 
 } // namespace

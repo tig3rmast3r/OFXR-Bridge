@@ -39,6 +39,9 @@ struct NrConfiguration {
     NrValue<float> DlssNrMaxRatio{2.f}, DlssNrCompareSplit{.5f}, DlssNrCompareZoom{1.f};
     NrValue<float> DlssNrWorkingScale{1.f}, DlssNrWhitePointScale{1.f};
     NrValue<bool> DlssNrAutoMask{true}, DlssNrCompareSwap{false};
+    NrValue<bool> DlssNrFoveated{false}, DlssNrFoveatedElliptical{true};
+    NrValue<float> DlssNrFoveatedWidth{.45f}, DlssNrFoveatedHeight{.45f};
+    NrValue<float> DlssNrFoveatedOffsetX{0.f}, DlssNrFoveatedOffsetY{0.f}, DlssNrFoveatedTransition{.10f};
     NrValue<bool> LogToFile{false}, LogToConsole{false}, LogToNGX{false};
     static NrConfiguration* Instance() { static auto* c=new NrConfiguration; return c; }
 };

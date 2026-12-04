@@ -100,6 +100,13 @@ inline void apply_runtime_settings() {
     n.debug_view=s.nr_debug_view; n.compare=s.nr_compare;
     n.compare_split=s.nr_compare_split; n.compare_zoom=s.nr_compare_zoom;
     n.compare_swap=s.nr_compare_swap;
+    n.foveated_enabled = s.foveated_enabled && s.foveated_nr;
+    n.foveated_width = s.foveated_center_width;
+    n.foveated_height = s.foveated_center_height;
+    n.foveated_offset_x = s.foveated_offset_x;
+    n.foveated_offset_y = s.foveated_offset_y;
+    n.foveated_transition = s.foveated_transition;
+    n.foveated_elliptical = s.foveated_elliptical_mask;
     neural_rendering::configure(n);
     foveated::RuntimeConfig fv{};
     fv.enabled = s.foveated_enabled;

@@ -13,7 +13,7 @@ struct NVSDK_NGX_Parameter;
 
 namespace xrfg::foveated {
 
-inline constexpr std::uint32_t kApiVersion = 2u;
+inline constexpr std::uint32_t kApiVersion = 3u;
 
 // Plain-data runtime configuration pushed from OFXR-Bridge to the foveated layer DLL.
 struct RuntimeConfig {
@@ -201,6 +201,15 @@ struct ApiV1 {
         int slot_token) noexcept;
 
     void (*shutdown)() noexcept;
+
+    // Query the live per-eye foveal region in normalized eye UV [0, 1]
+    // (anchored to OpenXR optical center or live tracked eye gaze in Dynamic mode).
+    // Returns true when foveated is enabled and a valid region was written.
+    bool (*query_eye_region)(
+        int eye_index,
+        float out_disp_bounds[4],
+        float out_feather_uv[2],
+        bool* out_elliptical) noexcept;
 };
 
 using PFN_OFXR_GetFoveatedApiV1 = const ApiV1* (*)() noexcept;
