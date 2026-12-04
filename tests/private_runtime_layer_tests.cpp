@@ -1232,6 +1232,35 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
             legacy_snapshot.layers[0].views[1].pose.position.x==1,"absent OSR receipt preserves the existing AFW/pass-through metadata");
         std::puts("OSR fresh/held terminal metadata, unchanged source/orientation/FOV/time and legacy PASS");return 0;
     }
+    if(route=="status-multiplier-contract") {
+        xrfg_fixture::ControlProfile profile(true);
+        auto desired=xrfg::autonomous::snapshot().desired;
+        desired.advanced_mode=true;desired.independent_pacing=true;desired.enabled=true;
+        xrfg::autonomous::select_generation(desired,3,0);desired.hybrid_backend=0;desired.frame_multiplier=3;
+        check(xrfg::autonomous::request(desired),"Independent Hybrid 3X startup request");
+        xrfg::autonomous::apply_runtime_settings();
+        Fixture f(true);f.independent_mode=true;f.transport->stop();f.transport.reset();f.throttled=false;f.expected_views=2;f.unblock();
+        auto dispatch=std::make_shared<Dispatch>();dispatch->instance=reinterpret_cast<XrInstance>(1);
+        dispatch->steamvr_runtime=true;
+        dispatch->get_instance_proc_addr=+[](XrInstance,const char*,PFN_xrVoidFunction* out)->XrResult{*out=nullptr;return XR_ERROR_FUNCTION_UNSUPPORTED;};
+        dispatch->create_session=+[](XrInstance,const XrSessionCreateInfo*,XrSession* out)->XrResult{*out=reinterpret_cast<XrSession>(2);return XR_SUCCESS;};
+        dispatch->destroy_session=+[](XrSession)->XrResult{return XR_SUCCESS;};
+        dispatch->wait_frame=Fixture::wait;dispatch->begin_frame=Fixture::begin;dispatch->end_frame=Fixture::end;
+        dispatch->create_swapchain=Fixture::create;dispatch->destroy_swapchain=Fixture::destroy;dispatch->enumerate_swapchain_images=Fixture::enumerate;
+        dispatch->acquire_swapchain_image=Fixture::acquire;dispatch->wait_swapchain_image=Fixture::wait_image;dispatch->release_swapchain_image=Fixture::release;dispatch->convert_time_to_qpc=Fixture::to_qpc;
+        {std::scoped_lock lock(g_state_mutex);g_instances[dispatch->instance]=dispatch;}
+        XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};binding.device=f.device12.Get();binding.queue=f.queue.Get();
+        XrSessionCreateInfo info{XR_TYPE_SESSION_CREATE_INFO};info.next=&binding;info.systemId=1;
+        XrSession handle{};
+        xr_ok(layer_create_session_impl(dispatch->instance,&info,&handle),"session creation publishes initial runtime status");
+        const auto startup_status=xrfg::autonomous::snapshot().runtime;
+        check(startup_status.frame_multiplier==3U && startup_status.pacing_expired==0ULL,
+            "xrCreateSession must publish effective frame_multiplier without shifting into pacing_expired");
+        xr_ok(layer_destroy_session_impl(handle),"session cleanup");
+        {std::scoped_lock lock(g_state_mutex);g_instances.clear();}
+        std::puts("Status multiplier contract PASS");
+        return 0;
+    }
     if(route=="rife-unsupported-ack") {
         xrfg_fixture::ControlProfile profile;
         auto desired=xrfg::autonomous::snapshot().desired;

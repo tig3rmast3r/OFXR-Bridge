@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1235.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1236.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1868,6 +1868,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_independent_layer_blocked COMMAND xrfg_private_runtime_layer_tests independent-blocked-fidelity)
         add_test(NAME xrfg_independent_layer_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-fidelity)
         add_test(NAME xrfg_independent_layer_other COMMAND xrfg_private_runtime_layer_tests independent-native-other-fidelity)
+        add_test(NAME xrfg_status_multiplier_contract COMMAND xrfg_private_runtime_layer_tests status-multiplier-contract)
+        set_tests_properties(xrfg_status_multiplier_contract PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         set_tests_properties(xrfg_independent_layer_blocked xrfg_independent_layer_vdxr xrfg_independent_layer_other PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_independent_layer_aer COMMAND xrfg_private_runtime_layer_tests independent-aer-fidelity)
         add_test(NAME xrfg_independent_layer_aer_alternate COMMAND xrfg_private_runtime_layer_tests independent-aer-alt-fidelity)
