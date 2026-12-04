@@ -24,10 +24,20 @@
 
 namespace xrfg::foveated::common {
 
-inline constexpr std::uint64_t kRetireDelayEvals = 24;
+inline constexpr std::uint64_t kRetireDelayEvals = 8;
 inline constexpr ULONGLONG kRebuildDebounceMs = 250;
 inline constexpr std::size_t kTimingSampleCap = 24;
 inline constexpr std::size_t kEvalIntervalCap = 48;
+
+// Tracks per-source-handle eye binding so shared single-handle stereo games
+// (e.g. REFramework / RE9 alternating eye 0 and eye 1 on one DLSS handle) keep
+// both per-eye lanes alive instead of destroying and recreating sub-features
+// on every eye alternation.
+struct HandleEyeBinding {
+    int last_eye{};
+    bool explicit_seen{};
+    std::uint8_t logged_mask{}; // bit 0 = eye 0 logged, bit 1 = eye 1 logged
+};
 
 // ---- Shared shader constant layouts (must match HLSL & SPIR-V) --------------
 

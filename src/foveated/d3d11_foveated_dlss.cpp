@@ -399,7 +399,7 @@ struct D3D11EngineState {
 
     std::unordered_map<std::uint32_t, SourceFeatureInfo> source_features;
     std::unordered_map<std::uint64_t, D3D11EyeLane> lanes;
-    std::unordered_map<std::uint32_t, int> handle_eye_assignment;
+    std::unordered_map<std::uint32_t, common::HandleEyeBinding> handle_eye_assignment;
     int next_auto_eye{};
     std::uint32_t last_eye_assign_out_w{};
     std::uint32_t last_eye_assign_out_h{};
@@ -1006,18 +1006,29 @@ bool d3d11_evaluate(
             }
             if (explicit_eye >= 0) {
                 single_eye_slot = explicit_eye;
-                auto it = s.handle_eye_assignment.find(meta.handle_id);
-                if (it == s.handle_eye_assignment.end() || it->second != single_eye_slot) {
-                    if (it != s.handle_eye_assignment.end()) {
-                        const std::uint64_t stale_key =
-                            (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(it->second);
-                        if (auto lit = s.lanes.find(stale_key); lit != s.lanes.end()) {
-                            lit->second.center.retire(s.retired, s.eval_counter);
-                            lit->second.periph.retire(s.retired, s.eval_counter);
+                auto& binding = s.handle_eye_assignment[meta.handle_id];
+                const bool was_auto_only = !binding.explicit_seen && binding.logged_mask == 0u;
+                if (was_auto_only && binding.last_eye != single_eye_slot) {
+                    const std::uint64_t old_key =
+                        (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(binding.last_eye);
+                    const std::uint64_t new_key =
+                        (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(single_eye_slot);
+                    if (s.lanes.find(new_key) == s.lanes.end()) {
+                        if (auto lit = s.lanes.find(old_key); lit != s.lanes.end()) {
+                            D3D11EyeLane moved = std::move(lit->second);
+                            moved.debounce.has_prev_layout = false;
+                            moved.center.needs_reset = true;
+                            moved.periph.needs_reset = true;
                             s.lanes.erase(lit);
+                            s.lanes.emplace(new_key, std::move(moved));
                         }
                     }
-                    s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                }
+                binding.last_eye = single_eye_slot;
+                binding.explicit_seen = true;
+                const std::uint8_t bit = static_cast<std::uint8_t>(1u << single_eye_slot);
+                if ((binding.logged_mask & bit) == 0u) {
+                    binding.logged_mask |= bit;
                     s.diag.log(kD3D11DiagLogFile, "eye_hint_bound", meta.handle_id,
                         static_cast<std::uint64_t>(single_eye_slot), bind_source);
                 }
@@ -1026,11 +1037,11 @@ bool d3d11_evaluate(
                 if (it == s.handle_eye_assignment.end()) {
                     single_eye_slot = s.next_auto_eye & 1;
                     s.next_auto_eye = (s.next_auto_eye + 1) & 1;
-                    s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                    s.handle_eye_assignment[meta.handle_id] = common::HandleEyeBinding{single_eye_slot, false, 0u};
                     s.diag.log(kD3D11DiagLogFile, "eye_hint_bound", meta.handle_id,
                         static_cast<std::uint64_t>(single_eye_slot), 0u);
                 } else {
-                    single_eye_slot = it->second;
+                    single_eye_slot = it->second.last_eye;
                 }
             }
         }

@@ -35,7 +35,7 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT kHeapSlices = 256;
 constexpr UINT kDescriptorsPerSlice = 16;
 constexpr UINT kTotalDescriptors = kHeapSlices * kDescriptorsPerSlice;
-constexpr std::uint64_t kRetireDelayEvals = 24;
+constexpr std::uint64_t kRetireDelayEvals = 8;
 constexpr ULONGLONG kRebuildDebounceMs = 250;
 
 // ---- Format helpers ---------------------------------------------------------
@@ -648,7 +648,7 @@ struct EngineState {
     DeviceContext dev_ctx;
 
     std::unordered_map<std::uint32_t, SourceFeatureInfo> source_features;
-    std::unordered_map<std::uint32_t, int> handle_eye_assignment;
+    std::unordered_map<std::uint32_t, common::HandleEyeBinding> handle_eye_assignment;
     int next_auto_eye{0};
     std::uint32_t last_eye_assign_out_w{};
     std::uint32_t last_eye_assign_out_h{};
@@ -1303,18 +1303,33 @@ bool d3d12_evaluate(
             }
             if (explicit_eye >= 0) {
                 single_eye_slot = explicit_eye;
-                auto it = s.handle_eye_assignment.find(meta.handle_id);
-                if (it == s.handle_eye_assignment.end() || it->second != single_eye_slot) {
-                    if (it != s.handle_eye_assignment.end()) {
-                        const std::uint64_t stale_key =
-                            (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(it->second);
-                        if (auto lit = s.lanes.find(stale_key); lit != s.lanes.end()) {
-                            lit->second.center.retire(s.retired, s.eval_counter);
-                            lit->second.periph.retire(s.retired, s.eval_counter);
+                auto& binding = s.handle_eye_assignment[meta.handle_id];
+                const bool was_auto_only = !binding.explicit_seen && binding.logged_mask == 0u;
+                // Only migrate a provisional auto-assigned lane on the first explicit
+                // eye hint; once explicit hints are active, keep both (handle, 0) and
+                // (handle, 1) lanes alive so shared single-handle stereo (e.g. REFramework)
+                // never destroys and recreates DLSS sub-features on every eye alternation.
+                if (was_auto_only && binding.last_eye != single_eye_slot) {
+                    const std::uint64_t old_key =
+                        (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(binding.last_eye);
+                    const std::uint64_t new_key =
+                        (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(single_eye_slot);
+                    if (s.lanes.find(new_key) == s.lanes.end()) {
+                        if (auto lit = s.lanes.find(old_key); lit != s.lanes.end()) {
+                            EyeLane moved = std::move(lit->second);
+                            moved.has_prev_crop = false;
+                            moved.center.needs_reset = true;
+                            moved.periph.needs_reset = true;
                             s.lanes.erase(lit);
+                            s.lanes.emplace(new_key, std::move(moved));
                         }
                     }
-                    s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                }
+                binding.last_eye = single_eye_slot;
+                binding.explicit_seen = true;
+                const std::uint8_t bit = static_cast<std::uint8_t>(1u << single_eye_slot);
+                if ((binding.logged_mask & bit) == 0u) {
+                    binding.logged_mask |= bit;
                     diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), bind_source);
                 }
             } else {
@@ -1322,10 +1337,10 @@ bool d3d12_evaluate(
                 if (it == s.handle_eye_assignment.end()) {
                     single_eye_slot = s.next_auto_eye & 1;
                     s.next_auto_eye = (s.next_auto_eye + 1) & 1;
-                    s.handle_eye_assignment[meta.handle_id] = single_eye_slot;
+                    s.handle_eye_assignment[meta.handle_id] = common::HandleEyeBinding{single_eye_slot, false, 0u};
                     diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), 0u);
                 } else {
-                    single_eye_slot = it->second;
+                    single_eye_slot = it->second.last_eye;
                 }
             }
         }
