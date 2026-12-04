@@ -3,10 +3,12 @@
 #include "xrfg/implicit_layer.hpp"
 
 #include <windows.h>
+#include <psapi.h>
 
 #include <openxr/openxr.h>
 #include <openxr/openxr_loader_negotiation.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -721,20 +723,123 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
     }
 }
 
+[[nodiscard]] FARPROC loader_export(HMODULE module, const char* name) noexcept {
+    __try {
+        return GetProcAddress(module, name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+[[nodiscard]] bool enumerate_loader_modules(
+    HMODULE* modules, DWORD capacity, DWORD* bytes) noexcept {
+    __try {
+        return K32EnumProcessModules(GetCurrentProcess(), modules, capacity, bytes) != FALSE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+[[nodiscard]] PFN_xrGetInstanceProcAddr find_loader_get_instance_proc_addr() {
+    const auto loader_entry = [](HMODULE module) noexcept -> PFN_xrGetInstanceProcAddr {
+        if (module == nullptr ||
+            loader_export(module, "xrNegotiateLoaderApiLayerInterface") != nullptr ||
+            loader_export(module, "xrNegotiateLoaderRuntimeInterface") != nullptr ||
+            loader_export(module, "xrEnumerateApiLayerProperties") == nullptr) {
+            return nullptr;
+        }
+        return reinterpret_cast<PFN_xrGetInstanceProcAddr>(
+            loader_export(module, "xrGetInstanceProcAddr"));
+    };
+    if (const auto entry = loader_entry(GetModuleHandleW(L"openxr_loader.dll"))) {
+        return entry;
+    }
+    std::vector<HMODULE> modules(256);
+    DWORD bytes = 0;
+    if (!enumerate_loader_modules(
+            modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &bytes)) {
+        return nullptr;
+    }
+    if (bytes > modules.size() * sizeof(HMODULE)) {
+        modules.resize(bytes / sizeof(HMODULE));
+        if (!enumerate_loader_modules(
+                modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &bytes)) {
+            return nullptr;
+        }
+    }
+    const std::size_t count =
+        std::min(modules.size(), static_cast<std::size_t>(bytes / sizeof(HMODULE)));
+    for (std::size_t index = 0; index < count; ++index) {
+        if (const auto entry = loader_entry(modules[index])) {
+            return entry;
+        }
+    }
+    return nullptr;
+}
+
+XrResult resolve_global_function(const char* name, PFN_xrVoidFunction* function) {
+    if (std::strcmp(name, "xrEnumerateInstanceExtensionProperties") != 0 &&
+        std::strcmp(name, "xrEnumerateApiLayerProperties") != 0) {
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    const PFN_xrGetInstanceProcAddr loader = find_loader_get_instance_proc_addr();
+    if (loader == nullptr) {
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    const XrResult result = loader(XR_NULL_HANDLE, name, function);
+    if (XR_FAILED(result) || *function == nullptr) {
+        *function = nullptr;
+        return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    return XR_SUCCESS;
+}
+
+[[nodiscard]] PFN_xrEnumerateInstanceExtensionProperties resolve_enumerate_instance_extensions(
+    const XrApiLayerCreateInfo* layer_info) {
+    std::size_t depth = 0;
+    for (const XrApiLayerNextInfo* node = layer_info ? layer_info->nextInfo : nullptr;
+         node != nullptr && depth < 32;
+         node = node->next, ++depth) {
+        if (node->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO ||
+            node->structVersion < XR_API_LAYER_NEXT_INFO_STRUCT_VERSION ||
+            node->structSize < sizeof(XrApiLayerNextInfo) ||
+            node->nextGetInstanceProcAddr == nullptr) {
+            break;
+        }
+        PFN_xrEnumerateInstanceExtensionProperties fn = nullptr;
+        if (XR_SUCCEEDED(node->nextGetInstanceProcAddr(
+                XR_NULL_HANDLE,
+                "xrEnumerateInstanceExtensionProperties",
+                reinterpret_cast<PFN_xrVoidFunction*>(&fn))) &&
+            fn != nullptr) {
+            return fn;
+        }
+    }
+    PFN_xrVoidFunction global_fn = nullptr;
+    if (XR_SUCCEEDED(resolve_global_function(
+            "xrEnumerateInstanceExtensionProperties", &global_fn)) &&
+        global_fn != nullptr) {
+        return reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+    }
+    return nullptr;
+}
+
 XRAPI_ATTR XrResult XRAPI_CALL fov_get_instance_proc_addr(
     XrInstance instance,
     const char* name,
     PFN_xrVoidFunction* function) {
     try {
         if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
-        if (instance == XR_NULL_HANDLE) return XR_ERROR_HANDLE_INVALID;
-        const auto dispatch = find_instance(instance);
-        if (!dispatch || !dispatch->next_get_proc_addr) return XR_ERROR_HANDLE_INVALID;
-
+        *function = nullptr;
         if (std::strcmp(name, "xrGetInstanceProcAddr") == 0) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_get_instance_proc_addr);
             return XR_SUCCESS;
         }
+        if (instance == XR_NULL_HANDLE) {
+            return resolve_global_function(name, function);
+        }
+        const auto dispatch = find_instance(instance);
+        if (!dispatch || !dispatch->next_get_proc_addr) return XR_ERROR_HANDLE_INVALID;
         if (std::strcmp(name, "xrDestroyInstance") == 0 && dispatch->destroy_instance) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_destroy_instance);
             return XR_SUCCESS;
@@ -799,8 +904,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
 
         // Check whether runtime advertises XR_EXT_eye_gaze_interaction.
         bool eye_gaze_advertised = false;
-        PFN_xrEnumerateInstanceExtensionProperties enumerate_ext = nullptr;
-        if (load_xr_fn(next_get_proc, XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", enumerate_ext)) {
+        if (const PFN_xrEnumerateInstanceExtensionProperties enumerate_ext =
+                resolve_enumerate_instance_extensions(layer_info)) {
             uint32_t count = 0;
             if (XR_SUCCEEDED(enumerate_ext(nullptr, 0, &count, nullptr)) && count > 0) {
                 std::vector<XrExtensionProperties> props(count, XrExtensionProperties{XR_TYPE_EXTENSION_PROPERTIES});

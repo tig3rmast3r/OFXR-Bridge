@@ -6130,6 +6130,40 @@ XrResult resolve_global_function(const char* name, PFN_xrVoidFunction* function)
     return XR_SUCCESS;
 }
 
+// During xrCreateApiLayerInstance an immediate downstream layer may reject or
+// fail XR_NULL_HANDLE lookups (for example when the app links openxr_loader
+// statically). Walk the loader's nextInfo chain so we still reach the runtime's
+// global extension enumerator before falling back to loader discovery.
+[[nodiscard]] PFN_xrEnumerateInstanceExtensionProperties
+resolve_enumerate_instance_extensions(const XrApiLayerCreateInfo* layer_info) {
+    std::size_t depth = 0;
+    for (const XrApiLayerNextInfo* node = layer_info ? layer_info->nextInfo : nullptr;
+         node != nullptr && depth < 32;
+         node = node->next, ++depth) {
+        if (node->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO ||
+            node->structVersion < XR_API_LAYER_NEXT_INFO_STRUCT_VERSION ||
+            node->structSize < sizeof(XrApiLayerNextInfo) ||
+            node->nextGetInstanceProcAddr == nullptr) {
+            break;
+        }
+        PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
+        if (XR_SUCCEEDED(node->nextGetInstanceProcAddr(
+                XR_NULL_HANDLE,
+                "xrEnumerateInstanceExtensionProperties",
+                reinterpret_cast<PFN_xrVoidFunction*>(&enumerate))) &&
+            enumerate != nullptr) {
+            return enumerate;
+        }
+    }
+    PFN_xrVoidFunction global_fn = nullptr;
+    if (XR_SUCCEEDED(resolve_global_function(
+            "xrEnumerateInstanceExtensionProperties", &global_fn)) &&
+        global_fn != nullptr) {
+        return reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+    }
+    return nullptr;
+}
+
 [[nodiscard]] std::string augment_vulkan_extension_list(
     std::string_view list,
     bool device_list,
@@ -6798,9 +6832,9 @@ XrResult layer_create_api_layer_instance_impl(
         for (std::uint32_t index = 0; index < create_info->enabledExtensionCount; ++index)
             requested |= std::strcmp(create_info->enabledExtensionNames[index],
                 XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME) == 0;
-        PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
-        if (!requested && load_function(next_get_instance_proc_addr, XR_NULL_HANDLE,
-                "xrEnumerateInstanceExtensionProperties", enumerate)) {
+        const PFN_xrEnumerateInstanceExtensionProperties enumerate =
+            requested ? nullptr : resolve_enumerate_instance_extensions(layer_info);
+        if (!requested && enumerate != nullptr) {
             std::uint32_t count{};
             if (XR_SUCCEEDED(enumerate(nullptr, 0, &count, nullptr))) {
                 std::vector<XrExtensionProperties> extensions(
@@ -6858,12 +6892,10 @@ XrResult layer_create_api_layer_instance_impl(
             (current_layer_directory() / L"ofxr_bridge.ini").c_str()) == 1;
         if (!asked_d3d12 && ((asked_d3d11 && bridge_requested_by_ini) ||
                             (asked_vulkan && vulkan_bridge_requested_by_ini))) {
-            PFN_xrEnumerateInstanceExtensionProperties enumerate_extensions = nullptr;
+            const PFN_xrEnumerateInstanceExtensionProperties enumerate_extensions =
+                resolve_enumerate_instance_extensions(layer_info);
             bool runtime_has_d3d12 = false;
-            if (XR_SUCCEEDED(next_get_instance_proc_addr(
-                    XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
-                    reinterpret_cast<PFN_xrVoidFunction*>(&enumerate_extensions))) &&
-                enumerate_extensions != nullptr) {
+            if (enumerate_extensions != nullptr) {
                 std::uint32_t count = 0;
                 if (XR_SUCCEEDED(enumerate_extensions(nullptr, 0, &count, nullptr)) && count > 0) {
                     std::vector<XrExtensionProperties> properties(

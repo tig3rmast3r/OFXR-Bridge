@@ -148,5 +148,19 @@ if(NOT XRFG_X86 AND XRFG_BUILD_LAYER)
             target_compile_options(xrfg_foveated_vulkan_gpu_tests PRIVATE /W4 /permissive- /EHsc)
         endif()
         add_test(NAME xrfg_foveated_vulkan_gpu_tests COMMAND xrfg_foveated_vulkan_gpu_tests)
+
+        add_executable(xrfg_foveated_layer_chain_tests tests/foveated_layer_chain_tests.cpp)
+        target_include_directories(xrfg_foveated_layer_chain_tests PRIVATE "${XRFG_OPENXR_SDK_ROOT}/include")
+        target_compile_features(xrfg_foveated_layer_chain_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_foveated_layer_chain_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR XR_USE_PLATFORM_WIN32)
+        if(MSVC)
+            target_compile_options(xrfg_foveated_layer_chain_tests PRIVATE /W4 /permissive- /EHsc)
+        endif()
+        add_test(NAME xrfg_foveated_layer_chain_tests
+            COMMAND xrfg_foveated_layer_chain_tests
+                "$<TARGET_FILE:XR_APILAYER_XRFrameBridge_diagnostic>"
+                "$<TARGET_FILE:XR_APILAYER_OFXR_foveated>")
+        set_tests_properties(xrfg_foveated_layer_chain_tests PROPERTIES
+            ENVIRONMENT "OFXR_BRIDGE_PROFILE_DIR=${CMAKE_CURRENT_BINARY_DIR}/foveated-chain-test-profile")
     endif()
 endif()
