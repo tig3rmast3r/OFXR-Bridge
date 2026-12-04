@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 123601;
+constexpr std::uint32_t kAbi = 123701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -394,8 +394,11 @@ int runtime_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return 2;
     if (s.frame_generation == 4) return s.rife_multiplier;
     if (optical_multiplier_route(s)) return s.frame_multiplier;
-    // DLSS-G 3X keeps its own triple_frame_gen route; only 4X is passed on.
-    return s.frame_generation == 2 && s.frame_multiplier == 4 ? 4 : 2;
+    // Serial DLSS-G 3X keeps its own triple_frame_gen route; Independent
+    // pacing disables poll_djules_pipeline and carries 3X/4X via rife_multiplier.
+    if (s.frame_generation == 2)
+        return s.frame_multiplier == 4 ? 4 : (s.independent_pacing && s.triple_frame_gen ? 3 : 2);
+    return 2;
 }
 Settings sanitize(Settings value) noexcept {
     value.pacing_buffer=std::clamp(value.pacing_buffer,0,3);

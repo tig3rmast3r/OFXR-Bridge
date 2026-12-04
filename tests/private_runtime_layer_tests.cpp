@@ -1256,6 +1256,21 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         const auto startup_status=xrfg::autonomous::snapshot().runtime;
         check(startup_status.frame_multiplier==3U && startup_status.pacing_expired==0ULL,
             "xrCreateSession must publish effective frame_multiplier without shifting into pacing_expired");
+        auto created=find_session(handle);
+        check(bool(created),"session lookup");
+        auto dlssg3=xrfg::autonomous::snapshot().desired;
+        xrfg::autonomous::select_generation(dlssg3,2,0);dlssg3.triple_frame_gen=true;dlssg3.frame_multiplier=2;
+        check(xrfg::autonomous::request(dlssg3),"Independent DLSS-G 3X request");
+        xrfg::autonomous::apply_runtime_settings();
+        check(xrfg::embedded::snapshot().desired.rife_multiplier==3,
+            "Independent DLSS-G 3X must pass 3 via rife_multiplier");
+        created->frame_generation_mode=xrfg::D3D12FrameGenerationMode::native_dlss;
+        created->nvidia_options.rife_model=-1;
+        created->nvidia_options.rife_multiplier=xrfg::embedded::snapshot().desired.rife_multiplier;
+        created->djules_triple_requested=true;
+        created->native_dlss_generated_frames=3;
+        check(rife_frames(*created)==3U && djules_triple_active(*created) && native_frame_multiplier(*created)==3U,
+            "Independent DLSS-G 3X must resolve to 3X instead of falling back to 2X");
         xr_ok(layer_destroy_session_impl(handle),"session cleanup");
         {std::scoped_lock lock(g_state_mutex);g_instances.clear();}
         std::puts("Status multiplier contract PASS");
@@ -1460,7 +1475,7 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
         desired.frame_multiplier=int(ofxr_factor);desired.enabled=true;desired.pacing_mode=ofxr_pacing;
         check(xrfg::autonomous::request(desired),"OFXR multiplier production UI request");
         xrfg::autonomous::apply_runtime_settings();
-        check(xrfg::embedded::snapshot().desired.rife_multiplier==(route=="dlssg" && ofxr_factor<4?2:int(ofxr_factor)) &&
+        check(xrfg::embedded::snapshot().desired.rife_multiplier==(route=="dlssg" && !desired.independent_pacing && ofxr_factor<4?2:int(ofxr_factor)) &&
             xrfg::embedded::snapshot().desired.rife_model<0,"OFXR multiplier reaches the layer without RIFE");
     }
     if(large_buffer) {

@@ -57,8 +57,10 @@ inline void apply_runtime_settings() {
     e.backward=s.backward; e.separate_synthesis=s.separate_synthesis; e.lower_vram=s.lower_vram;
     e.motion_vectors=s.motion_vectors; e.frame_generation=s.frame_generation>=3 ? 0 : s.frame_generation;
     e.hybrid=s.frame_generation==3;
-    // RIFE's multiplier, or OFXR/Hybrid's 2X-4X; the layer tells them apart by rife_model.
-    e.rife_multiplier=runtime_multiplier(s);
+    // RIFE's multiplier, or OFXR/Hybrid/Independent DLSS-G's 2X-4X; the layer tells them apart by rife_model.
+    auto latched_settings = s;
+    latched_settings.independent_pacing = independent;
+    e.rife_multiplier=runtime_multiplier(latched_settings);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;
@@ -66,7 +68,7 @@ inline void apply_runtime_settings() {
     if(e.hybrid) e.backend=s.hybrid_backend; // Hybrid's own engine, independent of OFXR's.
     e.native_scale=static_cast<unsigned>(s.native_scale);
     if(independent && (s.frame_generation==0 || e.hybrid)) {
-        e.backend=e.backend==0?0:1;e.rife_multiplier=runtime_multiplier(s);
+        e.backend=e.backend==0?0:1;e.rife_multiplier=runtime_multiplier(latched_settings);
         e.lower_vram=e.separate_synthesis=0;
     }
     if (!embedded::request(e)) return;

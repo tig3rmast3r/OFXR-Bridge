@@ -418,8 +418,10 @@ void route_profiles() {
     Settings hud_edited=depth;hud_edited.hybrid_hud_fix=true;
     require(merge_changes(depth,depth,hud_edited).hybrid_hud_fix,
         "the UI's HUD fix change survives the merge into the saved settings");
-    Settings dlssg;select_generation(dlssg,2,0);dlssg.triple_frame_gen=true;dlssg=sanitize(dlssg);
-    require(runtime_multiplier(dlssg)==2 && generation_multiplier(dlssg)==3,"DLSS-G 3X stays on triple_frame_gen");
+    Settings dlssg;dlssg.advanced_mode=true;dlssg.independent_pacing=false;select_generation(dlssg,2,0);dlssg.triple_frame_gen=true;dlssg=sanitize(dlssg);
+    require(runtime_multiplier(dlssg)==2 && generation_multiplier(dlssg)==3,"Serial DLSS-G 3X stays on triple_frame_gen");
+    dlssg.independent_pacing=true;dlssg=sanitize(dlssg);
+    require(runtime_multiplier(dlssg)==3 && generation_multiplier(dlssg)==3,"Independent DLSS-G 3X reaches the layer as 3");
     dlssg.frame_multiplier=4;dlssg.triple_frame_gen=false;dlssg=parse_settings(serialize_settings(dlssg));
     require(dlssg.triple_frame_gen && runtime_multiplier(dlssg)==4 && generation_multiplier(dlssg)==4,
         "DLSS-G 4X holds 3X's switch on and reaches the layer as 4");
