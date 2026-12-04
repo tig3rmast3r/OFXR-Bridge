@@ -402,11 +402,29 @@ struct TrackedTex {
 
 struct RetiredItem {
     std::uint64_t retire_after_eval{};
+    ULONGLONG retire_after_ms{};
     NVSDK_NGX_Handle* ngx_handle{};
     D3D12NgxDispatch::ReleaseFn release_fn{};
     NVSDK_NGX_Parameter* ngx_params{};
     std::vector<ComPtr<ID3D12Resource>> resources;
 };
+
+[[nodiscard]] DXGI_FORMAT choose_color_scratch_format(DXGI_FORMAT src_fmt) noexcept {
+    switch (src_fmt) {
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    default:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+}
 
 struct SubFeature {
     NVSDK_NGX_Handle* handle{};
@@ -447,6 +465,7 @@ struct SubFeature {
     void retire(std::deque<RetiredItem>& queue, std::uint64_t eval_index) noexcept {
         RetiredItem item{};
         item.retire_after_eval = eval_index + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.ngx_handle = handle;
         item.release_fn = release_fn;
         item.ngx_params = params;
@@ -765,8 +784,12 @@ void diag_log(EngineState& s, const char* msg, std::uint64_t a = 0, std::uint64_
 }
 
 void drain_retired(EngineState& s, bool force = false) noexcept {
+    const ULONGLONG now_ms = GetTickCount64();
     while (!s.retired.empty()) {
-        if (!force && s.retired.front().retire_after_eval > s.eval_counter) break;
+        const auto& front = s.retired.front();
+        const bool eval_ready = front.retire_after_eval <= s.eval_counter;
+        const bool time_ready = front.retire_after_ms != 0 && now_ms >= front.retire_after_ms;
+        if (!force && !eval_ready && !time_ready) break;
         auto item = std::move(s.retired.front());
         s.retired.pop_front();
         if (item.ngx_handle && item.release_fn) {
@@ -836,6 +859,8 @@ bool ensure_subfeature(
     std::uint32_t ngx_preset,
     std::uint32_t creation_node_mask,
     std::uint32_t visibility_node_mask,
+    DXGI_FORMAT color_scratch_fmt,
+    DXGI_FORMAT output_scratch_fmt,
     DXGI_FORMAT mv_scratch_fmt,
     bool need_input_scratch,
     bool need_bias_scratch,
@@ -894,13 +919,13 @@ bool ensure_subfeature(
     }
 
     std::vector<ComPtr<ID3D12Resource>> retire_bag;
-    if (FAILED(sub.scratch_output.ensure(dev, out_w, out_h, DXGI_FORMAT_R16G16B16A16_FLOAT, retire_bag))) {
+    if (FAILED(sub.scratch_output.ensure(dev, out_w, out_h, output_scratch_fmt, retire_bag))) {
         return false;
     }
     if (need_input_scratch) {
         const std::uint32_t mv_w = mv_low_res ? in_w : out_w;
         const std::uint32_t mv_h = mv_low_res ? in_h : out_h;
-        if (FAILED(sub.scratch_color.ensure(dev, in_w, in_h, DXGI_FORMAT_R16G16B16A16_FLOAT, retire_bag)) ||
+        if (FAILED(sub.scratch_color.ensure(dev, in_w, in_h, color_scratch_fmt, retire_bag)) ||
             FAILED(sub.scratch_depth.ensure(dev, in_w, in_h, DXGI_FORMAT_R32_FLOAT, retire_bag)) ||
             FAILED(sub.scratch_mv.ensure(dev, mv_w, mv_h, mv_scratch_fmt, retire_bag))) {
             return false;
@@ -914,6 +939,7 @@ bool ensure_subfeature(
     if (!retire_bag.empty()) {
         RetiredItem item{};
         item.retire_after_eval = s.eval_counter + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.resources = std::move(retire_bag);
         s.retired.push_back(std::move(item));
     }
@@ -1101,6 +1127,7 @@ void d3d12_query_status(RuntimeTelemetry* out) noexcept {
     if (!out || out->size < sizeof(RuntimeTelemetry)) return;
     auto& s = engine();
     std::scoped_lock lock(s.mutex);
+    if (!s.retired.empty()) drain_retired(s, false);
     const ULONGLONG now = GetTickCount64();
     const bool recent = s.active && s.last_active_ms && now >= s.last_active_ms && (now - s.last_active_ms) < 2000;
     out->active = recent;
@@ -1161,6 +1188,7 @@ bool d3d12_evaluate(
         }
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
+        if (!s.retired.empty()) drain_retired(s, false);
         if (!s.config.enabled) return false;
 
         ++s.eval_counter;
@@ -1558,6 +1586,8 @@ bool d3d12_evaluate(
                 ? rr_periphery_preset_to_ngx(lane.committed_periph_preset)
                 : periphery_preset_to_ngx(lane.committed_periph_preset);
 
+            const DXGI_FORMAT color_scratch_fmt = choose_color_scratch_format(c_desc.Format);
+            const DXGI_FORMAT output_scratch_fmt = choose_color_scratch_format(o_desc.Format);
             bool created_center = false;
             if (!ensure_subfeature(
                     s, lane.center, dev_out.Get(), list, *ngx,
@@ -1565,6 +1595,7 @@ bool d3d12_evaluate(
                     layout.center_out_w, layout.center_out_h,
                     create_flags, perf_quality, center_ngx_preset,
                     meta.creation_node_mask, meta.visibility_node_mask,
+                    color_scratch_fmt, output_scratch_fmt,
                     mv_scratch_fmt, true, use_bias, mv_low_res, meta, &created_center)) {
                 set_fallback_status(s, meta.is_ray_reconstruction
                     ? "Fallback: center DLSS RR feature creation failed"
@@ -1587,6 +1618,7 @@ bool d3d12_evaluate(
                         layout.periph_out_w, layout.periph_out_h,
                         create_flags, perf_quality, periph_ngx_preset,
                         meta.creation_node_mask, meta.visibility_node_mask,
+                        color_scratch_fmt, output_scratch_fmt,
                         mv_scratch_fmt, periph_needs_pack, use_bias && periph_needs_pack, mv_low_res, meta, &created_periph)) {
                     set_fallback_status(s, meta.is_ray_reconstruction
                         ? "Fallback: periphery DLSS RR feature creation failed"
@@ -1663,7 +1695,7 @@ bool d3d12_evaluate(
                 create_tex_srv(dev_out.Get(), src_mv, m_srv_fmt, s.dev_ctx.cpu_handle(slice, 2));
                 create_tex_srv(dev_out.Get(), use_bias ? src_bias : nullptr, b_srv_fmt, s.dev_ctx.cpu_handle(slice, 3));
 
-                create_tex_uav(dev_out.Get(), lane.center.scratch_color.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, s.dev_ctx.cpu_handle(slice, 4));
+                create_tex_uav(dev_out.Get(), lane.center.scratch_color.resource.Get(), lane.center.scratch_color.format, s.dev_ctx.cpu_handle(slice, 4));
                 create_tex_uav(dev_out.Get(), lane.center.scratch_depth.resource.Get(), DXGI_FORMAT_R32_FLOAT, s.dev_ctx.cpu_handle(slice, 5));
                 create_tex_uav(dev_out.Get(), mv_low_res ? lane.center.scratch_mv.resource.Get() : nullptr, mv_scratch_fmt, s.dev_ctx.cpu_handle(slice, 6));
                 create_tex_uav(dev_out.Get(), use_bias ? lane.center.scratch_bias.resource.Get() : nullptr, DXGI_FORMAT_R8_UNORM, s.dev_ctx.cpu_handle(slice, 7));
@@ -1755,7 +1787,7 @@ bool d3d12_evaluate(
                 create_tex_srv(dev_out.Get(), src_mv, m_srv_fmt, s.dev_ctx.cpu_handle(slice, 2));
                 create_tex_srv(dev_out.Get(), use_bias ? src_bias : nullptr, b_srv_fmt, s.dev_ctx.cpu_handle(slice, 3));
 
-                create_tex_uav(dev_out.Get(), lane.periph.scratch_color.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, s.dev_ctx.cpu_handle(slice, 4));
+                create_tex_uav(dev_out.Get(), lane.periph.scratch_color.resource.Get(), lane.periph.scratch_color.format, s.dev_ctx.cpu_handle(slice, 4));
                 create_tex_uav(dev_out.Get(), lane.periph.scratch_depth.resource.Get(), DXGI_FORMAT_R32_FLOAT, s.dev_ctx.cpu_handle(slice, 5));
                 create_tex_uav(dev_out.Get(), mv_low_res ? lane.periph.scratch_mv.resource.Get() : nullptr, mv_scratch_fmt, s.dev_ctx.cpu_handle(slice, 6));
                 create_tex_uav(dev_out.Get(), use_bias ? lane.periph.scratch_bias.resource.Get() : nullptr, DXGI_FORMAT_R8_UNORM, s.dev_ctx.cpu_handle(slice, 7));
@@ -1997,11 +2029,11 @@ bool d3d12_evaluate(
             list->SetDescriptorHeaps(1, heaps);
             const UINT comp_slice = s.dev_ctx.allocate_slice();
             if (run_periph_dlss) {
-                create_tex_srv(dev_out.Get(), lane.periph.scratch_output.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, s.dev_ctx.cpu_handle(comp_slice, 0));
+                create_tex_srv(dev_out.Get(), lane.periph.scratch_output.resource.Get(), lane.periph.scratch_output.format, s.dev_ctx.cpu_handle(comp_slice, 0));
             } else {
                 create_tex_srv(dev_out.Get(), src_color, c_srv_fmt, s.dev_ctx.cpu_handle(comp_slice, 0));
             }
-            create_tex_srv(dev_out.Get(), lane.center.scratch_output.resource.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, s.dev_ctx.cpu_handle(comp_slice, 1));
+            create_tex_srv(dev_out.Get(), lane.center.scratch_output.resource.Get(), lane.center.scratch_output.format, s.dev_ctx.cpu_handle(comp_slice, 1));
             create_tex_uav(dev_out.Get(), dst_output, o_uav_fmt, s.dev_ctx.cpu_handle(comp_slice, 2));
 
             CompositeConstants cc{};

@@ -335,6 +335,7 @@ struct VkScratchImage {
 
 struct VkRetiredItem {
     std::uint64_t retire_after_eval{};
+    ULONGLONG retire_after_ms{};
     NVSDK_NGX_Handle* ngx_handle{};
     VulkanNgxDispatch::ReleaseFn release_fn{};
     NVSDK_NGX_Parameter* ngx_params{};
@@ -373,8 +374,10 @@ struct VkSubFeature {
         int perf_quality,
         std::uint32_t preset,
         bool is_rr) const noexcept {
+        // Allow DRS render dims <= created_in dims without recreating the feature.
         return handle && params &&
-               created_in_w == in_w && created_in_h == in_h &&
+               in_w <= created_in_w && in_h <= created_in_h &&
+               in_w >= (created_in_w / 2u) && in_h >= (created_in_h / 2u) &&
                created_out_w == out_w && created_out_h == out_h &&
                created_flags == flags && created_perf_quality == perf_quality &&
                created_preset == preset && created_is_rr == is_rr;
@@ -393,6 +396,7 @@ struct VkSubFeature {
         }
         VkRetiredItem item{};
         item.retire_after_eval = current_eval + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.ngx_handle = handle;
         item.release_fn = release_fn;
         item.ngx_params = params;
@@ -822,9 +826,11 @@ VkEngineState& engine() {
 }
 
 void collect_retired(VkEngineState& s, bool force_all = false) noexcept {
+    const ULONGLONG now_ms = GetTickCount64();
     auto it = s.retired.begin();
     while (it != s.retired.end()) {
-        if (force_all || s.eval_counter >= it->retire_after_eval) {
+        const bool time_ready = it->retire_after_ms != 0 && now_ms >= it->retire_after_ms;
+        if (force_all || s.eval_counter >= it->retire_after_eval || time_ready) {
             if (it->ngx_handle && it->release_fn) {
                 static_cast<void>(it->release_fn(it->ngx_handle));
             }
@@ -967,6 +973,7 @@ bool ensure_subfeature(
     if (!retire_bag.empty()) {
         VkRetiredItem item{};
         item.retire_after_eval = s.eval_counter + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.images = std::move(retire_bag);
         s.retired.push_back(std::move(item));
     }
@@ -1051,11 +1058,10 @@ void vulkan_configure(const RuntimeConfig* config) noexcept {
             s.eye_tracking_active = false;
             s.message.clear();
             for (auto& [k, lane] : s.lanes) {
-                lane.center.needs_reset = true;
-                lane.periph.needs_reset = true;
-                lane.debounce.has_prev_layout = false;
-                lane.debounce.gaze_filter = GazeFilterState{};
+                lane.center.retire(s.retired, s.eval_counter);
+                lane.periph.retire(s.retired, s.eval_counter);
             }
+            s.lanes.clear();
         } else if (mode_changed) {
             for (auto& [k, lane] : s.lanes) {
                 lane.debounce.gaze_filter = GazeFilterState{};
@@ -1071,6 +1077,7 @@ void vulkan_query_status(RuntimeTelemetry* out) noexcept {
     try {
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
+        if (!s.retired.empty()) collect_retired(s, false);
         out->layer_loaded = true;
         out->active = s.active;
         out->fallback = s.fallback;
@@ -1196,6 +1203,7 @@ bool vulkan_evaluate(
     try {
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
+        if (!s.retired.empty()) collect_retired(s, false);
         if (!s.config.enabled) {
             s.active = false;
             return false;

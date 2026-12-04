@@ -181,11 +181,29 @@ struct D3D11ScratchTex {
 
 struct D3D11RetiredItem {
     std::uint64_t retire_after_eval{};
+    ULONGLONG retire_after_ms{};
     NVSDK_NGX_Handle* ngx_handle{};
     D3D11NgxDispatch::ReleaseFn release_fn{};
     NVSDK_NGX_Parameter* ngx_params{};
     std::vector<ComPtr<IUnknown>> resources;
 };
+
+[[nodiscard]] DXGI_FORMAT choose_d3d11_color_scratch_format(DXGI_FORMAT src_fmt) noexcept {
+    switch (src_fmt) {
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    default:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    }
+}
 
 struct D3D11SubFeature {
     NVSDK_NGX_Handle* handle{};
@@ -219,8 +237,10 @@ struct D3D11SubFeature {
         int perf_quality,
         std::uint32_t preset,
         bool is_rr) const noexcept {
+        // Allow DRS render dims <= created_in dims without recreating the feature.
         return handle && params &&
-               created_in_w == in_w && created_in_h == in_h &&
+               in_w <= created_in_w && in_h <= created_in_h &&
+               in_w >= (created_in_w / 2u) && in_h >= (created_in_h / 2u) &&
                created_out_w == out_w && created_out_h == out_h &&
                created_flags == flags && created_perf_quality == perf_quality &&
                created_preset == preset && created_is_rr == is_rr;
@@ -237,6 +257,7 @@ struct D3D11SubFeature {
         }
         D3D11RetiredItem item{};
         item.retire_after_eval = current_eval + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.ngx_handle = handle;
         item.release_fn = release_fn;
         item.ngx_params = params;
@@ -436,9 +457,11 @@ D3D11EngineState& engine() {
 }
 
 void collect_retired(D3D11EngineState& s, bool force_all = false) noexcept {
+    const ULONGLONG now_ms = GetTickCount64();
     auto it = s.retired.begin();
     while (it != s.retired.end()) {
-        if (force_all || s.eval_counter >= it->retire_after_eval) {
+        const bool time_ready = it->retire_after_ms != 0 && now_ms >= it->retire_after_ms;
+        if (force_all || s.eval_counter >= it->retire_after_eval || time_ready) {
             if (it->ngx_handle && it->release_fn) {
                 static_cast<void>(it->release_fn(it->ngx_handle));
             }
@@ -475,6 +498,8 @@ bool ensure_subfeature(
     std::uint32_t ngx_preset,
     bool need_input_scratch,
     bool mv_low_res,
+    DXGI_FORMAT color_scratch_fmt,
+    DXGI_FORMAT output_scratch_fmt,
     DXGI_FORMAT mv_scratch_fmt,
     bool need_bias_scratch,
     const SourceFeatureInfo& meta,
@@ -528,13 +553,13 @@ bool ensure_subfeature(
     }
 
     std::vector<ComPtr<IUnknown>> retire_bag;
-    if (FAILED(sub.scratch_output.ensure(dev, out_w, out_h, DXGI_FORMAT_R16G16B16A16_FLOAT, retire_bag))) {
+    if (FAILED(sub.scratch_output.ensure(dev, out_w, out_h, output_scratch_fmt, retire_bag))) {
         return false;
     }
     if (need_input_scratch) {
         const std::uint32_t mv_w = mv_low_res ? in_w : out_w;
         const std::uint32_t mv_h = mv_low_res ? in_h : out_h;
-        if (FAILED(sub.scratch_color.ensure(dev, in_w, in_h, DXGI_FORMAT_R16G16B16A16_FLOAT, retire_bag)) ||
+        if (FAILED(sub.scratch_color.ensure(dev, in_w, in_h, color_scratch_fmt, retire_bag)) ||
             FAILED(sub.scratch_depth.ensure(dev, in_w, in_h, DXGI_FORMAT_R32_FLOAT, retire_bag)) ||
             FAILED(sub.scratch_mv.ensure(dev, mv_w, mv_h, mv_scratch_fmt, retire_bag))) {
             return false;
@@ -548,6 +573,7 @@ bool ensure_subfeature(
     if (!retire_bag.empty()) {
         D3D11RetiredItem item{};
         item.retire_after_eval = s.eval_counter + kRetireDelayEvals;
+        item.retire_after_ms = GetTickCount64() + 500u;
         item.resources = std::move(retire_bag);
         s.retired.push_back(std::move(item));
     }
@@ -673,11 +699,10 @@ void d3d11_configure(const RuntimeConfig* config) noexcept {
             s.eye_tracking_active = false;
             s.message.clear();
             for (auto& [k, lane] : s.lanes) {
-                lane.center.needs_reset = true;
-                lane.periph.needs_reset = true;
-                lane.debounce.has_prev_layout = false;
-                lane.debounce.gaze_filter = GazeFilterState{};
+                lane.center.retire(s.retired, s.eval_counter);
+                lane.periph.retire(s.retired, s.eval_counter);
             }
+            s.lanes.clear();
         } else if (mode_changed) {
             for (auto& [k, lane] : s.lanes) {
                 lane.debounce.gaze_filter = GazeFilterState{};
@@ -693,6 +718,7 @@ void d3d11_query_status(RuntimeTelemetry* out) noexcept {
     try {
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
+        if (!s.retired.empty()) collect_retired(s, false);
         out->layer_loaded = true;
         out->active = s.active;
         out->fallback = s.fallback;
@@ -826,6 +852,7 @@ bool d3d11_evaluate(
     try {
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
+        if (!s.retired.empty()) collect_retired(s, false);
         if (!s.config.enabled) {
             s.active = false;
             return false;
@@ -1146,13 +1173,15 @@ bool d3d11_evaluate(
                  c_sub_x != 0u || c_sub_y != 0u || d_sub_x != 0u || d_sub_y != 0u ||
                  m_sub_x != 0u || m_sub_y != 0u);
 
+            const DXGI_FORMAT color_scratch_fmt = choose_d3d11_color_scratch_format(c_desc.Format);
+            const DXGI_FORMAT output_scratch_fmt = choose_d3d11_color_scratch_format(o_desc.Format);
             bool center_created = false;
             if (!ensure_subfeature(
                     s, dev.Get(), context, *ngx, lane.center,
                     plan.layout.center_render_w, plan.layout.center_render_h,
                     plan.layout.center_out_w, plan.layout.center_out_h,
                     create_flags, perf_quality, center_ngx_preset,
-                    true, mv_low_res, mv_scratch_fmt, use_bias, meta, &center_created)) {
+                    true, mv_low_res, color_scratch_fmt, output_scratch_fmt, mv_scratch_fmt, use_bias, meta, &center_created)) {
                 set_fallback_status(s, meta.is_ray_reconstruction
                     ? "Fallback: D3D11 center DLSS RR sub-feature creation failed"
                     : "Fallback: D3D11 center DLSS sub-feature creation failed");
@@ -1168,7 +1197,7 @@ bool d3d11_evaluate(
                         plan.layout.periph_render_w, plan.layout.periph_render_h,
                         plan.layout.periph_out_w, plan.layout.periph_out_h,
                         create_flags, perf_quality, periph_ngx_preset,
-                        periph_needs_pack, mv_low_res, mv_scratch_fmt, use_bias && periph_needs_pack, meta, &periph_created)) {
+                        periph_needs_pack, mv_low_res, color_scratch_fmt, output_scratch_fmt, mv_scratch_fmt, use_bias && periph_needs_pack, meta, &periph_created)) {
                     set_fallback_status(s, meta.is_ray_reconstruction
                         ? "Fallback: D3D11 periphery DLSS RR sub-feature creation failed"
                         : "Fallback: D3D11 periphery DLSS sub-feature creation failed");
