@@ -1444,14 +1444,15 @@ bool foveated_section(Panel& p) {
             draft.foveated_periphery_preset=periph_preset+1;
             changed=true;
         }
-        int pscale_idx=draft.foveated_periphery_scale<=41 ? 0 :
-                       draft.foveated_periphery_scale<=58 ? 1 :
-                       draft.foveated_periphery_scale<=71 ? 2 :
-                       draft.foveated_periphery_scale<=87 ? 3 : 4;
-        constexpr int kPeripheryScales[]{33,50,67,75,100};
+        int pscale_idx=draft.foveated_periphery_scale<=29 ? 0 :
+                       draft.foveated_periphery_scale<=41 ? 1 :
+                       draft.foveated_periphery_scale<=58 ? 2 :
+                       draft.foveated_periphery_scale<=71 ? 3 :
+                       draft.foveated_periphery_scale<=87 ? 4 : 5;
+        constexpr int kPeripheryScales[]{25,33,50,67,75,100};
         if(segmented(p,"Periphery scale","Periphery scale",pscale_idx,{
-                {"33%"},{"50%"},{"67%"},{"75%"},{"100%"}},
-            {"Periphery resolution scale","Downscales the periphery DLSS pass before compositing. 33% runs periphery DLSS at ~11% pixel count (maximum savings with CNN temporal stability), 50% at 25%, 67% at ~45%."})) {
+                {"25%"},{"33%"},{"50%"},{"67%"},{"75%"},{"100%"}},
+            {"Periphery resolution scale","Downscales the periphery DLSS pass before compositing. 25% runs periphery DLSS at ~6% pixel count (maximum savings), 33% at ~11%, 50% at 25%, 67% at ~45%."})) {
             draft.foveated_periphery_scale=kPeripheryScales[pscale_idx];
             changed=true;
         }

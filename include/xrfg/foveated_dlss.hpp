@@ -28,7 +28,7 @@ struct RuntimeConfig {
     float history_guard{0.06f};    // 0.00 .. 0.15
     int center_preset{4};          // 0=Game, 1=E, 2=F, 3=J, 4=K, 5=L, 6=M
     int periphery_preset{2};       // 0=Off (Bilinear), 1=Game, 2=E, 3=F, 4=J, 5=K, 6=L, 7=M
-    int periphery_scale{50};       // 33, 50, 67, 75, 100
+    int periphery_scale{50};       // 25, 33, 50, 67, 75, 100
     bool debug_box{};
     bool use_optical_center{true};
     bool diagnostics{};

@@ -100,6 +100,10 @@ void test_presets() {
     const float y_ndc = (0.5f * crop_proj[5] + (-1.0f) * crop_proj[9]) / w_clip;
     expect(near(x_ndc, 0.0f) && near(y_ndc, 0.0f), "RR cropped ViewToClip centers sub-frustum at NDC (0,0)");
 
+    expect(sanitize_periphery_scale(20) == 25, "scale 20 clamps to 25");
+    expect(sanitize_periphery_scale(25) == 25, "scale 25");
+    expect(sanitize_periphery_scale(29) == 25, "scale 29 -> 25");
+    expect(sanitize_periphery_scale(30) == 33, "scale 30 -> 33");
     expect(sanitize_periphery_scale(33) == 33, "scale 33");
     expect(sanitize_periphery_scale(50) == 50, "scale 50");
     expect(sanitize_periphery_scale(67) == 67, "scale 67");
@@ -137,6 +141,15 @@ void test_single_eye_and_sbs_layout() {
     expect(single.disp_v0 >= single.eval_v0 && single.disp_v1 <= single.eval_v1, "disp_v inside eval_v");
     expect(single.periph_render_w < single.eye_render_w && single.periph_out_w < single.eye_output_w, "67% periphery smaller");
     expect(single.periph_mv_scale_x > 0.60f && single.periph_mv_scale_x < 0.72f, "periph mv scale matches 67%");
+
+    // 25% periphery scale layout
+    BoxParams bp25 = bp;
+    bp25.periphery_scale = 25;
+    const auto single25 = compute_eye_layout(0, 0, 2435, 1907, 0, 0, 4197, 3287, 0, 1, opt_l, bp25);
+    expect(single25.valid, "single-eye 25% periphery layout valid");
+    expect((single25.periph_render_w % 2u) == 0u && (single25.periph_render_h % 2u) == 0u, "25% periph render dims even");
+    expect((single25.periph_out_w % 2u) == 0u && (single25.periph_out_h % 2u) == 0u, "25% periph out dims even");
+    expect(single25.periph_mv_scale_x > 0.22f && single25.periph_mv_scale_x < 0.28f, "periph mv scale matches 25%");
 
     // Double-wide SBS 4870x1907 -> 8394x3287
     const auto sbs_l = compute_eye_layout(0, 0, 4870, 1907, 0, 0, 8394, 3287, 0, 2, opt_l, bp);
@@ -183,6 +196,8 @@ void test_settings_roundtrip_and_manifests() {
     expect(parsed.foveated_center_preset == 4, "INI roundtrip center_preset");
     expect(parsed.foveated_periphery_preset == 0, "INI roundtrip periph_preset");
     expect(parsed.foveated_periphery_scale == 33, "INI roundtrip periph_scale 33");
+    s.foveated_periphery_scale = 25;
+    expect(parse_settings(serialize_settings(s, false)).foveated_periphery_scale == 25, "INI roundtrip periph_scale 25");
     expect(parsed.foveated_debug_box == true, "INI roundtrip debug_box");
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
     expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");

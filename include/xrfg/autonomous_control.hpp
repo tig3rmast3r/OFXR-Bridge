@@ -141,7 +141,7 @@ struct Settings {
     float foveated_history_guard{0.06F}; // 0.00 .. 0.15 extra evaluated margin per side
     int foveated_center_preset{4}; // 0=Game, 1=E, 2=F, 3=J, 4=K, 5=L, 6=M
     int foveated_periphery_preset{2}; // 0=Off(Bilinear), 1=Game, 2=E, 3=F, 4=J, 5=K, 6=L, 7=M
-    int foveated_periphery_scale{50}; // 33, 50, 67, 75, or 100
+    int foveated_periphery_scale{50}; // 25, 33, 50, 67, 75, or 100
     bool foveated_debug_box{}; // draw center-box outline in headset for tuning
     bool foveated_use_optical_center{true}; // anchor box to OpenXR asymmetric FOV optical center
     float foveated_gaze_smoothing{0.35F}; // 0.00..0.90 Dynamic mode fixation smoothing (saccades stay instant)

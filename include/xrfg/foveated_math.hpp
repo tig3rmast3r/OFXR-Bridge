@@ -144,6 +144,7 @@ inline constexpr int kBoxSizePresetCount = 3;
 
 // Allowed periphery resolution scale percentages.
 [[nodiscard]] constexpr int sanitize_periphery_scale(int scale) noexcept {
+    if (scale <= 29) return 25;
     if (scale <= 41) return 33;
     if (scale <= 58) return 50;
     if (scale <= 71) return 67;
@@ -564,7 +565,7 @@ struct BoxParams {
     float offset_y{0.0f};          // vertical offset [-0.25, 0.25] (+ shifts down in UV)
     float transition{0.10f};       // feather band fraction of half-box [0.02, 0.25]
     float history_guard{0.06f};    // extra evaluated margin per side [0.0, 0.15]
-    int periphery_scale{50};       // 50, 67, 75, or 100
+    int periphery_scale{50};       // 25, 33, 50, 67, 75, or 100
     bool use_optical_center{true};
 };
 
