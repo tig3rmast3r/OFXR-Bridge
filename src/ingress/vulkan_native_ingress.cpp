@@ -1393,7 +1393,7 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
                 const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
                 foveated::note_dlss_stream_eval(stream_key);
                 const bool fov_on=foveated::is_enabled();
-                if(fov_on || foveated::was_ever_enabled()) {
+                if(fov_on) {
                     if(const auto fapi=foveated::resolve_api()) {
                         Feature ff{};
                         VulkanSessionBinding binding{};

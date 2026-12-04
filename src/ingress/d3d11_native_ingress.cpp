@@ -224,7 +224,7 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
         foveated::note_dlss_stream_eval(stream_key);
         const bool fov_on=foveated::is_enabled();
-        if(!fov_on && !foveated::was_ever_enabled())return raw_original();
+        if(!fov_on)return raw_original();
         const auto fapi=foveated::resolve_api();
         if(!fapi)return raw_original();
 

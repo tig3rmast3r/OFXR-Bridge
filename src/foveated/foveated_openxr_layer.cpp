@@ -83,7 +83,9 @@ struct LayerGlobals {
     bool projection_views_parallel{};
     RuntimeConfig config{};
     std::atomic_bool layer_negotiated{false};
+    std::atomic_bool foveated_active{false};
     std::atomic_bool eye_tracking_requested{false};
+    std::atomic_uint8_t fov_captured_mask{0};
 };
 
 // Leaked intentionally so no static destructor runs under Windows loader lock.
@@ -162,6 +164,9 @@ void update_eye_fov(int eye, const XrFovf& fov, bool from_projection) noexcept {
     globals().geometry.fov[static_cast<std::size_t>(eye)] = EyeFovAngles{
         fov.angleLeft, fov.angleRight, fov.angleUp, fov.angleDown, true};
     recompute_optical_centers_locked();
+    globals().fov_captured_mask.fetch_or(
+        static_cast<std::uint8_t>((1u << eye) | (from_projection ? 4u : 0u)),
+        std::memory_order_release);
 }
 
 void update_projection_parallel_hint(const XrQuaternionf& q0, const XrQuaternionf& q1) noexcept {
@@ -510,6 +515,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_session(XrSession session) {
             if (globals().sessions.empty()) {
                 globals().projection_fov_seen = false;
                 globals().projection_views_parallel = false;
+                globals().fov_captured_mask.store(0, std::memory_order_release);
             }
         }
         if (rec) cleanup_session_gaze(*rec);
@@ -661,10 +667,15 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_locate_views(
         if (XR_SUCCEEDED(result) && view_locate_info &&
             view_locate_info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
             views && view_count_output && *view_count_output >= 2 && view_capacity_input >= 2) {
-            update_eye_fov(0, views[0].fov, false);
-            update_eye_fov(1, views[1].fov, false);
-            ensure_static_view_orientations(session, *rec, view_locate_info->displayTime);
-            poll_eye_gaze_if_needed(session, *rec, view_locate_info->displayTime);
+            const bool fov_active = globals().foveated_active.load(std::memory_order_acquire);
+            if (fov_active || (globals().fov_captured_mask.load(std::memory_order_acquire) & 3u) != 3u) {
+                update_eye_fov(0, views[0].fov, false);
+                update_eye_fov(1, views[1].fov, false);
+                ensure_static_view_orientations(session, *rec, view_locate_info->displayTime);
+            }
+            if (globals().eye_tracking_requested.load(std::memory_order_acquire)) {
+                poll_eye_gaze_if_needed(session, *rec, view_locate_info->displayTime);
+            }
         }
         return result;
     } catch (...) {
@@ -678,7 +689,9 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
     try {
         const auto rec = find_session(session);
         if (!rec || !rec->dispatch || !rec->dispatch->end_frame) return XR_ERROR_HANDLE_INVALID;
-        if (frame_end_info && frame_end_info->layers) {
+        const bool fov_active = globals().foveated_active.load(std::memory_order_acquire);
+        if ((fov_active || globals().fov_captured_mask.load(std::memory_order_acquire) != 7u) &&
+            frame_end_info && frame_end_info->layers) {
             for (uint32_t i = 0; i < frame_end_info->layerCount; ++i) {
                 const auto* header = frame_end_info->layers[i];
                 if (!header || header->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
@@ -691,11 +704,13 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                 }
             }
         }
-        if (frame_end_info && frame_end_info->displayTime > 0) {
+        if (fov_active && frame_end_info && frame_end_info->displayTime > 0) {
             ensure_static_view_orientations(session, *rec, frame_end_info->displayTime);
-            poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
         }
-        {
+        if (globals().eye_tracking_requested.load(std::memory_order_acquire)) {
+            if (frame_end_info && frame_end_info->displayTime > 0) {
+                poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
+            }
             std::scoped_lock lock(rec->mutex);
             ++rec->end_frame_count;
             ++rec->frame_counter;
@@ -892,6 +907,7 @@ void api_configure(const RuntimeConfig* config) noexcept {
     d3d12_configure(config);
     d3d11_configure(config);
     vulkan_configure(config);
+    globals().foveated_active.store(config && config->enabled, std::memory_order_release);
     set_eye_tracking_requested(config && config->enabled && config->mode == 1);
 }
 

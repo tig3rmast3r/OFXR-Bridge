@@ -916,7 +916,7 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
     foveated::note_dlss_stream_eval(stream_key);
 
     const bool fov_on = foveated::is_enabled();
-    if (!fov_on && !foveated::was_ever_enabled()) return call_original();
+    if (!fov_on) return call_original();
     const auto fapi = foveated::resolve_api();
     if (!fapi) return call_original();
 

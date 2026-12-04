@@ -1557,7 +1557,7 @@ struct FoveatedBaselineTimingScope {
     int token{-1};
     FoveatedBaselineTimingScope(ID3D12GraphicsCommandList* l, const Feature& meta,
         const NVSDK_NGX_Parameter* p, bool active_slot) noexcept {
-        if (!active_slot || !l || !p || !foveated::was_ever_enabled()) return;
+        if (!active_slot || !l || !p || !foveated::is_enabled()) return;
         if (meta.type != NVSDK_NGX_Feature_SuperSampling && meta.type != NVSDK_NGX_Feature_RayReconstruction) return;
         auto a = foveated::resolve_api();
         if (!a || !a->begin_baseline_timing_d3d12 || !a->end_baseline_timing_d3d12) return;
