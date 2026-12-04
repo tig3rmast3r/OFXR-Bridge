@@ -33,7 +33,7 @@ struct RuntimeConfig {
     bool use_optical_center{true};
     bool diagnostics{};
     float gaze_smoothing{0.35f};   // 0.00 .. 0.90 (Dynamic mode fixation smoothing; saccades stay instant)
-    bool elliptical_mask{true};    // true = elliptical feathered lens mask, false = rectangular box mask
+    bool elliptical_mask{};        // true = elliptical feathered lens mask, false = rectangular box mask
 };
 
 // Plain-data telemetry snapshot returned by the foveated layer DLL.

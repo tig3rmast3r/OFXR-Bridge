@@ -166,7 +166,7 @@ void test_settings_roundtrip_and_manifests() {
     s.foveated_debug_box = true;
     s.foveated_use_optical_center = false;
     s.foveated_gaze_smoothing = 0.42f;
-    s.foveated_elliptical_mask = false;
+    s.foveated_elliptical_mask = true;
     s.foveated_nr = false;
     s.foveated_synthesis = false;
 
@@ -186,7 +186,7 @@ void test_settings_roundtrip_and_manifests() {
     expect(parsed.foveated_debug_box == true, "INI roundtrip debug_box");
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
     expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");
-    expect(parsed.foveated_elliptical_mask == false, "INI roundtrip elliptical_mask");
+    expect(parsed.foveated_elliptical_mask == true, "INI roundtrip elliptical_mask");
     expect(parsed.foveated_nr == false, "INI roundtrip foveated_nr");
     expect(parsed.foveated_synthesis == false, "INI roundtrip foveated_synthesis");
 
