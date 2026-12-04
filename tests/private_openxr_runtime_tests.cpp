@@ -3075,7 +3075,85 @@ void independent_steamvr_idle_recovery_test(bool d12) {
     period=saved_period;
 }
 
+void independent_superseded_expiry_test(bool d12) {
+    independent_fixture_mode=true;
+    {
+        Fixture f(d12,true,{},false,true,false,8,false);
+        f.throttled=false;
+        const auto chain=f.make_chain();
+        f.unblock();
+
+        // 1) Overloaded 4X batch far past the 4-refresh expiry ceiling with no
+        // newer batch accepted: all 4 frames must deliver instead of starving
+        // the headset at 0 FPS.
+        const auto late_base=ns()-period*10;
+        std::vector<std::shared_ptr<xrfg::InterfaceDeliveryReceipt>> overloaded;
+        for(unsigned i=0;i<4;++i) {
+            f.begin_virtual();f.write(chain,20+i);
+            f.transport->set_next_independent_deadline(late_base+i*period,false,{i*period,true,true},
+                xrfg::IndependentD3D11Copy::synchronous,1);
+            auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(i<3);
+            xr_ok(f.submit(chain,float(i+1),XR_NULL_HANDLE,receipt),"overloaded 4X packet");
+            overloaded.push_back(std::move(receipt));
+        }
+        xr_ok(f.transport->drain(),"overloaded 4X batch drains");
+        for(const auto& r:overloaded)check(r->outcome.load()==1,"newest overloaded batch delivers instead of expiring");
+        check(f.transport->independent_load().expired==0,"unsuperseded overloaded batch records zero expiries");
+
+        // 2) An expired batch immediately superseded by a newer batch must still
+        // expire so recovery sheds stale backlog without latency creep.
+        const auto superseded_base=ns()-period*10;
+        std::vector<std::shared_ptr<xrfg::InterfaceDeliveryReceipt>> stale_batch,fresh_batch;
+        for(unsigned i=0;i<4;++i) {
+            f.begin_virtual();f.write(chain,40+i);
+            f.transport->set_next_independent_deadline(superseded_base+i*period,false,{i*period,true,true},
+                xrfg::IndependentD3D11Copy::synchronous,2);
+            auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(i<3);
+            xr_ok(f.submit(chain,float(10+i),XR_NULL_HANDLE,receipt),"superseded expired batch packet");
+            stale_batch.push_back(std::move(receipt));
+        }
+        const auto fresh_base=ns()+period*4;
+        for(unsigned i=0;i<2;++i) {
+            f.begin_virtual();f.write(chain,60+i);
+            f.transport->set_next_independent_deadline(fresh_base+i*period,false,{i*period,true,true},
+                xrfg::IndependentD3D11Copy::synchronous,3);
+            auto receipt=std::make_shared<xrfg::InterfaceDeliveryReceipt>(i==0);
+            xr_ok(f.submit(chain,float(20+i),XR_NULL_HANDLE,receipt),"newer superseding batch packet");
+            fresh_batch.push_back(std::move(receipt));
+        }
+        xr_ok(f.transport->drain(),"superseded and fresh batches drain");
+        unsigned stale_dropped{};
+        for(const auto& r:stale_batch)if(r->outcome.load()==-2)++stale_dropped;
+        check(stale_dropped>=1 && f.transport->independent_load().expired>=1,
+            "superseded expired batch is still discarded when a newer batch arrives");
+        for(const auto& r:fresh_batch)check(r->outcome.load()==1,"newer superseding batch delivers");
+
+        // 3) Resetting source_sequence back to 1 (FG off -> on) must not be
+        // treated as superseded by the earlier higher source_sequence (3).
+        f.begin_virtual();f.write(chain,70);
+        f.transport->set_next_independent_deadline(0);
+        auto passthrough=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+        xr_ok(f.submit(chain,30.0F,XR_NULL_HANDLE,passthrough),"passthrough reset packet");
+        xr_ok(f.transport->drain(),"passthrough drains");
+        const auto expired_before_reset=f.transport->independent_load().expired;
+        f.begin_virtual();f.write(chain,80);
+        f.transport->set_next_independent_deadline(ns()-period*10,false,{0,true,true},
+            xrfg::IndependentD3D11Copy::synchronous,1);
+        auto post_reset=std::make_shared<xrfg::InterfaceDeliveryReceipt>(false);
+        xr_ok(f.submit(chain,31.0F,XR_NULL_HANDLE,post_reset),"post-reset overloaded packet");
+        xr_ok(f.transport->drain(),"post-reset packet drains");
+        check(post_reset->outcome.load()==1 && f.transport->independent_load().expired==expired_before_reset,
+            "reset source_sequence=1 is tracked monotonically and delivers");
+
+        f.transport->stop();
+        std::printf("Independent %s superseded-batch expiry: overloaded=4/4 stale_dropped=%u fresh=2/2 reset=1/1 PASS\n",
+            d12?"D12":"D11",stale_dropped);
+    }
+    independent_fixture_mode=false;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}

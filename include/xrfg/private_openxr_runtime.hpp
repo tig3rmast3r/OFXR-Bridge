@@ -227,7 +227,8 @@ public:
     void set_next_end_content_time(XrTime time) noexcept;
     void set_next_independent_deadline(std::int64_t,bool phase_head=false,
         IndependentRecoveryTiming recovery={},
-        IndependentD3D11Copy d11_copy=IndependentD3D11Copy::synchronous) noexcept;
+        IndependentD3D11Copy d11_copy=IndependentD3D11Copy::synchronous,
+        std::uint64_t source_sequence=0) noexcept;
     // The last native delivery slot (0 before the first). Independent delivery
     // exposes its actual native prediction here, separately from the OSR
     // content timestamp carried by End, so OSR's grid stays tied to the runtime.

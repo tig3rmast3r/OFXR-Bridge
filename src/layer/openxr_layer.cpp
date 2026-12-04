@@ -12481,7 +12481,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
                         state->private_runtime->set_next_independent_deadline(owned?owned->independent_due_ns:0,
                             owned && owned->independent_phase_head && synthetic && !repeat_held,
                             owned?owned->independent_recovery:xrfg::IndependentRecoveryTiming{},
-                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous);
+                            owned && !repeat_held ? owned->independent_d11_copy : xrfg::IndependentD3D11Copy::synchronous,
+                            owned && !repeat_held ? (selected ? selected->source_sequence : borrowed ? borrowed->pair_sequence : 0ULL) : 0ULL);
                     if(!repeat_held) report_native_frame_content(state.get(),owned);
                     if(optical_source_admission(*state))native_handover_ready=std::chrono::steady_clock::now();
                     if(!state->private_runtime && !repeat_held && owned && owned->batch_admission_credit) {

@@ -137,6 +137,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::uint64_t sequence{},ready{};
         std::int64_t accepted_at{},source_ready_at{},prepared_at{};
         std::int64_t work_ns{},independent_available_at{},independent_due{};
+        std::uint64_t batch_id{};
         std::atomic_bool expired_by_director{};
         std::atomic_bool deadline_observed{};
         bool director{true};
@@ -249,10 +250,19 @@ struct PrivateOpenXrRuntime::Impl {
         }
     };
     std::atomic<std::int64_t> independent_interrupted_before{},independent_reserve_limit{};
+    std::uint64_t last_independent_source_sequence{}; // mutex
+    std::atomic<std::uint64_t> newest_independent_batch_id{};
     struct IndependentMiss {std::int64_t due{},available{};IndependentRecoveryTiming timing;bool fine_grained{};};
     std::deque<IndependentMiss> independent_misses; // queue-free availability; mutex guarded
     bool interrupted_slot(std::int64_t due,bool binding_handoff) const noexcept {
         return binding_handoff && due>0 && due<independent_interrupted_before.load();
+    }
+    // Deadline expiry sheds stale backlog so delivery jumps to a newer batch.
+    // Never discard the newest accepted non-OSR batch when no newer batch
+    // exists, which would otherwise starve delivery into stale `held` replays.
+    bool superseded_independent_batch(const Packet& packet) const noexcept {
+        return packet.content_time!=0 || packet.batch_id==0 ||
+            newest_independent_batch_id.load(std::memory_order_acquire)>packet.batch_id;
     }
     std::int64_t independent_allowance(const Packet& packet,std::int64_t learned) const noexcept {
         // The already disrupted slots can use the full expiry allowance until
@@ -262,6 +272,7 @@ struct PrivateOpenXrRuntime::Impl {
             ? independent_reserve_limit.load() : learned;
     }
     bool expired_independent(const Packet& packet) const noexcept {
+        if(!superseded_independent_batch(packet))return false;
         const auto physical=independent_period.load();
         return independent_expired(packet.independent_due,clock_ns(),
             independent_allowance(packet,independent_reserve.load()),physical>0?physical:11'111'111);
@@ -270,7 +281,7 @@ struct PrivateOpenXrRuntime::Impl {
     unsigned refused_frames{};
     std::atomic_bool pair_next{};
     std::atomic<XrTime> next_content_time{};
-    struct EndTiming {std::int64_t due{};bool phase_head{};DWORD thread{};IndependentRecoveryTiming recovery;IndependentD3D11Copy d11_copy{};};
+    struct EndTiming {std::int64_t due{};bool phase_head{};DWORD thread{};IndependentRecoveryTiming recovery;IndependentD3D11Copy d11_copy{};std::uint64_t source_sequence{};};
     EndTiming next_independent_end; // passed to the submitting thread's reservation under mutex
     std::atomic<XrTime> last_end_display{}; // written by the consumer thread: the slot time of the last native End
     std::atomic<XrTime> last_end_prediction{}; // native cycle, independent of an OSR content timestamp
@@ -1685,7 +1696,7 @@ struct PrivateOpenXrRuntime::Impl {
                 independent_reserve=reserve.reserve();
                 std::shared_ptr<Packet> preparing;
                 {std::scoped_lock lock(mutex);preparing=independent_preparing.lock();}
-                if(preparing && preparing->independent_due) {
+                if(preparing && preparing->independent_due && superseded_independent_batch(*preparing)) {
                     const auto at=clock_ns();
                     if(independent_expired(preparing->independent_due,at,
                         independent_allowance(*preparing,reserve.reserve()),physical)) {
@@ -1808,8 +1819,10 @@ struct PrivateOpenXrRuntime::Impl {
                     if(stale_pose && options.trace)options.trace(95,packet->sequence,packet->content_time,
                         behind_displayed?last_display:(behind_prev_wait?prev_wait_prediction:prediction.predictedDisplayTime));
                     const auto expired_at=clock_ns();
-                    if(!stale_pose && !packet->expired_by_director.load() && !independent_expired(packet->independent_due,expired_at,
-                            independent_allowance(*packet,reserve.reserve()),physical))break;
+                    if(!stale_pose && !packet->expired_by_director.load() &&
+                        !(superseded_independent_batch(*packet) &&
+                          independent_expired(packet->independent_due,expired_at,
+                              independent_allowance(*packet,reserve.reserve()),physical)))break;
                     if(!stale_pose && !packet->expired_by_director.load() && !packet->copy_owns_sources &&
                         !d11_binding_handoff(*packet) &&
                         packet->independent_due && packet->prepared_at>packet->independent_available_at) {
@@ -2600,6 +2613,7 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.independent_interrupted_before=0;s.independent_reserve_limit=0;
+    s.last_independent_source_sequence=0;s.newest_independent_batch_id=0;
     s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.destroying_session=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
     if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
@@ -2840,9 +2854,10 @@ PrivateOpenXrRuntime::NativeSlotAnchor PrivateOpenXrRuntime::native_slot_anchor(
 }
 void PrivateOpenXrRuntime::set_next_end_content_time(XrTime time) noexcept {impl_->next_content_time.store(time);}
 void PrivateOpenXrRuntime::set_next_independent_deadline(std::int64_t due,bool phase_head,
-    IndependentRecoveryTiming recovery,IndependentD3D11Copy d11_copy) noexcept {
+    IndependentRecoveryTiming recovery,IndependentD3D11Copy d11_copy,
+    std::uint64_t source_sequence) noexcept {
     std::scoped_lock lock(impl_->mutex);
-    impl_->next_independent_end={due,phase_head,GetCurrentThreadId(),due>0?recovery:IndependentRecoveryTiming{},d11_copy};
+    impl_->next_independent_end={due,phase_head,GetCurrentThreadId(),due>0?recovery:IndependentRecoveryTiming{},d11_copy,due>0?source_sequence:0ULL};
 }
 XrResult PrivateOpenXrRuntime::end_frame(const XrFrameEndInfo* info,const std::shared_ptr<InterfaceDeliveryReceipt>& delivery) {
     if(!info || info->type!=XR_TYPE_FRAME_END_INFO)return XR_ERROR_VALIDATION_FAILURE;
@@ -2921,7 +2936,24 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
         s.ready_serial=packet->ready;
     }
     packet->accepted_at=clock_ns();
-    {std::scoped_lock lock(s.mutex);++s.pending;transaction.counted=true;}
+    bool batch_advanced{};
+    {std::scoped_lock lock(s.mutex);++s.pending;transaction.counted=true;
+     if(s.options.independent_pacing) {
+         const auto src_seq=reservation->independent_end.source_sequence;
+         if(src_seq) {
+             if(src_seq!=s.last_independent_source_sequence) {
+                 s.last_independent_source_sequence=src_seq;
+                 s.newest_independent_batch_id.fetch_add(1,std::memory_order_release);
+                 batch_advanced=true;
+             }
+             packet->batch_id=s.newest_independent_batch_id.load(std::memory_order_relaxed);
+         } else if(s.last_independent_source_sequence) {
+             s.last_independent_source_sequence=0;
+             s.newest_independent_batch_id.fetch_add(1,std::memory_order_release);
+             batch_advanced=true;
+         }
+     }}
+    if(batch_advanced)s.changed.notify_all();
     if(!s.fifo->accept(packet))return XR_ERROR_SESSION_NOT_RUNNING;
     transaction.accepted=true;{
         const bool native_policy=s.options.native_adaptive_wait_lookahead &&
