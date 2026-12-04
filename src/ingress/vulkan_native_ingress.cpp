@@ -1394,7 +1394,7 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
                 foveated::note_dlss_stream_eval(stream_key);
                 const bool fov_on=foveated::is_enabled();
                 if(fov_on || foveated::was_ever_enabled()) {
-                    if(const auto* fapi=foveated::resolve_api()) {
+                    if(const auto fapi=foveated::resolve_api()) {
                         Feature ff{};
                         VulkanSessionBinding binding{};
                         PFN_vkGetInstanceProcAddr gipa{};
@@ -1900,7 +1900,7 @@ void register_feature(Feature f,NVSDK_NGX_Handle** out,NVSDK_NGX_Result result,b
     if(previous)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|previous->identity);
     if(replaced)invalidate_dlss_motion_vector_stream_history(reinterpret_cast<std::uintptr_t>(*out));
     if((f.type==NVSDK_NGX_Feature_SuperSampling || f.type==NVSDK_NGX_Feature_RayReconstruction) && !public_dispatch) {
-        if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
+        if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
             foveated::SourceFeatureInfo finfo{};
             finfo.handle_id=f.identity;
             finfo.create_flags=f.flags;
@@ -1945,7 +1945,7 @@ template<unsigned Index>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
         if(f.identity)neural_rendering::retire_handle(f.identity);
         if(f.identity&&!raw_reused) {
             foveated::erase_stream_eye(reinterpret_cast<std::uintptr_t>(handle));
-            if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_release)fapi->on_vulkan_release(f.identity);
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_release)fapi->on_vulkan_release(f.identity);
         }
     }
     return result;

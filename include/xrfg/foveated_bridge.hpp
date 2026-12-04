@@ -11,25 +11,61 @@
 
 namespace xrfg::foveated {
 
-// Lock-free lookup of the companion XR_APILAYER_OFXR_foveated.dll C-ABI table.
-// Never loads any DLL itself: the OpenXR loader loads the companion layer when
-// armed. Returns nullptr if the foveated layer is not loaded in this process.
-[[nodiscard]] inline const ApiV1* resolve_api() noexcept {
-    static std::atomic<const ApiV1*> cached{nullptr};
-    if (const auto* api = cached.load(std::memory_order_acquire)) {
-        return api;
+// RAII module reference to XR_APILAYER_OFXR_foveated.dll. Holds a temporary
+// loader refcount via GetModuleHandleExW(0, ...) and releases it on scope exit,
+// preventing use-after-FreeLibrary faults when the OpenXR loader unloads or
+// reloads the companion layer across xrDestroyInstance / xrCreateInstance.
+class ApiRef {
+    HMODULE module_{nullptr};
+    const ApiV1* api_{nullptr};
+public:
+    ApiRef() noexcept = default;
+    ApiRef(HMODULE mod, const ApiV1* api) noexcept : module_(mod), api_(api) {}
+    ~ApiRef() noexcept {
+        if (module_) FreeLibrary(module_);
     }
-    const HMODULE mod = GetModuleHandleW(kFoveatedLayerDllName);
-    if (!mod) return nullptr;
+    ApiRef(const ApiRef&) = delete;
+    ApiRef& operator=(const ApiRef&) = delete;
+    ApiRef(ApiRef&& other) noexcept
+        : module_(other.module_), api_(other.api_) {
+        other.module_ = nullptr;
+        other.api_ = nullptr;
+    }
+    ApiRef& operator=(ApiRef&& other) noexcept {
+        if (this != &other) {
+            if (module_) FreeLibrary(module_);
+            module_ = other.module_;
+            api_ = other.api_;
+            other.module_ = nullptr;
+            other.api_ = nullptr;
+        }
+        return *this;
+    }
+    [[nodiscard]] explicit operator bool() const noexcept { return api_ != nullptr; }
+    [[nodiscard]] const ApiV1* get() const noexcept { return api_; }
+    [[nodiscard]] const ApiV1* operator->() const noexcept { return api_; }
+};
+
+// Safe lookup of the companion XR_APILAYER_OFXR_foveated.dll C-ABI table.
+// Never loads any DLL itself: the OpenXR loader loads the companion layer when
+// armed. Returns an empty ApiRef if the foveated layer is not loaded.
+[[nodiscard]] inline ApiRef resolve_api() noexcept {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(0, kFoveatedLayerDllName, &mod) || !mod) {
+        return {};
+    }
     const auto getter = reinterpret_cast<PFN_OFXR_GetFoveatedApiV1>(
         GetProcAddress(mod, kFoveatedApiExportName));
-    if (!getter) return nullptr;
+    if (!getter) {
+        FreeLibrary(mod);
+        return {};
+    }
     const ApiV1* api = getter();
     if (!api || api->version != kApiVersion || api->size < sizeof(ApiV1)) {
-        return nullptr;
+        FreeLibrary(mod);
+        return {};
     }
-    cached.store(api, std::memory_order_release);
-    return api;
+    return ApiRef(mod, api);
 }
 
 inline std::atomic_bool& enabled_flag() noexcept {
@@ -67,14 +103,14 @@ inline void set_synthesis_enabled(bool enabled) noexcept {
 inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
     enabled_flag().store(config.enabled, std::memory_order_release);
     if (config.enabled) ever_enabled_flag().store(true, std::memory_order_release);
-    if (const auto* api = resolve_api(); api && api->configure) {
+    if (const auto api = resolve_api(); api && api->configure) {
         api->configure(&config);
     }
 }
 
 [[nodiscard]] inline RuntimeTelemetry query_status_if_loaded() noexcept {
     RuntimeTelemetry out{};
-    if (const auto* api = resolve_api(); api && api->query_status) {
+    if (const auto api = resolve_api(); api && api->query_status) {
         api->query_status(&out);
     }
     return out;
@@ -85,7 +121,7 @@ inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
     float out_disp_bounds[4],
     float out_feather_uv[2],
     bool* out_elliptical) noexcept {
-    if (const auto* api = resolve_api(); api && api->query_eye_region) {
+    if (const auto api = resolve_api(); api && api->query_eye_region) {
         return api->query_eye_region(eye_index, out_disp_bounds, out_feather_uv, out_elliptical);
     }
     return false;

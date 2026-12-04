@@ -169,7 +169,7 @@ template<unsigned Slot>NVSDK_NGX_Result create(ID3D11DeviceContext* context,NVSD
             pack(f->width,f->height),pack(f->out_width,f->out_height));
         std::scoped_lock lock(registry().mutex);registry().features[*output]=f;
         if(type==NVSDK_NGX_Feature_SuperSampling || type==NVSDK_NGX_Feature_RayReconstruction) {
-            if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_create) {
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_create) {
                 foveated::SourceFeatureInfo finfo{};
                 finfo.handle_id=f->identity;
                 finfo.create_flags=f->flags;
@@ -225,7 +225,7 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         foveated::note_dlss_stream_eval(stream_key);
         const bool fov_on=foveated::is_enabled();
         if(!fov_on && !foveated::was_ever_enabled())return raw_original();
-        const auto* fapi=foveated::resolve_api();
+        const auto fapi=foveated::resolve_api();
         if(!fapi)return raw_original();
 
         auto unwrapped_ctx=native(context);
@@ -533,7 +533,7 @@ template<unsigned Slot>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
         if(it!=registry().features.end()){feature=it->second;registry().features.erase(it);}}
         if(feature){std::scoped_lock lock(feature->mutex);retire_dlss_motion_vector_stream(stream);neural_rendering::retire_handle(id);}
         foveated::erase_stream_eye(stream);
-        if(id)if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_release)fapi->on_d3d11_release(id);
+        if(id)if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d11_release)fapi->on_d3d11_release(id);
     }
     return result;
 }

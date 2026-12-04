@@ -437,6 +437,55 @@ void test_dynamic_eye_tracking_math() {
     }
 }
 
+void test_companion_dll_unload_reload() {
+    using namespace xrfg::foveated;
+    expect(!resolve_api(), "resolve_api returns empty when companion DLL is not loaded");
+    expect(!query_status_if_loaded().layer_loaded, "query_status_if_loaded safe when unloaded");
+
+    wchar_t exe_path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+    std::wstring dll_path(exe_path, len);
+    const auto slash = dll_path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return;
+    dll_path.resize(slash + 1);
+    dll_path += kFoveatedLayerDllName;
+    if (GetFileAttributesW(dll_path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+
+    HMODULE first = LoadLibraryW(dll_path.c_str());
+    expect(first != nullptr, "loaded companion foveated DLL (first instance)");
+    if (!first) return;
+    {
+        const auto api = resolve_api();
+        expect(static_cast<bool>(api) && api->query_status != nullptr, "resolve_api succeeds on first load");
+    }
+    RuntimeConfig cfg{};
+    cfg.enabled = false;
+    configure_if_loaded(cfg);
+    static_cast<void>(query_status_if_loaded());
+
+    // Simulate xrDestroyInstance unloading XR_APILAYER_OFXR_foveated.dll.
+    expect(FreeLibrary(first) != FALSE, "FreeLibrary unloads first companion DLL instance");
+    expect(GetModuleHandleW(kFoveatedLayerDllName) == nullptr, "companion DLL is actually unmapped after FreeLibrary");
+    expect(!resolve_api(), "resolve_api does not return stale pointer after FreeLibrary");
+    expect(!query_status_if_loaded().layer_loaded, "query_status_if_loaded does not fault after FreeLibrary");
+    configure_if_loaded(cfg);
+
+    // Simulate re-entering VR with a fresh xrCreateInstance load.
+    HMODULE second = LoadLibraryW(dll_path.c_str());
+    expect(second != nullptr, "reloaded companion foveated DLL (second instance)");
+    if (second) {
+        {
+            const auto api = resolve_api();
+            expect(static_cast<bool>(api) && api->query_status != nullptr, "resolve_api succeeds after reload");
+        }
+        configure_if_loaded(cfg);
+        static_cast<void>(query_status_if_loaded());
+        expect(FreeLibrary(second) != FALSE, "FreeLibrary unloads second companion DLL instance");
+    }
+    expect(!resolve_api(), "resolve_api returns empty after second unload");
+}
+
 } // namespace
 
 int main() {
@@ -446,6 +495,7 @@ int main() {
     test_settings_roundtrip_and_manifests();
     test_gains_and_overlays();
     test_dynamic_eye_tracking_math();
+    test_companion_dll_unload_reload();
     if (failures > 0) {
         std::fprintf(stderr, "foveated_math_tests: %d failure(s)\n", failures);
         return EXIT_FAILURE;

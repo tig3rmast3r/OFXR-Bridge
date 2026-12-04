@@ -1491,7 +1491,7 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     if (!foveated::is_enabled()) return false;
     if (!foveated_eligible) return false;
     if (state().modules[slot].replacement_implementation) return false;
-    const auto* api = foveated::resolve_api();
+    const auto api = foveated::resolve_api();
     if (!api || !api->evaluate_d3d12) return false;
     if (!state().modules[slot].create || !state().modules[slot].evaluate || !state().modules[slot].release)
         return false;
@@ -1536,7 +1536,7 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
         const NVSDK_NGX_Parameter* params;
         const foveated::D3D12NgxDispatch* ngx;
         int result{};
-    } ctx{api, list, &info, p, &ngx, static_cast<int>(NVSDK_NGX_Result_Fail)};
+    } ctx{api.get(), list, &info, p, &ngx, static_cast<int>(NVSDK_NGX_Result_Fail)};
 
     FoveatedInternalNgxGuard internal_guard;
     const bool handled = neural_rendering::run_with_preserved_command_list_state(
@@ -1552,14 +1552,14 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
 }
 
 struct FoveatedBaselineTimingScope {
-    const foveated::ApiV1* api{};
+    foveated::ApiRef api{};
     ID3D12GraphicsCommandList* list{};
     int token{-1};
     FoveatedBaselineTimingScope(ID3D12GraphicsCommandList* l, const Feature& meta,
         const NVSDK_NGX_Parameter* p, bool active_slot) noexcept {
         if (!active_slot || !l || !p || !foveated::was_ever_enabled()) return;
         if (meta.type != NVSDK_NGX_Feature_SuperSampling && meta.type != NVSDK_NGX_Feature_RayReconstruction) return;
-        const auto* a = foveated::resolve_api();
+        auto a = foveated::resolve_api();
         if (!a || !a->begin_baseline_timing_d3d12 || !a->end_baseline_timing_d3d12) return;
         foveated::SourceFeatureInfo info{};
         info.handle_id = meta.identity;
@@ -1569,7 +1569,7 @@ struct FoveatedBaselineTimingScope {
         info.out_height = meta.out_height;
         info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
         token = a->begin_baseline_timing_d3d12(l, &info, p);
-        if (token >= 0) { api = a; list = l; }
+        if (token >= 0) { api = std::move(a); list = l; }
     }
     ~FoveatedBaselineTimingScope() noexcept {
         if (api && list && token >= 0) api->end_baseline_timing_d3d12(list, token);
@@ -1620,7 +1620,7 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
             (UINT64(f.out_width)<<32)|f.out_height);
         if((id==NVSDK_NGX_Feature_SuperSampling || id==NVSDK_NGX_Feature_RayReconstruction) &&
             !state().modules[slot].replacement_implementation) {
-            if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_create) {
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_create) {
                 foveated::SourceFeatureInfo finfo{};
                 finfo.handle_id=f.identity;
                 finfo.create_flags=f.flags;
@@ -2118,7 +2118,7 @@ template<UINT slot> NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
         }
         neural_rendering::retire_handle(id);
         foveated::erase_stream_eye(reinterpret_cast<std::uint64_t>(handle));
-        if(const auto* fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_release)
+        if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_release)
             fapi->on_d3d12_release(id);
     }
     return result;

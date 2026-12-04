@@ -657,7 +657,7 @@ void register_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_
         s.features[handle] = f;
     }
     if (type == NVSDK_NGX_Feature_SuperSampling || type == NVSDK_NGX_Feature_RayReconstruction) {
-        if (const auto* fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
+        if (const auto fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
             foveated::SourceFeatureInfo finfo{};
             finfo.handle_id = f.identity;
             finfo.create_flags = f.flags;
@@ -917,7 +917,7 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
 
     const bool fov_on = foveated::is_enabled();
     if (!fov_on && !foveated::was_ever_enabled()) return call_original();
-    const auto* fapi = foveated::resolve_api();
+    const auto fapi = foveated::resolve_api();
     if (!fapi) return call_original();
 
     Feature feature{};
@@ -1080,7 +1080,7 @@ NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
         if (known) retire_dlss_motion_vector_stream(stream);
         foveated::erase_stream_eye(stream);
         if (identity) {
-            if (const auto* fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_release) {
+            if (const auto fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_release) {
                 fapi->on_vulkan_release(identity);
             }
         }
