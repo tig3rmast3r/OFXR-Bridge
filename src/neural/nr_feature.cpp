@@ -243,9 +243,16 @@ struct NrPerHandle : NrModelFeature
     // The values the live feature was created with, and when a difference from them was first seen.
     unsigned long long settledAt = 0;
 
-    // Dedicated GPU submission state for Post-tonemap (OpenXR) NR evaluations.
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> postAllocator;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> postList;
+    // Dedicated ring-buffered GPU submission state for Post-tonemap (OpenXR) NR evaluations.
+    // 3 command-allocator/list slots preserve CPU/GPU overlap instead of blocking on Frame N-1.
+    static constexpr std::size_t kPostTonemapSlots = 3;
+    struct PostTonemapSlot {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        std::uint64_t fenceValue = 0;
+    };
+    std::array<PostTonemapSlot, kPostTonemapSlots> postSlots{};
+    std::size_t postSlotCursor = 0;
     Microsoft::WRL::ComPtr<ID3D12Fence> postFence;
     HANDLE postFenceEvent = nullptr;
     std::uint64_t postFenceValue = 0;
@@ -259,14 +266,20 @@ std::atomic_bool g_postTonemapActive{false};
 
 void ResetPostTonemapQueue(NrPerHandle& nr) noexcept
 {
-    if (nr.postFence && nr.postFenceValue != 0 &&
-        nr.postFence->GetCompletedValue() < nr.postFenceValue && nr.postFenceEvent) {
-        if (SUCCEEDED(nr.postFence->SetEventOnCompletion(nr.postFenceValue, nr.postFenceEvent))) {
-            WaitForSingleObject(nr.postFenceEvent, 250);
+    if (nr.postFence && nr.postFenceValue != 0) {
+        const std::uint64_t completed = nr.postFence->GetCompletedValue();
+        if (completed != UINT64_MAX && completed < nr.postFenceValue && nr.postFenceEvent) {
+            if (SUCCEEDED(nr.postFence->SetEventOnCompletion(nr.postFenceValue, nr.postFenceEvent))) {
+                WaitForSingleObject(nr.postFenceEvent, 250);
+            }
         }
     }
-    nr.postList.Reset();
-    nr.postAllocator.Reset();
+    for (auto& slot : nr.postSlots) {
+        slot.list.Reset();
+        slot.allocator.Reset();
+        slot.fenceValue = 0;
+    }
+    nr.postSlotCursor = 0;
     nr.postFence.Reset();
     if (nr.postFenceEvent) {
         CloseHandle(nr.postFenceEvent);
@@ -3267,25 +3280,34 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     }
 
     NrPerHandle& nr = g_nrByHandle[sourceHandleId];
-    if (nr.postFence && nr.postFenceValue != 0 &&
-        nr.postFence->GetCompletedValue() < nr.postFenceValue) {
-        if (nr.postFenceEvent &&
-            SUCCEEDED(nr.postFence->SetEventOnCompletion(nr.postFenceValue, nr.postFenceEvent))) {
-            if (WaitForSingleObject(nr.postFenceEvent, 100) != WAIT_OBJECT_0) {
-                static std::uint32_t postFenceTimeouts = 0;
-                if (++postFenceTimeouts <= 4 || postFenceTimeouts % 64 == 0) {
-                    LOG_WARN("NR_POST_TONEMAP skip view={:X}: postFence wait timed out (count={})",
-                             sourceHandleId, postFenceTimeouts);
+    BindNrDevice(nr, req.device);
+
+    auto& postSlot = nr.postSlots[nr.postSlotCursor];
+    if (nr.postFence && postSlot.fenceValue != 0) {
+        const std::uint64_t completed = nr.postFence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            g_runtime.failed = true;
+            g_runtime.reason = "NR device was removed while retiring post-tonemap work";
+            return false;
+        }
+        if (completed < postSlot.fenceValue) {
+            if (nr.postFenceEvent &&
+                SUCCEEDED(nr.postFence->SetEventOnCompletion(postSlot.fenceValue, nr.postFenceEvent))) {
+                if (WaitForSingleObject(nr.postFenceEvent, 100) != WAIT_OBJECT_0) {
+                    static std::uint32_t postFenceTimeouts = 0;
+                    if (++postFenceTimeouts <= 4 || postFenceTimeouts % 64 == 0) {
+                        LOG_WARN("NR_POST_TONEMAP skip view={:X}: postFence wait timed out (count={})",
+                                 sourceHandleId, postFenceTimeouts);
+                    }
+                    nr.reset = true;
+                    return false;
                 }
-                nr.reset = true;
+            } else {
                 return false;
             }
-        } else {
-            return false;
         }
     }
 
-    BindNrDevice(nr, req.device);
     if (!EnsureForwarder()) {
         g_runtime.failed = true;
         LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
@@ -3358,14 +3380,14 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         return false;
     }
 
-    if (!nr.postAllocator && FAILED(req.device->CreateCommandAllocator(
-            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&nr.postAllocator))))
+    if (!postSlot.allocator && FAILED(req.device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&postSlot.allocator))))
         return false;
-    if (!nr.postList) {
+    if (!postSlot.list) {
         if (FAILED(req.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-                nr.postAllocator.Get(), nullptr, IID_PPV_ARGS(&nr.postList))))
+                postSlot.allocator.Get(), nullptr, IID_PPV_ARGS(&postSlot.list))))
             return false;
-        nr.postList->Close();
+        postSlot.list->Close();
     }
     if (!nr.postFence && FAILED(req.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nr.postFence))))
         return false;
@@ -3374,9 +3396,9 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         if (!nr.postFenceEvent) return false;
     }
 
-    if (FAILED(nr.postAllocator->Reset()) || FAILED(nr.postList->Reset(nr.postAllocator.Get(), nullptr)))
+    if (FAILED(postSlot.allocator->Reset()) || FAILED(postSlot.list->Reset(postSlot.allocator.Get(), nullptr)))
         return false;
-    ID3D12GraphicsCommandList* const cmdList = nr.postList.Get();
+    ID3D12GraphicsCommandList* const cmdList = postSlot.list.Get();
 
     auto submitPostList = [&](bool markEvaluated) -> bool {
         if (FAILED(cmdList->Close())) return false;
@@ -3387,6 +3409,8 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         req.queue->ExecuteCommandLists(1, lists);
         const std::uint64_t nextVal = ++nr.postFenceValue;
         if (FAILED(req.queue->Signal(nr.postFence.Get(), nextVal))) return false;
+        postSlot.fenceValue = nextVal;
+        nr.postSlotCursor = (nr.postSlotCursor + 1) % NrPerHandle::kPostTonemapSlots;
         {
             std::lock_guard<std::mutex> flightLock(g_nrFlightMutex);
             auto& flight = g_nrFlights[sourceHandleId];

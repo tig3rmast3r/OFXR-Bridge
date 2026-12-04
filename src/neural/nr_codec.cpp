@@ -108,7 +108,11 @@ DlssNr_Dx12::~DlssNr_Dx12()=default;
 void DlssNr_Dx12::begin_recording(){std::scoped_lock lock(_bindingsMutex);++_recording;}
 void DlssNr_Dx12::end_recording(){
     std::scoped_lock lock(_bindingsMutex);
-    std::erase_if(_bindings,[&](const auto& binding){return binding->recording!=_recording;});
+    // Keep recently-used bindings alive across the 3-slot post-tonemap command ring
+    // so descriptor heaps and constant buffers are never freed while still in flight.
+    std::erase_if(_bindings,[&](const auto& binding){
+        return _recording>binding->recording && (_recording-binding->recording)>=4;
+    });
 }
 bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* list,const DlssNrConstants& requested,
     ID3D12Resource* source,ID3D12Resource* model,ID3D12Resource* original,ID3D12Resource* motion,
