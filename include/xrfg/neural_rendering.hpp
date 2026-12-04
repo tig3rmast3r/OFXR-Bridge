@@ -31,6 +31,14 @@ struct Settings {
     bool diagnostic_logging = false;
     bool crash_debug = false;
     bool second_pass = false;
+    bool second_pass_custom = false;
+    uint32_t pass2_preset = 0;
+    uint32_t pass2_style = 0;
+    float pass2_intensity = 1.f;
+    float pass2_local_structure = 1.f;
+    float pass2_local_tone = 1.f;
+    float global_tone = 1.f;
+    uint32_t exposure_mode = 0; // 0=format default, 1=manual, 2=auto all HDR
     bool foveated_enabled = false;
     float foveated_width = 0.45f;
     float foveated_height = 0.45f;

@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 120501;
+constexpr std::uint32_t kAbi = 120601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -457,6 +457,13 @@ Settings sanitize(Settings value) noexcept {
     value.nr_style = std::clamp(value.nr_style, 0, 2);
     value.nr_local_structure = bounded(value.nr_local_structure, 0.F, 2.F, 1.F);
     value.nr_local_tone = bounded(value.nr_local_tone, 0.F, 2.F, 1.F);
+    value.nr_global_tone = bounded(value.nr_global_tone, 0.F, 2.F, 1.F);
+    value.nr_exposure_mode = std::clamp(value.nr_exposure_mode, 0, 2);
+    value.nr_pass2_preset = std::clamp(value.nr_pass2_preset, 0, 3);
+    value.nr_pass2_style = std::clamp(value.nr_pass2_style, 0, 2);
+    value.nr_pass2_intensity = bounded(value.nr_pass2_intensity, 0.F, 2.F, 1.F);
+    value.nr_pass2_local_structure = bounded(value.nr_pass2_local_structure, 0.F, 2.F, 1.F);
+    value.nr_pass2_local_tone = bounded(value.nr_pass2_local_tone, 0.F, 2.F, 1.F);
     value.nr_skin_structure = bounded(value.nr_skin_structure, -1.F, 2.F, -1.F);
     value.nr_transfer_strength = bounded(value.nr_transfer_strength, 0.F, 2.F, 1.F);
     value.nr_colour_strength = bounded(value.nr_colour_strength, 0.F, 1.F, 1.F);
@@ -593,6 +600,9 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(ofr_enabled) READ_FIELD(ofr_backend) READ_FIELD(ofr_scale) READ_FIELD(ofr_swap)
         READ_FIELD(luke_osr) READ_FIELD(luke_osr_lower_quality) READ_FIELD(luke_osr_cover) READ_FIELD(luke_osr_trim) READ_FIELD(luke_osr_fill) READ_FIELD(luke_advanced)
         READ_FIELD(nr_enabled) READ_FIELD(nr_second_pass) READ_FIELD(nr_before_sr) READ_FIELD(nr_intensity)
+        READ_FIELD(nr_second_pass_custom) READ_FIELD(nr_pass2_preset) READ_FIELD(nr_pass2_style)
+        READ_FIELD(nr_pass2_intensity) READ_FIELD(nr_pass2_local_structure) READ_FIELD(nr_pass2_local_tone)
+        READ_FIELD(nr_global_tone) READ_FIELD(nr_exposure_mode)
         READ_FIELD(nr_preset) READ_FIELD(nr_style) READ_FIELD(nr_local_structure)
         READ_FIELD(nr_local_tone) READ_FIELD(nr_skin_structure) READ_FIELD(nr_auto_mask)
         READ_FIELD(nr_transfer_strength) READ_FIELD(nr_colour_strength)
@@ -648,6 +658,9 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(ofr_enabled) WRITE_FIELD(ofr_backend) WRITE_FIELD(ofr_scale) WRITE_FIELD(ofr_swap)
         WRITE_FIELD(luke_osr) WRITE_FIELD(luke_osr_lower_quality) WRITE_FIELD(luke_osr_cover) WRITE_FIELD(luke_osr_trim) WRITE_FIELD(luke_osr_fill) WRITE_FIELD(luke_advanced)
     WRITE_FIELD(nr_enabled) WRITE_FIELD(nr_second_pass) WRITE_FIELD(nr_before_sr) WRITE_FIELD(nr_intensity)
+    WRITE_FIELD(nr_second_pass_custom) WRITE_FIELD(nr_pass2_preset) WRITE_FIELD(nr_pass2_style)
+    WRITE_FIELD(nr_pass2_intensity) WRITE_FIELD(nr_pass2_local_structure) WRITE_FIELD(nr_pass2_local_tone)
+    WRITE_FIELD(nr_global_tone) WRITE_FIELD(nr_exposure_mode)
     WRITE_FIELD(nr_preset) WRITE_FIELD(nr_style) WRITE_FIELD(nr_local_structure)
     WRITE_FIELD(nr_local_tone) WRITE_FIELD(nr_skin_structure) WRITE_FIELD(nr_auto_mask)
     WRITE_FIELD(nr_transfer_strength) WRITE_FIELD(nr_colour_strength)
@@ -933,6 +946,9 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     MERGE_FIELD(realvr_match_headset_aspect)
         MERGE_FIELD(luke_osr) MERGE_FIELD(luke_osr_lower_quality) MERGE_FIELD(luke_osr_cover) MERGE_FIELD(luke_osr_trim) MERGE_FIELD(luke_osr_fill) MERGE_FIELD(luke_advanced)
     MERGE_FIELD(nr_enabled) MERGE_FIELD(nr_second_pass) MERGE_FIELD(nr_before_sr) MERGE_FIELD(nr_intensity)
+    MERGE_FIELD(nr_second_pass_custom) MERGE_FIELD(nr_pass2_preset) MERGE_FIELD(nr_pass2_style)
+    MERGE_FIELD(nr_pass2_intensity) MERGE_FIELD(nr_pass2_local_structure) MERGE_FIELD(nr_pass2_local_tone)
+    MERGE_FIELD(nr_global_tone) MERGE_FIELD(nr_exposure_mode)
     MERGE_FIELD(nr_preset) MERGE_FIELD(nr_style) MERGE_FIELD(nr_local_structure)
     MERGE_FIELD(nr_local_tone) MERGE_FIELD(nr_skin_structure) MERGE_FIELD(nr_auto_mask)
     MERGE_FIELD(nr_transfer_strength) MERGE_FIELD(nr_colour_strength)

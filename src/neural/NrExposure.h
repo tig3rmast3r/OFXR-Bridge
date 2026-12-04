@@ -13,9 +13,10 @@ groupshared float sums[256];
  float luma=dot(rgb,float3(.2126,.7152,.0722));
  sums[index]=log2(max(isfinite(luma)?luma:0,1e-5));GroupMemoryBarrierWithGroupSync();
  for(uint step=128;step>0;step>>=1){if(index<step)sums[index]+=sums[index+step];GroupMemoryBarrierWithGroupSync();}
- if(index==0){float target=clamp(exp2(sums[0]/256)/.18,1,65536);
+ if(index==0){float floorVal=(ratio>0.0f&&ratio<1.0f)?ratio:1.0f;
+  float target=clamp(exp2(sums[0]/256)/.18,floorVal,65536);
   float previous=reset?target:exposure[uint2(0,0)];
-  if(!isfinite(previous)||previous<1)previous=target;
+  if(!isfinite(previous)||previous<floorVal)previous=target;
   exposure[uint2(0,0)]=lerp(previous,target,.125);}
 })";
 // Patch only WhitePoint in the accepted codec's immutable per-dispatch constants.

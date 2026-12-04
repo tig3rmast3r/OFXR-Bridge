@@ -120,6 +120,14 @@ struct Settings {
     bool profiles_initialized{}; // legacy flat profile migration
     bool luke_shared_swapchains{true}; // INI-only startup policy: share compatible final native outputs
     bool nr_second_pass{}; // optional second NR evaluation, sharing the current model settings
+    bool nr_second_pass_custom{}; // independent Pass 2 preset/style/intensity/structure/tone
+    int nr_pass2_preset{}; // 0..3
+    int nr_pass2_style{}; // 0..2
+    float nr_pass2_intensity{1.F};
+    float nr_pass2_local_structure{1.F};
+    float nr_pass2_local_tone{1.F};
+    float nr_global_tone{1.F}; // DLSSNR.GlobalToneStrength (0..2)
+    int nr_exposure_mode{}; // 0=Format default (R11G11B10 auto), 1=Manual paper white, 2=Auto (all linear HDR, lifts dark scenes)
     // Foveated DLSS Super Resolution (companion layer XR_APILAYER_OFXR_foveated.dll).
     bool foveated_enabled{}; // default off: zero runtime overhead and zero regression risk
     int foveated_mode{}; // 0 = Fixed, 1 = Dynamic (Phase 2 eye tracking)

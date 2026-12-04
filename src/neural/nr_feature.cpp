@@ -158,6 +158,7 @@ struct NrModelFeature
     unsigned int builtStyle = 0;
     float builtLocalStructure = 0.0f;
     float builtLocalTone = 0.0f;
+    float builtGlobalTone = 1.0f;
     float builtSkinStructure = 0.0f;
     bool builtAutoMask = false;
 
@@ -169,6 +170,7 @@ struct NrModelFeature
     unsigned int pendingStyle = 0;
     float pendingLocalStructure = 0.0f;
     float pendingLocalTone = 0.0f;
+    float pendingGlobalTone = 1.0f;
     float pendingSkinStructure = 0.0f;
     bool pendingAutoMask = false;
     unsigned long long pendingSinceFrame = 0;
@@ -1172,66 +1174,98 @@ constexpr unsigned long long kSettleFrames = 30;
 // Written before every create and evaluate, nulls included, so nothing stale ever sits in the block.
 void SetExtras(NVSDK_NGX_Parameter* params, const NrConfiguration& cfg, ID3D12Resource* ui,
                ID3D12Resource* backbuffer, unsigned int uiWidth, unsigned int uiHeight,
-               unsigned int bbWidth, unsigned int bbHeight)
+               unsigned int bbWidth, unsigned int bbHeight, float globalToneOverride = -1.0f)
 {
     if (g_runtime.setExtras == nullptr || params == nullptr)
         return;
 
-    // Global tone is written at the model's own default: the control that exposed it changed nothing
-    // that could be seen, and the block persists, so a value still has to be put there.
-    g_runtime.setExtras(params, 1.0f, ui, ui, backbuffer, uiWidth, uiHeight, bbWidth, bbHeight);
+    const float globalTone = globalToneOverride >= 0.0f
+        ? globalToneOverride
+        : cfg.DlssNrGlobalTone.value_or_default();
+    g_runtime.setExtras(params, globalTone, ui, ui, backbuffer, uiWidth, uiHeight, bbWidth, bbHeight);
 }
 
-bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg)
+struct NrPassTuning {
+    unsigned int preset = 0;
+    float intensity = 1.0f;
+    unsigned int style = 0;
+    float localStructure = 1.0f;
+    float localTone = 1.0f;
+    float globalTone = 1.0f;
+    float skinStructure = -1.0f;
+    bool autoMask = true;
+};
+
+NrPassTuning DesiredPassTuning(const NrConfiguration& cfg, bool isSecondPass)
 {
-    return nr.builtPreset == cfg.DlssNrPreset.value_or_default() &&
-           nr.builtIntensity == cfg.DlssNrIntensity.value_or_default() &&
-           nr.builtStyle == cfg.DlssNrStyle.value_or_default() &&
-           nr.builtLocalStructure == cfg.DlssNrLocalStructure.value_or_default() &&
-           nr.builtLocalTone == cfg.DlssNrLocalTone.value_or_default() &&
-           nr.builtSkinStructure == cfg.DlssNrSkinStructure.value_or_default() &&
-           nr.builtAutoMask == cfg.DlssNrAutoMask.value_or_default();
+    NrPassTuning t{};
+    if (isSecondPass && cfg.DlssNrSecondPassCustom.value_or_default()) {
+        t.preset = cfg.DlssNrPass2Preset.value_or_default();
+        t.intensity = cfg.DlssNrPass2Intensity.value_or_default();
+        t.style = cfg.DlssNrPass2Style.value_or_default();
+        t.localStructure = cfg.DlssNrPass2LocalStructure.value_or_default();
+        t.localTone = cfg.DlssNrPass2LocalTone.value_or_default();
+    } else {
+        t.preset = cfg.DlssNrPreset.value_or_default();
+        t.intensity = cfg.DlssNrIntensity.value_or_default();
+        t.style = cfg.DlssNrStyle.value_or_default();
+        t.localStructure = cfg.DlssNrLocalStructure.value_or_default();
+        t.localTone = cfg.DlssNrLocalTone.value_or_default();
+    }
+    t.globalTone = cfg.DlssNrGlobalTone.value_or_default();
+    t.skinStructure = cfg.DlssNrSkinStructure.value_or_default();
+    t.autoMask = cfg.DlssNrAutoMask.value_or_default();
+    return t;
+}
+
+bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
+{
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    return nr.builtPreset == t.preset &&
+           nr.builtIntensity == t.intensity &&
+           nr.builtStyle == t.style &&
+           nr.builtLocalStructure == t.localStructure &&
+           nr.builtLocalTone == t.localTone &&
+           nr.builtGlobalTone == t.globalTone &&
+           nr.builtSkinStructure == t.skinStructure &&
+           nr.builtAutoMask == t.autoMask;
 }
 
 // Returns true when tuning differs from the built feature AND has settled
 // (or changed on a discrete button like Preset/Style/AutoMask, which rebuilds immediately).
-bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg)
+bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
 {
-    if (TuningMatchesFeature(nr, cfg)) {
+    if (TuningMatchesFeature(nr, cfg, isSecondPass)) {
         nr.pendingTuningValid = false;
         return false;
     }
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
     const bool discreteChanged =
-        nr.builtPreset != cfg.DlssNrPreset.value_or_default() ||
-        nr.builtStyle != cfg.DlssNrStyle.value_or_default() ||
-        nr.builtAutoMask != cfg.DlssNrAutoMask.value_or_default();
+        nr.builtPreset != t.preset ||
+        nr.builtStyle != t.style ||
+        nr.builtAutoMask != t.autoMask;
     if (discreteChanged) {
         nr.pendingTuningValid = false;
         return true;
     }
-    const unsigned int preset = cfg.DlssNrPreset.value_or_default();
-    const float intensity = cfg.DlssNrIntensity.value_or_default();
-    const unsigned int style = cfg.DlssNrStyle.value_or_default();
-    const float structure = cfg.DlssNrLocalStructure.value_or_default();
-    const float tone = cfg.DlssNrLocalTone.value_or_default();
-    const float skin = cfg.DlssNrSkinStructure.value_or_default();
-    const bool autoMask = cfg.DlssNrAutoMask.value_or_default();
     if (!nr.pendingTuningValid ||
-        nr.pendingPreset != preset ||
-        nr.pendingIntensity != intensity ||
-        nr.pendingStyle != style ||
-        nr.pendingLocalStructure != structure ||
-        nr.pendingLocalTone != tone ||
-        nr.pendingSkinStructure != skin ||
-        nr.pendingAutoMask != autoMask) {
+        nr.pendingPreset != t.preset ||
+        nr.pendingIntensity != t.intensity ||
+        nr.pendingStyle != t.style ||
+        nr.pendingLocalStructure != t.localStructure ||
+        nr.pendingLocalTone != t.localTone ||
+        nr.pendingGlobalTone != t.globalTone ||
+        nr.pendingSkinStructure != t.skinStructure ||
+        nr.pendingAutoMask != t.autoMask) {
         nr.pendingTuningValid = true;
-        nr.pendingPreset = preset;
-        nr.pendingIntensity = intensity;
-        nr.pendingStyle = style;
-        nr.pendingLocalStructure = structure;
-        nr.pendingLocalTone = tone;
-        nr.pendingSkinStructure = skin;
-        nr.pendingAutoMask = autoMask;
+        nr.pendingPreset = t.preset;
+        nr.pendingIntensity = t.intensity;
+        nr.pendingStyle = t.style;
+        nr.pendingLocalStructure = t.localStructure;
+        nr.pendingLocalTone = t.localTone;
+        nr.pendingGlobalTone = t.globalTone;
+        nr.pendingSkinStructure = t.skinStructure;
+        nr.pendingAutoMask = t.autoMask;
         nr.pendingSinceFrame = g_frames;
         return false;
     }
@@ -1242,15 +1276,17 @@ bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg)
     return false;
 }
 
-void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg)
+void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
 {
-    nr.builtPreset = cfg.DlssNrPreset.value_or_default();
-    nr.builtIntensity = cfg.DlssNrIntensity.value_or_default();
-    nr.builtStyle = cfg.DlssNrStyle.value_or_default();
-    nr.builtLocalStructure = cfg.DlssNrLocalStructure.value_or_default();
-    nr.builtLocalTone = cfg.DlssNrLocalTone.value_or_default();
-    nr.builtSkinStructure = cfg.DlssNrSkinStructure.value_or_default();
-    nr.builtAutoMask = cfg.DlssNrAutoMask.value_or_default();
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    nr.builtPreset = t.preset;
+    nr.builtIntensity = t.intensity;
+    nr.builtStyle = t.style;
+    nr.builtLocalStructure = t.localStructure;
+    nr.builtLocalTone = t.localTone;
+    nr.builtGlobalTone = t.globalTone;
+    nr.builtSkinStructure = t.skinStructure;
+    nr.builtAutoMask = t.autoMask;
     nr.pendingTuningValid = false;
 }
 
@@ -1283,7 +1319,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     if (nr.second && nr.second->output) {
         const auto desc = nr.second->output->GetDesc();
         if (desc.Width != workWidth || desc.Height != workHeight || desc.Format != format ||
-            ShouldRebuildForTuning(*nr.second, cfg)) ParkSecondPass(nr);
+            ShouldRebuildForTuning(*nr.second, cfg, true)) ParkSecondPass(nr);
     }
     if (nr.secondFailed) return SecondPassPreparation::failed;
     if (!nr.second) nr.second = std::make_unique<NrModelFeature>();
@@ -1295,7 +1331,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
         return SecondPassPreparation::failed;
     }
     if (second.feature) return SecondPassPreparation::ready;
-    RecordBuiltTuning(second, cfg); // retain the failed key, never retry it every frame
+    RecordBuiltTuning(second, cfg, true); // retain the failed key, never retry it every frame
     if (!EnsureHandleParams(second, device)) {
         FailSecondPass(nr, g_runtime.reason);
         return SecondPassPreparation::failed;
@@ -1308,14 +1344,14 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     }
     g_runtime.setContract(second.params, workWidth, workHeight, workWidth, workHeight,
                           createFlags, hdr ? 1 : 0, 0);
-    SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
+    SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0, second.builtGlobalTone);
     MarkNrRecorded(sourceHandleId, submissionList);
     second.feature = g_runtime.create(snippet->wstring().c_str(), NrApplicationDataPath().c_str(),
         device, cmdList, second.params, workWidth, workHeight,
-        (int)cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
-        (int)cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-        cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-        cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, 0);
+        (int)second.builtPreset, second.builtIntensity,
+        (int)second.builtStyle, second.builtLocalStructure,
+        second.builtLocalTone, second.builtSkinStructure,
+        second.builtAutoMask ? 1 : 0, 0);
     if (!second.feature) {
         const auto result = static_cast<unsigned>(g_runtime.lastCreate ? *g_runtime.lastCreate : 0);
         FailSecondPass(nr, std::format("model creation failed (0x{:X}, {})", result, NgxResultName(result)));
@@ -1323,8 +1359,10 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     }
     second.reset = true;
     nr.secondSucceeded = false;
-    LOG_INFO("DLSS-NR second pass created handle {} feature {:X} at {}x{}; shared preset {}, independent history",
-        sourceHandleId, (size_t)second.feature, workWidth, workHeight, second.builtPreset);
+    LOG_INFO("DLSS-NR second pass created handle {} feature {:X} at {}x{}; {} preset {}, intensity {}, style {}, independent history",
+        sourceHandleId, (size_t)second.feature, workWidth, workHeight,
+        cfg.DlssNrSecondPassCustom.value_or_default() ? "custom" : "shared",
+        second.builtPreset, second.builtIntensity, second.builtStyle);
     return SecondPassPreparation::created;
 }
 
@@ -1345,12 +1383,23 @@ bool FailNrStage(const char* stage,unsigned handle) {
     g_runtime.failed=true;g_runtime.reason=reason.c_str();
     LOG_ERROR("{}",g_runtime.reason);return false;
 }
+bool ShouldUseAutoExposure(const NrConfiguration& cfg, bool isHdrBuffer, DXGI_FORMAT format, float& outMinScale)
+{
+    outMinScale = 1.0f;
+    if (!isHdrBuffer) return false;
+    const uint32_t mode = cfg.DlssNrExposureMode.value_or_default();
+    if (mode == 1u) return false; // Manual paper white
+    if (mode == 2u) { outMinScale = 0.125f; return true; } // Auto (all linear HDR, lifts dark scenes)
+    return format == DXGI_FORMAT_R11G11B10_FLOAT; // 0 = Format default
+}
+
 bool PrepareNrExposure(NrPerHandle& nr,unsigned handle,ID3D12Device* device,
-    ID3D12GraphicsCommandList* list,ID3D12Resource* source,bool active) {
+    ID3D12GraphicsCommandList* list,ID3D12Resource* source,bool active,float minScale=1.0f) {
     if(!active)return true;
     if(!nr.exposure) {nr.exposure=CreateScratch(device,DXGI_FORMAT_R32_FLOAT,1,1);nr.exposureInitialized=false;}
     if(!nr.exposure)return FailNrStage("HDR exposure allocation",handle);
     DlssNrConstants c{};c.Mode=DlssNrMode_MeasureExposure;c.Width=c.Height=1;
+    c.MaxRatio=minScale;
     c.Passthrough=(!nr.exposureInitialized || nr.reset)?1:0;
     if(!nr.compose->Dispatch(list,c,source,nullptr,nullptr,nullptr,nullptr,nr.exposure,nullptr))return FailNrStage("HDR exposure measurement",handle);
     Barrier(list,nr.exposure,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR measured HDR exposure ready");
@@ -2093,7 +2142,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     nr.captureSerial=xrfg::two_frame_capture_claim_nr(sourceHandleId);nr.captureBeforeSr=true;
     NrCaptureImage(nr.captureSerial,sourceHandleId,"nr_source_color",device,cmdList,target,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,colorX,colorY,width,height);
-    const bool autoExposure=isHdrBuffer && desc.Format==DXGI_FORMAT_R11G11B10_FLOAT;
+    float autoExposureMin = 1.0f;
+    const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, desc.Format, autoExposureMin);
     ID3D12Resource* encodeSource=target;
     if(colorRegion) {
         Barrier(cmdList,target,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR colour ROI source");
@@ -2106,7 +2156,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR colour ROI ready");
         encodeSource=nr.colorRegion;
     }
-    if(!PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure)) {
+    if(!PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure,autoExposureMin)) {
         if(colorRegion)Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR failed colour ROI reusable");
         device->Release();return;
     }
@@ -2827,8 +2877,9 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR output staging ready");
         encodeSource=nr.colorRegion;
     } else Barrier(cmdList,target,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"post-SR-encode-source-ready");
-    const bool autoExposure=isHdrBuffer && desc.Format==DXGI_FORMAT_R11G11B10_FLOAT;
-    bool encoded=PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure);
+    float autoExposureMin = 1.0f;
+    const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, desc.Format, autoExposureMin);
+    bool encoded=PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure,autoExposureMin);
     if(encoded) {
         DredScope stage(cmdList, L"OFXR standalone NR post-SR encode");
         encoded=nr.compose->Dispatch(cmdList, encodeParams, encodeSource, nullptr, nullptr, nullptr, autoExposure?nr.exposure:nullptr,
@@ -3334,6 +3385,14 @@ void configure(const Settings& settings) {
     c.DlssNrEnabled=settings.enabled;
     c.DlssNrRunBeforeSr=settings.before_sr;
     c.DlssNrSecondPass=settings.second_pass;
+    c.DlssNrSecondPassCustom=settings.second_pass_custom;
+    c.DlssNrPass2Preset=settings.pass2_preset;
+    c.DlssNrPass2Style=settings.pass2_style;
+    c.DlssNrPass2Intensity=std::clamp(settings.pass2_intensity,0.f,5.f);
+    c.DlssNrPass2LocalStructure=settings.pass2_local_structure;
+    c.DlssNrPass2LocalTone=settings.pass2_local_tone;
+    c.DlssNrGlobalTone=std::clamp(settings.global_tone,0.f,2.f);
+    c.DlssNrExposureMode=std::min(settings.exposure_mode,2u);
     if (!settings.enabled || !settings.second_pass) {
         bool parked = false;
         for (auto& [handle, nr] : g_nrByHandle) {

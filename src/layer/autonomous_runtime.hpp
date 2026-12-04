@@ -86,6 +86,14 @@ inline void apply_runtime_settings() {
     if (!embedded::set_logging_setting(s.diagnostics)) return;
     neural_rendering::Settings n{};
     n.enabled=s.nr_enabled; n.before_sr=s.nr_before_sr; n.second_pass=s.nr_second_pass;
+    n.second_pass_custom=s.nr_second_pass_custom;
+    n.pass2_preset=static_cast<uint32_t>(s.nr_pass2_preset);
+    n.pass2_style=static_cast<uint32_t>(s.nr_pass2_style);
+    n.pass2_intensity=s.nr_pass2_intensity;
+    n.pass2_local_structure=s.nr_pass2_local_structure;
+    n.pass2_local_tone=s.nr_pass2_local_tone;
+    n.global_tone=s.nr_global_tone;
+    n.exposure_mode=static_cast<uint32_t>(s.nr_exposure_mode);
     n.intensity=s.nr_intensity; n.preset=s.nr_preset; n.style=s.nr_style;
     n.local_structure=s.nr_local_structure; n.local_tone=s.nr_local_tone;
     n.skin_structure=s.nr_skin_structure; n.auto_mask=s.nr_auto_mask;

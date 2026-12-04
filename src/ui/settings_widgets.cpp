@@ -1090,11 +1090,28 @@ bool neural(Panel& p) {
     changed|=toggle_box(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass,half);
     ImGui::SameLine(second);
     changed|=toggle_box(p,"Before SR","Run before super resolution",draft.nr_before_sr,kHelpBeforeSr,half);
+    if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
+        changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
+            {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
+        if(draft.nr_second_pass_custom) {
+            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"1"},{"2"},{"3"}},{});
+            changed|=segmented(p,"Pass 2 style","Pass 2 style",draft.nr_pass2_style,{{"Standard"},{"Natural"},{"Cinematic"}},{});
+            changed|=slider(p,"Pass 2 intensity","Pass 2 intensity",draft.nr_pass2_intensity,0,2,"%.2f",{});
+            changed|=slider(p,"Pass 2 structure","Pass 2 local structure",draft.nr_pass2_local_structure,0,2,"%.2f",{});
+            changed|=slider(p,"Pass 2 tone","Pass 2 local tone",draft.nr_pass2_local_tone,0,2,"%.2f",{});
+        }
+        disclosure_end();
+    }
     if(disclosure(p,"Model options","")) {
         changed|=slider(p,"Local structure","Local structure",draft.nr_local_structure,0,2,"%.2f",{});
         changed|=slider(p,"Local tone","Local tone",draft.nr_local_tone,0,2,"%.2f",{});
+        changed|=slider(p,"Global tone","Global tone",draft.nr_global_tone,0,2,"%.2f",
+            {"Global tone","DLSSNR.GlobalToneStrength passed when creating the model."});
         changed|=slider(p,"Skin structure","Skin structure",draft.nr_skin_structure,-1,2,"%.2f",{});
         changed|=toggle_row(p,"Auto skin mask","Auto skin mask",draft.nr_auto_mask,{});
+        changed|=segmented(p,"HDR exposure","HDR proxy exposure mode",draft.nr_exposure_mode,
+            {{"Default"},{"Manual"},{"Auto (all)"}},
+            {"HDR exposure","Default uses auto-exposure on packed R11G11B10 HDR only. Manual uses Paper white directly. Auto (all) adapts exposure on all linear HDR formats including FP16 and lifts dark scenes."});
         changed|=slider(p,"Paper white","Paper white",draft.nr_white_point_scale,.25F,4,"%.2fx",{});
         changed|=slider(p,"Luminance limit","Luminance limit",draft.nr_max_ratio,1,8,"%.2fx",{});
         disclosure_end();
