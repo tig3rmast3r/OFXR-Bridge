@@ -3539,8 +3539,12 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     const unsigned int mwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideMotionW / fullW)));
     const unsigned int mhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideMotionH / fullH)));
 
-    Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap depth read");
-    Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap motion read");
+    const bool depthNeedsTransition = (req.depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    const bool motionNeedsTransition = (req.motion_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    if (depthNeedsTransition)
+        Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap depth read");
+    if (motionNeedsTransition)
+        Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap motion read");
     DlssNrConstants resizeGuides{};
     resizeGuides.Mode = DlssNrMode_ResizePrivateGuides;
     resizeGuides.Width = workWidth;
@@ -3555,8 +3559,10 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     resizeGuides.MotionHeight = std::min(mhCrop, motionDesc.Height - resizeGuides.MotionY);
     const bool guidesOk = nr.compose->Dispatch(cmdList, resizeGuides, req.depth, req.motion, nullptr, nullptr, nullptr,
         nr.depthSmall, nr.motionSmall);
-    Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap depth restore");
-    Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap motion restore");
+    if (depthNeedsTransition)
+        Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap depth restore");
+    if (motionNeedsTransition)
+        Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap motion restore");
     if (!guidesOk) {
         cmdList->Close();
         return false;
