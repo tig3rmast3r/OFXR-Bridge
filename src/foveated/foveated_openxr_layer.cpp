@@ -48,6 +48,7 @@ struct InstanceDispatch {
     PFN_xrLocateSpace locate_space{};
 
     bool eye_gaze_ext_enabled{};
+    std::atomic_bool app_suggested_bindings{false};
     XrActionSet gaze_action_set{XR_NULL_HANDLE};
     XrAction gaze_action{XR_NULL_HANDLE};
     XrPath eye_gaze_profile_path{XR_NULL_PATH};
@@ -59,6 +60,8 @@ struct SessionRecord {
     std::mutex mutex;
     bool system_supports_gaze{};
     bool gaze_attached{};
+    bool app_attached_action_sets{};
+    bool app_called_sync_actions{};
     bool lazy_attach_attempted{};
     bool view_orient_probed{};
     XrSpace gaze_space{XR_NULL_HANDLE};
@@ -243,10 +246,16 @@ void poll_eye_gaze_if_needed(
     // Cache static canted eye orientations relative to VIEW space once.
     probe_static_view_orientations(session, rec, display_time);
 
-    // Non-controller apps (e.g. Luke Ross R.E.A.L. VR) may never call xrAttachSessionActionSets.
-    // After 5 rendered frames (well past any app's startup attach phase), lazily attach our set.
-    if (!rec.gaze_attached && !rec.lazy_attach_attempted &&
-        rec.end_frame_count >= 5u && d.attach_action_sets && d.gaze_action_set != XR_NULL_HANDLE) {
+    // Non-controller apps (e.g. Luke Ross R.E.A.L. VR) never call
+    // xrSuggestInteractionProfileBindings or xrAttachSessionActionSets.
+    // Never lazily attach on apps that suggest controller bindings, or we would
+    // lock the session before the app attaches its own controller action sets.
+    const bool app_uses_openxr_actions =
+        rec.app_attached_action_sets ||
+        rec.app_called_sync_actions ||
+        d.app_suggested_bindings.load(std::memory_order_acquire);
+    if (!rec.gaze_attached && !rec.lazy_attach_attempted && !app_uses_openxr_actions &&
+        rec.end_frame_count >= 30u && d.attach_action_sets && d.gaze_action_set != XR_NULL_HANDLE) {
         rec.lazy_attach_attempted = true;
         XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         ai.countActionSets = 1;
@@ -259,8 +268,13 @@ void poll_eye_gaze_if_needed(
 
     if (!rec.gaze_attached) return;
 
-    // Sync our eye-gaze action set if the app hasn't already triggered a piggybacked sync this frame.
-    if (rec.last_synced_frame != rec.frame_counter && d.sync_actions && d.gaze_action_set != XR_NULL_HANDLE) {
+    // Only call standalone xrSyncActions for controller-less apps that never
+    // sync action sets themselves. Per OpenXR 1.0, xrSyncActions replaces the
+    // active action set list for the session — calling it with only our gaze
+    // set on a game with motion controllers deactivates all controller buttons!
+    // For apps with controllers, gaze_action_set is piggybacked inside fov_sync_actions.
+    if (!app_uses_openxr_actions &&
+        rec.last_synced_frame != rec.frame_counter && d.sync_actions && d.gaze_action_set != XR_NULL_HANDLE) {
         XrActiveActionSet active{d.gaze_action_set, XR_NULL_PATH};
         XrActionsSyncInfo si{XR_TYPE_ACTIONS_SYNC_INFO};
         si.countActiveActionSets = 1;
@@ -414,6 +428,9 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_suggest_bindings(
     try {
         const auto dispatch = find_instance(instance);
         if (!dispatch || !dispatch->suggest_bindings) return XR_ERROR_HANDLE_INVALID;
+        if (suggested_bindings && suggested_bindings->countSuggestedBindings > 0) {
+            dispatch->app_suggested_bindings.store(true, std::memory_order_release);
+        }
         // If the app itself suggests bindings for eye_gaze_interaction, keep our binding attached too.
         if (suggested_bindings &&
             dispatch->gaze_action != XR_NULL_HANDLE &&
@@ -451,6 +468,11 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_attach_action_sets(
         const auto rec = find_session(session);
         if (!rec || !rec->dispatch || !rec->dispatch->attach_action_sets) return XR_ERROR_HANDLE_INVALID;
         auto& d = *rec->dispatch;
+        {
+            std::scoped_lock lock(rec->mutex);
+            rec->app_attached_action_sets = true;
+            rec->lazy_attach_attempted = true;
+        }
 
         if (attach_info && rec->system_supports_gaze && d.gaze_action_set != XR_NULL_HANDLE) {
             std::vector<XrActionSet> merged;
@@ -489,11 +511,14 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_sync_actions(
         auto& d = *rec->dispatch;
 
         bool piggyback = false;
-        if (sync_info &&
-            globals().eye_tracking_requested.load(std::memory_order_acquire) &&
-            d.gaze_action_set != XR_NULL_HANDLE) {
+        {
             std::scoped_lock lock(rec->mutex);
-            piggyback = rec->gaze_attached;
+            rec->app_called_sync_actions = true;
+            if (sync_info &&
+                globals().eye_tracking_requested.load(std::memory_order_acquire) &&
+                d.gaze_action_set != XR_NULL_HANDLE) {
+                piggyback = rec->gaze_attached;
+            }
         }
         if (piggyback) {
             std::vector<XrActiveActionSet> merged;
@@ -565,13 +590,13 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                 }
             }
         }
+        if (frame_end_info && frame_end_info->displayTime > 0) {
+            poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
+        }
         {
             std::scoped_lock lock(rec->mutex);
             ++rec->end_frame_count;
             ++rec->frame_counter;
-        }
-        if (frame_end_info && frame_end_info->displayTime > 0) {
-            poll_eye_gaze_if_needed(session, *rec, frame_end_info->displayTime);
         }
         return rec->dispatch->end_frame(session, frame_end_info);
     } catch (...) {
