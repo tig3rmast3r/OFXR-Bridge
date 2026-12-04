@@ -13,6 +13,7 @@
 #include "d3d12_fsr_frame_generator.hpp"
 #include "xrfg/d3d12_ram_timing.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
+#include "xrfg/foveated_bridge.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -167,7 +168,7 @@ struct NvidiaInputScaleRatio {
 // the optional eye-tracked foveated inset motion vectors and depth; t14 the
 // precomputed 1-bit per-texel silhouette-graze mask (R8_UINT).
 constexpr UINT kSrvDescriptorCount = 15;
-constexpr UINT kDepthRegionFloatsPerEye = 24U;
+constexpr UINT kDepthRegionFloatsPerEye = 32U;
 constexpr UINT kUavDescriptorCount = 3;
 constexpr UINT kDescriptorBlockSize =
     kSrvDescriptorCount + kUavDescriptorCount;
@@ -3696,6 +3697,22 @@ struct D3D12FrameSynthesizer::Impl {
                     (has_inset_depth && inset.depth_inverted ? 4U : 0U);
                 std::memcpy(&meta[22], &inset_flags, sizeof(inset_flags));
                 meta[23] = 0.0F;
+            }
+            if (xrfg::foveated::is_synthesis_enabled()) {
+                float disp[4]{};
+                float feather[2]{};
+                bool elliptical = true;
+                if (xrfg::foveated::query_eye_region_if_loaded(
+                        static_cast<int>(eye), disp, feather, &elliptical)) {
+                    const float pad_u = (std::max)(feather[0] * 0.5F, 0.04F);
+                    const float pad_v = (std::max)(feather[1] * 0.5F, 0.04F);
+                    meta[24] = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
+                    meta[25] = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
+                    meta[26] = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
+                    meta[27] = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                    const std::uint32_t fovea_flags = 1U | (elliptical ? 2U : 0U);
+                    std::memcpy(&meta[28], &fovea_flags, sizeof(fovea_flags));
+                }
             }
             device->CreateShaderResourceView(inset_mv_res, &inset_mv_desc,
                 offset_cpu_handle(start, eye * kDescriptorBlockSize + 12U, descriptor_increment));

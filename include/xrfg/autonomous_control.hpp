@@ -137,6 +137,7 @@ struct Settings {
     float foveated_gaze_smoothing{0.35F}; // 0.00..0.90 Dynamic mode fixation smoothing (saccades stay instant)
     bool foveated_elliptical_mask{true}; // elliptical feathered lens mask instead of sharp rectangular corners
     bool foveated_nr{true}; // crop Neural Rendering (DLSS NR) to the foveal region when both are enabled
+    bool foveated_synthesis{true}; // simplify Hybrid depth search and OSR warp filtering outside the fovea
     bool operator==(const Settings&) const = default;
 };
 

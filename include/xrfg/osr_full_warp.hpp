@@ -209,6 +209,7 @@ constexpr std::uint32_t kOsrFullFlagWarpKeepsAttached = 128u;
 constexpr std::uint32_t kOsrFullFlagColorAlignedN1 = 262144u;
 constexpr std::uint32_t kOsrFullFlagSubpixelEyeDetail = 524288u;
 constexpr std::uint32_t kOsrFullFlagPreferCurrentMovingSurface = 1048576u;
+constexpr std::uint32_t kOsrFullFlagFoveated = 2097152u;
 
 inline std::uint32_t osr_full_flags(bool debug, bool history, bool history_first = true) noexcept {
     return (debug ? kOsrFullFlagDebug : 0u) | (history ? kOsrFullFlagHistory : 0u) |

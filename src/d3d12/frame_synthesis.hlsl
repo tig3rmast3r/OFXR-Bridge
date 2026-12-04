@@ -1100,6 +1100,26 @@ static const float kDepthAgreeLimit = 0.25;
 
 float4 game_depth_region() { return asfloat(GameDepthRegion.Load4(0)); }
 
+// Foveated synthesis periphery check (bytes 96..115 of GameDepthRegion):
+// [96..111] = normalized eye UV bounds (u0, v0, u1, v1) padded outside the crisp
+// fovea; [112] = flags (bit 0 active, bit 1 elliptical). Keeps the single global
+// optical flow field and game motion vectors intact while skipping expensive
+// per-pixel depth-splat surface solves in peripheral 8x8 warps.
+bool pixel_outside_fovea(float2 pixel) {
+    bool outside = false;
+    const uint fflags = GameDepthRegion.Load(112);
+    if ((fflags & 1u) != 0u) {
+        const float4 bounds = asfloat(GameDepthRegion.Load4(96));
+        const float4 output_rect = game_motion_output_rect();
+        const float2 uv = (pixel - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
+        const float2 center = 0.5 * (bounds.xy + bounds.zw);
+        const float2 half_ext = max(0.5 * (bounds.zw - bounds.xy), float2(1.0e-4, 1.0e-4));
+        const float2 norm = (uv - center) / half_ext;
+        outside = ((fflags & 2u) != 0u) ? (dot(norm, norm) > 1.0) : (max(abs(norm.x), abs(norm.y)) > 1.0);
+    }
+    return outside;
+}
+
 // The splat's grid: the smaller of depth and the vectors. Past either's size
 // it would add memory and nothing else.
 float2 depth_splat_extent() { return min(game_depth_region().zw, GameMotionRect.zw); }
@@ -2530,7 +2550,8 @@ float4 synthesize_midpoint(
                         // alternating endpoints rather than relying on step
                         // parity (which lands on the occluder when the
                         // background moves faster than the foreground).
-                        const bool splat_active = hybrid_layout && game_depth_available() &&
+                        const bool outside_fovea = hybrid_layout && pixel_outside_fovea(pixel);
+                        const bool splat_active = hybrid_layout && !outside_fovea && game_depth_available() &&
                             depth_splat_available() && repeated_capture_flag() == 0;
                         float b_near = (splat_active || (!camera_explains && solve_residual >= 0.5 &&
                             hybrid_layout && game_depth_available())) ? game_nearness(b_coordinate) : 0.0;
@@ -2555,7 +2576,7 @@ float4 synthesize_midpoint(
                                     b_near = prev_near;
                                 }
                                 float2 covered_a = pixel + synthesis_fraction() * covered_displacement;
-                                if (depth_splat_available() && repeated_capture_flag() == 0 &&
+                                if (!outside_fovea && depth_splat_available() && repeated_capture_flag() == 0 &&
                                     a_frame_occluded(covered_a, b_near, covered_displacement)) {
                                     // A at covered_a is occluded by a nearer
                                     // surface. Prefer B at covered_b when B is
@@ -3064,7 +3085,7 @@ float4 synthesize_midpoint(
                     // surface.
                     last_disagreement = 2.0;
                     if (game_depth_available() && depth_splat_available() &&
-                        repeated_capture_flag() == 0) {
+                        repeated_capture_flag() == 0 && !pixel_outside_fovea(pixel)) {
                         run_splat_query = true;
                         splat_ref_near = game_nearness(pixel);
                     }

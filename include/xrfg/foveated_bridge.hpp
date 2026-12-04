@@ -42,6 +42,19 @@ inline std::atomic_bool& ever_enabled_flag() noexcept {
     return flag;
 }
 
+inline std::atomic_bool& synthesis_enabled_flag() noexcept {
+    static std::atomic_bool flag{false};
+    return flag;
+}
+
+inline void set_synthesis_enabled(bool enabled) noexcept {
+    synthesis_enabled_flag().store(enabled, std::memory_order_release);
+}
+
+[[nodiscard]] inline bool is_synthesis_enabled() noexcept {
+    return synthesis_enabled_flag().load(std::memory_order_acquire);
+}
+
 // Fast-path check used at the NGX SR evaluation boundary.
 [[nodiscard]] inline bool is_enabled() noexcept {
     return enabled_flag().load(std::memory_order_acquire);

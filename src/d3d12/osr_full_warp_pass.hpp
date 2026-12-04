@@ -2,10 +2,13 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+
+#include "xrfg/foveated_bridge.hpp"
 
 #include "osr_full_clear_shader.hpp"
 #include "osr_full_splat_shader.hpp"
@@ -75,7 +78,7 @@ class OsrFullWarp {
     // CPU-written bindings stay private to their fenced command recording.
     const UINT recording_slots_;
     UINT recording_slot_{};
-    static constexpr UINT kHistoryVectors = 21;
+    static constexpr UINT kHistoryVectors = 23;
     Microsoft::WRL::ComPtr<ID3D12Resource> current_history_data_;
     void* current_history_mapped_{};
     bool scene_initialized_{};
@@ -405,11 +408,40 @@ public:
         const bool classified_history=in.use_history && in.use_history_motion && in.use_classified_history_motion;
         if(detect_interval)constants.flags|=32768u;
         if(classified_history)constants.flags|=65536u;
-        if (current_motion || classified_history) {
+        bool foveated_active = false;
+        float fovea_bounds[4]{};
+        bool fovea_elliptical = true;
+        if (xrfg::foveated::is_synthesis_enabled()) {
+            float disp[4]{}, feather[2]{};
+            if (xrfg::foveated::query_eye_region_if_loaded(
+                    static_cast<int>(destination_eye), disp, feather, &fovea_elliptical)) {
+                const float pad_u = (std::max)(feather[0] * 0.5F, 0.04F);
+                const float pad_v = (std::max)(feather[1] * 0.5F, 0.04F);
+                fovea_bounds[0] = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
+                fovea_bounds[1] = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
+                fovea_bounds[2] = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
+                fovea_bounds[3] = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                foveated_active = true;
+                constants.flags |= kOsrFullFlagFoveated;
+            }
+        }
+        if (current_motion || classified_history || foveated_active) {
             auto* timing_data = static_cast<float*>(current_history_mapped_) + recording_slot_ * kHistoryVectors * 4;
-            std::memcpy(timing_data, in.current_history_data, sizeof(in.current_history_data));
-            timing_data[80]=std::isfinite(in.current_motion_fraction)&&in.current_motion_fraction>=.15F&&in.current_motion_fraction<=.85F?in.current_motion_fraction:.5F;
-            timing_data[81]=std::isfinite(in.history_advance_fraction)&&in.history_advance_fraction>=.1F&&in.history_advance_fraction<=1.F?in.history_advance_fraction:.5F;
+            if (current_motion || classified_history) {
+                std::memcpy(timing_data, in.current_history_data, sizeof(in.current_history_data));
+                timing_data[80]=std::isfinite(in.current_motion_fraction)&&in.current_motion_fraction>=.15F&&in.current_motion_fraction<=.85F?in.current_motion_fraction:.5F;
+                timing_data[81]=std::isfinite(in.history_advance_fraction)&&in.history_advance_fraction>=.1F&&in.history_advance_fraction<=1.F?in.history_advance_fraction:.5F;
+            }
+            if (foveated_active) {
+                timing_data[84] = fovea_bounds[0];
+                timing_data[85] = fovea_bounds[1];
+                timing_data[86] = fovea_bounds[2];
+                timing_data[87] = fovea_bounds[3];
+                timing_data[88] = 1.0F;
+                timing_data[89] = fovea_elliptical ? 1.0F : 0.0F;
+                timing_data[90] = 0.0F;
+                timing_data[91] = 0.0F;
+            }
         }
         const bool motion_readable = (in.source_motion_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
         const bool depth_readable = (in.source_depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) != 0;
@@ -514,7 +546,7 @@ public:
         const std::array<ID3D12Resource*,kSrvCount> resolve_srvs{in.source_depth,in.source_color,stereo_.resource.Get(),history_splat_.resource.Get(),
              in.use_history?history_depth.resource.Get():nullptr,in.use_history?history_color.resource.Get():nullptr,
              nullptr,nullptr,current_motion?in.source_motion:nullptr,history_offset_.resource.Get(),lower?lower_map_.resource.Get():nullptr,
-             current_motion?current_history_data_.Get():nullptr,current_motion?history_depth_[source_eye].resource.Get():nullptr,
+             (current_motion||foveated_active)?current_history_data_.Get():nullptr,current_motion?history_depth_[source_eye].resource.Get():nullptr,
              current_motion?in.adjacent_motion:nullptr};
         if(lower){
             barriers.track(lower_map_,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);barriers.flush(list);
@@ -540,7 +572,8 @@ public:
         if (!color_readable) barriers.transition(in.source_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, in.source_color_state);
         barriers.flush(list);
         dispatch(list, inpaint_.Get(), bind(device, block_inpaint,
-            {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, resolved_.resource.Get(), warped_.resource.Get()},
+            {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, resolved_.resource.Get(), warped_.resource.Get(),
+             nullptr, nullptr, nullptr, foveated_active ? current_history_data_.Get() : nullptr},
             {nullptr, nullptr, nullptr, nullptr, output_.resource.Get()}),
             constants, color_width_, color_height_);
         if(detect_interval)barriers.track(history_color_[source_eye],D3D12_RESOURCE_STATE_COMMON);

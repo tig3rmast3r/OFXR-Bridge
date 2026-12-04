@@ -87,6 +87,27 @@ cbuffer Osr : register(b0) {
 static const uint TagStereo = 1u;
 static const uint TagHistory = 2u;
 static const uint TagMoved = 3u; // history the source eye should have seen: a surface that moved
+
+// Foveated OSR periphery flag (kOsrFullFlagFoveated = 1 << 21):
+// CurrentHistoryData[21] = (u0, v0, u1, v1) padded foveal UV bounds,
+// CurrentHistoryData[22] = (active, elliptical, 0, 0).
+static bool g_fovea_periphery = false;
+
+bool osr_outside_fovea(uint2 px) {
+    bool outside = false;
+    if ((Flags & 2097152u) != 0u) {
+        const float4 bounds = CurrentHistoryData[21];
+        const float4 meta = CurrentHistoryData[22];
+        if (meta.x >= 0.5) {
+            const float2 uv = (float2(px) + 0.5) / max(float2(ColorSize), float2(1.0, 1.0));
+            const float2 center = 0.5 * (bounds.xy + bounds.zw);
+            const float2 half_ext = max(0.5 * (bounds.zw - bounds.xy), float2(1.0e-4, 1.0e-4));
+            const float2 norm = (uv - center) / half_ext;
+            outside = (meta.y >= 0.5) ? (dot(norm, norm) > 1.0) : (max(abs(norm.x), abs(norm.y)) > 1.0);
+        }
+    }
+    return outside;
+}
 // Reversed depth puts the sky and the far plane at exactly 0, where the
 // inverse of an infinite projection has no finite point. A tiny far depth keeps
 // the maths finite (about 10^5 m with a 0.1 m near plane) and leaves a nonzero
@@ -489,32 +510,38 @@ void OsrFullSplat(uint3 id : SV_DispatchThreadID) {
 // Cyberpunk F8s of 2026-11-01 12:05/12:17) where AFW keeps 1.00, and in
 // foliage the sharp/soft alternation between the eyes' frames is shimmer.
 float4 sample_sharp(Texture2D<float4> tex, float2 uv) {
-    const float2 size = float2(ColorSize);
-    const float2 position = uv * size;
-    const float2 centre1 = floor(position - 0.5) + 0.5;
-    const float2 f = position - centre1;
-    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    const float2 w3 = f * f * (-0.5 + 0.5 * f);
-    const float2 w12 = w1 + w2;
-    const float2 t0 = (centre1 - 1.0) / size;
-    const float2 t3 = (centre1 + 2.0) / size;
-    const float2 t12 = (centre1 + w2 / w12) / size;
-    float4 result = 0;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * w0.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * w12.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * w3.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * w0.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * w12.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * w3.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * w0.x * w3.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * w12.x * w3.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * w3.x * w3.y;
-    const int2 i0 = clamp(int2(centre1 - 0.5), int2(0, 0), int2(ColorSize) - 2);
-    const float4 a = tex.Load(int3(i0, 0)), b = tex.Load(int3(i0 + int2(1, 0), 0));
-    const float4 c = tex.Load(int3(i0 + int2(0, 1), 0)), d = tex.Load(int3(i0 + int2(1, 1), 0));
-    return clamp(result, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+    float4 out_color = 0;
+    [branch] if (g_fovea_periphery) {
+        out_color = tex.SampleLevel(LinearClamp, uv, 0);
+    } else {
+        const float2 size = float2(ColorSize);
+        const float2 position = uv * size;
+        const float2 centre1 = floor(position - 0.5) + 0.5;
+        const float2 f = position - centre1;
+        const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+        const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+        const float2 w3 = f * f * (-0.5 + 0.5 * f);
+        const float2 w12 = w1 + w2;
+        const float2 t0 = (centre1 - 1.0) / size;
+        const float2 t3 = (centre1 + 2.0) / size;
+        const float2 t12 = (centre1 + w2 / w12) / size;
+        float4 result = 0;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * w0.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * w12.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * w3.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * w0.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * w12.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * w3.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * w0.x * w3.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * w12.x * w3.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * w3.x * w3.y;
+        const int2 i0 = clamp(int2(centre1 - 0.5), int2(0, 0), int2(ColorSize) - 2);
+        const float4 a = tex.Load(int3(i0, 0)), b = tex.Load(int3(i0 + int2(1, 0), 0));
+        const float4 c = tex.Load(int3(i0 + int2(0, 1), 0)), d = tex.Load(int3(i0 + int2(1, 1), 0));
+        out_color = clamp(result, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+    }
+    return out_color;
 }
 
 // Colour of the pixel under uv, unfiltered. The history is this eye's own
@@ -952,13 +979,17 @@ static bool g_blended_history = false;
 // its fractional position with that same kernel on continuous surfaces.
 // The original history lookup still decides visibility and motion.
 float4 sample_subpixel_history(float2 at) {
-    const int2 t = clamp(int2(floor(at - HistoryDejitter)), int2(0,0), int2(DepthSize)-1);
-    const float z = HistoryDepth.Load(int3(t, 0));
     const float2 uv = at / float2(DepthSize);
     float4 color = 0;
-    [branch] if (surface_quad_agrees(HistoryDepth, at, z, HistoryDejitter))
-        color = sample_surface_detail(HistoryColor, uv);
-    else color = sample_nearest(HistoryColor, uv);
+    [branch] if (g_fovea_periphery) {
+        color = HistoryColor.SampleLevel(LinearClamp, uv, 0);
+    } else {
+        const int2 t = clamp(int2(floor(at - HistoryDejitter)), int2(0,0), int2(DepthSize)-1);
+        const float z = HistoryDepth.Load(int3(t, 0));
+        [branch] if (surface_quad_agrees(HistoryDepth, at, z, HistoryDejitter))
+            color = sample_surface_detail(HistoryColor, uv);
+        else color = sample_nearest(HistoryColor, uv);
+    }
     return color;
 }
 // A CURRENT same-eye vector points two publications back. Reconstruct both
@@ -1215,6 +1246,7 @@ void resolve_pixel(uint3 id, bool map_only = false) {
     g_subpixel_history = false;
     g_blended_history = false;
     if (any(id.xy >= ColorSize)) return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     float2 pixel = float2(id.xy) + 0.5;
     float2 ndc = float2(pixel.x / ColorSize.x * 2.0 - 1.0, 1.0 - pixel.y / ColorSize.y * 2.0);
     float2 depth_pixel = pixel * float2(DepthSize) / float2(ColorSize);
@@ -1458,6 +1490,7 @@ void OsrFullResolveMap(uint3 id:SV_DispatchThreadID) {
 [numthreads(8,8,1)]
 void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=ColorSize))return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     float4 map=LowerMap.Load(int3(id.xy/2,0));
     uint metadata=uint(map.w);uint pick=metadata&3;uint word=asuint(map.z);
     float2 at=map.xy;
@@ -1531,9 +1564,10 @@ float4 background_fill(int2 p, out float weight) {
     float depths[8];
     int steps[8];
     float far_depth = 1e9;
+    const int max_reach = g_fovea_periphery ? min(int(FillReach), 12) : int(FillReach);
     [loop] for (int d = 0; d < 8; ++d) {
         steps[d] = 0; depths[d] = 1e9;
-        [loop] for (int k = 1; k <= FillReach; ++k) {
+        [loop] for (int k = 1; k <= max_reach; ++k) {
             const int2 s = p + FillDirections[d] * k;
             if (any(s < 0) || any(s >= int2(ColorSize))) break;
             const uint r = Resolved.Load(int3(s, 0));
@@ -1563,6 +1597,7 @@ float4 background_fill(int2 p, out float weight) {
 [numthreads(8, 8, 1)]
 void OsrFullInpaint(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= ColorSize)) return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     const bool debug = (Flags & 1u) != 0;
     uint r = Resolved.Load(int3(id.xy, 0));
     float4 color = Warped.Load(int3(id.xy, 0));
