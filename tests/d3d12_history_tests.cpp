@@ -1838,8 +1838,13 @@ void require_private_resource_shape(
     ID3D12Resource* history_resource) {
     require(source != nullptr && history_resource != nullptr, "cannot compare null resources");
     require(source != history_resource, "history aliases an application swapchain image");
+    auto expected_description = source->GetDesc();
+    expected_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+        expected_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     require(
-        same_description(source->GetDesc(), history_resource->GetDesc()),
+        same_description(expected_description, history_resource->GetDesc()),
         "private history texture description does not match the source");
 
     D3D12_HEAP_PROPERTIES properties{};

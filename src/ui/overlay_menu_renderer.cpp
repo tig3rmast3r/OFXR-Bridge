@@ -36,8 +36,8 @@ bool compatible_color_format(DXGI_FORMAT requested,DXGI_FORMAT backing) noexcept
 class ImmutableMenuDraw12
 {
     template<class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
-    struct Image { int width{}, height{}; std::vector<unsigned char> rgba; };
-    struct Texture { ComPtr<ID3D12Resource> image, upload; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; };
+    struct Image { int width{}, height{}; std::vector<unsigned char> rgba; ComPtr<ID3D12Resource> gpu_image; };
+    struct Texture { ComPtr<ID3D12Resource> image, upload; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; bool needs_upload{}; };
     struct Draw
     {
         ComPtr<ID3D12Resource> vertices, indices, output;
@@ -264,29 +264,41 @@ public:
         for(const auto& [id,index]:draw->textureIndices)
         {
             const auto found=images_.find(id); if(found==images_.end()) return false;
-            const auto& image=found->second; auto& texture=draw->textures[index];
-            if(!TextureResource(image.width,image.height,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_COMMON,texture.image)) return false;
-            texture.image->SetName(L"OFXR-BRIDGE V449 immutable menu atlas");
-            const auto td=texture.image->GetDesc(); UINT64 bytes=0;
-            device_->GetCopyableFootprints(&td,0,1,0,&texture.footprint,nullptr,nullptr,&bytes);
-            if(!Buffer(bytes,texture.upload)) return false;
-            void* pixels=nullptr; if(FAILED(texture.upload->Map(0,&empty,&pixels))) return false;
-            for(int row=0;row<image.height;++row)
-                std::memcpy((char*)pixels+texture.footprint.Offset+(size_t)row*texture.footprint.Footprint.RowPitch,
-                            image.rgba.data()+(size_t)row*image.width*4,(size_t)image.width*4);
-            texture.upload->Unmap(0,nullptr);
+            auto& image=found->second; auto& texture=draw->textures[index];
+            if (!image.gpu_image) {
+                if(!TextureResource(image.width,image.height,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COMMON,texture.image)) return false;
+                texture.image->SetName(L"OFXR-BRIDGE V449 immutable menu atlas");
+                const auto td=texture.image->GetDesc(); UINT64 bytes=0;
+                device_->GetCopyableFootprints(&td,0,1,0,&texture.footprint,nullptr,nullptr,&bytes);
+                if(!Buffer(bytes,texture.upload)) return false;
+                void* pixels=nullptr; if(FAILED(texture.upload->Map(0,&empty,&pixels))) return false;
+                for(int row=0;row<image.height;++row)
+                    std::memcpy((char*)pixels+texture.footprint.Offset+(size_t)row*texture.footprint.Footprint.RowPitch,
+                                image.rgba.data()+(size_t)row*image.width*4,(size_t)image.width*4);
+                texture.upload->Unmap(0,nullptr);
+                texture.needs_upload=true;
+            } else {
+                texture.image=image.gpu_image;
+                texture.needs_upload=false;
+            }
             auto cpu=draw->srv->GetCPUDescriptorHandleForHeapStart(); cpu.ptr+=(SIZE_T)index*increment;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{}; srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
             srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2D.MipLevels=1; device_->CreateShaderResourceView(texture.image.Get(),&srv,cpu);
         }
         // All allocations/maps succeed before the first command is recorded.
+        // Publish newly uploaded textures to the cache only once we commit to recording.
+        for (const auto& [id, index] : draw->textureIndices) {
+            auto& texture = draw->textures[index];
+            if (texture.needs_upload) images_[id].gpu_image = texture.image;
+        }
         retained=draw;
         const float transparent[4]{};
         list->ClearRenderTargetView(draw->rtv->GetCPUDescriptorHandleForHeapStart(),transparent,0,nullptr);
         for(auto& texture:draw->textures)
         {
+            if (!texture.needs_upload) continue;
             Barrier(list,texture.image.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
             D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource=texture.upload.Get();
             src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint=texture.footprint;

@@ -735,7 +735,28 @@ struct D3D12NativeDlssG::Impl {
                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&out));
     }
+    void clear_cached_refs(ID3D12Resource *resource) noexcept {
+        if (!resource) return;
+        for (auto &slot_blocks : blocks) {
+            for (auto &block : slot_blocks) {
+                for (auto &entry : block.resources) {
+                    if (entry.Get() == resource) entry.Reset();
+                }
+            }
+        }
+        for (auto &slot_targets : targets) {
+            for (auto &target : slot_targets) {
+                if (target.image.Get() == resource) target.image.Reset();
+            }
+        }
+    }
     void release_feature(Feature &f) noexcept {
+        clear_cached_refs(f.color.Get());
+        clear_cached_refs(f.motion.Get());
+        clear_cached_refs(f.depth.Get());
+        clear_cached_refs(f.seed_color.Get());
+        for (auto &g : f.generated) clear_cached_refs(g.Get());
+        for (auto &d : f.disable) clear_cached_refs(d.Get());
         release_owned_feature(f.handle,f.direct);
         if (f.params && !f.owned_params) {
             NVSDK_NGX_D3D12_DestroyParameters(f.params);
@@ -820,8 +841,20 @@ struct D3D12NativeDlssG::Impl {
         }
         return S_OK;
     }
-    // The second generated image exists only once 3X asks for it.
+    // Extra generated images exist only while 3X/4X asks for them; dropping
+    // back to 2X retires excess outputs on the current GPU fence.
     HRESULT ensure_outputs(Feature &f, UINT count) {
+        if (count < f.outputs) {
+            Feature excess{};
+            for (UINT i = count; i < f.outputs; ++i) {
+                clear_cached_refs(f.generated[i].Get());
+                clear_cached_refs(f.disable[i].Get());
+                excess.generated[i] = std::move(f.generated[i]);
+                excess.disable[i] = std::move(f.disable[i]);
+            }
+            retired_features.push_back({std::move(excess), {}, 0, true});
+            f.outputs = count;
+        }
         for (; f.outputs < count; ++f.outputs) {
             HRESULT hr = texture(color_format, f.generated[f.outputs], false, f.width, f.height);
             if (FAILED(hr)) {

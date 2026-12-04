@@ -275,8 +275,12 @@ struct D3D12SwapchainHistory::Impl {
         if (history_description.SampleDesc.Count == 1) {
             history_description.MipLevels = 1;
         }
+        // History slots are copy destinations and SRV shader inputs only; strip
+        // RT/UAV/DENY_SRV flags to avoid unneeded metadata/compression tables.
         history_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            history_description.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+            history_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         // Enumeration validates the source contract; it is not permission to
         // reserve three full-resolution generation snapshots while FG is off.
         // Each slot gets backing and commands only on its first real capture.
