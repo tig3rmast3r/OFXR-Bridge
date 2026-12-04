@@ -1149,11 +1149,21 @@ bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCom
  if(!DlssNr::GuideFits(d,dd.Width,dd.Height)||!DlssNr::GuideFits(m,md.Width,md.Height))return false;
  suppliedWidth=m.width;suppliedHeight=m.height;
  if(reduced || overrideDepth || overrideMotion || d.x || d.y || m.x || m.y) {
-  for(auto resource:{&nr.depthSmall,&nr.motionSmall})if(*resource) {
-   const auto desc=(*resource)->GetDesc();if(desc.Width!=workWidth||desc.Height!=workHeight)ParkNrResource(*resource);
+  const DXGI_FORMAT motion_small_format =
+      (md.Format == DXGI_FORMAT_R16G16_FLOAT || md.Format == DXGI_FORMAT_R16G16_TYPELESS ||
+       md.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || md.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+          ? DXGI_FORMAT_R16G16_FLOAT
+          : DXGI_FORMAT_R32G32_FLOAT;
+  if(nr.depthSmall) {
+   const auto desc=nr.depthSmall->GetDesc();
+   if(desc.Width!=workWidth||desc.Height!=workHeight)ParkNrResource(nr.depthSmall);
+  }
+  if(nr.motionSmall) {
+   const auto desc=nr.motionSmall->GetDesc();
+   if(desc.Width!=workWidth||desc.Height!=workHeight||desc.Format!=motion_small_format)ParkNrResource(nr.motionSmall);
   }
   if(!nr.depthSmall)nr.depthSmall=CreateScratch(device,DXGI_FORMAT_R32_FLOAT,workWidth,workHeight);
-  if(!nr.motionSmall)nr.motionSmall=CreateScratch(device,DXGI_FORMAT_R32G32_FLOAT,workWidth,workHeight);
+  if(!nr.motionSmall)nr.motionSmall=CreateScratch(device,motion_small_format,workWidth,workHeight);
   if(!nr.depthSmall||!nr.motionSmall)return false;
   DlssNrConstants c{};c.Mode=DlssNrMode_ResizePrivateGuides;c.Width=workWidth;c.Height=workHeight;
   c.DepthX=d.x;c.DepthY=d.y;c.DepthWidth=d.width;c.DepthHeight=d.height;
@@ -1993,6 +2003,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             ParkNrResource(nr.resolveCopy);
             ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
+            ParkNrResource(nr.depthSmall);
+            ParkNrResource(nr.motionSmall);
         }
     }
 
@@ -2730,6 +2742,8 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
             ParkNrResource(nr.resolveCopy);
             ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
+            ParkNrResource(nr.depthSmall);
+            ParkNrResource(nr.motionSmall);
         }
     }
 
@@ -3853,8 +3867,8 @@ void Shutdown()
             }
         }
 
-        for (ID3D12Resource* r : { nr.output, nr.colorCopy, nr.colorRegion, nr.hdrCopy, nr.colorSmall, nr.depthSmall, nr.motionSmall, nr.resolveCopy,
-                                   nr.depthClone, nr.motionClone })
+        for (ID3D12Resource* r : { nr.output, nr.colorCopy, nr.colorRegion, nr.hdrCopy, nr.colorSmall, nr.exposure, nr.depthSmall, nr.motionSmall, nr.resolveCopy,
+                                   nr.foveaFeatherCopy, nr.depthClone, nr.motionClone })
         {
             if (r != nullptr)
                 r->Release();
@@ -3902,7 +3916,13 @@ void configure(const Settings& settings) {
     c.DlssNrPass2LocalTone=settings.pass2_local_tone;
     c.DlssNrGlobalTone=std::clamp(settings.global_tone,0.f,2.f);
     c.DlssNrExposureMode=std::min(settings.exposure_mode,2u);
-    if (!settings.enabled || !settings.second_pass) {
+    if (!settings.enabled) {
+        if (!g_nrByHandle.empty()) {
+            while (!g_nrByHandle.empty()) DlssNr::ReleaseForHandleLocked(g_nrByHandle.begin()->first);
+            g_nrLastSubmittedMs.store(0, std::memory_order_release);
+        }
+        if (!g_nrRetired.empty()) TickNrRetired(); // polling only; never wait in settings
+    } else if (!settings.second_pass) {
         bool parked = false;
         for (auto& [handle, nr] : g_nrByHandle) {
             if (!nr.second && !nr.secondClamp && !nr.secondFailed) continue;
@@ -3980,7 +4000,9 @@ void abandon_submission(const std::vector<SubmissionReceipt>& receipts) {
 void retire_handle(unsigned int handle){DlssNr::ReleaseForHandle(handle);}
 void retry(){std::scoped_lock lock(DlssNr::g_nrMutex);DlssNr::RetryAfterFailure();}
 Status status() {
-    std::scoped_lock lock(DlssNr::g_nrMutex);const auto& c=*NrConfiguration::Instance();
+    std::scoped_lock lock(DlssNr::g_nrMutex);
+    if (!g_nrRetired.empty()) TickNrRetired();
+    const auto& c=*NrConfiguration::Instance();
     return {c.DlssNrEnabled.value_or_default(),c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning(),
         c.DlssNrRunBeforeSr.value_or_default(),DlssNr::FailureReason(),g_successfulEvaluations,
         c.DlssNrEnabled.value_or_default() && DlssNr::ModelMissing()};
