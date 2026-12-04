@@ -9,8 +9,10 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -84,6 +86,7 @@ struct LayerGlobals {
     bool projection_fov_seen{};
     bool projection_views_parallel{};
     RuntimeConfig config{};
+    std::array<GazeFilterState, 2> region_gaze_filter{};
     std::atomic_bool layer_negotiated{false};
     std::atomic_bool foveated_active{false};
     std::atomic_bool eye_tracking_requested{false};
@@ -1005,15 +1008,31 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
 }
 
 void api_configure(const RuntimeConfig* config) noexcept {
-    if (config && config->size >= sizeof(RuntimeConfig)) {
+    bool region_only = false;
+    bool dlss_enabled = false;
+    int mode = 0;
+    if (config && config->size >= offsetof(RuntimeConfig, elliptical_mask) + sizeof(config->elliptical_mask)) {
+        RuntimeConfig copy{};
+        const std::size_t copy_bytes = std::min<std::size_t>(config->size, sizeof(RuntimeConfig));
+        std::memcpy(&copy, config, copy_bytes);
+        copy.size = sizeof(RuntimeConfig);
+        region_only = config->size >= offsetof(RuntimeConfig, region_tracking_only) + sizeof(config->region_tracking_only) &&
+            copy.region_tracking_only;
+        copy.region_tracking_only = region_only;
+        dlss_enabled = copy.enabled;
+        mode = copy.mode;
         std::scoped_lock lock(globals().mutex);
-        globals().config = *config;
+        globals().config = copy;
+        if ((!dlss_enabled && !region_only) || mode != 1) {
+            globals().region_gaze_filter = {};
+        }
     }
     d3d12_configure(config);
     d3d11_configure(config);
     vulkan_configure(config);
-    globals().foveated_active.store(config && config->enabled, std::memory_order_release);
-    set_eye_tracking_requested(config && config->enabled && config->mode == 1);
+    const bool any_foveated = dlss_enabled || region_only;
+    globals().foveated_active.store(any_foveated, std::memory_order_release);
+    set_eye_tracking_requested(any_foveated && mode == 1);
 }
 
 void api_query_status(RuntimeTelemetry* out) noexcept {
@@ -1079,38 +1098,50 @@ bool api_query_eye_region(
     if (!out_disp_bounds || !out_feather_uv) return false;
     RuntimeConfig cfg{};
     XrEyeGeometry geom{};
+    const int eye = (eye_index == 1) ? 1 : 0;
     {
         std::scoped_lock lock(globals().mutex);
         cfg = globals().config;
         geom = globals().geometry;
     }
-    if (!cfg.enabled) return false;
-    const int eye = (eye_index == 1) ? 1 : 0;
+    if (!cfg.enabled && !cfg.region_tracking_only) return false;
     const float bw = std::clamp(cfg.center_width, 0.20f, 0.90f);
     const float bh = std::clamp(cfg.center_height, 0.20f, 0.90f);
     const float trans = std::clamp(cfg.transition, 0.02f, 0.25f);
     const float off_x = std::clamp(cfg.offset_x, -0.25f, 0.25f);
     const float off_y = std::clamp(cfg.offset_y, -0.25f, 0.25f);
     const auto& opt = geom.optical[static_cast<std::size_t>(eye)];
-    float cu = (cfg.use_optical_center && opt.valid) ? opt.u : 0.5f;
-    float cv = (cfg.use_optical_center && opt.valid) ? opt.v : 0.5f;
+    const float fb_u = (cfg.use_optical_center && opt.valid) ? opt.u : 0.5f;
+    const float fb_v = (cfg.use_optical_center && opt.valid) ? opt.v : 0.5f;
+    float cu = fb_u;
+    float cv = fb_v;
 
     if (cfg.mode == 1) {
         const ULONGLONG now = GetTickCount64();
         const bool fresh_gaze = geom.gaze.valid && geom.gaze.tracked &&
             geom.gaze_sample_ms != 0 && now >= geom.gaze_sample_ms &&
             (now - geom.gaze_sample_ms) <= kGazeBlinkHoldMs;
+        EyeOpticalCenter raw_gaze{};
         if (fresh_gaze) {
             const EyeProjectionInfo empty_proj{};
-            const auto uv = project_gaze_to_eye_uv(
+            raw_gaze = project_gaze_to_eye_uv(
                 geom.gaze, geom.fov[static_cast<std::size_t>(eye)],
                 geom.eye_orient_view[static_cast<std::size_t>(eye)],
                 geom.eye_orient_valid, false, empty_proj);
-            if (uv.valid) {
-                cu = std::clamp(uv.u + off_x, 0.05f, 0.95f);
-                cv = std::clamp(uv.v + off_y, 0.05f, 0.95f);
-            }
         }
+        EyeOpticalCenter filtered{};
+        {
+            std::scoped_lock lock(globals().mutex);
+            filtered = filter_gaze_uv(
+                globals().region_gaze_filter[static_cast<std::size_t>(eye)],
+                raw_gaze.u, raw_gaze.v,
+                fresh_gaze && raw_gaze.valid,
+                fb_u, fb_v,
+                cfg.gaze_smoothing,
+                now);
+        }
+        cu = std::clamp(filtered.u + off_x, 0.05f, 0.95f);
+        cv = std::clamp(filtered.v + off_y, 0.05f, 0.95f);
     } else {
         const float signed_x = (eye == 0) ? off_x : -off_x;
         cu = std::clamp(cu + signed_x, 0.05f, 0.95f);
@@ -1119,14 +1150,16 @@ bool api_query_eye_region(
 
     const float half_w = bw * 0.5f;
     const float half_h = bh * 0.5f;
-    cu = std::clamp(cu, half_w, 1.0f - half_w);
-    cv = std::clamp(cv, half_h, 1.0f - half_h);
-    out_disp_bounds[0] = std::max(0.0f, cu - half_w);
-    out_disp_bounds[1] = std::max(0.0f, cv - half_h);
-    out_disp_bounds[2] = std::min(1.0f, cu + half_w);
-    out_disp_bounds[3] = std::min(1.0f, cv + half_h);
-    out_feather_uv[0] = std::clamp(trans * (out_disp_bounds[2] - out_disp_bounds[0]), 0.002f, 0.45f * (out_disp_bounds[2] - out_disp_bounds[0]));
-    out_feather_uv[1] = std::clamp(trans * (out_disp_bounds[3] - out_disp_bounds[1]), 0.002f, 0.45f * (out_disp_bounds[3] - out_disp_bounds[1]));
+    const float x0 = std::clamp(cu - half_w, 0.0f, 1.0f - bw);
+    const float y0 = std::clamp(cv - half_h, 0.0f, 1.0f - bh);
+    const float x1 = std::min(1.0f, x0 + bw);
+    const float y1 = std::min(1.0f, y0 + bh);
+    out_disp_bounds[0] = x0;
+    out_disp_bounds[1] = y0;
+    out_disp_bounds[2] = x1;
+    out_disp_bounds[3] = y1;
+    out_feather_uv[0] = std::clamp(trans * (x1 - x0), 0.002f, 0.45f * (x1 - x0));
+    out_feather_uv[1] = std::clamp(trans * (y1 - y0), 0.002f, 0.45f * (y1 - y0));
     if (out_elliptical) *out_elliptical = cfg.elliptical_mask;
     return true;
 }

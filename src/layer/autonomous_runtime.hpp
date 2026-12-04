@@ -135,6 +135,7 @@ inline void apply_runtime_settings() {
     fv.diagnostics = s.diagnostics;
     fv.gaze_smoothing = s.foveated_gaze_smoothing;
     fv.elliptical_mask = s.foveated_elliptical_mask;
+    fv.region_tracking_only = !s.foveated_enabled && n.foveated_enabled;
     foveated::configure_if_loaded(fv);
     foveated::set_synthesis_enabled(s.foveated_enabled && s.foveated_synthesis);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);

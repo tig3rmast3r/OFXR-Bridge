@@ -1100,8 +1100,8 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     const float spanV = std::clamp(disp[3] - disp[1], 0.20f, 1.0f);
     unsigned int cw = static_cast<unsigned int>(std::lround(spanU * static_cast<float>(fullW)));
     unsigned int ch = static_cast<unsigned int>(std::lround(spanV * static_cast<float>(fullH)));
-    cw = std::clamp((cw + 15u) & ~15u, 256u, fullW);
-    ch = std::clamp((ch + 15u) & ~15u, 256u, fullH);
+    cw = std::clamp((cw + 8u) & ~15u, 256u, fullW);
+    ch = std::clamp((ch + 8u) & ~15u, 256u, fullH);
     if (cw >= (fullW * 9u) / 10u && ch >= (fullH * 9u) / 10u) {
         nr.foveaLockedValid = false;
         return plan;
