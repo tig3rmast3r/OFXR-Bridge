@@ -564,6 +564,24 @@ void remember_frames(ID3D12Device *d, std::uint32_t frames,bool isolated=false) 
     }
     ngx_frames.push_back({adapter, frames,isolated});
 }
+void clamp_remembered_frames(ID3D12Device *d, std::uint32_t max_frames) noexcept {
+    if (!d) return;
+    {
+        std::scoped_lock lock(direct_mutex);
+        for (auto &item : direct_devices) {
+            if (item.device.Get() == d && item.frames > max_frames) {
+                item.frames = max_frames;
+            }
+        }
+    }
+    const LUID adapter = d->GetAdapterLuid();
+    std::scoped_lock lock(ngx_mutex);
+    for (auto &e : ngx_frames) {
+        if (same_adapter(e.adapter, adapter) && e.frames > max_frames) {
+            e.frames = max_frames;
+        }
+    }
+}
 } // namespace
 
 struct D3D12NativeDlssG::Impl {
@@ -1182,6 +1200,18 @@ struct D3D12NativeDlssG::Impl {
             unsigned(result), reset, index, e.direct);
         if (NVSDK_NGX_FAILED(result)) {
             if (last_result) last_result->provider_error = unsigned(result);
+            // If a provider advertised multi-frame support (e.g. via global
+            // capability population on a mixed-GPU host or wrapper) yet rejects
+            // count > 1 at evaluation, clamp this adapter back to 2X cleanly.
+            if (!reset && count > 1 &&
+                (result == NVSDK_NGX_Result_FAIL_InvalidParameter ||
+                 result == NVSDK_NGX_Result_FAIL_FeatureNotSupported ||
+                 result == NVSDK_NGX_Result_FAIL_UnsupportedParameter)) {
+                max_outputs = 1;
+                clamp_remembered_frames(device.Get(), 1);
+                report("multi-frame evaluate rejected; clamping to 2X", unsigned(result));
+                return DXGI_ERROR_UNSUPPORTED;
+            }
             // The game's older FG snippet can advertise/create FG yet reject
             // the current SDK's evaluation. Retire only our own feature after
             // its submission fence; never retry on this partially recorded list.
@@ -1799,11 +1829,13 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
             snapshot("dlssg_packed_motion", feature.motion.Get(), kRead);
             snapshot("dlssg_packed_depth", feature.depth.Get(), kRead);
             for (UINT output = 0; output < outputs.size(); ++output) {
-                if (FAILED(p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
-                                      eye_params[first], UINT(outputs.size()), output + 1,
-                                      false))) {
+                const HRESULT eval_hr = p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
+                                                   eye_params[first], UINT(outputs.size()), output + 1,
+                                                   false);
+                if (FAILED(eval_hr)) {
                     t.restore();
-                    return skip(Skip::evaluate_failed);
+                    return skip(eval_hr == DXGI_ERROR_UNSUPPORTED ? Skip::multi_frame_unsupported
+                                                                  : Skip::evaluate_failed);
                 }
             }
         }

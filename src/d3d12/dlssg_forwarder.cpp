@@ -103,17 +103,22 @@ __declspec(dllexport) NVSDK_NGX_Result ofxr_dlssg_init(ID3D12Device* device,
     // Stable custom identifier for OFXR-BRIDGE; not a different game's ID.
     auto result = init(0x4f4658524155544full, logs, device, NVSDK_NGX_Version_API, params);
     if (NVSDK_NGX_FAILED(result)) return result;
-    result = populate(params);
-    volatile auto populated = NVSDK_NGX_SUCCEED(result) ? device_populate(device, params) : result;
+    // Validate device-scoped registration first, then populate global capability
+    // parameters last. Both fill the same keys in nvngx_dlssg.dll, and running
+    // PopulateParameters_Impl last preserves MultiFrameCountMax overrides that
+    // hook PopulateParameters_Impl directly rather than PopulateDeviceParameters_Impl's
+    // out-of-line helper.
+    result = device_populate(device, params);
+    volatile auto populated = NVSDK_NGX_SUCCEED(result) ? populate(params) : result;
     return populated;
 }
 __declspec(dllexport) NVSDK_NGX_Result ofxr_dlssg_create(ID3D12GraphicsCommandList* list,
     NVSDK_NGX_Parameter* params, NVSDK_NGX_DLSSG_Create_Params* args, NVSDK_NGX_Handle** handle) {
     if (!load()) return NVSDK_NGX_Result_FAIL_FeatureNotFound;
-    auto result = populate(params);
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    if (NVSDK_NGX_SUCCEED(result)) result = device_populate(device.Get(), params);
+    auto result = device_populate(device.Get(), params);
+    if (NVSDK_NGX_SUCCEED(result)) result = populate(params);
     return NVSDK_NGX_SUCCEED(result) ? NGX_D3D12_CREATE_DLSSG(list, 1, 1, handle, params, args) : result;
 }
 __declspec(dllexport) NVSDK_NGX_Result ofxr_dlssg_evaluate(ID3D12GraphicsCommandList* list,

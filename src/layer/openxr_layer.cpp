@@ -10900,6 +10900,11 @@ void report_native_frame_content(SessionState* state, const GeneratedFrameEndInf
         }
         break;
     }
+    if (status == GS::multi_frame_unsupported &&
+        state->frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss &&
+        state->native_dlss_generated_frames > 1) {
+        state->native_dlss_generated_frames = 1;
+    }
     state->generation_status=status;
     state->interface_provider_error=provider_error;
 }
