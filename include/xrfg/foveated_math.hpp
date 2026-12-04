@@ -73,6 +73,7 @@ inline constexpr int kPeripheryPresetCount = 8;
 
 // Allowed periphery resolution scale percentages.
 [[nodiscard]] constexpr int sanitize_periphery_scale(int scale) noexcept {
+    if (scale <= 41) return 33;
     if (scale <= 58) return 50;
     if (scale <= 71) return 67;
     if (scale <= 87) return 75;

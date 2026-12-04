@@ -1362,6 +1362,7 @@ bool d3d11_evaluate(
                 cc.feather_uv[0] = layout.feather_u;
                 cc.feather_uv[1] = layout.feather_v;
                 cc.debug_box = s.config.debug_box ? 1u : 0u;
+                cc.elliptical_mask = s.config.elliptical_mask ? 1u : 0u;
 
                 if (!dispatch_composite_pass(
                         context, s.dev_ctx.pipelines, cc,

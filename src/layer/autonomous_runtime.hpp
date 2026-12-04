@@ -117,6 +117,7 @@ inline void apply_runtime_settings() {
     fv.use_optical_center = s.foveated_use_optical_center;
     fv.diagnostics = s.diagnostics;
     fv.gaze_smoothing = s.foveated_gaze_smoothing;
+    fv.elliptical_mask = s.foveated_elliptical_mask;
     foveated::configure_if_loaded(fv);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
     applied=incoming.revision;

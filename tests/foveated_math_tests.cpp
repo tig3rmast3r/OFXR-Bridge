@@ -80,6 +80,7 @@ void test_presets() {
     expect(periphery_preset_to_ngx(2) == 5u, "periph E == 5");
     expect(periphery_preset_to_ngx(5) == 11u, "periph K == 11");
 
+    expect(sanitize_periphery_scale(33) == 33, "scale 33");
     expect(sanitize_periphery_scale(50) == 50, "scale 50");
     expect(sanitize_periphery_scale(67) == 67, "scale 67");
     expect(sanitize_periphery_scale(75) == 75, "scale 75");
@@ -132,11 +133,12 @@ void test_settings_roundtrip_and_manifests() {
     s.foveated_history_guard = 0.08f;
     s.foveated_center_preset = 4; // K
     s.foveated_periphery_preset = 0; // Off Bilinear
-    s.foveated_periphery_scale = 50;
+    s.foveated_periphery_scale = 33;
     s.foveated_mode = 1;
     s.foveated_debug_box = true;
     s.foveated_use_optical_center = false;
     s.foveated_gaze_smoothing = 0.42f;
+    s.foveated_elliptical_mask = false;
 
     const std::string ini = serialize_settings(s, false);
     const Settings parsed = parse_settings(ini);
@@ -150,10 +152,11 @@ void test_settings_roundtrip_and_manifests() {
     expect(near(parsed.foveated_history_guard, 0.08f), "INI roundtrip guard");
     expect(parsed.foveated_center_preset == 4, "INI roundtrip center_preset");
     expect(parsed.foveated_periphery_preset == 0, "INI roundtrip periph_preset");
-    expect(parsed.foveated_periphery_scale == 50, "INI roundtrip periph_scale");
+    expect(parsed.foveated_periphery_scale == 33, "INI roundtrip periph_scale 33");
     expect(parsed.foveated_debug_box == true, "INI roundtrip debug_box");
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
     expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");
+    expect(parsed.foveated_elliptical_mask == false, "INI roundtrip elliptical_mask");
 
     const std::filesystem::path main_manifest =
         L"C:\\Users\\test\\AppData\\Local\\ofxr-bridge\\RuntimeLayer\\v1189\\XR_APILAYER_OFXRBridge_manual-1234-5678.json";

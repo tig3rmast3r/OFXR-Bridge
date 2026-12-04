@@ -62,7 +62,7 @@ struct alignas(4) CompositeConstants {
     float disp_bounds[4]{};
     float feather_uv[2]{};
     std::uint32_t debug_box{};
-    std::uint32_t reserved0{};
+    std::uint32_t elliptical_mask{};
 };
 static_assert(sizeof(CompositeConstants) == 24 * 4);
 

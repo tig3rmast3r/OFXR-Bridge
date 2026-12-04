@@ -287,6 +287,7 @@ int main() {
     cc.disp_bounds[2] = 0.75f; cc.disp_bounds[3] = 0.75f;
     cc.feather_uv[0] = 0.08f; cc.feather_uv[1] = 0.08f;
     cc.debug_box = 0u;
+    cc.elliptical_mask = 1u;
 
     list->SetComputeRootSignature(pipes.composite_rs.Get());
     list->SetPipelineState(pipes.composite_pso.Get());
@@ -347,9 +348,11 @@ int main() {
             return reinterpret_cast<const float*>(p + y * c_pitch) + x * 4;
         };
         const float* corner = px(4, 4);
+        const float* box_corner = px(36, 36); // inside rect [0.25..0.75] but outside inscribed ellipse (e_dist=1.21)
         const float* center = px(64, 64);
-        const float* edge = px(36, 64); // u = 36.5/128 = 0.285 (inside feather 0.25..0.33)
+        const float* edge = px(36, 64); // u = 36.5/128 = 0.285 (inside ellipse feather band)
         expect(corner[0] > 0.99f && corner[1] < 0.01f, "composite corner is pure periphery");
+        expect(box_corner[0] > 0.99f && box_corner[1] < 0.01f, "elliptical mask clips rectangular box corners to pure periphery");
         expect(center[1] > 0.99f && center[0] < 0.01f, "composite middle is pure center");
         expect(edge[0] > 0.10f && edge[0] < 0.90f && edge[1] > 0.10f && edge[1] < 0.90f,
             "composite feather band smoothly blends periphery and center");

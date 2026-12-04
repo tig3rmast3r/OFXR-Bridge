@@ -1293,9 +1293,22 @@ bool foveated_section(Panel& p) {
         const ImVec2 box_max{eye_min.x+(cu+bw*.5F)*preview_w,eye_min.y+(cv+bh*.5F)*preview_h};
         const ImU32 box_col = live_gaze ? p.c.ok : p.c.accent;
         const ImU32 box_fill = live_gaze ? rgb(0x10332b) : p.c.accent_soft;
-        list->AddRectFilled(box_min,box_max,box_fill,2.F);
-        list->AddRect(box_min,box_max,box_col,2.F,0,p.m.border);
         const ImVec2 center{eye_min.x+cu*preview_w,eye_min.y+cv*preview_h};
+        if(draft.foveated_elliptical_mask) {
+            constexpr int kSegs = 32;
+            ImVec2 pts[kSegs];
+            const float rx = bw * .5F * preview_w;
+            const float ry = bh * .5F * preview_h;
+            for(int i=0;i<kSegs;++i) {
+                const float a = static_cast<float>(i) * (6.2831853F / static_cast<float>(kSegs));
+                pts[i] = {center.x + std::cos(a) * rx, center.y + std::sin(a) * ry};
+            }
+            list->AddConvexPolyFilled(pts, kSegs, box_fill);
+            list->AddPolyline(pts, kSegs, box_col, ImDrawFlags_Closed, p.m.border);
+        } else {
+            list->AddRectFilled(box_min,box_max,box_fill,2.F);
+            list->AddRect(box_min,box_max,box_col,2.F,0,p.m.border);
+        }
         list->AddCircleFilled(center,live_gaze?3.2F:2.5F,box_col);
         ImGui::Dummy(ImVec2(avail,preview_h+6.F));
         label_help(p,{"Foveal box preview",live_gaze
@@ -1368,19 +1381,22 @@ bool foveated_section(Panel& p) {
             draft.foveated_periphery_preset=periph_preset+1;
             changed=true;
         }
-        int pscale_idx=draft.foveated_periphery_scale<=58 ? 0 :
-                       draft.foveated_periphery_scale<=71 ? 1 :
-                       draft.foveated_periphery_scale<=87 ? 2 : 3;
-        constexpr int kPeripheryScales[]{50,67,75,100};
+        int pscale_idx=draft.foveated_periphery_scale<=41 ? 0 :
+                       draft.foveated_periphery_scale<=58 ? 1 :
+                       draft.foveated_periphery_scale<=71 ? 2 :
+                       draft.foveated_periphery_scale<=87 ? 3 : 4;
+        constexpr int kPeripheryScales[]{33,50,67,75,100};
         if(segmented(p,"Periphery scale","Periphery scale",pscale_idx,{
-                {"50%"},{"67%"},{"75%"},{"100%"}},
-            {"Periphery resolution scale","Downscales the periphery DLSS pass before compositing. 67% runs periphery DLSS at ~45% pixel count; 50% at 25%."})) {
+                {"33%"},{"50%"},{"67%"},{"75%"},{"100%"}},
+            {"Periphery resolution scale","Downscales the periphery DLSS pass before compositing. 33% runs periphery DLSS at ~11% pixel count (maximum savings with CNN temporal stability), 50% at 25%, 67% at ~45%."})) {
             draft.foveated_periphery_scale=kPeripheryScales[pscale_idx];
             changed=true;
         }
     }
 
     group_title(p,"Alignment and debug");
+    changed|=toggle_row(p,"Elliptical feathered mask","Elliptical mask",draft.foveated_elliptical_mask,
+        {"Elliptical feathered mask","Uses a lens-shaped elliptical blend mask instead of rectangular box corners, reducing visible corner transitions in VR optics."});
     changed|=toggle_row(p,"Show box outline","Show foveated box",draft.foveated_debug_box,
         {"Show box outline","Draws a thin cyan border around the center box in the headset to help tune size and position."});
     changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
