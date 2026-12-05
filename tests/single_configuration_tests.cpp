@@ -22,11 +22,11 @@ int main() {
         check(configuration_path().filename()==L"ofxr-bridge.ini","single public INI name");
         auto state=snapshot();
         check(state.desired==sanitize(Settings{}),"fresh defaults must ignore old autonomous/tray files entirely");
-        check(benchmark_enabled(),"benchmarks default on");
-        check(write_configuration_sections(configuration_path(),"[benchmark]\nenabled=0\n"),"disable benchmarks in existing INI");
-        auto changed=state.desired;changed.overlay_position=0;
-        check(request(changed) && !benchmark_enabled(),"UI saves must preserve explicitly disabled benchmarks");
-        check(write_configuration_sections(configuration_path(),"[benchmark]\nenabled=1\n"),"enable benchmarks in existing INI");
+        check(!benchmark_enabled(),"Basic mode keeps benchmarks disabled");
+        auto adv=state.desired;adv.advanced_mode=true;
+        check(request(adv) && benchmark_enabled(),"AdvancedMode enables benchmarks without a separate tray toggle");
+        auto changed=state.desired;changed.advanced_mode=false;changed.overlay_position=0;
+        check(request(changed) && !benchmark_enabled(),"returning to Basic disables benchmarks");
         wchar_t hotkey[128]{};GetPrivateProfileStringW(L"tray",L"pause_hotkey",L"",hotkey,128,configuration_path().c_str());
         check(std::wstring(hotkey).empty(),"old tray preferences must not be imported");
         check(write_configuration_sections(configuration_path(),"[tray]\npause_hotkey=ctrl+alt+f7\n"),"new tray preferences");
@@ -44,8 +44,8 @@ int main() {
         check(remember_dlssg_preset(configuration_path(),DlssgPreset::game_default) && preferred_dlssg_preset(configuration_path())==DlssgPreset::game_default,"explicit game default can opt out");
         check(remember_dlssg_preset(configuration_path(),DlssgPreset::a) && last_dlssg_game(configuration_path())==process_executable(),"select A without losing the remembered game");
         check(write_configuration_sections(configuration_path(),"[tray]\npause_hotkey=off\nsteamvr_separate_queue=1\n"),"tray save");
-        check(parse_settings([&]{std::ifstream in(configuration_path());return std::string(std::istreambuf_iterator<char>(in),{});}()).backend==Settings{}.backend && benchmark_enabled(),
-            "tray save must preserve rendering choices and benchmark flag");
+        check(parse_settings([&]{std::ifstream in(configuration_path());return std::string(std::istreambuf_iterator<char>(in),{});}()).backend==Settings{}.backend,
+            "tray save must preserve rendering choices");
         check(std::filesystem::exists(root/L"autonomous.ini") && std::filesystem::exists(root/L"tray.ini"),"legacy rollback inputs are retained");
         for(const auto* name:{L"ofxr-bridge.ini",L"autonomous.ini",L"tray.ini"})std::filesystem::remove(root/name);
         std::filesystem::remove(root);

@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 124601;
+constexpr std::uint32_t kAbi = 124701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -98,6 +98,8 @@ struct Shared {
     alignas(8) std::uint64_t visible_until_ms[4]{};
     alignas(8) std::uint64_t benchmark_metrics_until_ms{};
     Settings benchmark_saved{};
+    BenchmarkOptions benchmark_options{};
+    BenchmarkResultsSnapshot benchmark_results{};
     alignas(8) std::uint64_t benchmark_memory_request{};
     BenchmarkMemory benchmark_memory{};
     Keybinds keybinds{};
@@ -856,16 +858,37 @@ bool initialize_user_configuration() noexcept {
         if(std::filesystem::exists(file))return std::filesystem::is_regular_file(file);
         const auto defaults=sanitize(Settings{});
         const auto settings=serialize_settings(defaults,true);
-        if(!save_sections(file,settings+"\n[benchmark]\nenabled=0\n"))return false;
+        if(!save_sections(file,settings))return false;
         return true;
     } catch (...) {return false;}
 }
 bool benchmark_enabled() noexcept {
 #ifdef _WIN32
     try {
-        const auto ini=global_configuration_path();
-        return GetPrivateProfileIntW(L"ofxr",L"AdvancedMode",0,ini.c_str())!=0 &&
-            GetPrivateProfileIntW(L"benchmark",L"enabled",0,ini.c_str())!=0;
+        const auto ini = global_configuration_path();
+        WIN32_FILE_ATTRIBUTE_DATA attrs{};
+        const bool exists = GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &attrs) != FALSE;
+        static std::mutex cache_mutex;
+        static std::filesystem::path cached_path;
+        static FILETIME cached_mtime{};
+        static DWORD cached_size{};
+        static bool cached_exists{};
+        static bool cached_value{};
+        std::scoped_lock lock(cache_mutex);
+        if (cached_path == ini && cached_exists == exists &&
+            (!exists || (cached_mtime.dwLowDateTime == attrs.ftLastWriteTime.dwLowDateTime &&
+                         cached_mtime.dwHighDateTime == attrs.ftLastWriteTime.dwHighDateTime &&
+                         cached_size == attrs.nFileSizeLow))) {
+            return cached_value;
+        }
+        const bool value = exists &&
+            GetPrivateProfileIntW(L"ofxr", L"AdvancedMode", 0, ini.c_str()) != 0;
+        cached_path = ini;
+        cached_exists = exists;
+        cached_mtime = attrs.ftLastWriteTime;
+        cached_size = attrs.nFileSizeLow;
+        cached_value = value;
+        return value;
     }
     catch (...) {}
 #endif
@@ -1047,7 +1070,7 @@ bool set_realvr_resolution_enabled(const wchar_t* executable, bool enabled) noex
 namespace {
 struct SuiteResult {
     Settings settings;BenchmarkSamples samples;BenchmarkMemory memory;
-    std::string label;
+    std::string label,status;
     bool complete{};
     std::uint32_t eye_long_side{};
     bool vectors{},afw_success{};
@@ -1055,14 +1078,18 @@ struct SuiteResult {
 struct SuiteRecorder {
     Channel* controller{};
     std::uint64_t run{}, revision{}, started{}, next_sample{};
+    std::uint64_t fail_fast_since_ms{}, last_memory_request_ms{};
+    const char* fail_fast_reason{};
     unsigned index{};
     unsigned dlssg_preset{};
-    bool independent{},aer{};
+    unsigned gpu_vendor{};
+    bool has_osr_source{}, uevr_osr{};
+    BenchmarkOptions options{};
     int rife_quality{18}; // immutable user quality captured when the suite starts
     std::ofstream stream;
     BenchmarkSamples samples;
     Settings settings;
-    std::string label,game;
+    std::string label,game,runtime,aer_source;
     std::filesystem::path layout_path;
     std::vector<SuiteResult> results;
     std::vector<BenchmarkStep> plan;
@@ -1071,11 +1098,7 @@ struct SuiteRecorder {
     bool awaiting_runtime{};
     bool vector_success{};
     std::uint32_t eye_long_side{};
-    std::uint32_t bridge_buffer_capacity{};
-    bool memory_requested{};
-    bool steamvr{}; // pacing matrix; may also be opt-in VDXR
-    bool legacy_vdxr{};
-    std::string runtime;
+    bool memory_received{};
     BenchmarkMemory memory{};
 };
 SuiteRecorder& suite_recorder() { static SuiteRecorder value;return value; }
@@ -1138,26 +1161,86 @@ void csv_mib(std::ostream& stream,bool valid,std::uint64_t bytes) {
     else stream<<"N/A";
 }
 bool same_trial(const Settings& a,const Settings& b) {
-    return a.ofr_enabled==b.ofr_enabled && a.independent_acquire_fix==b.independent_acquire_fix && a.pacing_buffer==b.pacing_buffer && a.pacing_priority==b.pacing_priority && a.independent_pacing==b.independent_pacing && a.increase_buffer==b.increase_buffer && a.pacing_mode==b.pacing_mode && a.enabled==b.enabled && a.backend==b.backend && a.frame_generation==b.frame_generation &&
+    return a.ofr_enabled==b.ofr_enabled && a.independent_pacing==b.independent_pacing &&
+        a.enabled==b.enabled && a.frame_generation==b.frame_generation &&
+        (a.frame_generation==3 ? a.hybrid_backend==b.hybrid_backend : a.backend==b.backend) &&
         (a.frame_generation!=4 || (a.rife_resolution==b.rife_resolution && a.rife_model==b.rife_model && a.rife_multiplier==b.rife_multiplier)) &&
-        a.triple_frame_gen==b.triple_frame_gen && a.frame_multiplier==b.frame_multiplier && a.prefer_fps==b.prefer_fps &&
-        a.separate_synthesis==b.separate_synthesis && a.lower_vram==b.lower_vram &&
-        a.afw_mode==b.afw_mode && (!a.afw_mode || (a.afw_shading_rate==b.afw_shading_rate &&
-        a.luke_osr==b.luke_osr && (a.luke_osr!=2 || a.luke_osr_lower_quality==b.luke_osr_lower_quality)));
+        a.triple_frame_gen==b.triple_frame_gen && a.frame_multiplier==b.frame_multiplier &&
+        a.afw_mode==b.afw_mode && (!a.afw_mode || (a.luke_osr==b.luke_osr && (a.luke_osr!=2 || a.luke_osr_lower_quality==b.luke_osr_lower_quality)));
+}
+std::vector<BenchmarkScore> suite_scores(const SuiteRecorder& rec) {
+    std::vector<BenchmarkScore> scores;
+    scores.reserve(rec.results.size());
+    for(const auto& result:rec.results) {
+        const auto& settings=result.settings;
+        // On NVIDIA, standalone FidelityFX is excluded from automatic winner
+        // selection unless the user explicitly requested it. On Radeon it is the native flow engine.
+        const bool exclude_fidelity=rec.gpu_vendor!=0x1002 && !rec.options.include_fidelityfx &&
+            settings.enabled && settings.frame_generation==0 && settings.backend==0;
+        auto score=benchmark_score(result.samples,result.complete && !exclude_fidelity);
+        score.vectors=result.vectors;
+        score.afw_only=!settings.enabled && settings.afw_mode!=0 && result.afw_success;
+        score.rife=settings.enabled && settings.frame_generation==4;
+        score.osr=settings.afw_mode!=0 && !settings.ofr_enabled && settings.luke_osr==2;
+        score.osr_lower_quality=score.osr && settings.luke_osr_lower_quality;
+        score.shading=settings.afw_shading_rate;
+        score.eye_long_side=result.eye_long_side;
+        // Consistently mark every 3X/4X route (including RIFE 3X/4X and AER 4X) as multi-frame.
+        score.triple=settings.enabled && generation_multiplier(settings)>=3;
+        score.display_hz=benchmark_median(result.samples.refresh_hz);
+        scores.push_back(score);
+    }
+    return scores;
+}
+void suite_sync_results(Shared& shared,const SuiteRecorder& rec,std::optional<std::size_t> winner={}) {
+    auto& out=shared.benchmark_results;
+    out={};
+    out.run_id=rec.run;
+    const auto scores=suite_scores(rec);
+    if(!winner && !scores.empty()) winner=benchmark_best(scores,rec.options.include_osr);
+    out.winner_index=winner && *winner<kMaxBenchmarkResults ? static_cast<int>(*winner) : -1;
+    const std::size_t n=std::min(rec.results.size(),kMaxBenchmarkResults);
+    out.count=static_cast<std::uint32_t>(n);
+    for(std::size_t i=0;i<n;++i) {
+        const auto& r=rec.results[i];
+        const auto& sc=scores[i];
+        auto& e=out.entries[i];
+        std::snprintf(e.label,sizeof(e.label),"%s",r.label.c_str());
+        std::snprintf(e.status,sizeof(e.status),"%s",r.status.c_str());
+        e.settings=r.settings;
+        e.valid=sc.valid;
+        e.winner=winner && *winner==i;
+        e.cadence_valid=sc.cadence_valid;
+        e.estimated=sc.mean_source==3;
+        if(sc.valid) {
+            e.fps_mean=sc.fps;
+            if(!r.samples.fps.empty()) {
+                const auto mm=std::minmax_element(r.samples.fps.begin(),r.samples.fps.end());
+                e.fps_min=*mm.first;e.fps_max=*mm.second;
+            }
+            e.latency_ms=sc.latency;
+            e.jitter_ms=sc.cadence_valid ? sc.frame_jitter_ms : -1.0;
+            e.missed_slots=sc.cadence_valid ? sc.missed_slots : 0;
+        }
+        e.vram_mib=r.memory.vram_valid ? double(r.memory.vram_bytes)/1048576.0 : -1.0;
+        e.gpu_usage_pct=r.samples.gpu_usage.empty() ? -1.0 : benchmark_mean(r.samples.gpu_usage);
+        e.cpu_usage_pct=r.samples.cpu_usage.empty() ? -1.0 : benchmark_mean(r.samples.cpu_usage);
+    }
 }
 void csv_layout(const SuiteRecorder& rec,const BenchmarkStatus& b) {
     if(rec.layout_path.empty())return;
-    const auto steps=benchmark_export_plan(b.full,b.luke,rec.steamvr,b.advanced,rec.rife_quality,rec.independent,rec.aer);
+    const auto steps=benchmark_export_plan(rec.options,rec.rife_quality,rec.gpu_vendor,rec.uevr_osr,rec.has_osr_source);
     std::ofstream output(rec.layout_path,std::ios::trunc);output.imbue(std::locale::classic());
     if(!output)throw std::runtime_error("Cannot write layout CSV");
     output<<"Game,Build,Metric";
-    for(const auto& step:steps) {
-        auto label=step.disabled && !b.luke ? std::string("OFXR Off") : step.label;
-        output<<','<<quoted(label);
-    }
+    for(const auto& step:steps) output<<','<<quoted(step.label);
     output<<'\n'<<std::fixed<<std::setprecision(3);
-    const char* metrics[]{"Output FPS min","Output FPS median","Output FPS max","Cycle minimum min ms","Cycle minimum median ms","Cycle minimum max ms","VRAM end MiB","RAM working set end MiB","RAM private commit end MiB","Shared GPU end MiB","Output FPS mean","Cycle minimum mean ms"};
-    for(unsigned metric=0;metric<(rec.independent?12U:10U);++metric) {
+    const char* metrics[]{
+        "Output FPS min","Output FPS median","Output FPS max",
+        "Cycle minimum min ms","Cycle minimum median ms","Cycle minimum max ms",
+        "VRAM end MiB","RAM working set end MiB","RAM private commit end MiB","Shared GPU end MiB",
+        "Output FPS mean","Cycle minimum mean ms","GPU usage mean %","CPU usage mean %"};
+    for(unsigned metric=0;metric<14U;++metric) {
         output<<quoted(rec.game)<<','<<XRFG_IMPLEMENTATION_VERSION<<','<<metrics[metric];
         for(const auto& step:steps) {
             const auto wanted=benchmark_settings(rec.settings,step);
@@ -1165,6 +1248,8 @@ void csv_layout(const SuiteRecorder& rec,const BenchmarkStatus& b) {
             for(const auto& candidate:rec.results)if(same_trial(wanted,candidate.settings))result=&candidate;
             output<<',';
             if(!result){output<<"n.a.";continue;}
+            if(metric==12){if(result->samples.gpu_usage.empty())output<<"N/A";else output<<benchmark_mean(result->samples.gpu_usage);continue;}
+            if(metric==13){if(result->samples.cpu_usage.empty())output<<"N/A";else output<<benchmark_mean(result->samples.cpu_usage);continue;}
             if(metric>=10) {
                 if(metric==10){const auto score=benchmark_score(result->samples,result->complete);if(score.valid)output<<score.fps;else output<<"N/A";}
                 else if(result->samples.latency.empty())output<<"N/A";else output<<benchmark_mean(result->samples.latency);
@@ -1185,58 +1270,75 @@ void csv_layout(const SuiteRecorder& rec,const BenchmarkStatus& b) {
     }
     output.flush();if(!output)throw std::runtime_error("Layout CSV write failed");
 }
-void csv_finish(SuiteRecorder& rec,const BenchmarkStatus& b,std::uint64_t ended,const char* verdict) {
+void csv_finish(Shared& shared,SuiteRecorder& rec,const BenchmarkStatus& b,std::uint64_t ended,const char* verdict) {
     if(!rec.revision)return;
+    const bool is_complete=std::string_view(verdict)=="complete";
     if(rec.stream.is_open()) {
         const auto& s=rec.settings;
+        const auto measured=benchmark_score(rec.samples,is_complete);
         rec.stream<<XRFG_IMPLEMENTATION_VERSION<<','<<b.run_id<<','<<b.game_pid<<','<<quoted(rec.game)<<','<<rec.index+1<<','<<quoted(rec.label)<<','
-            <<(rec.independent?0:s.separate_synthesis)<<','<<(rec.independent?0:s.lower_vram)<<','<<generation_multiplier(s)<<','<<s.prefer_fps<<','
-            <<s.nr_enabled<<','<<s.afw_mode<<','<<s.afw_shading_rate<<','<<(s.frame_generation!=2 ? "N/A" :
+            <<generation_multiplier(s)<<','<<(rec.options.mode==BenchmarkMode::aer?"AER":"Stereo")<<','<<quoted(rec.aer_source)<<','
+            <<(s.afw_mode?s.luke_osr:0)<<','<<(s.afw_mode && s.luke_osr==2 ? int(s.luke_osr_lower_quality) : 0)<<','
+            <<int(s.ofr_enabled)<<','<<(s.frame_generation==4 ? s.rife_model : 0)<<','
+            <<int(s.nr_enabled)<<','<<int(s.foveated_enabled)<<','<<s.pacing_priority<<','
+            <<(s.frame_generation!=2 ? "N/A" :
                 rec.dlssg_preset==1 ? "A startup request" : rec.dlssg_preset==3 ? "C startup request" : "Game default / unverified")
             <<','<<double(kBenchmarkSettleMs)/1000.0<<','
             <<std::clamp((double(ended)-double(rec.started)-double(kBenchmarkSettleMs))/1000.0,
-                0.0,double(benchmark_measure_ms(rec.independent))/1000.0)<<',';
-        csv_stat(rec.stream,rec.samples.fps);rec.stream<<','<<rec.samples.fps.size()<<',';
-        csv_stat(rec.stream,rec.samples.latency);rec.stream<<','<<rec.samples.latency.size()<<','
-            <<rec.memory.updated_ms<<',';
-        csv_mib(rec.stream,rec.memory.vram_valid,rec.memory.vram_bytes);rec.stream<<',';
-        csv_mib(rec.stream,rec.memory.shared_gpu_valid,rec.memory.shared_gpu_bytes);rec.stream<<',';
-        csv_mib(rec.stream,rec.memory.ram_valid,rec.memory.ram_working_set_bytes);rec.stream<<',';
-        csv_mib(rec.stream,rec.memory.ram_valid,rec.memory.ram_private_commit_bytes);rec.stream<<','<<quoted(verdict)<<','<<(rec.independent?kIndependentPacingMode:s.pacing_mode)<<','<<rec.runtime<<','<<rec.legacy_vdxr<<','<<rec.eye_long_side<<',';
-        if(rec.samples.refresh_hz.empty())rec.stream<<"N/A";else rec.stream<<benchmark_median(rec.samples.refresh_hz);
-        rec.stream<<','<<rec.vector_success<<','<<rec.bridge_buffer_capacity<<','<<s.luke_osr<<','<<s.luke_osr_lower_quality;
-        const auto measured=benchmark_score(rec.samples,std::string_view(verdict)=="complete");
+                0.0,double(kBenchmarkMeasureMs)/1000.0)<<',';
+        csv_stat(rec.stream,rec.samples.fps);rec.stream<<',';
+        if(measured.valid)rec.stream<<measured.fps;else rec.stream<<"N/A";
+        rec.stream<<','<<rec.samples.fps.size()<<',';
         if(measured.valid) {
             const char* source=measured.mean_source==1?"output frame intervals":measured.mean_source==2?
                 "accepted unique frame intervals":"sample-weighted estimate";
-            rec.stream<<','<<measured.fps<<','<<quoted(source)<<',';
+            rec.stream<<quoted(source)<<',';
             if(measured.mean_source!=3)rec.stream<<measured.counted_intervals<<','<<measured.observed_seconds;
             else rec.stream<<"N/A,N/A";
             rec.stream<<','<<measured.cadence_valid<<','<<measured.delivery_source<<',';
             if(measured.cadence_valid)rec.stream<<measured.frame_jitter_ms<<','<<measured.frame_p95_ms<<','
                 <<measured.frame_p99_ms<<','<<measured.missed_slots<<','<<measured.late_percent;
             else rec.stream<<"N/A,N/A,N/A,N/A,N/A";
-            rec.stream<<','<<measured.cadence_incomplete;
-        } else rec.stream<<",N/A,N/A,N/A,N/A,0,N/A,N/A,N/A,N/A,N/A,N/A,1";
-        rec.stream<<','<<s.ofr_enabled<<',';
+            rec.stream<<','<<measured.cadence_incomplete<<',';
+        } else rec.stream<<"N/A,N/A,N/A,0,N/A,N/A,N/A,N/A,N/A,N/A,1,";
+        csv_stat(rec.stream,rec.samples.latency);rec.stream<<',';
         if(rec.samples.latency.empty())rec.stream<<"N/A";else rec.stream<<benchmark_mean(rec.samples.latency);
-        rec.stream<<'\n';
+        rec.stream<<','<<rec.samples.latency.size()<<',';
+        if(rec.samples.gpu_usage.empty())rec.stream<<"N/A";else rec.stream<<benchmark_mean(rec.samples.gpu_usage);
+        rec.stream<<',';
+        if(rec.samples.cpu_usage.empty())rec.stream<<"N/A";else rec.stream<<benchmark_mean(rec.samples.cpu_usage);
+        rec.stream<<','<<rec.memory.updated_ms<<',';
+        csv_mib(rec.stream,rec.memory.vram_valid,rec.memory.vram_bytes);rec.stream<<',';
+        csv_mib(rec.stream,rec.memory.shared_gpu_valid,rec.memory.shared_gpu_bytes);rec.stream<<',';
+        csv_mib(rec.stream,rec.memory.ram_valid,rec.memory.ram_working_set_bytes);rec.stream<<',';
+        csv_mib(rec.stream,rec.memory.ram_valid,rec.memory.ram_private_commit_bytes);rec.stream<<','
+            <<rec.runtime<<','<<rec.eye_long_side<<',';
+        if(rec.samples.refresh_hz.empty())rec.stream<<"N/A";else rec.stream<<benchmark_median(rec.samples.refresh_hz);
+        rec.stream<<','<<int(rec.vector_success)<<','<<quoted(verdict)<<'\n';
         rec.stream.flush();
         if(!rec.stream)throw std::runtime_error("CSV write failed");
     }
-    rec.results.push_back({rec.settings,rec.samples,rec.memory,rec.label,std::string_view(verdict)=="complete",rec.eye_long_side,rec.vector_success,rec.afw_success});
+    rec.results.push_back({rec.settings,rec.samples,rec.memory,rec.label,verdict,is_complete,rec.eye_long_side,rec.vector_success,rec.afw_success});
+    suite_sync_results(shared,rec);
     csv_layout(rec,b);
     rec.revision=0;rec.samples={};
 }
-void csv_open(SuiteRecorder& rec,BenchmarkStatus& b,unsigned preset,const RuntimeStatus& runtime,int rife_quality) {
+void csv_open(Shared& shared,SuiteRecorder& rec,BenchmarkStatus& b,unsigned preset,const RuntimeStatus& runtime,int rife_quality) {
     {auto* owner=rec.controller;rec=SuiteRecorder{};rec.controller=owner;}rec.run=b.run_id;
-    rec.steamvr=pacing_comparison_runtime(runtime);rec.independent=runtime.pacing_mode==kIndependentPacingMode;rec.aer=rec.controller && rec.controller->data->benchmark_saved.ofr_enabled;
-    rec.legacy_vdxr=runtime.vdxr_legacy;
+    rec.options=shared.benchmark_options;
+    rec.has_osr_source=reconstruction_source(runtime);
+    rec.uevr_osr=runtime.uevr_osr;
+    rec.gpu_vendor=runtime.gpu_vendor ? runtime.gpu_vendor : xrfg::rendering_gpu_vendor();
     rec.runtime=runtime.vdxr_runtime?"VDXR":runtime.steamvr_runtime?"SteamVR":"Other";
+    rec.aer_source=rec.options.mode==BenchmarkMode::stereo ? "Stereo"
+        : runtime.luke_detected ? "LukeRoss"
+        : runtime.uevr_osr ? "UEVR_AFR"
+        : "Manual_AER";
     rec.dlssg_preset=preset;
     rec.rife_quality=rife_quality;
-    rec.plan=benchmark_execution_plan(b.full,b.luke,rec.steamvr,b.advanced,runtime.eye_long_side,runtime.rife_max_multiplier,rife_quality,rec.independent,rec.aer,runtime.dlssg_max_multiplier);
-    filter_radeon_benchmark_plan(rec.plan,runtime.gpu_vendor?runtime.gpu_vendor:xrfg::rendering_gpu_vendor());
+    rec.plan=benchmark_execution_plan(rec.options,rife_quality,rec.gpu_vendor,rec.uevr_osr,rec.has_osr_source,
+        runtime.rife_max_multiplier,runtime.dlssg_max_multiplier);
+    b.count=static_cast<unsigned>(rec.plan.size());
     rec.game=utf8_path(benchmark_game_path(b.game_pid).filename());
     if(!b.csv)return;
     const auto folder=common_folder()/L"Benchmarks";
@@ -1247,44 +1349,29 @@ void csv_open(SuiteRecorder& rec,BenchmarkStatus& b,unsigned preset,const Runtim
     rec.stream.open(path,std::ios::out|std::ios::trunc);
     rec.stream.imbue(std::locale::classic());rec.stream<<std::fixed<<std::setprecision(3);
     if(!rec.stream)throw std::runtime_error("Cannot create benchmark CSV");
-    rec.stream<<"Build,Run,GamePID,Game,Step,Route,SeparateA,ReduceB,Multiplier,PreferFPS,Neural,AFWMode,AFWShadingRate,DLSSGPreset,SettleSeconds,UsefulSeconds,OutputFPSMin,OutputFPSMedian,OutputFPSMax,FPSSamples,CycleMinimumMinMs,CycleMinimumMedianMs,CycleMinimumMaxMs,CycleSamples,MemorySnapshotMs,VRAMEndMiB,SharedGPUEndMiB,RAMWorkingSetEndMiB,RAMPrivateCommitEndMiB,Status,PacingMode,Runtime,LegacyVDXR,EyeLongSide,DisplayHz,NativeVectors,BridgeBuffer,OSRMode,OSRLowerQuality,OutputFPSMean,FPSMeanSource,MeanFrameIntervals,MeanObservedSeconds,CadenceValid,CadenceSource,FrameIntervalStdDevMs,FrameIntervalP95Ms,FrameIntervalP99Ms,EstimatedMissedSlots,LongIntervalPercent,CadenceIncomplete,AERFramegen,CycleMinimumMeanMs\n";
+    rec.stream<<"Build,Run,GamePID,Game,Step,Route,Multiplier,Mode,AERSource,OSRMode,OSRFaster,AERFramegen,RIFEModel,Neural,FoveatedDLSS,PacingPriority,DLSSGPreset,SettleSeconds,UsefulSeconds,OutputFPSMin,OutputFPSMedian,OutputFPSMax,OutputFPSMean,FPSSamples,FPSMeanSource,MeanFrameIntervals,MeanObservedSeconds,CadenceValid,CadenceSource,FrameIntervalStdDevMs,FrameIntervalP95Ms,FrameIntervalP99Ms,EstimatedMissedSlots,LongIntervalPercent,CadenceIncomplete,CycleMinimumMinMs,CycleMinimumMedianMs,CycleMinimumMaxMs,CycleMinimumMeanMs,CycleSamples,GPUUsageMeanPct,CPUUsageMeanPct,MemorySnapshotMs,VRAMEndMiB,SharedGPUEndMiB,RAMWorkingSetEndMiB,RAMPrivateCommitEndMiB,Runtime,EyeLongSide,DisplayHz,NativeVectors,Status\n";
     rec.stream.flush();if(!rec.stream)throw std::runtime_error("Cannot write benchmark CSV header");
     std::snprintf(b.csv_path,sizeof(b.csv_path),"%s",utf8_path(rec.layout_path).c_str());
 }
-std::vector<BenchmarkScore> suite_scores(const SuiteRecorder& rec,bool luke) {
-    std::vector<BenchmarkScore> scores;
-    for(const auto& result:rec.results) {
-        const auto& settings=result.settings;
-        // The owner excludes the standalone FidelityFX route for image quality.
-        // Hybrid has its own native-guide contract; Off/AFW-only are references.
-        const bool fidelity=settings.enabled && settings.frame_generation==0 && settings.backend==0;
-        auto score=benchmark_score(result.samples,result.complete && !fidelity);
-        score.vectors=result.vectors;score.afw_only=!settings.enabled && settings.afw_mode!=0 && result.afw_success;
-        score.rife=settings.enabled && settings.frame_generation==4;
-        score.osr=settings.afw_mode!=0 && !settings.ofr_enabled && settings.luke_osr==2;score.osr_lower_quality=score.osr && settings.luke_osr_lower_quality;
-        score.shading=settings.afw_shading_rate;score.eye_long_side=result.eye_long_side;
-        score.triple=settings.enabled && settings.triple_frame_gen;
-        score.display_hz=benchmark_median(result.samples.refresh_hz);scores.push_back(score);
-    }
-    return scores;
-}
 void suite_complete(Shared& shared,const SuiteRecorder& rec,std::uint64_t now) {
     auto& b=shared.snapshot.benchmark;
+    const auto scores=suite_scores(rec);
+    const auto best=benchmark_best(scores,rec.options.include_osr);
+    suite_sync_results(shared,rec,best);
     if(!b.auto_pick) {
         suite_restore(shared,BenchmarkPhase::complete,"Complete. Original settings restored.",now);return;
     }
-    const auto scores=suite_scores(rec,b.luke);
-    const auto best=benchmark_best(scores,b.luke);
     if(!best) {
         suite_restore(shared,BenchmarkPhase::complete,"Complete. No valid automatic choice; original settings restored.",now);return;
     }
     const auto& result=rec.results[*best];const auto& score=scores[*best];
     auto selected=result.settings;
-    // AFW-only trials run through the ordinary bridge to keep the matrix live.
-    // Only the completed winner arms the direct AFW startup path for next launch.
-    if(b.luke || std::any_of(scores.begin(),scores.end(),[](const auto& value){return value.afw_only;}))selected.afw_only=score.afw_only;
-    const bool restart_afw_only=selected.afw_only &&
-        shared.snapshot.runtime.pacing_mode!=kAfwOnlyPacingMode;
+    // OSR-only trials run through the ordinary bridge to keep the matrix live.
+    // Only an OSR-only winner on an attached Luke Ross / UEVR AFR source arms
+    // the direct reconstruction-only startup path; Stereo never requests it.
+    selected.afw_only = rec.has_osr_source && score.afw_only;
+    const bool restart_afw_only = rec.has_osr_source && selected.afw_only &&
+        shared.snapshot.runtime.pacing_mode != kAfwOnlyPacingMode;
     if(!suite_publish(shared,selected,now)) {
         suite_restore(shared,BenchmarkPhase::error,"Could not save automatic choice; original settings restored.",now);return;
     }
@@ -1297,21 +1384,18 @@ void suite_complete(Shared& shared,const SuiteRecorder& rec,std::uint64_t now) {
         label.c_str(),score.fps,score.mean_source==3?" est.":"",*fps.first,*fps.second,score.latency,*latency.first,*latency.second,
         restart_afw_only ? " Restart the game to activate Frame Reconstruction only." : "");
 }
+void suite_prune_remaining(SuiteRecorder& rec,std::size_t from,auto predicate) {
+    if(from>=rec.plan.size())return;
+    rec.plan.erase(std::remove_if(rec.plan.begin()+from,rec.plan.end(),predicate),rec.plan.end());
+}
 void suite_advance(Shared& shared,SuiteRecorder& rec,std::uint64_t now) {
     auto& b=shared.snapshot.benchmark;
-    const auto scores=suite_scores(rec,b.luke);
-    if(!rec.independent && !b.luke) {
-        bool sufficient=false;
-        for(std::size_t i=0;i<rec.results.size();++i)
-            sufficient |= benchmark_2x_sufficient(rec.results[i].settings,scores[i]);
-        if(sufficient)rec.plan.erase(std::remove_if(rec.plan.begin()+b.index+1,rec.plan.end(),
-            [](const auto& step){return step.triple;}),rec.plan.end());
-        b.count=static_cast<unsigned>(rec.plan.size());
+    benchmark_limit_independent(rec.plan,b.index+1,shared.snapshot.runtime.rife_max_multiplier,
+        shared.snapshot.runtime.dlssg_max_multiplier,rec.options.mode==BenchmarkMode::aer);
+    if(rec.options.stop_at_refresh) {
+        const auto scores=suite_scores(rec);
+        benchmark_prune_if_at_refresh(rec.plan,b.index+1,scores);
     }
-    if(rec.independent) {
-        benchmark_limit_independent(rec.plan,b.index+1,shared.snapshot.runtime.rife_max_multiplier,shared.snapshot.runtime.dlssg_max_multiplier,rec.aer);
-    }
-    else benchmark_prune_rife(rec.plan,b.index+1,scores);
     b.count=static_cast<unsigned>(rec.plan.size());
     if(++b.index>=rec.plan.size()) {
         suite_complete(shared,rec,now);rec.stream.close();return;
@@ -1324,7 +1408,27 @@ void suite_advance(Shared& shared,SuiteRecorder& rec,std::uint64_t now) {
 
 } // namespace
 
-bool start_benchmark(bool full,bool luke) noexcept {
+BenchmarkResultsSnapshot benchmark_results() noexcept {
+    try {
+        auto& c=channel();Lock lock(c);if(!lock.acquired || !c.data)return {};
+        return c.data->benchmark_results;
+    } catch(...) {return {};}
+}
+bool apply_benchmark_result(std::size_t index) noexcept {
+    try {
+        Settings chosen{};
+        {
+            auto& c=channel();Lock lock(c,2000);if(!lock.acquired || !c.data)return false;
+            if(benchmark_active(c.data->snapshot.benchmark))return false;
+            const auto& r=c.data->benchmark_results;
+            if(index>=r.count || index>=kMaxBenchmarkResults || !r.entries[index].valid)return false;
+            chosen=r.entries[index].settings;
+        }
+        return request(chosen);
+    } catch(...) {return false;}
+}
+
+bool start_benchmark(const BenchmarkOptions& requested_options) noexcept {
     if (!benchmark_enabled()) return false;
     try {
         auto& c=channel();Lock lock(c,2000);if(!lock.acquired)return false;
@@ -1336,26 +1440,46 @@ bool start_benchmark(bool full,bool luke) noexcept {
         }
         if(s.runtime.pacing_mode==kAfwOnlyPacingMode || s.runtime.afw_only_session) {
             b={};b.phase=BenchmarkPhase::error;
-            std::snprintf(b.message,sizeof(b.message),"Frame Reconstruction only is active. Disable it in the Frame Reconstruction tab and restart the game for the OFXR matrix.");return false;
+            std::snprintf(b.message,sizeof(b.message),"Frame Reconstruction only is active. Disable it in the Reconstruction tab and restart the game to run tests.");return false;
         }
         if((s.runtime.pacing_mode==kIndependentPacingMode)!=s.desired.independent_pacing) {
             b={};b.phase=BenchmarkPhase::error;
             std::snprintf(b.message,sizeof(b.message),"Restart the game to apply the selected delivery route before benchmarking.");return false;
         }
-        if(luke && !s.runtime.luke_detected) {
-            b={};b.phase=BenchmarkPhase::error;
-            std::snprintf(b.message,sizeof(b.message),"Luke Ross was not detected in the active game.");return false;
-        }
         if(s.runtime.pacing_mode!=kIndependentPacingMode) {
             b={};b.phase=BenchmarkPhase::error;
             std::snprintf(b.message,sizeof(b.message),"Benchmarks require Independent pacing. Select it and restart the game.");return false;
         }
+        const bool has_osr=reconstruction_source(s.runtime);
+        if(requested_options.include_osr && !has_osr) {
+            b={};b.phase=BenchmarkPhase::error;
+            std::snprintf(b.message,sizeof(b.message),"No compatible Luke Ross or UEVR AFR source detected for OSR tests.");return false;
+        }
+        BenchmarkOptions opts=requested_options;
+        if(opts.mode!=BenchmarkMode::aer)opts.include_osr=false;
+        const unsigned vendor=s.runtime.gpu_vendor ? s.runtime.gpu_vendor : xrfg::rendering_gpu_vendor();
+        auto plan=benchmark_execution_plan(opts,s.desired.rife_resolution,vendor,s.runtime.uevr_osr,has_osr,
+            s.runtime.rife_max_multiplier,s.runtime.dlssg_max_multiplier);
+        if(plan.empty()) {
+            b={};b.phase=BenchmarkPhase::error;
+            std::snprintf(b.message,sizeof(b.message),"Select at least one test route.");return false;
+        }
         shared.benchmark_saved=s.desired;
+        shared.benchmark_options=opts;
+        shared.benchmark_results={};
         const auto now=GetTickCount64();
         const auto run=std::max(b.run_id+1,(now<<16)^GetCurrentProcessId());
-        b={};b.full=full;b.luke=luke;b.advanced=s.desired.advanced_mode;b.auto_pick=s.desired.benchmark_auto_pick;b.csv=s.desired.benchmark_csv;b.game_pid=s.runtime.process_id;
+        b={};
+        b.full=opts.include_hybrid||opts.include_dlssg||opts.include_fsr;
+        b.luke=opts.include_osr;
+        b.mode=opts.mode;
+        b.stop_at_refresh=opts.stop_at_refresh;
+        b.advanced=s.desired.advanced_mode;
+        b.auto_pick=s.desired.benchmark_auto_pick;
+        b.csv=s.desired.benchmark_csv;
+        b.game_pid=s.runtime.process_id;
         b.run_id=run;
-        auto plan=benchmark_execution_plan(full,luke,pacing_comparison_runtime(s.runtime),b.advanced,s.runtime.eye_long_side,s.runtime.rife_max_multiplier,shared.benchmark_saved.rife_resolution,s.runtime.pacing_mode==kIndependentPacingMode,shared.benchmark_saved.ofr_enabled,s.runtime.dlssg_max_multiplier);filter_radeon_benchmark_plan(plan,s.runtime.gpu_vendor?s.runtime.gpu_vendor:xrfg::rendering_gpu_vendor());b.count=static_cast<unsigned>(plan.size());
+        b.count=static_cast<unsigned>(plan.size());
         b.phase=BenchmarkPhase::applying;
         std::snprintf(b.label,sizeof(b.label),"%s",plan[0].label.c_str());
         if(!suite_publish(shared,benchmark_settings(shared.benchmark_saved,plan[0]),now)) {
@@ -1363,6 +1487,19 @@ bool start_benchmark(bool full,bool luke) noexcept {
         }
         suite_recorder().controller=&c;
         return true;
+    } catch(...) {return false;}
+}
+bool start_benchmark(bool full,bool aer_osr) noexcept {
+    if (!benchmark_enabled()) return false;
+    try {
+        bool aer=false;
+        {
+            auto& c=channel();Lock lock(c,2000);if(!lock.acquired || !c.data)return false;
+            aer=c.data->snapshot.desired.ofr_enabled;
+        }
+        const auto opts=aer_osr ? benchmark_preset_aer_osr(true,true)
+            : (full ? benchmark_preset_complete(aer) : benchmark_preset_optical(aer));
+        return start_benchmark(opts);
     } catch(...) {return false;}
 }
 void stop_benchmark() noexcept {
@@ -1380,12 +1517,12 @@ void tick_benchmark(std::uint64_t now) noexcept {
         auto& shared=*c.data;auto& s=shared.snapshot;auto& b=s.benchmark;
         const auto own_pid=GetCurrentProcessId();
         if (!permitted && benchmark_active(b))
-            suite_restore(shared,BenchmarkPhase::stopped,"Benchmarks disabled in ofxr-bridge.ini; original settings restored.",now);
+            suite_restore(shared,BenchmarkPhase::stopped,"Advanced mode disabled; original settings restored.",now);
         if(!benchmark_active(b)) {
             std::atomic_ref<std::uint64_t>(shared.benchmark_memory_request).store(0,std::memory_order_release);
             std::atomic_ref<std::uint64_t>(shared.benchmark_metrics_until_ms).store(0,std::memory_order_release);
             if(rec.run==b.run_id && b.controller_pid==own_pid) {
-                csv_finish(rec,b,b.requested_ms,b.phase==BenchmarkPhase::complete ? "complete" : "stopped / partial");
+                csv_finish(shared,rec,b,b.requested_ms,b.phase==BenchmarkPhase::complete ? "complete" : "stopped / partial");
                 rec.stream.close();
             }
             rec.controller=nullptr;
@@ -1395,7 +1532,7 @@ void tick_benchmark(std::uint64_t now) noexcept {
         b.controller_pid=own_pid;rec.controller=&c;
         std::atomic_ref<std::uint64_t>(shared.benchmark_metrics_until_ms).store(GetTickCount64()+2000,std::memory_order_release);
         try {
-            if(rec.run!=b.run_id)csv_open(rec,b,s.runtime.dlssg_preset_request,s.runtime,shared.benchmark_saved.rife_resolution);
+            if(rec.run!=b.run_id)csv_open(shared,rec,b,s.runtime.dlssg_preset_request,s.runtime,shared.benchmark_saved.rife_resolution);
             if(s.runtime.process_id!=b.game_pid || !s.runtime.sessions || !suite_runtime_fresh(s.runtime)) {
                 const auto wall_now=GetTickCount64();
                 const bool alive=s.runtime.process_id==b.game_pid && s.runtime.sessions && suite_process_alive(b.game_pid);
@@ -1407,10 +1544,11 @@ void tick_benchmark(std::uint64_t now) noexcept {
                     b.phase=BenchmarkPhase::applying;b.started_ms=0;
                     std::atomic_ref<std::uint64_t>(shared.benchmark_memory_request).store(0,std::memory_order_release);
                     shared.benchmark_memory={};rec.revision=0;rec.samples={};rec.memory={};
+                    rec.fail_fast_since_ms=0;rec.fail_fast_reason=nullptr;
                     std::snprintf(b.message,sizeof(b.message),"Waiting for game frame updates; the current test will restart.");
                     return;
                 }
-                csv_finish(rec,b,now,alive?"frame updates timed out / partial":"game disconnected / partial");
+                csv_finish(shared,rec,b,now,alive?"frame updates timed out / partial":"game disconnected / partial");
                 suite_restore(shared,BenchmarkPhase::error,alive?
                     "Game process is alive but frame updates timed out. Original settings restored.":
                     "Game disconnected. Original settings restored.",now);rec.stream.close();return;
@@ -1423,35 +1561,36 @@ void tick_benchmark(std::uint64_t now) noexcept {
                 b.phase=BenchmarkPhase::stopped;
                 std::snprintf(b.message,sizeof(b.message),"Settings changed outside the suite; stopped.");return;
             }
+            const auto skip_rife_and_advance=[&](const char* reason) {
+                rec.revision=b.revision;rec.index=b.index;rec.started=now;rec.settings=s.desired;
+                rec.label=b.label;rec.samples={};rec.memory={};rec.vector_success=false;rec.afw_success=false;
+                ++b.skipped;
+                csv_finish(shared,rec,b,now,reason);
+                suite_prune_remaining(rec,b.index+1,[](const auto& step){return step.generation==4;});
+                suite_advance(shared,rec,now);
+            };
             if(b.phase==BenchmarkPhase::applying) {
-                const bool quality_pending=(b.luke || s.runtime.luke_detected || s.runtime.afw_running) && !(s.desired.ofr_enabled && s.desired.enabled) && s.desired.afw_mode &&
-                    (s.runtime.afw_shading_rate!=s.desired.afw_shading_rate ||
-                    (s.runtime.osr_mode>=0 && s.runtime.osr_mode!=s.desired.luke_osr) ||
-                    (s.desired.luke_osr==2 && s.runtime.osr_lower_quality>=0 && s.runtime.osr_lower_quality!=int(s.desired.luke_osr_lower_quality)));
-                const bool pacing_pending=rec.steamvr && !rec.independent && s.runtime.pacing_mode!=static_cast<unsigned>(s.desired.pacing_mode);
-                const bool buffer_pending=rec.steamvr && rec.plan[b.index].buffer>=0 &&
-                    s.runtime.buffer_capacity!=static_cast<unsigned>(s.desired.enabled && s.desired.pacing_mode!=0
-                        ? (s.desired.increase_buffer?4:3):s.desired.increase_buffer?3:2);
+                const bool quality_pending=(b.luke || reconstruction_source(s.runtime) || s.runtime.afw_running) &&
+                    !(s.desired.ofr_enabled && s.desired.enabled) && s.desired.afw_mode &&
+                    ((s.runtime.osr_mode>=0 && s.runtime.osr_mode!=s.desired.luke_osr) ||
+                     (s.desired.luke_osr==2 && s.runtime.osr_lower_quality>=0 && s.runtime.osr_lower_quality!=int(s.desired.luke_osr_lower_quality)));
                 const bool rife=s.desired.frame_generation==4;
                 if(rife && s.runtime.rife_error) {
-                    suite_restore(shared,BenchmarkPhase::error,"RIFE optimization failed; see the meter and RIFECache build log. No fallback result measured.",now);
+                    const char* reason=s.runtime.rife_error==1 ? "skipped: RIFE timeout"
+                        : s.runtime.rife_error==2 ? "skipped: RIFE unavailable"
+                        : "skipped: RIFE optimization failed";
+                    skip_rife_and_advance(reason);
                     return;
                 }
                 const bool optimizing=rife && s.runtime.rife_optimizing;
                 if(optimizing){b.requested_ms=now;return;} // wait until completion, Stop/disconnect remain available
                 const bool rife_pending=rife && (!s.runtime.rife_execution_active || !(s.runtime.rife_tensorrt||s.runtime.rife_vulkan) ||
                     s.runtime.generation_state!=GenerationState::ready);
-                if(s.runtime.applied_revision!=b.revision || s.runtime.pending || quality_pending || pacing_pending || buffer_pending || rife_pending) {
-                    if(rife_pending)std::snprintf(b.message,sizeof(b.message),"Waiting for current RIFE configuration and optimized output.");
+                if(s.runtime.applied_revision!=b.revision || s.runtime.pending || quality_pending || rife_pending) {
+                    if(rife_pending)std::snprintf(b.message,sizeof(b.message),"Waiting for RIFE setup and optimized output.");
                     if(now>=b.requested_ms+(rife?65000:30000)) {
                         if(!rife)suite_restore(shared,BenchmarkPhase::error,"Settings not applied within 30 seconds; stopped.",now);
-                        else {
-                            rec.revision=b.revision;rec.index=b.index;rec.started=now;rec.settings=s.desired;
-                            rec.label=b.label;rec.samples={};rec.memory={};rec.vector_success=false;rec.afw_success=false;
-                            csv_finish(rec,b,now,"RIFE setup unavailable / skipped");
-                            if(!rec.independent)rec.plan.erase(std::remove_if(rec.plan.begin()+b.index+1,rec.plan.end(),[](const auto& step){return step.generation==4;}),rec.plan.end());
-                            suite_advance(shared,rec,now);
-                        }
+                        else skip_rife_and_advance("RIFE setup unavailable / skipped");
                     }
                     return;
                 }
@@ -1459,12 +1598,15 @@ void tick_benchmark(std::uint64_t now) noexcept {
                 rec.revision=b.revision;rec.index=b.index;rec.started=now;
                 rec.settings=s.desired;rec.label=b.label;rec.samples={};
                 rec.afw_success=false;rec.rife_success=false;rec.vector_success=false;rec.eye_long_side=0;
-                rec.bridge_buffer_capacity=s.runtime.buffer_capacity;
-                rec.memory_requested=false;rec.memory={};
+                rec.memory_received=false;rec.last_memory_request_ms=0;rec.memory={};
+                rec.fail_fast_since_ms=0;rec.fail_fast_reason=nullptr;
                 rec.next_sample=now;
             }
             if(s.desired.frame_generation==4 && s.runtime.rife_error) {
-                suite_restore(shared,BenchmarkPhase::error,"RIFE optimization failed; see the meter and RIFECache build log. No fallback result measured.",now);
+                const char* reason=s.runtime.rife_error==1 ? "skipped: RIFE timeout"
+                    : s.runtime.rife_error==2 ? "skipped: RIFE unavailable"
+                    : "skipped: RIFE optimization failed";
+                skip_rife_and_advance(reason);
                 return;
             }
             if(s.desired.frame_generation==4 && s.runtime.rife_optimizing) {
@@ -1472,33 +1614,70 @@ void tick_benchmark(std::uint64_t now) noexcept {
                 // samples and begin a fresh measured interval after compilation.
                 b.phase=BenchmarkPhase::applying;b.requested_ms=now;b.started_ms=0;
                 std::atomic_ref<std::uint64_t>(shared.benchmark_memory_request).store(0,std::memory_order_release);
-                shared.benchmark_memory={};rec.revision=0;rec.samples={};rec.memory={};return;
+                shared.benchmark_memory={};rec.revision=0;rec.samples={};rec.memory={};
+                rec.fail_fast_since_ms=0;rec.fail_fast_reason=nullptr;return;
             }
             if(now>=rec.next_sample) {
-                rec.next_sample=now+250;
+                rec.next_sample=now+100;
                 if(s.runtime.applied_revision==b.revision && s.runtime.telemetry.updated_ms<=GetTickCount64()) {
-                    rec.bridge_buffer_capacity=s.runtime.buffer_capacity;
                     const auto previous=rec.samples.last_ms;
-                    rec.samples.observe(s.runtime.telemetry,b.started_ms,std::min(now+1,b.started_ms+benchmark_duration_ms(rec.independent)));
+                    rec.samples.observe(s.runtime.telemetry,b.started_ms,std::min(now+1,b.started_ms+kBenchmarkDurationMs));
                     if(rec.samples.last_ms!=previous) {
                         if(const auto side=s.runtime.eye_long_side)rec.eye_long_side=rec.eye_long_side?std::min(rec.eye_long_side,side):side;
                         rec.vector_success |= s.desired.enabled && s.desired.frame_generation!=4 && s.runtime.telemetry.generating && s.runtime.motion_source==1 &&
                             (s.runtime.generation_state==GenerationState::ready || s.runtime.generation_state==GenerationState::multi_frame_unsupported);
                     }
+                    if(now>=b.started_ms+kBenchmarkSettleMs)
+                        rec.samples.observe_utilization(s.runtime.gpu_usage,s.runtime.cpu_usage,GetTickCount64());
                 }
                 rec.afw_success |= s.runtime.afw_running;
                 rec.rife_success |= s.runtime.rife_execution_active && s.runtime.telemetry.generating;
+
+                // Fail-fast: if a route stays in a terminal unavailable/missing-guide state
+                // for 2s after the settle window, skip immediately instead of waiting out 10s.
+                if(now>=b.started_ms+kBenchmarkSettleMs && s.runtime.applied_revision==b.revision) {
+                    const char* terminal=benchmark_terminal_failure_reason(s.desired,s.runtime,rec.samples.generated,rec.vector_success);
+                    if(terminal) {
+                        if(!rec.fail_fast_since_ms) { rec.fail_fast_since_ms=now; rec.fail_fast_reason=terminal; }
+                        else if(now>=rec.fail_fast_since_ms+kBenchmarkFailFastMs) {
+                            ++b.skipped;
+                            const auto failed_gen=s.desired.frame_generation;
+                            const auto failed_state=s.runtime.generation_state;
+                            const int failed_mult=generation_multiplier(s.desired);
+                            csv_finish(shared,rec,b,now,rec.fail_fast_reason);
+                            if(failed_gen==2 && (failed_state==GenerationState::unavailable || failed_state==GenerationState::initialization_failed))
+                                suite_prune_remaining(rec,b.index+1,[](const auto& step){return step.generation==2;});
+                            else if(failed_gen==2 && failed_state==GenerationState::multi_frame_unsupported && failed_mult>=3)
+                                suite_prune_remaining(rec,b.index+1,[](const auto& step){return step.generation==2 && !step.aer && step.multiplier>=3;});
+                            else if(failed_gen==1 && failed_state==GenerationState::runtime_missing)
+                                suite_prune_remaining(rec,b.index+1,[](const auto& step){return step.generation==1;});
+                            suite_advance(shared,rec,now);
+                            return;
+                        }
+                    } else {
+                        rec.fail_fast_since_ms=0;
+                        rec.fail_fast_reason=nullptr;
+                    }
+                }
             }
-            if(!rec.memory_requested && now>=b.started_ms+benchmark_memory_request_ms(rec.independent)) {
+            if(shared.benchmark_memory.revision==b.revision && shared.benchmark_memory.updated_ms>=rec.started) {
+                rec.memory=shared.benchmark_memory;
+                rec.memory_received=true;
+            }
+            if(!rec.memory_received && now>=b.started_ms+kBenchmarkMemoryRequestMs &&
+               (!rec.last_memory_request_ms || now>=rec.last_memory_request_ms+500)) {
                 shared.benchmark_memory={};
                 std::atomic_ref<std::uint64_t>(shared.benchmark_memory_request).store(b.revision,std::memory_order_release);
-                rec.memory_requested=true;
+                rec.last_memory_request_ms=now;
             }
-            if(shared.benchmark_memory.revision==b.revision && shared.benchmark_memory.updated_ms>=rec.started)
-                rec.memory=shared.benchmark_memory;
-            if(now<b.started_ms+benchmark_duration_ms(rec.independent))return;
-            csv_finish(rec,b,now,s.desired.frame_generation==4 && !rec.rife_success ? "no confirmed RIFE output" : b.luke && s.desired.afw_mode && !rec.afw_success ? "no confirmed OSR output" : rec.samples.fps.empty() ? "no measured presentation rate" :
-                s.desired.enabled && !rec.samples.generated ? "no confirmed generation" : rec.independent && benchmark_requires_game_vectors(s.desired) && !rec.vector_success ? "no confirmed game-vector generation" : "complete");
+            if(now<b.started_ms+kBenchmarkDurationMs)return;
+            csv_finish(shared,rec,b,now,
+                s.desired.frame_generation==4 && !rec.rife_success ? "no confirmed RIFE output"
+                : b.luke && s.desired.afw_mode && !rec.afw_success ? "no confirmed OSR output"
+                : rec.samples.fps.empty() ? "no measured presentation rate"
+                : s.desired.enabled && !rec.samples.generated ? "no confirmed generation"
+                : benchmark_requires_game_vectors(s.desired) && !rec.vector_success ? "no confirmed game-vector generation"
+                : "complete");
             suite_advance(shared,rec,now);
         } catch(...) {
             rec.stream.close();suite_restore(shared,BenchmarkPhase::error,"CSV output failed; suite stopped. Check the Benchmarks folder.",now);

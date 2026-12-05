@@ -21,10 +21,13 @@ int main() {
             constrain_radeon_routes(s,0x1002);check(s.frame_generation!=2&&s.backend==0);
             s.rife_model=3;s.backend=2;check(!constrain_radeon_routes(s,0x1002)&&s.backend==2);
         }
-        for(bool full:{false,true})for(bool luke:{false,true})for(bool steamvr:{false,true}) {
-            auto plan=benchmark_execution_plan(full,luke,steamvr,true,3000,4,18);
-            filter_radeon_benchmark_plan(plan,0x1002);
+        for(bool full:{false,true})for(bool aer_osr:{false,true})for(bool aer:{false,true}) {
+            const auto opts=aer_osr ? benchmark_preset_aer_osr(true,full)
+                : (full ? benchmark_preset_complete(aer) : benchmark_preset_optical(aer));
+            auto plan=benchmark_execution_plan(opts,18,0x1002,false,aer_osr,4,0);
             for(const auto& s:plan)check(s.disabled||!(s.generation==2||((s.generation==0||s.generation==3)&&s.backend!=0)));
+            check(std::any_of(plan.begin(),plan.end(),[](const auto& s){return !s.disabled && s.generation==0 && s.backend==0;}));
+            if(full)check(std::any_of(plan.begin(),plan.end(),[](const auto& s){return !s.disabled && s.generation==3 && s.backend==0;}));
             check(!plan.empty());
         }
         std::cout<<"Radeon saved-route constraints, NVIDIA/unknown unchanged, supported benchmark matrix PASS; physical vendor="<<std::hex<<rendering_gpu_vendor()<<'\n';

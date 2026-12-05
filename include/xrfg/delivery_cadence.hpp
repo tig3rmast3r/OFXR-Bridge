@@ -8,7 +8,7 @@
 namespace xrfg {
 // A bounded copy of existing CPU delivery receipts; no polling, allocation,
 // GPU work or timing policy in record(). Only benchmark consumers keep a trace.
-inline constexpr unsigned kDeliveryBatchSize=128;
+inline constexpr unsigned kDeliveryBatchSize=256;
 struct DeliveryCadenceBatch {
     std::uint64_t epoch{},sequence{};
     std::int64_t now_ns{};

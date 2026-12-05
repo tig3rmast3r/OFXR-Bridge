@@ -285,18 +285,61 @@ inline bool reconstruction_source(const RuntimeStatus& r) noexcept {
     return r.luke_detected || r.uevr_osr;
 }
 
+enum class BenchmarkMode : std::uint32_t { stereo = 0, aer = 1 };
+struct BenchmarkOptions {
+    BenchmarkMode mode{BenchmarkMode::stereo};
+    bool include_optical{true};
+    bool include_rife{true};
+    bool include_hybrid{false};
+    bool include_dlssg{false};
+    bool include_fsr{false};
+    bool include_osr{false};        // AER mode with Luke Ross or UEVR AFR attached
+    bool include_fidelityfx{false}; // Auto-used on Radeon; optional on NVIDIA
+    bool include_3x{true};
+    bool include_4x{true};
+    bool stop_at_refresh{false};    // Prune 3X/4X once 2X (or OSR-only) reaches headset Hz
+    bool operator==(const BenchmarkOptions&) const = default;
+};
+
 enum class BenchmarkPhase : unsigned { idle, applying, running, complete, stopped, error, restart_required };
 struct BenchmarkStatus {
     BenchmarkPhase phase{};
-    bool full{}, csv{}, luke{}, advanced{}; // frozen suite scope
+    bool full{}, csv{}, luke{}, advanced{}; // frozen suite scope (luke = OSR included in AER run)
     bool auto_pick{}; // frozen at start, never applies on Stop/error
-    unsigned index{}, count{}, game_pid{}, controller_pid{};
+    BenchmarkMode mode{BenchmarkMode::stereo};
+    bool stop_at_refresh{};
+    unsigned index{}, count{}, skipped{}, game_pid{}, controller_pid{};
     std::uint64_t run_id{}, revision{}, requested_ms{}, started_ms{};
     char label[80]{}, message[192]{}, csv_path[1024]{};
 };
 inline bool benchmark_active(const BenchmarkStatus& b) noexcept {
     return b.phase==BenchmarkPhase::applying || b.phase==BenchmarkPhase::running;
 }
+inline constexpr std::size_t kMaxBenchmarkResults = 48;
+struct BenchmarkSummaryEntry {
+    char label[80]{};
+    char status[64]{};
+    double fps_mean{};
+    double fps_min{};
+    double fps_max{};
+    double latency_ms{};
+    double jitter_ms{-1.0};
+    double vram_mib{-1.0};
+    double gpu_usage_pct{-1.0};
+    double cpu_usage_pct{-1.0};
+    std::uint64_t missed_slots{};
+    bool valid{};
+    bool winner{};
+    bool cadence_valid{};
+    bool estimated{};
+    Settings settings{};
+};
+struct BenchmarkResultsSnapshot {
+    std::uint64_t run_id{};
+    std::uint32_t count{};
+    int winner_index{-1};
+    BenchmarkSummaryEntry entries[kMaxBenchmarkResults]{};
+};
 struct Snapshot {
     Settings desired{};
     std::uint64_t revision{1};
@@ -367,6 +410,8 @@ bool reset_to_defaults() noexcept;
 bool initialize_user_configuration() noexcept;
 bool write_configuration_sections(const std::filesystem::path& path, std::string_view sections) noexcept;
 bool benchmark_enabled() noexcept; // controller/UI only; never called by frame sampling
+BenchmarkResultsSnapshot benchmark_results() noexcept;
+bool apply_benchmark_result(std::size_t index) noexcept;
 
 constexpr int generation_ui_index(int mode) noexcept { return mode==4 ? 1 : mode==3 ? 2 : mode==1 ? 3 : mode==2 ? 4 : 0; }
 constexpr int generation_from_ui(int index) noexcept { return index==1 ? 4 : index==2 ? 3 : index==3 ? 1 : index==4 ? 2 : 0; }

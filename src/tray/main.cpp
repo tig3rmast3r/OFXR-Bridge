@@ -68,7 +68,6 @@ enum MenuCommand : UINT {
     precompile_rife = 113,
     steamvr_queue_separate = 93,
     steamvr_queue_shared = 94,
-    toggle_benchmark_mode = 96,
     pacing_auto = 97,
     pacing_vdxr = 110,
     pacing_steamvr = 111,
@@ -1112,12 +1111,6 @@ void append_legacy_pacing_menu(HMENU menu,const AppState& state,bool advanced) {
     }
 }
 
-void append_benchmark_menu(HMENU menu,bool advanced) {
-    if(!advanced)return;
-    AppendMenuW(menu,MF_STRING | (xrfg::autonomous::benchmark_enabled() ? MF_CHECKED : MF_UNCHECKED),
-        toggle_benchmark_mode,L"Enable benchmarks");
-}
-
 void show_context_menu(AppState& state) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -1135,7 +1128,6 @@ void show_context_menu(AppState& state) {
         toggle_crash_debug,L"Crash debug (restart game)");
     if(!state.crash_debug_status.empty())
         AppendMenuW(menu,MF_STRING | MF_GRAYED,0,state.crash_debug_status.c_str());
-    append_benchmark_menu(menu,xrfg::autonomous::snapshot().desired.advanced_mode);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, open_logs, L"Open folder");
     AppendMenuW(menu, MF_STRING, show_about, L"About");
@@ -1147,23 +1139,6 @@ void show_context_menu(AppState& state) {
     PostMessageW(state.window, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
-}
-
-[[nodiscard]] bool set_benchmark_preference(const std::filesystem::path& ini, bool enabled, std::wstring* error) {
-    if(enabled && !GetPrivateProfileIntW(L"ofxr",L"AdvancedMode",0,ini.c_str())) {
-        if(error)*error=L"Benchmarks require Advanced Mode.";
-        return false;
-    }
-    if(!xrfg::autonomous::write_configuration_sections(ini,
-        enabled ? "[benchmark]\nenabled=1\n" : "[benchmark]\nenabled=0\n")) {
-        if(error)*error=L"Could not save benchmark mode in ofxr-bridge.ini.";
-        return false;
-    }
-    if(!enabled) {
-        xrfg::autonomous::stop_benchmark();
-        xrfg::autonomous::tick_benchmark(); // retire the sampler lease immediately
-    }
-    return true;
 }
 
 [[nodiscard]] bool set_pacing_preference(AppState& state,xrfg::standalone::RuntimePacing pacing,std::wstring* error) {
@@ -1391,13 +1366,6 @@ void handle_command(AppState& state, UINT command) {
         }
         std::wstring error;if(!begin_rife_operation(state,false,&error,false,true))show_error(state.window,error);
         break;
-    }
-    case toggle_benchmark_mode: {
-        if(!xrfg::autonomous::snapshot().desired.advanced_mode)return;
-        std::wstring error;
-        if(!set_benchmark_preference(state.settings_path,!xrfg::autonomous::benchmark_enabled(),&error))
-            show_error(state.window,error);
-        return;
     }
     case toggle_crash_debug: {
         const bool previous=state.settings.crash_debug;

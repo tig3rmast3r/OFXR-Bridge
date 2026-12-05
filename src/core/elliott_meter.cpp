@@ -328,7 +328,7 @@ std::string elliott_benchmark_text(const autonomous::Snapshot& state,std::uint64
     const auto& b=state.benchmark;
     if(!state.connected || !b.game_pid || b.game_pid!=state.runtime.process_id)return {};
     if(b.phase==autonomous::BenchmarkPhase::complete) {
-        if(state.desired.afw_only && state.runtime.pacing_mode!=autonomous::kAfwOnlyPacingMode)
+        if(autonomous::reconstruction_source(state.runtime) && state.desired.afw_only && state.runtime.pacing_mode!=autonomous::kAfwOnlyPacingMode)
             return "Tests complete | restart game: Frame Reconstruction only";
         return "Tests complete";
     }
@@ -337,8 +337,9 @@ std::string elliott_benchmark_text(const autonomous::Snapshot& state,std::uint64
     if(b.phase==autonomous::BenchmarkPhase::applying) {
         std::snprintf(text,sizeof(text),"Test %u/%u | applying settings",b.index+1,b.count);
     } else {
+        const auto duration=autonomous::benchmark_duration_ms(true);
         const auto elapsed=now_ms>=b.started_ms ? now_ms-b.started_ms : 0;
-        const double left=double(autonomous::kBenchmarkDurationMs-std::min(elapsed,autonomous::kBenchmarkDurationMs))/1000.0;
+        const double left=double(duration-std::min(elapsed,duration))/1000.0;
         std::snprintf(text,sizeof(text),"Test %u/%u | %s | %.1fs left",b.index+1,b.count,
             elapsed<autonomous::kBenchmarkSettleMs ? "settling" : "measuring",left);
     }

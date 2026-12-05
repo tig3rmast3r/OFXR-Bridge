@@ -607,39 +607,39 @@ void offline_preset() {
 }
 void automatic_buttons() {
     require(WritePrivateProfileStringW(L"benchmark",L"enabled",L"1",configuration_path().c_str()),"enable benchmark GUI fixture in single INI");
-    // Factory Auto pick is ON since V663. This click test exercises OFF->ON.
     auto initial=snapshot().desired;initial.advanced_mode=true;initial.independent_pacing=true;initial.ofr_enabled=false;initial.afw_mode=3;initial.benchmark_auto_pick=false;
     require(request(initial),"explicit unchecked state for auto-pick interaction fixture");
-    RuntimeStatus runtime{};runtime.sessions=1;runtime.luke_detected=true;
+    RuntimeStatus runtime{};runtime.sessions=1;runtime.luke_detected=true;runtime.gpu_vendor=0x10de;
     runtime.steamvr_runtime=true;runtime.vdxr_legacy=false;runtime.pacing_mode=kIndependentPacingMode;
     runtime.rife_max_multiplier=4;runtime.dlssg_preset_request=3;runtime.applied_revision=snapshot().revision;report_runtime(runtime);
     const auto prior=snapshot().desired;
     Context tray({690,900},false);tray.draw();tray.draw();tray.select_tab("Tests");tray.draw(true);
-    for(const auto label:{"Without vectors","Complete","Luke Ross"})
-        require(tray.rendered_text.find(label)!=std::string::npos,"All automatic controls are in Tests");
-    require(tray.rendered_text.find("Open benchmark folder")==std::string::npos,"shared settings no longer opens shell folders");
-    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos &&
-        tray.rendered_text.find("Up to 14 tests")!=std::string::npos &&
+    // When Luke Ross is attached, Tests auto-selects AER mode with AER + OSR available.
+    for(const auto label:{"AER without vectors","AER complete","AER + OSR"})
+        require(tray.rendered_text.find(label)!=std::string::npos,"AER automatic controls appear when Luke Ross is attached");
+    require(tray.rendered_text.find("Up to 5 tests")!=std::string::npos &&
+        tray.rendered_text.find("Up to 11 tests")!=std::string::npos &&
         tray.rendered_text.find("Up to 25 tests")!=std::string::npos,
-        "SteamVR Display describes exhaustive Independent matrix");
+        "AER mode describes compact AER and AER+OSR matrices");
     tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
-    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "Display button starts the actual SteamVR optical matrix");
+    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==5,
+        "AER without-vectors button starts its 5-test matrix");
     tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     require(snapshot().benchmark.phase==BenchmarkPhase::stopped && snapshot().desired==prior,"Display Stop restores original settings");
+    // Switch manually to Stereo mode and verify Stereo suites.
+    tray.choose("Benchmark mode",0,"Stereo","/Tests_");tray.draw(true);
+    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos && tray.rendered_text.find("Up to 14 tests")!=std::string::npos,
+        "Stereo mode describes 7/14 Independent matrices");
+    tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
+    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
+        "Stereo without-vectors button starts its 7-test matrix");
+    tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     runtime.steamvr_runtime=false;runtime.vdxr_runtime=true;runtime.vdxr_legacy=true;report_runtime(runtime);tray.draw(true);
     require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos && tray.rendered_text.find("Up to 14 tests")!=std::string::npos,
-        "VDXR Display describes the Independent suite");
+        "VDXR uses the same Independent suite");
     tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
     require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "VDXR uses the same Independent matrix");
-    tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
-    runtime.vdxr_legacy=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);tray.draw(true);
-    require(tray.rendered_text.find("Up to 7 tests")!=std::string::npos,
-        "opt-in VDXR exposes the full comparison in the actual Display surface");
-    tray.activate("/Tests_","###Tests without vectors");tray.draw();tray.draw();
-    require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,
-        "VDXR Display button starts only Independent candidates");
+        "VDXR starts only Independent candidates");
     tray.activate("/Tests_","###Stop tests");tray.draw();tray.draw();
     auto simple=snapshot().desired;simple.advanced_mode=false;require(request(simple),"return to basic UI policy");
     require(simple.afw_mode!=0,"reconstruction stays on for the Advanced check");
@@ -668,13 +668,12 @@ void automatic_buttons() {
     require(snapshot().desired.preset==1&&snapshot().desired.scale==1,
         "visible Basic flow quality and size publish their selected values");
 
-    tray.widgets.section=6;basic_headset.widgets.section=6;
+    tray.widgets.section=7;basic_headset.widgets.section=7;
     tray.draw(true);basic_headset.draw(true);
     require(tray.widgets.section==0 && basic_headset.widgets.section==0,"Basic cannot retain the hidden Tests page");
     require(tray.rendered_text.find("Without vectors")==std::string::npos &&
         basic_headset.rendered_text.find("Without vectors")==std::string::npos && !benchmark_enabled(),
         "Basic hides and disables benchmark controls even with a saved enabled preference");
-
 }
 } // namespace
 
@@ -759,26 +758,36 @@ void independent_benchmark_widgets() {
         require(request(settings),"Independent benchmark widget setup");settings=snapshot().desired;
         RuntimeStatus runtime{};runtime.process_id=GetCurrentProcessId();runtime.sessions=1;
         runtime.steamvr_runtime=true;runtime.vdxr_legacy=false;runtime.pacing_mode=kIndependentPacingMode;
-        runtime.luke_detected=true;runtime.rife_max_multiplier=4;runtime.dlssg_max_multiplier=4;report_runtime(runtime);
+        runtime.gpu_vendor=0x10de;runtime.rife_max_multiplier=4;runtime.dlssg_max_multiplier=4;report_runtime(runtime);
         Context view({compact?1024.f:690.f,1400},compact);view.draw();view.select_tab("Tests");view.draw(true);
-        require(view.rendered_text.find("Up to 7 tests")!=std::string::npos && view.rendered_text.find("Up to 14 tests")!=std::string::npos,"desktop/VR show Independent counts rather than legacy35/59/42");
+        // Standard stereo game defaults to Stereo mode (7 / 14).
+        require(view.rendered_text.find("Up to 7 tests")!=std::string::npos && view.rendered_text.find("Up to 14 tests")!=std::string::npos,"desktop/VR show Stereo Independent counts");
         view.activate("/Tests_","###Tests without vectors");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,"Independent without-vectors button starts its actual compact plan");
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==7,"Stereo without-vectors button starts its compact plan");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
         require(snapshot().desired==settings,"Independent widget Stop restores exact preferences");
         runtime.dlssg_max_multiplier=2;report_runtime(runtime);view.draw(true);
         require(view.rendered_text.find("Up to 12 tests")!=std::string::npos,"known DLSS-G cap removes duplicate stereo modes from displayed count");
-        settings.ofr_enabled=true;require(request(settings),"raw AER benchmark widgets");report_runtime(runtime);view.draw();view.draw(true);
-        require(view.rendered_text.find("Up to 5 tests")!=std::string::npos && view.rendered_text.find("Up to 11 tests")!=std::string::npos,"AER shows its two/four-only compact matrices");
+        // Switch to AER mode manually (e.g. Mutar / generic AER) -> 5 / 11 tests.
+        view.choose("Benchmark mode",1,"AER (Luke / UEVR / Mutar)","/Tests_");view.draw(true);
+        require(view.rendered_text.find("Up to 5 tests")!=std::string::npos && view.rendered_text.find("Up to 11 tests")!=std::string::npos,"AER mode shows 2X/4X compact matrices");
         view.activate("/Tests_","###Complete tests");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==11 && snapshot().desired.afw_mode==0,"AER Complete starts even in Luke and keeps reconstruction disabled");
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==11 && snapshot().desired.afw_mode==0,"AER Complete starts with reconstruction disabled");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
-        require(view.rendered_text.find("Up to 25 tests")!=std::string::npos,"combined Luke suite count includes OSR and rawAER");
-        view.activate("/Tests_","###Test Luke Ross");view.draw();view.draw();
-        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==25 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"Luke starts OSR even when saved mode isAER");
+        // Attach Luke Ross -> AER + OSR offers 25 tests.
+        runtime.luke_detected=true;report_runtime(runtime);view.draw(true);
+        require(view.rendered_text.find("Up to 25 tests")!=std::string::npos,"combined Luke Ross AER+OSR suite count includes OSR and raw AER");
+        view.activate("/Tests_","###Test AER OSR");view.draw();view.draw();
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==25 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"AER+OSR starts OSR even when saved mode is raw AER");
+        view.activate("/Tests_","###Stop tests");view.draw();view.draw();
+        // Attach UEVR Alternating/AFR -> AER + OSR unlocks with 31 tests (includes OSR+Hybrid).
+        runtime.luke_detected=false;runtime.uevr_osr=true;report_runtime(runtime);view.draw(true);
+        require(view.rendered_text.find("Up to 31 tests")!=std::string::npos,"UEVR AFR unlocks AER+OSR suite including OSR+Hybrid");
+        view.activate("/Tests_","###Test AER OSR");view.draw();view.draw();
+        require(benchmark_active(snapshot().benchmark) && snapshot().benchmark.count==31 && !snapshot().desired.ofr_enabled && snapshot().desired.afw_mode==3,"UEVR AFR runs AER+OSR suite");
         view.activate("/Tests_","###Stop tests");view.draw();view.draw();
         view.activate("/Tests_","How tests work");view.draw();view.draw(true);
-        require(view.rendered_text.find("10 seconds per configuration")!=std::string::npos && view.rendered_text.find("every supported 3X and 4X configuration")!=std::string::npos,"desktop/VR describe exhaustive Independent duration and tiers");
+        require(view.rendered_text.find("10 seconds per configuration")!=std::string::npos && view.rendered_text.find("Fail-fast skips unavailable routes")!=std::string::npos,"desktop/VR describe 10s duration and fail-fast");
         require(view.rendered_text.find("Framework and Director:")==std::string::npos && view.rendered_text.find("7.5 seconds per configuration")==std::string::npos,"Independent help omits legacy plan/timing");
     }
     require(request(original),"restore after Independent benchmark widgets");
@@ -1169,14 +1178,12 @@ void radeon_routes() {
 
 void release_040_widgets() {
     require(initialize_user_configuration(),"create new default configuration");
-    require(GetPrivateProfileIntW(L"benchmark",L"enabled",-1,global_configuration_path().c_str())==0,"fresh configuration disables benchmarks");
     Settings settings;settings.enabled=true;settings.backend=1;settings.afw_mode=0;
     require(request(settings),"seed release0.4 UI");
-    require(WritePrivateProfileStringW(L"benchmark",L"enabled",L"1",global_configuration_path().c_str()),"old saved enabled benchmark preference");
     require(!benchmark_enabled() && !start_benchmark(false,false),"Basic blocks even direct benchmark requests");
     for(bool compact:{false,true}) {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
-        view.widgets.section=6;view.draw();view.draw(true);
+        view.widgets.section=7;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
         require(view.rendered_text.find("0.4.0")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
@@ -1207,7 +1214,7 @@ void release_040_widgets() {
     auto advanced=snapshot().desired;advanced.advanced_mode=true;require(request(advanced),"enable Advanced");
     require(benchmark_enabled(),"Advanced can use saved explicit benchmark preference");
     Context view({1024,768},true);view.draw();view.select_tab("Tests");view.draw(true);
-    require(view.widgets.section==6 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
+    require(view.widgets.section==7 && view.rendered_text.find("Without vectors")!=std::string::npos,"Advanced retains Tests");
     advanced.advanced_mode=false;require(request(advanced),"leave Advanced");view.draw();
     require(!benchmark_enabled() && view.widgets.section==0,"live policy change hides Tests and disables benchmark execution");
 }

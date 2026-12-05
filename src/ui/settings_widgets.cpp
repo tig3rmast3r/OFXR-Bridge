@@ -501,7 +501,8 @@ constexpr Help kHelpCounter{"Counter type","Fixed corners, or Elliottate's meter
 constexpr Help kHelpJson{"Export status.json","Provides live status to other apps or mods that need it, such as autoFPS for MSFS 2024. Keeps FPS and latency readings active when all panels are closed."};
 constexpr Help kHelpLogging{"Diagnostic logging","Writes flight logs. Can be switched during the current game session."};
 constexpr Help kHelpAuto{"Auto pick best one","On completion, keeps the best valid result instead of restoring your settings."};
-constexpr Help kHelpSuite{"Automatic tests","7.5 seconds per configuration. Close the menu and keep the same test scene. Stop restores your settings."};
+constexpr Help kHelpStopAtRefresh{"Stop once refresh is reached","Skips remaining 3X and 4X tests as soon as a 2X (or OSR-only) test locks full headset refresh. Turn off for an exhaustive 2X/3X/4X comparison."};
+constexpr Help kHelpSuite{"Automatic tests","10 seconds per configuration (2.5 s settling + 7.5 s measured). Close the menu and keep the same test scene. Stop restores your settings."};
 constexpr Help kHelpOutput{"Output FPS","SteamVR uses compositor presents. VDXR and Pimax OpenXR use successful content submissions to the native runtime. Empty or failed submissions are excluded. Native OpenXR acceptance does not measure physical headset scanout."};
 constexpr Help kHelpLukeOutput{"New submitted FPS","Distinct new images accepted by the OpenXR runtime per second; held images and repeats excluded. This measures delivery to the runtime, not physical headset scanout. N/A only when source identity is unavailable."};
 constexpr Help kHelpReal{"Real","Successfully submitted real frames. Luke OFXR counter preserved; AFW-only held source identities are excluded."};
@@ -1733,8 +1734,17 @@ bool suite(Panel& p,const char* name,const char* id,std::size_t count,bool disab
     ImGui::BeginGroup();
     ImGui::TextUnformatted(name);
     {
-        const int minutes=std::max(1,int(std::ceil(double(count)*double(kBenchmarkDurationMs)/60000.0)));
-        char detail[64];std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d min",count,minutes);
+        char detail[64];
+        if(!count) {
+            std::snprintf(detail,sizeof(detail),"No routes selected");
+        } else {
+            const int seconds=int(count*(kBenchmarkDurationMs/1000));
+            if(seconds<60)std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d s",count,seconds);
+            else {
+                const int minutes=std::max(1,int(std::ceil(double(seconds)/60.0)));
+                std::snprintf(detail,sizeof(detail),"Up to %zu tests, about %d min",count,minutes);
+            }
+        }
         FaceScope scope(face_sans,p.m.label);
         ImGui::TextDisabled("%s",detail);
     }
@@ -1742,18 +1752,107 @@ bool suite(Panel& p,const char* name,const char* id,std::size_t count,bool disab
     ImGui::PopStyleVar();
     label_help(p,kHelpSuite,position,{position.x+width-button,position.y+height});
     ImGui::SetCursorScreenPos({position.x+width-button-8,position.y+8});
-    ImGui::BeginDisabled(disabled);
-    if(disabled) {
+    const bool off=disabled || !count;
+    ImGui::BeginDisabled(off);
+    if(off) {
         ImGui::PushStyleColor(ImGuiCol_Button,IM_COL32_BLACK_TRANS);
         ImGui::PushStyleColor(ImGuiCol_Text,p.c.muted);
     }
     const bool run=ImGui::Button(id,ImVec2(button,p.m.control));
-    if(disabled)ImGui::PopStyleColor(2);
+    if(off)ImGui::PopStyleColor(2);
     ImGui::EndDisabled();
     hover_help(p,kHelpSuite);
     ImGui::SetCursorScreenPos({position.x,position.y+height});
     ImGui::Dummy(ImVec2(0,0));
     return run;
+}
+
+bool check_rife_installed_cached(SettingsWidgetState& ui) {
+    if(!ui.bench_rife_checked) {
+        ui.bench_rife_checked=true;
+        try {
+            wchar_t override_path[32768]{};
+            GetPrivateProfileStringW(L"tray",L"rife_runtime_dir",L"",override_path,32768,
+                global_configuration_path().c_str());
+            const auto root=*override_path ? std::filesystem::path(override_path) : xrfg::managed_rife_runtime();
+            ui.bench_rife_installed=!xrfg::available_rife_models(root).empty();
+        } catch(...) { ui.bench_rife_installed=false; }
+    }
+    return ui.bench_rife_installed;
+}
+
+void benchmark_results_table(Panel& p,bool active) {
+    const auto results=benchmark_results();
+    if(!results.count)return;
+    group_title(p,"Results");
+    if(!p.ui.bench_apply_status.empty())reason(p,p.ui.bench_apply_status.c_str());
+    constexpr ImGuiTableFlags flags=ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_SizingStretchProp;
+    if(!ImGui::BeginTable("##BenchmarkResultsTable",5,flags))return;
+    ImGui::TableSetupColumn("Route",ImGuiTableColumnFlags_WidthStretch,2.6F);
+    ImGui::TableSetupColumn("FPS",ImGuiTableColumnFlags_WidthStretch,1.3F);
+    ImGui::TableSetupColumn("Latency",ImGuiTableColumnFlags_WidthStretch,1.0F);
+    ImGui::TableSetupColumn("VRAM",ImGuiTableColumnFlags_WidthStretch,0.9F);
+    ImGui::TableSetupColumn("Status / Action",ImGuiTableColumnFlags_WidthStretch,1.6F);
+    ImGui::TableHeadersRow();
+    for(std::uint32_t i=0;i<results.count && i<kMaxBenchmarkResults;++i) {
+        const auto& e=results.entries[i];
+        ImGui::TableNextRow();
+        ImGui::PushID(int(i));
+        ImGui::TableSetColumnIndex(0);
+        if(e.winner) {
+            ImGui::PushStyleColor(ImGuiCol_Text,p.c.ok);
+            ImGui::TextUnformatted(e.label);
+            ImGui::PopStyleColor();
+        } else if(!e.valid) {
+            ImGui::TextDisabled("%s",e.label);
+        } else {
+            ImGui::TextUnformatted(e.label);
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        if(e.valid) {
+            char buf[48];
+            std::snprintf(buf,sizeof(buf),"%.1f (%.0f-%.0f)%s",e.fps_mean,e.fps_min,e.fps_max,e.estimated?"*":"");
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(2);
+        if(e.valid) {
+            char buf[40];
+            if(e.cadence_valid && e.jitter_ms>=0)
+                std::snprintf(buf,sizeof(buf),"%.1f ms (±%.1f)",e.latency_ms,e.jitter_ms);
+            else
+                std::snprintf(buf,sizeof(buf),"%.1f ms",e.latency_ms);
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(3);
+        if(e.vram_mib>0) {
+            char buf[24];
+            if(e.vram_mib>=1024.0)std::snprintf(buf,sizeof(buf),"%.2f GiB",e.vram_mib/1024.0);
+            else std::snprintf(buf,sizeof(buf),"%.0f MiB",e.vram_mib);
+            ImGui::TextUnformatted(buf);
+        } else ImGui::TextDisabled("N/A");
+
+        ImGui::TableSetColumnIndex(4);
+        if(e.valid) {
+            ImGui::BeginDisabled(active);
+            const char* btn=e.winner ? "Best / Apply" : "Apply";
+            if(ImGui::SmallButton(btn)) {
+                if(apply_benchmark_result(i)) {
+                    p.ui.bench_apply_status=std::string("Applied: ")+e.label;
+                    synchronize_settings_widgets(p.ui,snapshot());
+                } else {
+                    p.ui.bench_apply_status="Could not apply selected configuration.";
+                }
+            }
+            ImGui::EndDisabled();
+        } else {
+            ImGui::TextDisabled("%s",e.status[0] ? e.status : "incomplete");
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
 }
 
 bool tests(Panel& p) {
@@ -1762,19 +1861,22 @@ bool tests(Panel& p) {
     auto& draft=ui.draft;
     const auto& state=p.state;
     bool changed=false;
-    title(p,"Tests");
-    const bool permitted=benchmark_enabled();
     const bool active=benchmark_active(state.benchmark);
-    if(!permitted)notice(p,Tone::warn,"Benchmarks disabled. Enable benchmarks in the tray to enable sampling and these buttons.");
-    else if(!state.connected)notice(p,Tone::idle,"Start a game to run tests.");
+    title(p,"Tests");
+    if(!state.connected)notice(p,Tone::idle,"Start a game to run tests.");
+
     if(active) {
         const auto& b=state.benchmark;
         const auto remaining=b.started_ms && GetTickCount64()>=b.started_ms
-            ? std::max(0.0,double(benchmark_duration_ms(state.runtime.pacing_mode==kIndependentPacingMode))/1000.0-double(GetTickCount64()-b.started_ms)/1000.0)
-            : double(benchmark_duration_ms(state.runtime.pacing_mode==kIndependentPacingMode))/1000.0;
-        char line[192];
-        std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s)",b.index+1,b.count,b.label,
-            b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining);
+            ? std::max(0.0,double(kBenchmarkDurationMs)/1000.0-double(GetTickCount64()-b.started_ms)/1000.0)
+            : double(kBenchmarkDurationMs)/1000.0;
+        char line[224];
+        if(b.skipped)
+            std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s | %u skipped)",b.index+1,b.count,b.label,
+                b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining,b.skipped);
+        else
+            std::snprintf(line,sizeof(line),"%u / %u: %s (%s, %.1f s)",b.index+1,b.count,b.label,
+                b.phase==BenchmarkPhase::applying ? "applying" : "running",remaining);
         ImGui::TextUnformatted(line);
         const auto position=ImGui::GetCursorScreenPos();
         const float width=ImGui::GetContentRegionAvail().x,share=b.count ? float(b.index+1)/float(b.count) : 0;
@@ -1786,36 +1888,129 @@ bool tests(Panel& p) {
     }
     if(state.benchmark.message[0])reason(p,state.benchmark.message);
     if(state.benchmark.csv_path[0]) reason(p,(std::string("CSV: ")+state.benchmark.csv_path).c_str());
-    const bool modern=pacing_comparison_runtime(state.runtime);
+
+    const auto vendor=xrfg::settings_gpu_vendor(state);
+    const bool radeon=xrfg::radeon_gpu(vendor);
     const bool independent=draft.independent_pacing;
-    const bool aer=independent && draft.ofr_enabled;
+    const bool has_osr=state.connected && reconstruction_source(state.runtime);
+    const bool uevr_osr=state.connected && state.runtime.uevr_osr;
+    const bool dlss_detected=state.connected && state.runtime.upscaler_evaluations>0 &&
+        state.runtime.upscaler_motion && state.runtime.upscaler_depth;
+    const bool rife_installed=check_rife_installed_cached(ui) || (state.connected && state.runtime.rife_execution_active);
     const bool route_pending=state.connected && ((state.runtime.pacing_mode==kIndependentPacingMode)!=independent);
+
+    if(!ui.bench_mode_manual) {
+        const bool want_aer=(has_osr || draft.ofr_enabled);
+        ui.bench_options.mode=want_aer ? BenchmarkMode::aer : BenchmarkMode::stereo;
+        if(!ui.bench_mode_initialized) {
+            ui.bench_mode_initialized=true;
+            ui.bench_options.include_osr=has_osr;
+        }
+    }
+
     if(route_pending)notice(p,Tone::warn,"Restart the game to apply the selected delivery route before running tests.");
-    if(draft.ofr_enabled && !independent)notice(p,Tone::idle,"Turn AER framegen off before running the ordinary benchmark suites.");
     if(!independent)notice(p,Tone::idle,"Benchmarks require Independent pacing. Select it and restart the game.");
-    if(aer)notice(p,Tone::idle,"Without vectors and Complete retain AER 2X/4X. Luke Ross also tests OSR with reconstruction enabled.");
-    const bool locked=active||!permitted||!state.connected||!independent||(draft.ofr_enabled && !independent)||route_pending||state.runtime.afw_only_session;
-    const auto count=[&](bool full,bool luke) {
-        return benchmark_execution_plan(full,luke,modern,draft.advanced_mode,state.runtime.eye_long_side,
-            state.connected?state.runtime.rife_max_multiplier:4,draft.rife_resolution,true,aer,state.runtime.dlssg_max_multiplier).size();
+    if(state.connected && state.runtime.afw_only_session)
+        notice(p,Tone::warn,"Frame Reconstruction only is active. Disable it in Reconstruction and restart the game to run tests.");
+
+    // Mode selector: Stereo vs AER (supports Luke Ross, UEVR AFR, and Mutar / generic AER).
+    group_title(p,"Mode");
+    int mode_idx=ui.bench_options.mode==BenchmarkMode::aer ? 1 : 0;
+    constexpr Help mode_help{"Test mode","Stereo tests normal stereo frame generation (2X/3X/4X). AER tests Alternate-Eye Rendering (AER Frame Gen 2X/4X, plus OSR comparison when Luke Ross or UEVR AFR is detected)."};
+    if(segmented(p,"Rendering","Benchmark mode",mode_idx,{{"Stereo"},{"AER (Luke / UEVR / Mutar)"}},mode_help,active)) {
+        ui.bench_options.mode=mode_idx==1 ? BenchmarkMode::aer : BenchmarkMode::stereo;
+        ui.bench_mode_manual=true;
+        if(mode_idx==1 && has_osr)ui.bench_options.include_osr=true;
+    }
+    const bool aer_mode=(ui.bench_options.mode==BenchmarkMode::aer);
+    if(state.connected) {
+        const char* source_text=state.runtime.luke_detected ? "Detected: Luke Ross (OSR + AER available)"
+            : state.runtime.uevr_osr ? "Detected: UEVR Alternating/AFR (OSR + AER available)"
+            : aer_mode ? "Mode: Generic AER (e.g. Mutar mods — AER Frame Gen 2X/4X)"
+            : "Mode: Standard Stereo";
+        reason(p,source_text);
+        if(has_osr && !aer_mode)
+            notice(p,Tone::warn,"An alternate-eye mod (Luke Ross / UEVR AFR) is attached. Switch to AER mode unless you specifically want to test Stereo.");
+        if(!dlss_detected)
+            reason(p,"Native DLSS guides not observed — Hybrid, DLSS-G and FSR will fail-fast skip if DLSS is off.");
+        if(!rife_installed)
+            reason(p,"RIFE runtime not detected — RIFE trials will skip automatically (or uncheck RIFE in Customize tests).");
+    }
+
+    const bool locked=active||!state.connected||!independent||route_pending||state.runtime.afw_only_session;
+    const unsigned rife_max=state.connected ? state.runtime.rife_max_multiplier : 4;
+    const unsigned dlssg_max=state.connected ? state.runtime.dlssg_max_multiplier : 0;
+    const auto count_for=[&](const BenchmarkOptions& opts) {
+        return benchmark_execution_plan(opts,draft.rife_resolution,vendor,uevr_osr,has_osr,rife_max,dlssg_max).size();
     };
-    group_title(p,"Suites");
-    const bool optical=suite(p,"Without vectors","Run###Tests without vectors",count(false,false),locked);
-    const bool complete=suite(p,"Complete","Run###Complete tests",count(true,false),locked);
-    const bool luke=suite(p,"Luke Ross","Run###Test Luke Ross",count(false,true),locked||!state.runtime.luke_detected);
-    if(optical || complete || luke) {
+
+    const bool stop_refresh=ui.bench_options.stop_at_refresh;
+    const auto opt_preset=benchmark_preset_optical(aer_mode,stop_refresh);
+    const auto comp_preset=benchmark_preset_complete(aer_mode,stop_refresh);
+    const auto aer_osr_preset=benchmark_preset_aer_osr(has_osr,true,stop_refresh);
+
+    group_title(p,"Presets");
+    std::optional<BenchmarkOptions> launch;
+    if(!aer_mode) {
+        if(suite(p,"Without vectors","Run###Tests without vectors",count_for(opt_preset),locked))
+            launch=opt_preset;
+        if(suite(p,"Complete","Run###Complete tests",count_for(comp_preset),locked))
+            launch=comp_preset;
+    } else {
+        if(suite(p,"AER without vectors","Run###Tests without vectors",count_for(opt_preset),locked))
+            launch=opt_preset;
+        if(suite(p,"AER complete","Run###Complete tests",count_for(comp_preset),locked))
+            launch=comp_preset;
+        if(suite(p,"AER + OSR (Luke Ross / UEVR AFR)","Run###Test AER OSR",has_osr ? count_for(aer_osr_preset) : 0,locked||!has_osr))
+            launch=aer_osr_preset;
+    }
+
+    // Custom test builder for fast targeted A/B runs.
+    if(disclosure(p,"Customize tests",radeon ? "Radeon (FidelityFX)" : "")) {
+        auto& co=ui.bench_options;
+        toggle_row(p,"OpticalFlow","Bench OpticalFlow",co.include_optical,{},active);
+        toggle_row(p,"RIFE","Bench RIFE",co.include_rife,{},active);
+        toggle_row(p,"Hybrid (needs DLSS)","Bench Hybrid",co.include_hybrid,{},active);
+        if(!radeon) toggle_row(p,"DLSS-G (needs DLSS)","Bench DLSS-G",co.include_dlssg,{},active);
+        else co.include_dlssg=false;
+        toggle_row(p,"FSR 3.1 (needs DLSS)","Bench FSR",co.include_fsr,{},active);
+        if(aer_mode) {
+            toggle_row(p,"OSR Normal & Faster (Luke / UEVR)","Bench OSR",co.include_osr,
+                {"OSR tests","Tests OSR Normal and Faster alone and combined with frame generation. Requires Luke Ross or UEVR AFR."},active||!has_osr);
+        }
+        if(!radeon) {
+            toggle_row(p,"Also include FidelityFX","Bench FidelityFX",co.include_fidelityfx,
+                {"Include FidelityFX","Adds FidelityFX OpticalFlow / Hybrid alongside NVIDIA engines on NVIDIA GPUs."},active);
+        } else {
+            reason(p,"Radeon GPU: OpticalFlow and Hybrid automatically use FidelityFX.");
+        }
+        if(!aer_mode || (co.include_osr && has_osr))
+            toggle_row(p,"Include 3X","Bench 3X",co.include_3x,{},active);
+        toggle_row(p,"Include 4X","Bench 4X",co.include_4x,{},active);
+        if(suite(p,"Run custom selection","Run###Run custom tests",count_for(co),locked))
+            launch=co;
+        disclosure_end();
+    }
+
+    if(launch) {
+        ui.bench_apply_status.clear();
         ui.dirty|=changed;finish_settings_widget_edits(ui);
-        if(!ui.dirty) static_cast<void>(start_benchmark(complete,luke));
+        if(!ui.dirty) static_cast<void>(start_benchmark(*launch));
         synchronize_settings_widgets(ui,snapshot());changed=false;
     }
+
+    group_title(p,"Options");
     changed|=toggle_row(p,"Auto pick best one","Auto pick best one",draft.benchmark_auto_pick,kHelpAuto,active);
+    toggle_row(p,"Stop once refresh is reached","Stop once refresh is reached",ui.bench_options.stop_at_refresh,kHelpStopAtRefresh,active);
+
+    benchmark_results_table(p,active);
+
     if(disclosure(p,"How tests work","")) {
         reason(p,"10 seconds per configuration: 2.5 seconds settling, then 7.5 seconds measured. Compilation and route setup finish before this interval. Diagnostic logging can remain off.");
-        reason(p,"Independent only, without legacy pacing combinations. FidelityFX and AFW are excluded. Hybrid is tested with native vectors, including AER, and excluded with OSR.");
-        reason(p,"Without vectors tests OpticalFlow NVIDIA and RIFE. Complete also tests supported Hybrid NVIDIA, DLSS-G and FSR configurations. These suites retain the stereo/AER mode selected before starting.");
-        reason(p,"Luke Ross tests OSR normal and faster, alone or with OpticalFlow NVIDIA and RIFE, then raw AER with OpticalFlow NVIDIA, RIFE, Hybrid NVIDIA, DLSS-G and FSR. One RIFE Quality is captured before the suite.");
-        reason(p,"All 2X candidates finish first, followed by every supported 3X and 4X configuration, even after reaching headset refresh. AER skips 3X. Unsupported or unavailable configurations remain n.a. in CSV.");
-        reason(p,"Close the menu and keep the same test scene. Stop restores original settings. Completion restores them unless Auto pick best one selects a valid result. Memory is sampled once near the end of each trial. Tests keep the startup DLSS-G preset and never change its NVIDIA profile. A is the initial preference; changing presets requires restarting the game.");
+        reason(p,"Independent pacing only. Stereo tests normal stereo 2X/3X/4X. AER tests AER Frame Gen (2X/4X, for Luke Ross, UEVR AFR and Mutar mods) and compares OSR Normal/Faster when Luke Ross or UEVR AFR is attached.");
+        reason(p,"Without vectors tests OpticalFlow and RIFE. Complete adds Hybrid, DLSS-G and FSR. On Radeon GPUs, OpticalFlow and Hybrid use FidelityFX automatically. Your chosen RIFE model and quality are preserved.");
+        reason(p,"Fail-fast skips unavailable routes (missing DLSS guides, RIFE errors, unsupported multi-frame) instead of waiting out the full 10 seconds or aborting the suite. Enable 'Stop once refresh is reached' to skip 3X/4X once 2X locks headset Hz.");
+        reason(p,"Close the menu and keep the same test scene. Stop restores original settings. Completion restores them unless Auto pick best one selects a valid result, and you can apply any completed row from the Results table.");
         disclosure_end();
     }
     return changed;
@@ -2146,7 +2341,7 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         live=state.connected && state.runtime.logging_active;
         return draft.diagnostics ? "On" : "Off";
     default:
-        return benchmark_active(state.benchmark) ? "Running" : benchmark_enabled() ? "Ready" : "Off in tray";
+        return benchmark_active(state.benchmark) ? "Running" : "Ready";
     }
 }
 

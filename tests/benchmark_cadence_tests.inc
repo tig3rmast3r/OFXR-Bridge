@@ -27,14 +27,15 @@ void cadence_choice_rules() {
     DeliveryCadenceLog log;BenchmarkCadenceSamples lost;
     for(int i=0;i<30;++i)log.record(i*11'111'111LL);
     lost.observe(log.snapshot(29*11'111'111LL),1,322,0);
-    for(int i=30;i<220;++i)log.record(i*11'111'111LL);
-    lost.observe(log.snapshot(219*11'111'111LL),1,2433,0);
+    const int overflow_end=30+int(kDeliveryBatchSize)+60;
+    for(int i=30;i<overflow_end;++i)log.record(i*11'111'111LL);
+    lost.observe(log.snapshot((overflow_end-1)*11'111'111LL),1,unsigned((overflow_end-1)*11.111),0);
     check(!lost.stats(90).valid,"missing batches cannot masquerade as stable cadence");
-    BenchmarkCadenceSamples changed;changed.observe(log.snapshot(219*11'111'111LL),1,2433,0);
-    changed.observe(log.snapshot(219*11'111'111LL),2,2433,0);
+    BenchmarkCadenceSamples changed;changed.observe(log.snapshot((overflow_end-1)*11'111'111LL),1,unsigned((overflow_end-1)*11.111),0);
+    changed.observe(log.snapshot((overflow_end-1)*11'111'111LL),2,unsigned((overflow_end-1)*11.111),0);
     check(!changed.stats(90).valid,"mixed timing sources are not compared as one trace");
-    BenchmarkCadenceSamples reset;reset.observe(log.snapshot(219*11'111'111LL),1,2433,0);
-    log.record(0);reset.observe(log.snapshot(2'500'000'000LL),1,2500,0);
+    BenchmarkCadenceSamples reset;reset.observe(log.snapshot((overflow_end-1)*11'111'111LL),1,unsigned((overflow_end-1)*11.111),0);
+    log.record(0);reset.observe(log.snapshot(5'000'000'000LL),1,5000,0);
     check(!reset.stats(90).valid,"reordered or reset confirmations invalidate the trace");
     DeliveryCadenceLog warm;BenchmarkCadenceSamples after_warm;
     for(int i=0;i<=270;++i) {

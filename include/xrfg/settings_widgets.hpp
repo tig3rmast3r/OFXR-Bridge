@@ -33,6 +33,12 @@ struct SettingsWidgetState {
     realvr_resolution::Report lr_report;
     bool lr_enabled{}, lr_save_failed{};
     double reset_armed_until{}; // Reset defaults needs a second click before this ImGui time
+    BenchmarkOptions bench_options{};
+    bool bench_mode_initialized{};
+    bool bench_mode_manual{};
+    bool bench_rife_checked{};
+    bool bench_rife_installed{};
+    std::string bench_apply_status;
     const char* help_title{}; // help for what is hovered or focused this frame
     const char* help_body{};
     const char* footer_help_title{}; // from the headset footer, which draws after the panel
