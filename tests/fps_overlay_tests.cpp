@@ -136,6 +136,13 @@ int main(int argc, char** argv) {
         require(metadata != markers && markers != both && metadata != both &&
             std::count(both.begin(), both.end(), 0xffffffffu) > 0,
             "the corner overlay identifies metadata, markers, or both separately");
+        auto mult_fixed = snapshot; mult_fixed.frame_multiplier = 3;
+        auto mult_auto = snapshot; mult_auto.frame_multiplier = 3; mult_auto.auto_multiplier_active = true;
+        const auto m_fixed = rasterize_fps_overlay(240, 120, mult_fixed, false);
+        const auto m_auto = rasterize_fps_overlay(240, 120, mult_auto, false);
+        require(m_fixed != green && m_auto != m_fixed &&
+            std::count(m_auto.begin(), m_auto.end(), 0xffffffffu) > 0,
+            "the corner overlay renders fixed and Auto FG multipliers");
         const auto bgra = rasterize_fps_overlay(240, 120, inactive, true);
         require(std::count(bgra.begin(), bgra.end(), 0xffff5050u) > 100, "BGRA color order");
         // Exact oracle: the whole minimal image must contain only the digits 90.

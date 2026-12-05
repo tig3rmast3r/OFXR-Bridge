@@ -364,7 +364,10 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const bool aer_requested=state.desired.ofr_enabled && state.desired.enabled;
     const bool optional_ready=(!state.desired.nr_enabled || (fresh && r.nr_running) || nr_model_missing) &&
         (aer_requested || !autonomous::reconstruction_source(r) || state.desired.afw_mode==0 || (fresh && r.afw_running));
-    const bool ofxr_active=m.generating && state.desired.enabled && autonomous::interface_generation_active(state) && !r.provider_error;
+    const bool auto_passthrough_1x=state.desired.enabled && !aer_requested &&
+        r.auto_multiplier_active && r.frame_multiplier==1 &&
+        r.generation_state==autonomous::GenerationState::ready && !r.provider_error;
+    const bool ofxr_active=(m.generating || auto_passthrough_1x) && state.desired.enabled && autonomous::interface_generation_active(state) && !r.provider_error;
     const bool rife_error=state.desired.enabled && state.desired.frame_generation==4 && r.rife_error;
     const bool aer_active=autonomous::interface_aer_active(state,now_ms);
     const bool foveated_only_active=!state.desired.enabled && state.desired.foveated_enabled &&
@@ -448,8 +451,19 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const auto gpu=autonomous::interface_gpu_text(state,now_ms);
     const auto gpu_memory=vram+"  "+gpu;
     const auto cpu=autonomous::interface_cpu_text(state,now_ms);
-    const int header_status_scale=status.size()>24 ? 1 : body;
-    const int status_x=w-margin-8*header_status_scale*int(status.size());
+    std::string header_status(status);
+    if ((ofxr_active || (aer_requested && aer_active)) &&
+        r.frame_multiplier >= 1 && r.frame_multiplier <= 4) {
+        char mult_buf[16]{};
+        if (r.auto_multiplier_active) {
+            std::snprintf(mult_buf, sizeof(mult_buf), " Auto %dX", r.frame_multiplier);
+        } else {
+            std::snprintf(mult_buf, sizeof(mult_buf), " %dX", r.frame_multiplier);
+        }
+        header_status += mult_buf;
+    }
+    const int header_status_scale=header_status.size()>24 ? 1 : body;
+    const int status_x=w-margin-8*header_status_scale*int(header_status.size());
     const int gpu_left=margin+8*body*10+16; // title plus gap
     const int gpu_available=status_x-16-gpu_left;
     const int resource_columns=int(vram.size()+2+std::max(gpu.size(),cpu.size()));
@@ -459,7 +473,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     // Both wide-meter placements use this raster: CPU sits below GPU without
     // moving the FPS/timing rows or changing the quad's dimensions.
     c.text(resource_x+8*gpu_scale*int(vram.size()+2),28,cpu,gpu_scale,PanelTone::dim);
-    c.text(w-margin-8*header_status_scale*int(status.size()),18,status,header_status_scale,
+    c.text(w-margin-8*header_status_scale*int(header_status.size()),18,header_status,header_status_scale,
         optimizing ? PanelTone::warn : tone);
     c.rule(margin,w-margin,50,2);
     for(int i=0;i<int(std::size(numbers));++i){

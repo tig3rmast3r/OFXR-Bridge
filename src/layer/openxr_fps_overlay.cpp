@@ -1206,6 +1206,15 @@ struct OpenXrFpsOverlay::Impl {
             const auto ui_state = autonomous::snapshot();
             const auto& rt = ui_state.runtime;
             const auto& ds = ui_state.desired;
+            if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 4) {
+                const bool auto_1x = !ds.ofr_enabled && rt.auto_multiplier_active &&
+                    rt.frame_multiplier == 1 && rt.generation_state == autonomous::GenerationState::ready;
+                if (snapshot.active || auto_1x) {
+                    snapshot.frame_multiplier = static_cast<unsigned>(rt.frame_multiplier);
+                    snapshot.auto_multiplier_active = rt.auto_multiplier_active;
+                    if (auto_1x) snapshot.active = true;
+                }
+            }
             if (ds.foveated_enabled && rt.foveated_active) {
                 const float fallback_frame_ms = (snapshot.real_fps > 1.0f) ? (1000.0f / snapshot.real_fps) : 0.0f;
                 const auto gain = foveated::compute_foveated_gain(

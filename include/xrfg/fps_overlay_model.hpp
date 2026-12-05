@@ -27,6 +27,8 @@ struct FpsSnapshot {
     bool foveated_active{};
     int foveated_gain_pct{};
     bool foveated_gain_is_fps{};
+    unsigned frame_multiplier{};
+    bool auto_multiplier_active{};
 };
 
 // Caller serializes access. Fixed storage, monotonic wall-clock measurements;

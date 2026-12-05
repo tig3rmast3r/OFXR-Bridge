@@ -179,21 +179,49 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
     const std::string_view source = snapshot.eye_identity_source == EyeIdentitySource::metadata ? "META"
         : snapshot.eye_identity_source == EyeIdentitySource::pixel_markers ? "PIX"
         : snapshot.eye_identity_source == EyeIdentitySource::both ? "BOTH" : "";
-    char fov_buf[12]{};
+    char mult_buf[8]{};
+    std::string_view mult_badge;
+    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 4U) {
+        const int n = snapshot.auto_multiplier_active
+            ? std::snprintf(mult_buf, sizeof(mult_buf), "A%uX", snapshot.frame_multiplier)
+            : std::snprintf(mult_buf, sizeof(mult_buf), "%uX", snapshot.frame_multiplier);
+        if (n > 0) mult_badge = {mult_buf, static_cast<std::size_t>(n)};
+    }
+    char fov_buf[20]{};
     std::string_view fov_badge;
     if (snapshot.foveated_active) {
         const int pct = std::clamp(snapshot.foveated_gain_pct, -99, 199);
         int n = 0;
         if (snapshot.foveated_gain_is_fps) {
-            n = std::snprintf(fov_buf, sizeof(fov_buf), "%+d%%", pct);
+            n = mult_badge.empty()
+                ? std::snprintf(fov_buf, sizeof(fov_buf), "%+d%%", pct)
+                : std::snprintf(fov_buf, sizeof(fov_buf), "%s %+d%%", mult_buf, pct);
         } else {
-            n = std::snprintf(fov_buf, sizeof(fov_buf), "F%s%d%%", pct >= 0 ? "-" : "+", std::abs(pct));
+            n = mult_badge.empty()
+                ? std::snprintf(fov_buf, sizeof(fov_buf), "F%s%d%%", pct >= 0 ? "-" : "+", std::abs(pct))
+                : std::snprintf(fov_buf, sizeof(fov_buf), "%s F%s%d%%", mult_buf, pct >= 0 ? "-" : "+", std::abs(pct));
         }
         if (n > 0) fov_badge = {fov_buf, static_cast<std::size_t>(n)};
     }
-    const std::string_view sub_line = !fov_badge.empty() ? fov_badge : source;
-    const auto label_scale = sub_line.empty() ? 0u : std::max(1u, scale / 2);
-    const auto main_scale = !fov_badge.empty() && height < (7 * scale + 9 * label_scale + 4)
+    char sub_buf[20]{};
+    std::string_view sub_line;
+    if (!fov_badge.empty()) {
+        sub_line = fov_badge;
+    } else if (!mult_badge.empty() && !source.empty()) {
+        const int n = std::snprintf(sub_buf, sizeof(sub_buf), "%s %.*s",
+            mult_buf, static_cast<int>(source.size()), source.data());
+        if (n > 0) sub_line = {sub_buf, static_cast<std::size_t>(n)};
+    } else if (!mult_badge.empty()) {
+        sub_line = mult_badge;
+    } else {
+        sub_line = source;
+    }
+    auto label_scale = sub_line.empty() ? 0u : std::max(1u, scale / 2);
+    while (label_scale > 1u &&
+           (static_cast<unsigned>(sub_line.size()) * 6 - 1) * label_scale + (fov_badge.empty() ? 0u : label_scale * 4) > width) {
+        --label_scale;
+    }
+    const auto main_scale = !sub_line.empty() && height < (7 * scale + 9 * label_scale + 4)
         ? std::max(1u, (height - 9 * label_scale - 4) / 7) : scale;
     const auto top = (height - 7 * main_scale - (label_scale ? 8 * label_scale + 2 : 0)) / 2;
     const auto draw = [&](std::string_view line, unsigned line_top, unsigned size, std::uint32_t ink) {
@@ -241,7 +269,7 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
             }
             draw(fov_badge, sub_top, label_scale, positive ? color(110, 255, 200) : color(255, 205, 96));
         } else {
-            draw(source, sub_top, label_scale, color(255, 255, 255));
+            draw(sub_line, sub_top, label_scale, color(255, 255, 255));
         }
     }
     return pixels;
