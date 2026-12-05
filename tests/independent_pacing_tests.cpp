@@ -629,6 +629,20 @@ int main(){
   for(int i=0;i<500;++i){const auto at=clock.claim(late,p,factor);check(at>=late && at<=late+p*factor*2);}
   clock.reset();check(clock.claim(late,p,1)==late);
  }
+ {
+  // 11ns period rounding jitter (11,111,100 <-> 11,111,111) must not reset phase,
+  // and stepping 4X -> 3X must re-anchor smoothly instead of emitting a zero-wait burst.
+  xrfg::IndependentSourceClock clock;
+  const long long t0=clock.claim(1'000'000'000LL,11'111'111LL,3);
+  const long long t1=clock.claim(t0+14'000'000LL,11'111'100LL,3);
+  check(t1==t0+33'333'333LL);
+  const long long t2=clock.claim(t1+14'000'000LL,11'111'111LL,3);
+  check(t2==t1+33'333'300LL);
+  xrfg::IndependentSourceClock trans;
+  const long long a0=trans.claim(1'000'000'000LL,11'111'111LL,4);
+  const long long a1=trans.claim(a0+14'000'000LL,11'111'111LL,3);
+  check(a1==a0+33'333'333LL);
+ }
  const long long p=11'111'111,base=1'000'000'000;
  check(xrfg::independent_first_deadline(base,p,base)==base+p);
  check(xrfg::independent_first_deadline(base+1,p,base)==base+2*p);

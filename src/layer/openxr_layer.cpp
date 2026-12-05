@@ -20903,7 +20903,9 @@ XrResult layer_end_frame_impl(
         bool menu_enabled{}, ofr_enabled{}, paired{}, stereo{};
         void arm(const SessionState& s) noexcept {
             if (!independent_smooth_cpu_active(s)) return;
-            const auto raw_period = s.history_capture_wait_period.load(std::memory_order_relaxed);
+            const auto load_period = s.private_runtime ? s.private_runtime->independent_load().period : 0;
+            const auto raw_period = load_period >= 2'000'000 && load_period <= 50'000'000
+                ? load_period : s.history_capture_wait_period.load(std::memory_order_relaxed);
             physical = std::clamp<std::int64_t>(raw_period > 0 ? raw_period : 11'111'111, 2'000'000, 50'000'000);
             const bool aer_double = s.nvidia_options.ofr &&
                 xrfg::embedded::snapshot().desired.independent_aer_double &&

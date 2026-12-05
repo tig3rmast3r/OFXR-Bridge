@@ -12,7 +12,22 @@ public:
     std::int64_t claim(std::int64_t now,std::int64_t physical,unsigned divisor) noexcept {
         physical=std::clamp<std::int64_t>(physical,2'000'000,50'000'000);
         const auto interval=physical*std::clamp(divisor,1U,4U);
-        if(interval_!=interval || !next_){interval_=interval;next_=now;}
+        if(!next_) {
+            interval_=interval;next_=now;
+        } else if(interval_!=interval) {
+            const auto diff=interval>interval_?interval-interval_:interval_-interval;
+            if(diff<=physical/20) {
+                // Sub-millisecond rounding jitter (e.g. 11,111,100 vs 11,111,111 ns):
+                // keep the established phase intact.
+                interval_=interval;
+            } else {
+                // Real multiplier/refresh transition (e.g. Auto 4X -> 3X): re-anchor
+                // smoothly from the previous slot instead of bursting at `now`.
+                const auto prev_anchor=next_-interval_;
+                interval_=interval;
+                next_=std::max(now,prev_anchor+interval_);
+            }
+        }
         if(now>next_+interval/4 || next_>now+interval*2)next_=now;
         const auto target=std::max(now,next_);next_+=interval;return target;
     }
@@ -38,9 +53,11 @@ public:
     bool observe(std::int64_t now,std::int64_t period,std::uint64_t good,
                  std::int64_t window=500'000'000) noexcept {
         if(period<=0 || now<=0){reset();return false;}
-        if(period_!=period || !last_ || now<=last_ || now-last_>period*8) {
+        const auto period_diff=period_>period?period_-period:period-period_;
+        if(!period_ || period_diff>period/20 || !last_ || now<=last_ || now-last_>period*8) {
             reset();period_=period;started_=last_=now;return false;
         }
+        period_=period;
         last_=now;good_+=good;
         const auto elapsed=now-started_;
         if(elapsed>=window) {
@@ -297,12 +314,15 @@ public:
         const bool paired=head && divisor==2 && !split_aer && !stereo_recovery;
         const bool stereo=stereo_recovery && divisor>=2 && !split_aer && !paired;
         const bool one_ready=split_aer || stereo;
-        if(period_!=physical || split_aer_!=split_aer || paired_head_mode_!=paired || stereo_mode_!=stereo ||
+        const auto period_diff=period_>physical?period_-physical:physical-period_;
+        if(!period_ || period_diff>physical/20 || split_aer_!=split_aer || paired_head_mode_!=paired || stereo_mode_!=stereo ||
             (stereo && stereo_divisor_!=divisor) ||
             delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_) {
             reset();period_=physical;split_aer_=split_aer;
             paired_head_mode_=paired;stereo_mode_=stereo;stereo_divisor_=stereo?divisor:0;
             if(paired)last_head_=head->entered;
+        } else {
+            period_=physical;
         }
         if(last_ && now<=last_)return 0;
         const auto elapsed=last_?now-last_:0;last_=now;
