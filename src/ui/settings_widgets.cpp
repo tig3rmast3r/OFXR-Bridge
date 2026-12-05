@@ -707,7 +707,7 @@ bool generation(Panel& p) {
         const int idx=generation_ui_index(mode);
         if(no_vectors&&!routes[idx].disabled) {routes[idx].tag="No DLSS";routes[idx].warn=true;}
     }
-    if(reconstruction_source(state.runtime) && draft.afw_mode!=0 && !draft.ofr_enabled) {
+    if(state.connected && reconstruction_source(state.runtime) && draft.afw_mode!=0 && !draft.ofr_enabled) {
         for(int mode:{2,1}) {
             const int idx=generation_ui_index(mode);
             routes[idx].disabled=true;routes[idx].warn=false;routes[idx].tag="Unavailable with OSR/AFW";
@@ -729,7 +729,7 @@ bool generation(Panel& p) {
     const bool djules=!draft.independent_pacing && draft.frame_generation==0 && draft.backend==3;
     const bool dlssg=draft.frame_generation==2;
     const bool fsr=draft.frame_generation==1;
-    const bool auto_eligible=auto_multiplier_route(draft) && !reconstruction_source(state.runtime);
+    const bool auto_eligible=auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session));
     constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (Independent pacing only; disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
     constexpr Help kHelpAutoAllow1x{"Allow 1X (passthrough)","Start at 1X and drop to warm native passthrough (no generated frames) when native FPS can hold headset Hz. When off, Auto starts at 2X and stays between 2X and Max."};
     constexpr Help kHelpAutoMax{"Max multiplier","Highest multiplier Auto is allowed to step up to when frame time exceeds the headset budget."};
@@ -2361,7 +2361,7 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
-        if(draft.auto_multiplier && auto_multiplier_route(draft) && !reconstruction_source(state.runtime)) {
+        if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
             if(state.connected && state.runtime.auto_multiplier_active)
                 text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,4U))+"X)";
             else text+=" Auto";

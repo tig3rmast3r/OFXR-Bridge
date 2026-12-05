@@ -61,7 +61,7 @@ inline void apply_runtime_settings() {
     auto latched_settings = s;
     latched_settings.independent_pacing = independent;
     e.rife_multiplier=runtime_multiplier(latched_settings);
-    const bool auto_eligible=independent && !s.ofr_enabled && !s.afw_only && s.frame_generation!=4;
+    const bool auto_eligible=independent && !s.ofr_enabled && s.frame_generation!=4;
     e.auto_multiplier=auto_eligible && s.auto_multiplier;
     e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
     e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,4);

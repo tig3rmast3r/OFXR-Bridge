@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 125101;
+constexpr std::uint32_t kAbi = 125201;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -390,7 +390,7 @@ bool optical_multiplier_route(const Settings& s) noexcept {
     return (s.frame_generation == 0 && (s.independent_pacing || s.backend != 3)) || s.frame_generation == 3;
 }
 bool auto_multiplier_route(const Settings& s) noexcept {
-    return s.independent_pacing && !s.ofr_enabled && !s.afw_only && s.frame_generation != 4;
+    return s.independent_pacing && !s.ofr_enabled && s.frame_generation != 4;
 }
 int generation_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return s.independent_pacing && (s.frame_generation==4?s.rife_multiplier:s.frame_multiplier)==4?4:2;

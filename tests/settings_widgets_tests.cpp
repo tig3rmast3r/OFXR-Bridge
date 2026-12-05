@@ -1211,6 +1211,20 @@ void release_040_widgets() {
         desired=snapshot().desired;desired.ofr_enabled=false;desired.afw_mode=0;require(request(desired),"restore normal stereo");
         runtime.luke_detected=false;runtime.afw_running=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);view.draw();
         view.choose("Frame generation",2,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
+        {
+            Snapshot stale_osr=snapshot();
+            stale_osr.connected=false;stale_osr.runtime.uevr_osr=true;
+            stale_osr.desired.enabled=true;stale_osr.desired.independent_pacing=true;
+            stale_osr.desired.ofr_enabled=false;stale_osr.desired.afw_only=true;
+            stale_osr.desired.frame_generation=3;
+            view.injected_snapshot=&stale_osr;view.draw();view.draw(true);
+            require(view.rendered_text.find("Auto")!=std::string::npos,
+                "stale afw_only and disconnected uevr_osr must not hide Auto multiplier");
+            stale_osr.connected=true;view.draw(true);
+            require(view.rendered_text.find("Auto")==std::string::npos,
+                "connected UEVR OSR session hides Auto multiplier");
+            view.injected_snapshot=nullptr;
+        }
         runtime.swapchains.other=7;runtime.swapchains.refused=2;runtime.swapchains.unassigned_native=1;
         report_runtime(runtime);view.draw(true);require(interface_status_text(snapshot()).find("swapchain")==std::string::npos,"irrelevant swapchains do not produce global warnings");
         desired=snapshot().desired;select_generation(desired,0,1);desired.afw_mode=0;require(request(desired),"restore optical for next surface");
