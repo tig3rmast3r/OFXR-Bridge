@@ -19,7 +19,7 @@ namespace xrfg::autonomous {
 struct GenerationPreferences {
     int motion_vectors{};
     int preset{1};
-    int scale{2};
+    int scale{3};
     bool backward{};
     int separate_synthesis{}; // legacy field, follows combined Lower VRAM
     int lower_vram{};
@@ -60,7 +60,7 @@ struct Settings {
     int pacing_priority{}; // 0 Low Latency (Default), 1 Smooth CPU (multi-threaded games only)
     bool increase_buffer{}; // Framework2->3; native SteamVR Director already uses3; Legacy unaffected
     int pacing_mode{1}; // 0 framework, 1 sole director, 2 framework + director
-    int backend{2}; // 0 FidelityFX, 1 NVIDIA reference, 2 NVIDIA new, 3 NVIDIA djules
+    int backend{0}; // 0 FidelityFX, 1 NVIDIA reference, 2 NVIDIA new, 3 NVIDIA djules
     int motion_vectors{1}; // 0 optical flow, 1 native game guides (default matches Hybrid)
     int rife_multiplier{2}; // experimental RIFE 2X/3X/4X
     int rife_resolution{18}; // Medium; inference presets10/15/18/21/25/30/36, native output unchanged
@@ -68,7 +68,7 @@ struct Settings {
     int frame_generation{3}; // 0 OFXR, 1 FSR 3, 2 native DLSS Frame Generation, 3 Hybrid (default), 4 RIFE
     int hybrid_backend{}; // Hybrid's own OFXR engine: 0 FidelityFX, 1 0.2.1, 2 0.3.0 (never 0.2.13)
     int preset{1}; // 0 slow, 1 medium, 2 fast
-    int scale{2}; // 0 full, 1 three-quarter, 2 half, 3 quarter, 4 fifth (RIFE only)
+    int scale{3}; // 0 full, 1 three-quarter, 2 half, 3 quarter, 4 fifth (RIFE only)
     bool backward{};
     int separate_synthesis{}; // legacy field, follows combined Lower VRAM
     int lower_vram{}; // checkbox: 0 off (default), 1 on

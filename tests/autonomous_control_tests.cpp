@@ -331,7 +331,7 @@ void codec() {
 void basic_defaults_policy() {
     using namespace xrfg::autonomous;
     Settings dirty;dirty.advanced_mode=true;dirty.profiles_initialized=true;
-    dirty.frame_generation=0;dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
+    dirty.frame_generation=0;dirty.backend=2;dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
     dirty.rife_model=2;dirty.r19_camera=true;dirty.afw_mode=2;dirty.afw_debug=true;
     dirty.afw_clear_before_warping=true;dirty.afw_ignore_motion_threshold=9;
     dirty.afw_depth_dilate_mode=2;dirty.afw_shading_rate=4;
@@ -357,7 +357,7 @@ void basic_defaults_policy() {
         "Basic retains controls still visible in normal mode");
     for(unsigned i=0;i<basic.generation_profiles.size();++i) {
         const auto& route=basic.generation_profiles[i];
-        require(route.preset==(i==2?0:1)&&route.scale==(i==7?5:(i<4||i==6)?3:2)&&!route.backward,
+        require(route.preset==(i==2?0:1)&&route.scale==(i==7?5:3)&&!route.backward,
             "inactive engine profiles cannot restore hidden nondefault flow settings");
         require(route.motion_vectors==(i>=4&&i<=6?1:0),"required native guides remain enabled only on their routes");
     }
@@ -369,15 +369,15 @@ void basic_defaults_policy() {
     require(off.afw_mode==0&&off.pacing_mode==0,"Basic preserves visible reconstruction Off and Framework choices");
     for(int mode:{0,1,2,3,4}) {
         auto selected=dirty;select_generation(selected,mode,2);
-        require(selected.preset==(mode==0?0:1)&&!selected.backward&&selected.scale==(mode==4?5:(mode==0||mode==3)?3:2),
+        require(selected.preset==(mode==0?0:1)&&!selected.backward&&selected.scale==(mode==4?5:3),
             "changing engine in Basic cannot resurrect inactive tuning");
         require(selected.motion_vectors==(mode>0&&mode<4?1:0),"FSR/DLSS-G/Hybrid retain required native vectors");
     }
 }
 void route_profiles() {
     using namespace xrfg::autonomous;
-    require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && parse_settings("").frame_generation==3,
-        "Hybrid is the default frame generation mode");
+    require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && Settings{}.backend==0 && Settings{}.hybrid_backend==0 && Settings{}.scale==3 && parse_settings("").frame_generation==3 && parse_settings("").backend==0 && parse_settings("").scale==3,
+        "Hybrid with FidelityFX and 25% optical flow resolution is the default");
     require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(2)==2 && generation_ui_index(1)==3 && generation_ui_index(4)==4,
         "Hybrid-first UI order preserves existing persisted generator IDs");
     require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==2 && generation_from_ui(3)==1 && generation_from_ui(4)==4,"UI selection maps to stable route IDs");
@@ -390,8 +390,8 @@ void route_profiles() {
     hybrid.hybrid_backend=3;hybrid=sanitize(hybrid);
     require(hybrid.hybrid_backend==2,"Hybrid never takes the 0.2.13 pacing route");
     Settings fresh;select_generation(fresh,3,0);
-    require(fresh.scale==2,"Basic Hybrid flow resolution defaults to50 percent");
-    auto older=parse_settings("[ofxr]\nframe_generation=3\nscale=2\n[route.hybrid]\nscale=2\n[route.ofxr_new]\nscale=1\n");
+    require(fresh.scale==3,"Basic Hybrid flow resolution defaults to 25 percent");
+    auto older=parse_settings("[ofxr]\nframe_generation=3\nscale=2\nhybrid_flow_revision=1\n[route.hybrid]\nscale=2\n[route.ofxr_new]\nscale=1\n");
     require(older.scale==2 && older.generation_profiles[6].scale==2 && older.generation_profiles[2].scale==1,
         "Basic retains visible Hybrid and inactive optical flow size choices");
     older.scale=2;older=parse_settings(serialize_settings(older));
@@ -535,7 +535,7 @@ void route_profiles() {
     require(!merged.triple_frame_gen && merged.lower_vram,
         "stale headset edits remain attached to the original DJ profile");
     const auto hostile = parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=0\nbackend=3\n[route.ofxr_djules]\nmotion_vectors=77\npreset=-99\nscale=nan\nnative_scale=999\n[route.dlssg]\nmotion_vectors=0\nnative_scale=-9\n");
-    require(hostile.motion_vectors == 1 && hostile.preset == 0 && hostile.scale == 2 &&
+    require(hostile.motion_vectors == 1 && hostile.preset == 0 && hostile.scale == 3 &&
         hostile.native_scale == 100 && hostile.generation_profiles[5].motion_vectors == 1 &&
         hostile.generation_profiles[5].native_scale == 25,
         "active and inactive route sections reject nonfinite values and clamp ranges");

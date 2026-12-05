@@ -41,7 +41,7 @@ int child(const std::filesystem::path& game,const std::wstring& mode,const std::
     if(mode==L"factory")check(first==factory && !first.nr_second_pass,"reset survives next process launch without resetting global UI preference");
     else if(mode==L"persisted")check(first.backend==3 && first.nr_second_pass && first.nr_intensity==.625F,
         "same game restores its second-pass choice and shared NR settings on restart");
-    else check(first.backend==1 && first.scale==3 && first.afw_only && first.advanced_mode && first.nr_second_pass,
+    else check(first.backend==1 && first.scale==1 && first.afw_only && first.advanced_mode && first.nr_second_pass,
         "new game inherits customized main settings including second NR pass");
     check(a::configuration_path()==a::game_configuration_path(game),"process bound to own game profile");
     {const auto global=a::global_configuration_path();a::ScopedConfigurationSelection selected(global);
@@ -85,8 +85,8 @@ int wmain(int argc,wchar_t** argv) {
         root=std::filesystem::temp_directory_path()/(L"ofxr-v637-profiles-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
         SetEnvironmentVariableW(L"OFXR_BRIDGE_PROFILE_DIR",root.c_str());
         check(a::initialize_user_configuration(),"initialize base configuration");
-        auto defaults=a::Settings{};check(!defaults.advanced_mode && !defaults.afw_only && defaults.frame_generation==3 && defaults.backend==2 && defaults.scale==2 && !defaults.nr_second_pass,"release factory defaults");
-        auto customized=defaults;customized.advanced_mode=true;customized.frame_generation=0;customized.backend=1;customized.scale=3;customized.afw_only=true;
+        auto defaults=a::Settings{};check(!defaults.advanced_mode && !defaults.afw_only && defaults.frame_generation==3 && defaults.backend==0 && defaults.hybrid_backend==0 && defaults.scale==3 && !defaults.nr_second_pass,"release factory defaults");
+        auto customized=defaults;customized.advanced_mode=true;customized.frame_generation=0;customized.backend=1;customized.scale=1;customized.afw_only=true;
         customized.nr_second_pass=true;
         check(a::request(customized),"customize desktop template");
         check(a::write_configuration_sections(a::global_configuration_path(),"[tray]\npacing=force_vdxr\ncrash_debug=1\n[benchmark]\nenabled=1\n[dlssg]\npreset=3\n"),"save global choices");
@@ -152,7 +152,7 @@ int wmain(int argc,wchar_t** argv) {
         {
             const auto global=a::global_configuration_path();
             {a::ScopedConfigurationSelection selected(global);auto settings=a::snapshot().desired;
-             settings.advanced_mode=true;settings.scale=3;check(a::request(settings),"enable Advanced for live suite restore fixture");}
+             settings.advanced_mode=true;settings.scale=1;check(a::request(settings),"enable Advanced for live suite restore fixture");}
             Child live(executable,L"LiveBench.exe",L"advanced-flip",suffix+L"-advanced-suite");
             auto saved=a::snapshot().desired;saved.pacing_mode=2;saved.scale=3;saved.r19_camera=true;
             check(a::request(saved)&&a::start_benchmark(false),"start a suite with saved Advanced choices");

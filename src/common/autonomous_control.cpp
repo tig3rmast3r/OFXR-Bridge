@@ -84,7 +84,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 125201;
+constexpr std::uint32_t kAbi = 125301;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -530,7 +530,7 @@ Settings sanitize(Settings value) noexcept {
     if (!value.profiles_initialized) {
         value.generation_profiles = {};
         value.generation_profiles[7].scale=5; // RIFE defaults to exact1/6 motion inference.
-        value.generation_profiles[6].scale=value.advanced_mode?3:2; // retain the existing Basic50% default
+        value.generation_profiles[6].scale=3; // Hybrid defaults to 25% flow resolution
     }
     value.profiles_initialized = true;
     value.generation_profiles[selected_profile(value)] = active_preferences(value);
@@ -662,7 +662,7 @@ Settings parse_settings(std::string_view text) {
     if(value.frame_generation==4 && !flat_scale_seen)value.scale=value.generation_profiles[7].scale;
     if(!hybrid_flow_revision_seen) {
         // The resolution Hybrid ran at, not the unused one its route held.
-        value.generation_profiles[6].scale=value.advanced_mode?3:2;
+        value.generation_profiles[6].scale=3;
         if(value.frame_generation==3)value.scale=value.generation_profiles[6].scale;
     }
     if(!pacing_seen && legacy_single_director>=0)value.pacing_mode=legacy_single_director?1:2;
