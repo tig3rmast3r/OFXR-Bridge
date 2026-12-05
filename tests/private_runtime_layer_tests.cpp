@@ -451,6 +451,23 @@ static int independent_source_admission_test() {
     xr_ok(wait_for_independent_source_budget(*state),"first source must bootstrap a re-enabled generator");
     state->presenter_active=true;
     check(wait_for_independent_source_budget(*state)==XR_ERROR_SESSION_NOT_RUNNING,"shutdown wakes source admission");
+    // Active-session presenter demotion (e.g. Theater Mode / loading bypass)
+    // must wake blocked source admission with XR_SUCCESS instead of
+    // XR_ERROR_SESSION_NOT_RUNNING, and must reset the source clock.
+    state->presenter_stop_requested=false;state->presenter_demoting=false;state->presenter_active=true;
+    state->synthesis_busy=true;state->independent_completion_busy=true;
+    {std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+     state->independent_source_clock.claim(1'000'000'000LL,11'111'111LL,3);
+     state->independent_source_clock.postpone(500'000'000LL);}
+    auto demoted=std::async(std::launch::async,[&]{return wait_for_independent_source_budget(*state);});
+    const bool demoted_blocked=demoted.wait_for(25ms)==std::future_status::timeout;
+    stop_continuous_presenter(state,false);
+    const bool demoted_resumed=demoted.wait_for(500ms)==std::future_status::ready;
+    check(demoted_blocked && demoted_resumed,"demotion must wake blocked source admission");
+    xr_ok(demoted.get(),"active-session presenter demotion must not return XR_ERROR_SESSION_NOT_RUNNING");
+    {std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+     check(state->independent_source_clock.claim(1'000'000'000LL,11'111'111LL,3)==1'000'000'000LL,
+         "presenter demotion must reset independent_source_clock");}
     std::puts("INDEPENDENT_SOURCE_BUDGET two unfinished batches; completed/native-held outputs ignored; GPU progress and FG-off release source PASS");
     return 0;
 }

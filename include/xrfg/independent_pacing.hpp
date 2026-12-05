@@ -13,7 +13,7 @@ public:
         physical=std::clamp<std::int64_t>(physical,2'000'000,50'000'000);
         const auto interval=physical*std::clamp(divisor,1U,4U);
         if(interval_!=interval || !next_){interval_=interval;next_=now;}
-        if(now>next_+interval/4)next_=now;
+        if(now>next_+interval/4 || next_>now+interval*2)next_=now;
         const auto target=std::max(now,next_);next_+=interval;return target;
     }
     void defer_to(std::int64_t at) noexcept {next_=std::max(next_,at+interval_);}

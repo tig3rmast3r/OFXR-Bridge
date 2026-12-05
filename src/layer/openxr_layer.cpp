@@ -1356,6 +1356,7 @@ struct SessionState {
     std::uint64_t presenter_frame_serial{};
     std::uint64_t application_served_serial{};
     bool presenter_stop_requested{};
+    bool presenter_demoting{};
     bool presenter_active{};
     XrSession handle{XR_NULL_HANDLE};
 };
@@ -3968,7 +3969,8 @@ void observe_application_frame_thread(SessionState& state, bool ending) noexcept
     std::shared_ptr<GeneratedFrameEndInfo> seed_frame = nullptr,
     bool preserve_virtual_timeline = false) noexcept;
 void stop_continuous_presenter(
-    const std::shared_ptr<SessionState>& state) noexcept;
+    const std::shared_ptr<SessionState>& state,
+    bool session_ending = true) noexcept;
 [[nodiscard]] bool continuous_presenter_active(
     const std::shared_ptr<SessionState>& state) noexcept;
 [[nodiscard]] bool three_slot_generation_session(
@@ -8133,7 +8135,7 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         // separate mutex; bounded polling also observes it without lock inversion.
         state.presenter_condition.wait_for(lock,std::chrono::milliseconds(state.private_runtime?1:5));
     }
-    const auto result=!generation_needed || !state.menu_enabled?XR_SUCCESS:
+    const auto result=!generation_needed || !state.menu_enabled || state.presenter_demoting?XR_SUCCESS:
         state.presenter_stop_requested?XR_ERROR_SESSION_NOT_RUNNING:state.presenter_failure;
     if(XR_SUCCEEDED(result))reserve();
     const auto after=work();
@@ -8282,12 +8284,6 @@ XrResult layer_wait_frame_impl(
             ? (state->ofr_delivery.load()==2?2U:1U)*(aer_double?2U:1U)
             : native_frame_multiplier(*state);
         const bool smooth_cpu=independent_smooth_cpu_active(*state);
-        std::int64_t target=0;
-        if(!smooth_cpu) {
-            const auto now=xrfg::interface_clock_ns();
-            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
-            target=state->independent_source_clock.claim(now,physical,divisor);
-        }
         // End owns a previously admitted source. It must be able to transfer
         // that credit to generation while the next pipelined Wait is full.
         const auto source_cushion=state->independent_source_cushion.load(std::memory_order_relaxed);
@@ -8295,7 +8291,18 @@ XrResult layer_wait_frame_impl(
         const auto admitted=wait_for_independent_source_budget(*state,divisor,&source_credit,state,source_cushion);
         frame_call_lock.lock();
         if(XR_FAILED(admitted))return admitted;
-        if(!smooth_cpu) {
+        if(!continuous_presenter_active(state)) {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
+        } else if(!smooth_cpu) {
+            std::int64_t target=0;
+            {
+                const auto now=xrfg::interface_clock_ns();
+                std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+                target=state->independent_source_clock.claim(now,physical,divisor);
+            }
             pace_independent_source_appointment(*state,&frame_call_lock,target,physical,divisor,
                 state->menu_enabled,state->nvidia_options.ofr,
                 independent_osr_optical_pair(*state),independent_stereo_recovery(*state));
@@ -8350,8 +8357,11 @@ XrResult layer_wait_frame_impl(
             for(;;) {
                 if(state->presenter_stop_requested || XR_FAILED(state->presenter_failure)) {
                     const auto failure=state->presenter_failure;
+                    const bool demoting=state->presenter_demoting;
                     lock.unlock();frame_call_lock.lock();
-                    return XR_FAILED(failure)?failure:XR_ERROR_SESSION_NOT_RUNNING;
+                    if(XR_FAILED(failure))return failure;
+                    if(demoting)break;
+                    return XR_ERROR_SESSION_NOT_RUNNING;
                 }
                 if(!state->three_slot_director)break;
                 const auto at=xrfg::NativeBatchAdmission::now();
@@ -12712,7 +12722,7 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
     bool preserve_virtual_timeline) noexcept {
     try {
         if (presenter_forbidden(*state) || djules_inline_runtime(*state)) return false;
-        std::scoped_lock lock(state->presenter_mutex);
+        std::unique_lock lock(state->presenter_mutex);
         if (state->presenter_active) {
             return true;
         }
@@ -12799,6 +12809,7 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         state->presenter_schedule_valid = false;
         state->presenter_display_period = 0;
         state->presenter_stop_requested = false;
+        state->presenter_demoting = false;
         state->presenter_active = true;
         if (ordinary_djules_route(*state) && state->vdxr_legacy)
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
@@ -12820,6 +12831,13 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         } else {
             state->presenter_thread = std::thread(continuous_presenter_main, state);
         }
+        lock.unlock();
+        {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
+        }
         return true;
     } catch (...) {
         {
@@ -12838,7 +12856,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
 }
 
 void stop_continuous_presenter(
-    const std::shared_ptr<SessionState>& state) noexcept {
+    const std::shared_ptr<SessionState>& state,
+    bool session_ending) noexcept {
     if (!state) {
         return;
     }
@@ -12846,6 +12865,9 @@ void stop_continuous_presenter(
         {
             std::unique_lock lock(state->presenter_mutex);
             if (!state->presenter_active) {
+                if (session_ending) {
+                    state->presenter_demoting = false;
+                }
                 return;
             }
             // Let a submission the application already handed over reach the
@@ -12858,6 +12880,7 @@ void stop_continuous_presenter(
                     return state->outstanding_presenter_submissions == 0 ||
                            XR_FAILED(state->presenter_failure);
                 }));
+            state->presenter_demoting = !session_ending;
             state->presenter_stop_requested = true;
             state->wake_source_admission_locked();
         }
@@ -12882,6 +12905,12 @@ void stop_continuous_presenter(
             state->presenter_frame_state_valid = false;
             state->presenter_last_frame.reset();
             state->presenter_pending_current_pair_sequence = 0;
+        }
+        {
+            std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            state->independent_source_clock.reset();
+            state->independent_source_phase.reset();
+            state->independent_source_cushion.store(0, std::memory_order_relaxed);
         }
         state->presenter_condition.notify_all();
     } catch (...) {
@@ -19739,7 +19768,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         // An optical route may have promoted before RIFE was selected. Its
         // borrowed 2X owner is not a hardware restriction on ordered outputs.
         // Drain/join it before validating and bootstrapping the native worker.
-        stop_continuous_presenter(state);
+        stop_continuous_presenter(state, /*session_ending=*/false);
         state->pipelined_presenter_mode=false;
         state->pipelined_presenter_start_requested=false;
         state->presenter_start_requested=false;
@@ -21194,7 +21223,7 @@ XrResult layer_end_frame_impl(
         if (XR_SUCCEEDED(result) && end_info)
             consume_application_frame(state, end_info->displayTime,
                 consume_in_submission_order, match_latest_by_submission);
-        stop_continuous_presenter(state);
+        stop_continuous_presenter(state, /*session_ending=*/false);
         clear_generation_continuity(state);
         return result;
     }
@@ -21314,7 +21343,7 @@ XrResult layer_end_frame_impl(
                 if (ordinary_djules_route(*state) && state->vdxr_legacy)
                     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
                         603,static_cast<std::uint64_t>(reason),state->presenter_restore_after_bypass?1:0,state->split_frame_loop?1:0);
-                stop_continuous_presenter(state);
+                stop_continuous_presenter(state, /*session_ending=*/false);
                 state->pipelined_presenter_start_requested = false;
                 state->presenter_start_requested = false;
                 if (pipelined_presenter_mode && !presenter_forbidden(*state)) {
@@ -22604,7 +22633,7 @@ XrResult layer_end_frame_impl(
                 xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
                     604,static_cast<std::uint64_t>(prepare_reason),0,state->split_frame_loop?1:0);
             state->presenter_restore_after_bypass=false;
-            stop_continuous_presenter(state);
+            stop_continuous_presenter(state, /*session_ending=*/false);
             std::scoped_lock lock(state->mutex);
             state->steamvr_throttled_wait_streak = 0;
             state->unpaced_wait_streak = 0;

@@ -624,6 +624,9 @@ int main(){
   auto late=clock.claim(previous+p*factor*5+123,p,factor);
   check(late==previous+p*factor*5+123);
   check(clock.claim(late+1,p,factor)==late+p*factor);
+  // Repeated unwaited claims (e.g. if a caller skipped sleeping) must never
+  // let next_ drift seconds ahead of wall-clock now.
+  for(int i=0;i<500;++i){const auto at=clock.claim(late,p,factor);check(at>=late && at<=late+p*factor*2);}
   clock.reset();check(clock.claim(late,p,1)==late);
  }
  const long long p=11'111'111,base=1'000'000'000;
