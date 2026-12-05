@@ -60,6 +60,9 @@ class D3D12NativeDlssG final {
                    const DlssMotionVectorSet *a_guides, const DlssMotionVectorSet *b_guides,
                    std::span<const Output> outputs, D3D12_RESOURCE_STATES release_state) noexcept;
     void reset() noexcept;
+    // Keep high-water-mark generated output textures allocated across dynamic
+    // Auto multiplier changes instead of retiring and reallocating every step.
+    void set_retain_outputs(bool retain) noexcept;
     void submitted(ID3D12Fence *completion, std::uint64_t value, std::uint64_t decision_value=0) noexcept;
     [[nodiscard]] Skip last_skip() const noexcept;
     [[nodiscard]] std::shared_ptr<D3D12NativeFrameResult> last_result() const noexcept;

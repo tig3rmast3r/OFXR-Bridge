@@ -3079,6 +3079,7 @@ struct D3D12FrameSynthesizer::Impl {
             result = native_dlss->initialize(device.Get(), queue.Get(), image_description, view_format,
                 nvidia_options.native_scale,allow_luke_guide_device_alias && nvidia_options.ofr);
             if (FAILED(result)) return result;
+            native_dlss->set_retain_outputs(nvidia_options.retain_native_outputs);
         }
         if (generation_mode == D3D12FrameGenerationMode::fsr3) {
             for (auto& generator : fsr_frame_generators) {

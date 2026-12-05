@@ -192,6 +192,7 @@ struct D3D12NvidiaOpticalFlowOptions {
     bool ofr{}; // AER reconstruction, using the ordinary optical-flow outputs
     bool ofr_swap{}; // newer logical eye: right by default, left when swapped
     bool rife_async{}; // dedicated producer/consumer queues only; owned FIFO work
+    bool retain_native_outputs{}; // keep DLSS-G output textures warm across Auto multiplier steps
 };
 
 // The fraction submit_pair actually generates at for the one it is given:

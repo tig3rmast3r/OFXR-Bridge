@@ -65,6 +65,9 @@ struct Control {
         settings.frame_generation = _wcsicmp(generation, L"fsr3") == 0 ? 1 : _wcsicmp(generation, L"dlss") == 0 ? 2 : 0;
         settings.rife_resolution=xrfg::rife_resolution_preset(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_resolution",18,ini().c_str())));
         settings.rife_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_multiplier",2,ini().c_str())),2,4);
+        settings.auto_multiplier=GetPrivateProfileIntW(L"ofxr",L"auto_multiplier",0,ini().c_str())!=0;
+        settings.auto_allow_1x=GetPrivateProfileIntW(L"ofxr",L"auto_allow_1x",0,ini().c_str())!=0;
+        settings.auto_max_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"auto_max_multiplier",4,ini().c_str())),2,4);
         settings.ofr=GetPrivateProfileIntW(L"experimental",L"ofr_enabled",0,ini().c_str())!=0;
         settings.ofr_backend=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experimental",L"ofr_backend",0,ini().c_str())),0,1);
         settings.ofr_scale=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experimental",L"ofr_scale",2,ini().c_str())),0,3);
@@ -150,6 +153,7 @@ bool request(Settings s) {
     if (s.pacing_mode < 0 || s.pacing_mode > 2 || s.backend < 0 || s.backend > 3 || s.preset < 0 || s.preset > 2 ||
         s.scale < 0 || s.scale > (s.rife_model>=0?6:3) || s.motion_vectors < 0 || s.motion_vectors > 1 ||
         s.frame_generation < 0 || s.frame_generation > 2 || s.rife_model < -1 || s.rife_model > 4 || s.rife_resolution!=xrfg::rife_resolution_preset(s.rife_resolution) || s.rife_multiplier<2 || s.rife_multiplier>4 ||
+        s.auto_max_multiplier < 2 || s.auto_max_multiplier > 4 ||
         s.native_scale < 25 || s.native_scale > 100 ||
         s.separate_synthesis < 0 || s.separate_synthesis > 1 || s.lower_vram < 0 || s.lower_vram > 1) return false;
     auto& c = control(); std::scoped_lock lock(c.mutex);
@@ -185,6 +189,9 @@ bool request(Settings s) {
     if (old.frame_generation != s.frame_generation) ok &= write(L"ofxr", L"frame_generation", s.frame_generation == 1 ? L"fsr3" : s.frame_generation == 2 ? L"dlss" : L"ofxr");
     if (old.hybrid != s.hybrid) ok &= write(L"ofxr",L"dlss_flow_hybrid",s.hybrid ? L"1" : L"0");
     if(old.rife_multiplier!=s.rife_multiplier){wchar_t value[16]{};swprintf_s(value,L"%d",s.rife_multiplier);ok &= write(L"ofxr",L"rife_multiplier",value);}
+    if(old.auto_multiplier!=s.auto_multiplier)ok &= write(L"ofxr",L"auto_multiplier",s.auto_multiplier?L"1":L"0");
+    if(old.auto_allow_1x!=s.auto_allow_1x)ok &= write(L"ofxr",L"auto_allow_1x",s.auto_allow_1x?L"1":L"0");
+    if(old.auto_max_multiplier!=s.auto_max_multiplier){wchar_t value[16]{};swprintf_s(value,L"%d",s.auto_max_multiplier);ok &= write(L"ofxr",L"auto_max_multiplier",value);}
     if(old.rife_resolution!=s.rife_resolution){wchar_t value[16]{};swprintf_s(value,L"%d",s.rife_resolution);ok &= write(L"ofxr",L"rife_resolution",value);}
     if(old.rife_model!=s.rife_model){wchar_t value[16]{};swprintf_s(value,L"%d",s.rife_model);ok &= write(L"ofxr",L"rife_model",value);}
     if (old.native_scale != s.native_scale) {

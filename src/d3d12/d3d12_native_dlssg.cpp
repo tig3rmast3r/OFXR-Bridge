@@ -638,6 +638,7 @@ struct D3D12NativeDlssG::Impl {
     std::vector<RetiredFeature> retired_features;
     std::array<EyeHistory, 2> eyes;
     bool shared_stereo{true};
+    bool retain_outputs{};
     UINT seam{kSeam};
     // The feature's resolution, in percent of each eye's, and how the
     // composed frame restores detail when that is below 100.
@@ -862,7 +863,7 @@ struct D3D12NativeDlssG::Impl {
     // Extra generated images exist only while 3X/4X asks for them; dropping
     // back to 2X retires excess outputs on the current GPU fence.
     HRESULT ensure_outputs(Feature &f, UINT count) {
-        if (count < f.outputs) {
+        if (count < f.outputs && !retain_outputs) {
             Feature excess{};
             for (UINT i = count; i < f.outputs; ++i) {
                 clear_cached_refs(f.generated[i].Get());
@@ -1360,6 +1361,13 @@ void D3D12NativeDlssG::reset() noexcept {
             e.serial = 0;
         }
     }
+#endif
+}
+void D3D12NativeDlssG::set_retain_outputs(bool retain) noexcept {
+#ifdef XRFG_NATIVE_DLSSG
+    if (impl_) impl_->retain_outputs = retain;
+#else
+    (void)retain;
 #endif
 }
 void D3D12NativeDlssG::submitted(ID3D12Fence *fence, std::uint64_t value, std::uint64_t decision_value) noexcept {

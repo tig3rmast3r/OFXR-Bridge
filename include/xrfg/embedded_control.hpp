@@ -33,6 +33,9 @@ struct Settings {
     unsigned native_scale{100};
     bool hybrid{};
     int rife_multiplier{2};
+    bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
+    bool auto_allow_1x{};   // Optional 1X warm passthrough floor
+    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is enabled
     int rife_resolution{18}; // Medium; RIFE-only motion inference preset
     int rife_model{-1}; // -1 ordinary routes; otherwise portable RIFE model
     bool operator==(const Settings&) const = default;

@@ -204,7 +204,6 @@ inline std::vector<BenchmarkStep> benchmark_export_plan(const BenchmarkOptions& 
     filter_radeon_benchmark_plan(steps, gpu_vendor);
     return steps;
 }
-
 // Convenience wrapper matching the prior signature (Independent-only).
 inline std::vector<BenchmarkStep> benchmark_independent_plan(bool full, bool aer_osr, int quality, bool aer,
     unsigned gpu_vendor = 0x10de, bool uevr_osr = false) {
@@ -220,6 +219,7 @@ inline Settings benchmark_settings(Settings saved, const BenchmarkStep& step) {
     if (step.generation == 3) saved.hybrid_backend = step.backend;
     saved.enabled = !step.disabled;
     saved.afw_only = false; // Never inherit a stale reconstruction-only flag into benchmark trials.
+    saved.auto_multiplier = false; // Benchmark trials evaluate fixed multipliers deterministically.
     saved.motion_vectors = (step.generation > 0 && step.generation < 4) ? 1 : 0;
     if (step.generation == 4) {
         // Keep the user's selected RIFE model instead of forcing 4.4.

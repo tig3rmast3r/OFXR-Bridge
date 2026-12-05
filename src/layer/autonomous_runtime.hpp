@@ -61,6 +61,10 @@ inline void apply_runtime_settings() {
     auto latched_settings = s;
     latched_settings.independent_pacing = independent;
     e.rife_multiplier=runtime_multiplier(latched_settings);
+    const bool auto_eligible=independent && !s.ofr_enabled && !s.afw_only && s.frame_generation!=4;
+    e.auto_multiplier=auto_eligible && s.auto_multiplier;
+    e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
+    e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,4);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
@@ -84,8 +88,9 @@ inline void apply_runtime_settings() {
     a.ofr=s.ofr_enabled;a.ofr_backend=s.ofr_backend;a.ofr_scale=s.ofr_scale;a.ofr_swap=s.ofr_swap;
     a.osr=s.luke_osr; a.osr_cover=s.luke_osr_cover; a.osr_trim=s.luke_osr_trim; a.osr_fill=s.luke_osr_fill;
     if (!embedded::request_afw(a)) return;
-    if (!embedded::set_djules_triple_frame_gen(s.triple_frame_gen&&!s.ofr_enabled)) return;
-    if (!embedded::set_djules_prefer_fps(s.prefer_fps || s.triple_frame_gen)) return;
+    const bool dlssg_auto_triple = e.auto_multiplier && s.frame_generation==2 && e.auto_max_multiplier>=3;
+    if (!embedded::set_djules_triple_frame_gen((dlssg_auto_triple || s.triple_frame_gen)&&!s.ofr_enabled)) return;
+    if (!embedded::set_djules_prefer_fps(s.prefer_fps || dlssg_auto_triple || s.triple_frame_gen)) return;
     if (!embedded::set_overlay_setting(s.overlay_enabled?s.overlay_position:0)) return;
     if (!embedded::set_logging_setting(s.diagnostics)) return;
     neural_rendering::Settings n{};
@@ -149,12 +154,13 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
-    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0) {
+    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false) {
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
     RuntimeStatus out{};out.rife_max_multiplier=rife_max_multiplier;
-    out.frame_multiplier=std::clamp(frame_multiplier,2U,4U);
+    out.frame_multiplier=std::clamp(frame_multiplier,1U,4U);
+    out.auto_multiplier_active=auto_multiplier_active;
     out.aer_input_warning=aer_input_warning;
     out.uevr_blocker_mask=uevr_blocker_mask;
     out.app_thread_model=app_thread_model;

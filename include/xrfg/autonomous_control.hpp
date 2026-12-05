@@ -27,6 +27,9 @@ struct GenerationPreferences {
     bool triple_frame_gen{};
     int native_scale{100};
     int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
+    bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
     bool operator==(const GenerationPreferences&) const = default;
 };
 constexpr std::size_t kGenerationProfileCount = 8; // four OFXR engines, FSR, DLSS-G, Hybrid, RIFE
@@ -70,6 +73,9 @@ struct Settings {
     bool triple_frame_gen{};
     int native_scale{100};
     int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
+    bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
     bool hybrid_depth_search{true}; // Hybrid: the game's depth keeps thin near surfaces (0.2 V505/V555)
     bool hybrid_hud_fix{}; // Hybrid: hold a HUD and cockpit instruments still (0.2 V559-V563, V573)
     int hybrid_hud_strength{50}; // Hybrid HUD fix detection strength, 0..100 (50 = default)
@@ -238,7 +244,7 @@ struct RuntimeStatus {
     unsigned independent_aer_double_state{};
     unsigned ofr_delivery{}; // 0 learning, 1 alternating, 2 paired.
     bool uevr_osr{}; // UEVR Alternating/AFR attached as OSR's eye source, as Luke Ross is
-    unsigned frame_multiplier{2}; // effective session output factor reported by the layer, not capability/request
+    unsigned frame_multiplier{2}; // effective session output factor (1..4) reported by the layer, not capability/request
     unsigned gpu_vendor{}; // actual rendering adapter PCI vendor from DXCore, never DXGI spoofing
     std::uint64_t pacing_expired{};
     std::int64_t pacing_allowance_ns{};
@@ -269,6 +275,7 @@ struct RuntimeStatus {
     float foveated_gaze_v{0.5F};
     char foveated_message[128]{};
     unsigned app_thread_model{}; // 0 unknown, 1 single-threaded, 2 multi-threaded
+    bool auto_multiplier_active{}; // true while Independent auto FG multiplier is governing this session
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
@@ -420,6 +427,8 @@ Settings sanitize(Settings value) noexcept;
 // OFXR's FidelityFX, 0.2.1 and 0.3.0 engines and Hybrid: the routes whose
 // frame_multiplier (2X-4X) applies. 0.2.13 and DLSS-G keep triple_frame_gen.
 [[nodiscard]] bool optical_multiplier_route(const Settings& s) noexcept;
+// Independent pacing routes eligible for Auto FG multiplier (excludes AER, OSR/AFW, RIFE and Serial pacing).
+[[nodiscard]] bool auto_multiplier_route(const Settings& s) noexcept;
 // The output multiplier the selected route asks for.
 [[nodiscard]] int generation_multiplier(const Settings& s) noexcept;
 // The multiplier the layer receives as rife_multiplier: RIFE's, OFXR/Hybrid's

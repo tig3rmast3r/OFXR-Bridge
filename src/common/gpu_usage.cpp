@@ -106,6 +106,7 @@ struct GpuUsageSampler::Impl {
     std::condition_variable changed;
     LUID adapter{};
     std::uint64_t requested_ms{};
+    std::uint64_t fast_poll_until_ms{};
     GpuUsageStatus cached{};
     CpuUsageStatus cpu_cached{};
     std::jthread worker;
@@ -132,14 +133,15 @@ struct GpuUsageSampler::Impl {
                 lock.lock();
                 cpu_cached=cpu_result;
                 if(same(adapter,wanted))cached=result;
-                changed.wait_for(lock,std::chrono::seconds(1),[&]{return stop.stop_requested() || !same(adapter,selected);});
+                const auto poll_ms = (fast_poll_until_ms > now) ? 500 : 1000;
+                changed.wait_for(lock,std::chrono::milliseconds(poll_ms),[&]{return stop.stop_requested() || !same(adapter,selected);});
             }
         }catch(...){/* Missing/failed counters remain explicitly unavailable. */}
     }
 };
 GpuUsageSampler::GpuUsageSampler():impl_(std::make_unique<Impl>()){}
 GpuUsageSampler::~GpuUsageSampler()=default;
-GpuUsageStatus GpuUsageSampler::request(LUID adapter) noexcept {
+GpuUsageStatus GpuUsageSampler::request(LUID adapter, bool fast_poll) noexcept {
     try {
         auto& s=*impl_;std::unique_lock lock(s.mutex,std::try_to_lock);
         if(!lock.owns_lock())return {};
@@ -147,6 +149,7 @@ GpuUsageStatus GpuUsageSampler::request(LUID adapter) noexcept {
         const bool wake=!s.requested_ms || now-s.requested_ms>=3000 || !same(s.adapter,adapter);
         if(!same(s.adapter,adapter))s.cached={};
         s.adapter=adapter;s.requested_ms=now;
+        if(fast_poll)s.fast_poll_until_ms=now+2000;
         if(!s.worker.joinable())s.worker=std::jthread([&s](std::stop_token stop){s.run(stop);});
         if(wake)s.changed.notify_all();
         if(!s.cached.valid || now<s.cached.updated_ms || now-s.cached.updated_ms>=3000)return {};

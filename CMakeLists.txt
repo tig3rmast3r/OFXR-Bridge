@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1248.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1249.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -148,6 +148,10 @@ if(XRFG_BUILD_TESTS)
     target_include_directories(xrfg_independent_pacing_tests PRIVATE include)
     target_compile_features(xrfg_independent_pacing_tests PRIVATE cxx_std_20)
     add_test(NAME xrfg_independent_pacing_tests COMMAND xrfg_independent_pacing_tests)
+    add_executable(xrfg_auto_multiplier_tests tests/auto_multiplier_tests.cpp)
+    target_include_directories(xrfg_auto_multiplier_tests PRIVATE include)
+    target_compile_features(xrfg_auto_multiplier_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_auto_multiplier_tests COMMAND xrfg_auto_multiplier_tests)
     add_executable(xrfg_independent_startup_replay_tests tests/independent_startup_replay_tests.cpp)
     target_include_directories(xrfg_independent_startup_replay_tests PRIVATE include)
     target_compile_features(xrfg_independent_startup_replay_tests PRIVATE cxx_std_20)
