@@ -331,7 +331,7 @@ void codec() {
 void basic_defaults_policy() {
     using namespace xrfg::autonomous;
     Settings dirty;dirty.advanced_mode=true;dirty.profiles_initialized=true;
-    dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
+    dirty.frame_generation=0;dirty.pacing_mode=2;dirty.motion_vectors=1;dirty.preset=0;dirty.scale=3;dirty.backward=true;
     dirty.rife_model=2;dirty.r19_camera=true;dirty.afw_mode=2;dirty.afw_debug=true;
     dirty.afw_clear_before_warping=true;dirty.afw_ignore_motion_threshold=9;
     dirty.afw_depth_dilate_mode=2;dirty.afw_shading_rate=4;
@@ -362,7 +362,7 @@ void basic_defaults_policy() {
         require(route.motion_vectors==(i>=4&&i<=6?1:0),"required native guides remain enabled only on their routes");
     }
     require(parse_settings(serialize_settings(dirty))==basic,"saved Basic profile uses the enforced defaults");
-    const auto old=parse_settings("[ofxr]\npreset=2\nscale=3\nbackward=1\n");
+    const auto old=parse_settings("[ofxr]\nframe_generation=0\npreset=2\nscale=3\nbackward=1\n");
     require(old.preset==1&&old.scale==3&&!old.backward,
         "saved hidden Fast/backward normalize to Medium/Off while visible size survives");
     dirty.afw_mode=0;dirty.pacing_mode=0;auto off=sanitize(dirty);
@@ -376,9 +376,11 @@ void basic_defaults_policy() {
 }
 void route_profiles() {
     using namespace xrfg::autonomous;
-    require(generation_ui_index(0)==0 && generation_ui_index(4)==1 && generation_ui_index(3)==2 && generation_ui_index(1)==3 && generation_ui_index(2)==4,
-        "Hybrid UI order preserves existing persisted generator IDs");
-    require(generation_from_ui(1)==4 && generation_from_ui(2)==3 && generation_from_ui(3)==1 && generation_from_ui(4)==2,"UI selection maps to stable route IDs");
+    require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && parse_settings("").frame_generation==3,
+        "Hybrid is the default frame generation mode");
+    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(2)==2 && generation_ui_index(1)==3 && generation_ui_index(4)==4,
+        "Hybrid-first UI order preserves existing persisted generator IDs");
+    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==2 && generation_from_ui(3)==1 && generation_from_ui(4)==4,"UI selection maps to stable route IDs");
     Settings hybrid;hybrid.advanced_mode=true;select_generation(hybrid,0,2);hybrid.scale=0;hybrid.motion_vectors=0;hybrid=sanitize(hybrid);
     select_generation(hybrid,3,2);hybrid.scale=1;hybrid.lower_vram=1;hybrid.hybrid_backend=1;hybrid=sanitize(hybrid);
     select_generation(hybrid,1,2);hybrid.native_scale=42;hybrid=sanitize(hybrid);
@@ -532,7 +534,7 @@ void route_profiles() {
     select_generation(merged, 0, 3);
     require(!merged.triple_frame_gen && merged.lower_vram,
         "stale headset edits remain attached to the original DJ profile");
-    const auto hostile = parse_settings("[ofxr]\nAdvancedMode=1\nbackend=3\n[route.ofxr_djules]\nmotion_vectors=77\npreset=-99\nscale=nan\nnative_scale=999\n[route.dlssg]\nmotion_vectors=0\nnative_scale=-9\n");
+    const auto hostile = parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=0\nbackend=3\n[route.ofxr_djules]\nmotion_vectors=77\npreset=-99\nscale=nan\nnative_scale=999\n[route.dlssg]\nmotion_vectors=0\nnative_scale=-9\n");
     require(hostile.motion_vectors == 1 && hostile.preset == 0 && hostile.scale == 2 &&
         hostile.native_scale == 100 && hostile.generation_profiles[5].motion_vectors == 1 &&
         hostile.generation_profiles[5].native_scale == 25,

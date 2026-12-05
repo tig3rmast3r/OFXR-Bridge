@@ -35,6 +35,9 @@ struct GenerationPreferences {
 constexpr std::size_t kGenerationProfileCount = 8; // four OFXR engines, FSR, DLSS-G, Hybrid, RIFE
 constexpr auto default_generation_profiles() noexcept {
     std::array<GenerationPreferences,kGenerationProfileCount> profiles{};
+    profiles[4].motion_vectors=1; // FSR
+    profiles[5].motion_vectors=1; // DLSS-G
+    profiles[6].motion_vectors=1; // Hybrid
     profiles[7].scale=5;
     return profiles;
 }
@@ -58,11 +61,11 @@ struct Settings {
     bool increase_buffer{}; // Framework2->3; native SteamVR Director already uses3; Legacy unaffected
     int pacing_mode{1}; // 0 framework, 1 sole director, 2 framework + director
     int backend{2}; // 0 FidelityFX, 1 NVIDIA reference, 2 NVIDIA new, 3 NVIDIA djules
-    int motion_vectors{}; // 0 optical flow, 1 native game guides
+    int motion_vectors{1}; // 0 optical flow, 1 native game guides (default matches Hybrid)
     int rife_multiplier{2}; // experimental RIFE 2X/3X/4X
     int rife_resolution{18}; // Medium; inference presets10/15/18/21/25/30/36, native output unchanged
     int rife_model{3}; // 2 4.6, 3 4.4, 4 4.3; retired Lite IDs0/1 map to2
-    int frame_generation{}; // 0 OFXR, 1 FSR 3, 2 native DLSS Frame Generation, 3 Hybrid, 4 RIFE
+    int frame_generation{3}; // 0 OFXR, 1 FSR 3, 2 native DLSS Frame Generation, 3 Hybrid (default), 4 RIFE
     int hybrid_backend{}; // Hybrid's own OFXR engine: 0 FidelityFX, 1 0.2.1, 2 0.3.0 (never 0.2.13)
     int preset{1}; // 0 slow, 1 medium, 2 fast
     int scale{2}; // 0 full, 1 three-quarter, 2 half, 3 quarter, 4 fifth (RIFE only)
@@ -165,6 +168,20 @@ enum class GenerationState : std::uint32_t {
     initialization_failed, dispatch_failed, temporal_mismatch, output_mismatch,
     queue_mismatch, multi_frame_unsupported, native_declined,
 };
+constexpr bool is_guide_fallback_state(GenerationState state) noexcept {
+    switch (state) {
+    case GenerationState::missing_motion:
+    case GenerationState::missing_depth:
+    case GenerationState::invalid_guides:
+    case GenerationState::invalid_stereo:
+    case GenerationState::temporal_mismatch:
+    case GenerationState::output_mismatch:
+    case GenerationState::queue_mismatch:
+        return true;
+    default:
+        return false;
+    }
+}
 // User-facing wording shared by both settings surfaces and exercised by the
 // control fixtures. State describes actual generation, not just applied settings.
 std::string_view generation_status_text(int mode, int motion_source, GenerationState state) noexcept;
@@ -420,8 +437,9 @@ bool benchmark_enabled() noexcept; // controller/UI only; never called by frame 
 BenchmarkResultsSnapshot benchmark_results() noexcept;
 bool apply_benchmark_result(std::size_t index) noexcept;
 
-constexpr int generation_ui_index(int mode) noexcept { return mode==4 ? 1 : mode==3 ? 2 : mode==1 ? 3 : mode==2 ? 4 : 0; }
-constexpr int generation_from_ui(int index) noexcept { return index==1 ? 4 : index==2 ? 3 : index==3 ? 1 : index==4 ? 2 : 0; }
+// UI card order: 0 Hybrid (3), 1 OpticalFlow (0), 2 DLSS-G (2), 3 FSR 3.1 (1), 4 RIFE (4).
+constexpr int generation_ui_index(int mode) noexcept { return mode==0 ? 1 : mode==2 ? 2 : mode==1 ? 3 : mode==4 ? 4 : 0; }
+constexpr int generation_from_ui(int index) noexcept { return index==1 ? 0 : index==2 ? 2 : index==3 ? 1 : index==4 ? 4 : 3; }
 void select_generation(Settings& value, int generation, int ofxr_engine) noexcept;
 Settings sanitize(Settings value) noexcept;
 // OFXR's FidelityFX, 0.2.1 and 0.3.0 engines and Hybrid: the routes whose

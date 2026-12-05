@@ -212,6 +212,43 @@ int main(int argc,char** argv){try{
         "default OSR outside Luke must be not applicable");
     auto idle=active;idle.runtime.telemetry.generating=false;
     check(count(rasterize_elliott_meter(idle,now,false,false),red)>100,"non-generating meter red");
+    {
+        auto hybrid_fb=active;
+        hybrid_fb.desired.frame_generation=3;
+        hybrid_fb.runtime.generation_mode=3;
+        hybrid_fb.runtime.motion_source=1;
+        hybrid_fb.runtime.generation_state=autonomous::GenerationState::missing_motion;
+        hybrid_fb.runtime.frame_multiplier=2;
+        check(autonomous::interface_state_text(hybrid_fb)=="Fallback",
+            "Hybrid without vectors reports Fallback status");
+        const auto fb_pixels=rasterize_elliott_meter(hybrid_fb,now,false,false);
+        const auto count_header=[](const auto& p,unsigned color){return std::count(p.begin(),p.begin()+1024*50,color);};
+        const auto count_numbers=[](const auto& p,unsigned color){return std::count(p.begin()+1024*50,p.begin()+1024*206,color);};
+        const auto count_bottom=[](const auto& p,unsigned color){return std::count(p.begin()+1024*206,p.end(),color);};
+        check(count_numbers(fb_pixels,green)>100 && count_top(fb_pixels,red)==0,
+            "Hybrid fallback keeps FPS and timing numbers green");
+        check(count_header(fb_pixels,yellow)>50 && count_header(fb_pixels,red)==0,
+            "Hybrid fallback header status is orange/warn");
+        check(count_bottom(fb_pixels,yellow)>50 && count_bottom(fb_pixels,red)==0,
+            "Hybrid fallback displays an orange missing-vectors warning line");
+        auto hybrid_fb_idle=hybrid_fb;hybrid_fb_idle.runtime.telemetry.generating=false;
+        check(count_numbers(rasterize_elliott_meter(hybrid_fb_idle,now,false,false),red)>100,
+            "non-generating Hybrid fallback turns red");
+        auto hybrid_fb_nr_wait=hybrid_fb;hybrid_fb_nr_wait.desired.nr_enabled=true;hybrid_fb_nr_wait.runtime.nr_running=false;
+        check(count_numbers(rasterize_elliott_meter(hybrid_fb_nr_wait,now,false,false),red)>100,
+            "Hybrid fallback still respects required optional stage readiness");
+        auto aer_hybrid_fb=aer;
+        aer_hybrid_fb.desired.ofr_enabled=true;aer_hybrid_fb.desired.enabled=true;
+        aer_hybrid_fb.desired.frame_generation=3;aer_hybrid_fb.runtime.generation_mode=3;
+        aer_hybrid_fb.runtime.motion_source=1;
+        aer_hybrid_fb.runtime.generation_state=autonomous::GenerationState::missing_motion;
+        aer_hybrid_fb.runtime.ofr_evidence.outputs=12;aer_hybrid_fb.runtime.ofr_evidence.last_output_ms=now;
+        aer_hybrid_fb.runtime.ofr_evidence.last_bypass_ms=0;
+        const auto aer_fb_pixels=rasterize_elliott_meter(aer_hybrid_fb,now,false,false);
+        check(count_numbers(aer_fb_pixels,green)>100 && count_top(aer_fb_pixels,red)==0 &&
+            count_header(aer_fb_pixels,yellow)>50 && count_bottom(aer_fb_pixels,yellow)>50,
+            "AER Hybrid fallback keeps numbers green with orange header and warning");
+    }
     auto disabled=active;disabled.desired.enabled=false;
     check(count_top(rasterize_elliott_meter(disabled,now,false,false),green)==0,"disabled generation header not green; valid reconstruction state is independent");
     auto neural=active;neural.desired.nr_enabled=true;

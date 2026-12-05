@@ -511,11 +511,11 @@ constexpr Help kHelpHzSteam{"Display Hz","SteamVR physical display frequency."};
 constexpr Help kHelpHzOpenXr{"Display Hz","OpenXR shortest observed predicted display period; may reflect runtime throttling."};
 
 constexpr std::array<Card,5> kRoutes{{
+    {"Hybrid","Recommended",false,{"Hybrid","Likely the best default mode for most people: combines DLSS game motion vectors with optical flow. Falls back to Optical Flow automatically if DLSS is unavailable, with only a slightly higher cost."}},
     {"OpticalFlow","Fast",false,{"OpticalFlow","Optical flow only, no game vectors needed."}},
-    {"RIFE","Slow",false,{"RIFE","NVIDIA uses CUDA/TensorRT. Radeon Vulkan uses RIFE 4.4 with device-specific preparation. Requires the matching RIFE runtime installed in AppData. Radeon hardware validation is pending."}},
-    {"Hybrid","Needs DLSS",false,{"Hybrid","Game motion vectors plus optical flow. If game guides are unavailable or rejected, it uses optical flow alone."}},
+    {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}},
     {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}},
-    {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}}}};
+    {"RIFE","Slow",false,{"RIFE","NVIDIA uses CUDA/TensorRT. Radeon Vulkan uses RIFE 4.4 with device-specific preparation. Requires the matching RIFE runtime installed in AppData. Radeon hardware validation is pending."}}}};
 constexpr Card kEngineFidelity{"FidelityFX","Optical Flow",false,{"FidelityFX","Optical flow generation. Offers Flow resolution only."}};
 constexpr Card kEngine021{"Nvidia 0.2.1","Low latency, low compat",false,{"Nvidia 0.2.1","Low latency, low compatibility."}};
 constexpr Card kEngine0213{"Nvidia 0.2.13","Medium latency, high compat",false,{"Nvidia 0.2.13","Medium latency, high compatibility. Stops at 3X."}};
@@ -702,18 +702,28 @@ bool generation(Panel& p) {
     const bool no_vectors=state.connected && (interface_vectors_text(state,GetTickCount64())=="None" ||
         (draft.ofr_enabled && !state.runtime.upscaler_depth));
     auto routes=kRoutes;
-    if(radeon){routes[4].disabled=true;routes[4].tag="NVIDIA GPU required";}
-    for(int i=2;i<5;++i)if(no_vectors&&!routes[i].disabled) {routes[i].tag="No DLSS";routes[i].warn=true;}
+    if(radeon){routes[generation_ui_index(2)].disabled=true;routes[generation_ui_index(2)].tag="NVIDIA GPU required";}
+    for(int mode:{3,2,1}) {
+        const int idx=generation_ui_index(mode);
+        if(no_vectors&&!routes[idx].disabled) {routes[idx].tag="No DLSS";routes[idx].warn=true;}
+    }
     if(reconstruction_source(state.runtime) && draft.afw_mode!=0 && !draft.ofr_enabled) {
-        for(int i:{3,4}) {
-            routes[i].disabled=true;routes[i].warn=false;routes[i].tag="Unavailable with OSR/AFW";
-            routes[i].help={routes[i].name,"This generator needs native stereo guides. With OSR/AFW use OpticalFlow, RIFE or Hybrid; AER framegen can use native vector generators."};
+        for(int mode:{2,1}) {
+            const int idx=generation_ui_index(mode);
+            routes[idx].disabled=true;routes[idx].warn=false;routes[idx].tag="Unavailable with OSR/AFW";
+            routes[idx].help={routes[idx].name,"This generator needs native stereo guides. With OSR/AFW use Hybrid, OpticalFlow or RIFE; AER framegen can use native vector generators."};
         }
     }
     int selected_generation=generation_ui_index(draft.frame_generation);
     if(cards(p,"Frame generation",selected_generation,routes)) {
         select_generation(draft,generation_from_ui(selected_generation),draft.backend);
         changed=true;
+    }
+    if(draft.frame_generation==3 && state.connected && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
+        (interface_state_text(state)=="Fallback" ||
+         (draft.ofr_enabled && interface_aer_active(state,GetTickCount64()) &&
+          state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready))) {
+        notice(p,Tone::warn,"DLSS vectors missing - Hybrid is using optical flow fallback.");
     }
 
     const bool djules=!draft.independent_pacing && draft.frame_generation==0 && draft.backend==3;
@@ -2345,8 +2355,9 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
     alert=false;
     switch(index) {
     case 0: {
-
-        live=interface_generation_active(state);
+        live=interface_generation_active(state) ||
+            (state.desired.enabled && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
+             interface_state_text(state)=="Fallback");
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
@@ -2449,6 +2460,9 @@ void rail(Panel& p,float width,float full_width) {
 
 Tone state_tone(const Snapshot& state,std::string_view text) {
     if(state.desired.enabled && state.desired.frame_generation==4 && state.runtime.rife_error)return Tone::danger;
+    if(state.desired.enabled && state.desired.ofr_enabled && state.runtime.generation_mode==3 &&
+       state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready &&
+       !state.runtime.provider_error && interface_aer_active(state,GetTickCount64()))return Tone::warn;
     if(interface_generation_active(state) || interface_afw_only_active(state,GetTickCount64()))return Tone::ok;
     return text=="Fallback" || text=="Applying settings" ? Tone::warn : Tone::idle;
 }

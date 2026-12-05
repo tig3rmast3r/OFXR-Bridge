@@ -364,12 +364,21 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const bool aer_requested=state.desired.ofr_enabled && state.desired.enabled;
     const bool optional_ready=(!state.desired.nr_enabled || (fresh && r.nr_running) || nr_model_missing) &&
         (aer_requested || !autonomous::reconstruction_source(r) || state.desired.afw_mode==0 || (fresh && r.afw_running));
+    const bool hybrid_guide_fallback = r.generation_mode == 3 && r.motion_source == 1 &&
+        autonomous::is_guide_fallback_state(r.generation_state);
     const bool auto_passthrough_1x=state.desired.enabled && !aer_requested &&
         r.auto_multiplier_active && r.frame_multiplier==1 &&
-        r.generation_state==autonomous::GenerationState::ready && !r.provider_error;
-    const bool ofxr_active=(m.generating || auto_passthrough_1x) && state.desired.enabled && autonomous::interface_generation_active(state) && !r.provider_error;
-    const bool rife_error=state.desired.enabled && state.desired.frame_generation==4 && r.rife_error;
+        (r.generation_state==autonomous::GenerationState::ready || hybrid_guide_fallback) && !r.provider_error;
+    const bool stereo_hybrid_fallback = state.desired.enabled && !aer_requested &&
+        r.generation_mode == 3 && status == "Fallback" && !r.provider_error;
     const bool aer_active=autonomous::interface_aer_active(state,now_ms);
+    const bool aer_hybrid_fallback = state.desired.enabled && aer_requested && aer_active &&
+        r.generation_mode == 3 && r.motion_source == 1 &&
+        r.generation_state != autonomous::GenerationState::ready && !r.provider_error;
+    const bool hybrid_fallback = stereo_hybrid_fallback || aer_hybrid_fallback;
+    const bool ofxr_active=(m.generating || auto_passthrough_1x) && state.desired.enabled &&
+        (autonomous::interface_generation_active(state) || stereo_hybrid_fallback) && !r.provider_error;
+    const bool rife_error=state.desired.enabled && state.desired.frame_generation==4 && r.rife_error;
     const bool foveated_only_active=!state.desired.enabled && state.desired.foveated_enabled &&
         fresh && r.foveated_active && !r.foveated_fallback;
     const bool healthy=(!aer_requested || aer_active) && current && !rife_error &&
@@ -441,7 +450,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const int foveated_band_h = show_foveated_gain ? 40 : 0;
     const int rows_top=214+(benchmark.empty()?0:28)+foveated_band_h, line_height=22;
     const int count=std::min<int>(int(vector_rows.size()+status_rows.size()+1+aer_rows.size()+
-        !aer_source.empty()+!identity_source.empty()+(nr_model_missing?1:0)),
+        !aer_source.empty()+!identity_source.empty()+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
         (h-rows_top-8)/line_height);
     const int used=rows_top+count*line_height+8;
     if(used_height)*used_height=unsigned(used);
@@ -452,6 +461,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const auto gpu_memory=vram+"  "+gpu;
     const auto cpu=autonomous::interface_cpu_text(state,now_ms);
     std::string header_status(status);
+    if (aer_hybrid_fallback) header_status += " Fallback";
     if ((ofxr_active || (aer_requested && aer_active)) &&
         r.frame_multiplier >= 1 && r.frame_multiplier <= 4) {
         char mult_buf[16]{};
@@ -474,7 +484,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     // moving the FPS/timing rows or changing the quad's dimensions.
     c.text(resource_x+8*gpu_scale*int(vram.size()+2),28,cpu,gpu_scale,PanelTone::dim);
     c.text(w-margin-8*header_status_scale*int(header_status.size()),18,header_status,header_status_scale,
-        optimizing ? PanelTone::warn : tone);
+        optimizing ? PanelTone::warn : (hybrid_fallback && healthy) ? PanelTone::warn : tone);
     c.rule(margin,w-margin,50,2);
     for(int i=0;i<int(std::size(numbers));++i){
         const int column=(w-2*margin)/(i<4?4:3);
@@ -509,6 +519,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
         for(const auto& text:pieces){if(drawn++>=count)break;c.text(184,y,text,body,PanelTone::normal);y+=line_height;}
     };
     if(nr_model_missing){c.text(margin,y,"Neural Rendering: nvngx_dlssnr.dll missing",body,PanelTone::bad);++drawn;y+=line_height;}
+    if(hybrid_fallback && drawn<count){c.text(margin,y,"Warning: DLSS vectors missing (optical flow fallback)",body,PanelTone::warn);++drawn;y+=line_height;}
     if(drawn<count){c.text(margin,y,reconstruction,body,PanelTone::good);++drawn;y+=line_height;}
     for(const auto& text:aer_rows)if(drawn<count) {
         c.text(margin,y,text,body,aer_requested?(aer_active?PanelTone::good:PanelTone::warn):PanelTone::dim);++drawn;y+=line_height;

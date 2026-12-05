@@ -85,8 +85,8 @@ int wmain(int argc,wchar_t** argv) {
         root=std::filesystem::temp_directory_path()/(L"ofxr-v637-profiles-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
         SetEnvironmentVariableW(L"OFXR_BRIDGE_PROFILE_DIR",root.c_str());
         check(a::initialize_user_configuration(),"initialize base configuration");
-        auto defaults=a::Settings{};check(!defaults.advanced_mode && !defaults.afw_only && defaults.backend==2 && defaults.scale==2 && !defaults.nr_second_pass,"release factory defaults");
-        auto customized=defaults;customized.advanced_mode=true;customized.backend=1;customized.scale=3;customized.afw_only=true;
+        auto defaults=a::Settings{};check(!defaults.advanced_mode && !defaults.afw_only && defaults.frame_generation==3 && defaults.backend==2 && defaults.scale==2 && !defaults.nr_second_pass,"release factory defaults");
+        auto customized=defaults;customized.advanced_mode=true;customized.frame_generation=0;customized.backend=1;customized.scale=3;customized.afw_only=true;
         customized.nr_second_pass=true;
         check(a::request(customized),"customize desktop template");
         check(a::write_configuration_sections(a::global_configuration_path(),"[tray]\npacing=force_vdxr\ncrash_debug=1\n[benchmark]\nenabled=1\n[dlssg]\npreset=3\n"),"save global choices");
@@ -168,7 +168,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         const auto global_after=read(a::global_configuration_path());
         const auto legacy=a::game_configuration_path(L"Legacy.exe");
-        {std::ofstream file(legacy);file<<"[ofxr]\nAdvancedMode=1\npacing_mode=2\nbackend=2\nmotion_vectors=1\n";}
+        {std::ofstream file(legacy);file<<"[ofxr]\nAdvancedMode=1\nframe_generation=0\npacing_mode=2\nbackend=2\nmotion_vectors=1\n";}
         {a::ScopedConfigurationSelection selected(legacy);
          auto settings=a::snapshot().desired;
          check(!settings.advanced_mode && settings.pacing_mode==1 && !settings.motion_vectors,
@@ -179,9 +179,10 @@ int wmain(int argc,wchar_t** argv) {
          check(a::request_changes(settings,edit) && !a::snapshot().desired.advanced_mode,"game delta cannot change global UI preference");
          check(a::reset_to_defaults() && !a::snapshot().desired.advanced_mode,"game reset preserves global basic policy");}
         check(read(a::global_configuration_path())==global_after,"all game actions leave the global file byte-identical");
-        check(a::parse_settings("[ofxr]\nmotion_vectors=1\n").motion_vectors==0,"basic mode forces optical flow");
-        check(a::parse_settings("[ofxr]\nAdvancedMode=1\nmotion_vectors=1\n").motion_vectors==1,"advanced mode preserves native selection");
+        check(a::parse_settings("[ofxr]\nframe_generation=0\nmotion_vectors=1\n").motion_vectors==0,"basic mode forces optical flow");
+        check(a::parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=0\nmotion_vectors=1\n").motion_vectors==1,"advanced mode preserves native selection");
         check(a::parse_settings("[ofxr]\nframe_generation=1\n").motion_vectors==1,"basic mode retains FSR native guides");
+        check(a::parse_settings("[ofxr]\nframe_generation=3\n").motion_vectors==1,"basic mode retains Hybrid native guides");
         check(a::parse_settings("[ofxr]\nbenchmark_csv=0\n").benchmark_csv,"benchmark CSV cannot be disabled");
         std::filesystem::remove_all(root);
         std::cout<<"Game inheritance, two-process isolation, discovery, factory reset, global independence and basic-mode checks passed\n";

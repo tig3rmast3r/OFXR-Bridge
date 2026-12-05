@@ -196,30 +196,30 @@ void route_motion_widgets() {
     headset.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     require(snapshot().desired.backend == 3, "new display order keeps 0.2.13 on persisted backend 3");
     tray.draw();
-    tray.choose("Frame generation", 1, "RIFE");
+    tray.choose("Frame generation", 4, "RIFE");
     require(snapshot().desired.frame_generation == 4,
         "RIFE is displayed last while keeping its persisted mode ID 4");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from RIFE preserves the independent OFXR optical-flow selection");
     tray.draw();
-    tray.choose("Frame generation", 2, "Hybrid");
+    tray.choose("Frame generation", 0, "Hybrid");
     require(snapshot().desired.frame_generation == 3, "actual tray selects Hybrid with stable mode ID");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0, "Hybrid preserves independent OFXR optical flow selection");
     tray.draw();
     tray.choose("Frame generation", 3, "FSR 3.1");
     require(snapshot().desired.frame_generation == 1, "actual tray selects FSR");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from FSR restores OFXR optical flow");
     tray.draw();
-    tray.choose("Frame generation", 4, "DLSS-G");
+    tray.choose("Frame generation", 2, "DLSS-G");
     headset.draw();
-    headset.choose("Frame generation", 0, "OpticalFlow");
+    headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from DLSS-G restores OFXR optical flow");
 }
@@ -234,19 +234,19 @@ void route_multiplier_widgets() {
     tray.choose("Multiplier", 1, "3X");
     require(snapshot().desired.triple_frame_gen, "actual DJ menu selects 3X");
     headset.draw();
-    headset.choose("Frame generation", 4, "DLSS-G");
+    headset.choose("Frame generation", 2, "DLSS-G");
     require(!snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its own 2X after DJ selects 3X");
     headset.choose("Multiplier", 1, "3X");
-    tray.draw(); tray.choose("Frame generation", 0, "OpticalFlow");
+    tray.draw(); tray.choose("Frame generation", 1, "OpticalFlow");
     // Since V609, DLSS-G has canonical backend0. Select Djules explicitly
     // after leaving it instead of assuming DLSS-G retained a Djules presenter.
     tray.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     tray.choose("Multiplier", 0, "2X");
-    headset.draw(); headset.choose("Frame generation", 4, "DLSS-G");
+    headset.draw(); headset.choose("Frame generation", 2, "DLSS-G");
     require(snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its 3X after DJ selects 2X");
-    tray.draw(); tray.choose("Frame generation", 0, "OpticalFlow");
+    tray.draw(); tray.choose("Frame generation", 1, "OpticalFlow");
     tray.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     require(!snapshot().desired.triple_frame_gen, "DJ keeps its own 2X");
 }
@@ -337,7 +337,7 @@ void release_controls() {
     require(desktop.rendered_text.find("Frame Reconstruction only")!=std::string::npos && desktop.rendered_text.find("Clear before framewarp")==std::string::npos,"basic Luke UI exposes per-game Frame Reconstruction only without Clear");
     desktop.activate("/Framewarp_","Frame Reconstruction only");desktop.draw();
     require(snapshot().desired.afw_only,"actual AFW Only control persists settings");
-    auto advanced=snapshot().desired;advanced.advanced_mode=true;advanced.independent_pacing=false;advanced.afw_only=false;require(request(advanced),"enable advanced UI by configuration");
+    auto advanced=snapshot().desired;advanced.advanced_mode=true;advanced.independent_pacing=false;advanced.afw_only=false;select_generation(advanced,0,advanced.backend);require(request(advanced),"enable advanced UI by configuration");
     desktop.select_tab("Frame generation");desktop.draw(true);
     require(desktop.rendered_text.find("Motion source")!=std::string::npos,"advanced mode restores motion source");
     desktop.choose("Pacing",2,"Framework+director");require(snapshot().desired.pacing_mode==2,"advanced combined selection works");
@@ -687,8 +687,11 @@ void gpu_telemetry_and_quality() {
         ui.injected_snapshot=&sample;ui.draw();ui.draw(true);
         require(ui.rendered_text.find("VRAM")!=std::string::npos && ui.rendered_text.find("60%")!=std::string::npos && ui.rendered_text.find("81%")!=std::string::npos,
             "desktop and headset headers both render independently measured memory and GPU percentage");
-        const auto gpu=ui.rendered_text.find("GPU"),cpu=ui.rendered_text.find("CPU"),vram=ui.rendered_text.find("VRAM");
-        require(gpu<cpu && cpu<vram && ui.rendered_text.find("37%")!=std::string::npos,
+        const auto gpu=ui.rendered_text.find("GPU");
+        const auto cpu=gpu==std::string::npos ? std::string::npos : ui.rendered_text.find("CPU",gpu);
+        const auto vram=cpu==std::string::npos ? std::string::npos : ui.rendered_text.find("VRAM",cpu);
+        require(gpu!=std::string::npos && cpu!=std::string::npos && vram!=std::string::npos &&
+            gpu<cpu && cpu<vram && ui.rendered_text.find("37%")!=std::string::npos,
             "CPU meter is below GPU and above VRAM on desktop and headset");
         sample.runtime.cpu_usage.updated_ms=GetTickCount64()-4000;ui.draw(true);
         require(ui.rendered_text.find("37%")==std::string::npos,"stale CPU utilization is hidden");
@@ -1111,7 +1114,7 @@ void aer_framegen_widgets() {
 void aer_native_guide_widgets() {
     const auto saved=snapshot().desired;
     constexpr const char* cards[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
-    constexpr int ui_indices[]{0,2,3,1,4};
+    constexpr int ui_indices[]{1,3,2,0,4};
     for(bool compact:{false,true})for(int method:{0,1,2,3,4}) {
         auto settings=saved;settings.advanced_mode=true;settings.independent_pacing=false;settings.ofr_enabled=true;
         settings.ofr_swap=true;settings.enabled=true;settings.afw_mode=3;
@@ -1157,12 +1160,12 @@ namespace {
 void radeon_routes() {
     for(bool compact:{false,true}) {
         Snapshot amd;amd.connected=true;amd.runtime.gpu_vendor=0x1002;amd.revision=1;
-        amd.desired.advanced_mode=true;amd.desired.backend=0;amd.desired.afw_mode=0;
+        amd.desired.advanced_mode=true;amd.desired.frame_generation=0;amd.desired.backend=0;amd.desired.afw_mode=0;
         Context view(compact?ImVec2(1024,768):ImVec2(1180,900),compact);
         view.injected_snapshot=&amd;view.draw();view.draw();
         view.choose("OpticalFlow engine",1,"Nvidia 0.2.1");
         require(view.widgets.draft.backend==0,"Radeon rejects queued activation of NVIDIA OFA");
-        view.choose("Frame generation",4,"DLSS-G");
+        view.choose("Frame generation",2,"DLSS-G");
         require(view.widgets.draft.frame_generation!=2,"Radeon rejects queued activation of DLSS-G");
         amd.desired.frame_generation=3;amd.desired.hybrid_backend=0;++amd.revision;view.draw();view.draw();
         view.choose("Optical flow engine",1,"Nvidia 0.2.1");
@@ -1189,14 +1192,15 @@ void release_040_widgets() {
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
             "new product and generator labels appear on both surfaces");
         require(view.rendered_text.find("Without vectors")==std::string::npos,"Basic never renders test controls");
-        view.choose("Frame generation",1,"RIFE");require(snapshot().desired.frame_generation==4,"second card selects RIFE stable ID");
-        view.choose("Frame generation",0,"OpticalFlow");
+        view.choose("Frame generation",4,"RIFE");require(snapshot().desired.frame_generation==4,"last card selects RIFE stable ID");
+        view.choose("Frame generation",0,"Hybrid");require(snapshot().desired.frame_generation==3,"first card selects Hybrid stable ID");
+        view.choose("Frame generation",1,"OpticalFlow");
         RuntimeStatus runtime{};runtime.sessions=1;runtime.process_id=GetCurrentProcessId();runtime.luke_detected=true;
         runtime.heartbeat_ms=GetTickCount64();runtime.applied_revision=snapshot().revision;report_runtime(runtime);
         auto desired=snapshot().desired;desired.afw_mode=3;require(request(desired),"select reconstruction");
         view.draw();view.draw(true);const auto original=snapshot().desired.frame_generation;
         for(const auto* name:{"FSR 3.1","DLSS-G"}) {
-            view.choose("Frame generation",name[0]=='F'?3:4,name);
+            view.choose("Frame generation",name[0]=='F'?3:2,name);
             require(snapshot().desired.frame_generation==original,"incompatible reconstruction method cannot activate by keyboard navigation");
         }
         require(view.rendered_text.find("Unavailable with OSR/AFW")!=std::string::npos,"disabled generators explain compatibility");
@@ -1206,7 +1210,7 @@ void release_040_widgets() {
         view.choose("Frame generation",3,"FSR 3.1");require(snapshot().desired.frame_generation==1,"raw AER permits vector generation");
         desired=snapshot().desired;desired.ofr_enabled=false;desired.afw_mode=0;require(request(desired),"restore normal stereo");
         runtime.luke_detected=false;runtime.afw_running=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);view.draw();
-        view.choose("Frame generation",4,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
+        view.choose("Frame generation",2,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
         runtime.swapchains.other=7;runtime.swapchains.refused=2;runtime.swapchains.unassigned_native=1;
         report_runtime(runtime);view.draw(true);require(interface_status_text(snapshot()).find("swapchain")==std::string::npos,"irrelevant swapchains do not produce global warnings");
         desired=snapshot().desired;select_generation(desired,0,1);desired.afw_mode=0;require(request(desired),"restore optical for next surface");
