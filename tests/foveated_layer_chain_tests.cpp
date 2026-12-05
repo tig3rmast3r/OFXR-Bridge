@@ -26,6 +26,9 @@ namespace {
 constexpr char kBridgeLayerName[] = "XR_APILAYER_OFXRBridge";
 constexpr char kFoveatedLayerName[] = "XR_APILAYER_OFXR_foveated";
 constexpr char kBrokenLayerName[] = "XR_APILAYER_TEST_broken";
+constexpr char kReentrantLayerName[] = "XR_APILAYER_TEST_reentrant";
+constexpr char kWorkingLayerName[] = "XR_APILAYER_TEST_working";
+constexpr char kVulkanEnable2ExtensionName[] = "XR_KHR_vulkan_enable2";
 
 struct FakeRuntimeState {
     std::vector<std::string> last_enabled_extensions;
@@ -44,6 +47,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fake_enumerate_extensions(
     static constexpr const char* kExtensions[] = {
         XR_KHR_D3D11_ENABLE_EXTENSION_NAME,
         XR_KHR_D3D12_ENABLE_EXTENSION_NAME,
+        kVulkanEnable2ExtensionName,
         XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME,
         XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME,
     };
@@ -175,6 +179,93 @@ XRAPI_ATTR XrResult XRAPI_CALL broken_create_api_layer_instance(
         return XR_ERROR_INITIALIZATION_FAILED;
     }
     g_broken_next_get_proc = layer_info->nextInfo->nextGetInstanceProcAddr;
+    XrApiLayerCreateInfo next_info = *layer_info;
+    next_info.nextInfo = layer_info->nextInfo->next;
+    return layer_info->nextInfo->nextCreateApiLayerInstance(create_info, &next_info, instance);
+}
+
+// Simulates an intermediate layer that resolves XR_NULL_HANDLE lookups via
+// openxr_loader.dll, returning a trampoline that fails when re-entered inside
+// xrCreateInstance (e.g. Star Citizen with Khronos openxr_loader 1.1.60).
+PFN_xrGetInstanceProcAddr g_reentrant_next_get_proc = nullptr;
+std::uint32_t g_reentrant_enum_calls = 0;
+
+XRAPI_ATTR XrResult XRAPI_CALL reentrant_enumerate_extensions(
+    const char* /*layer_name*/,
+    std::uint32_t /*property_capacity_input*/,
+    std::uint32_t* /*property_count_output*/,
+    XrExtensionProperties* /*properties*/) {
+    ++g_reentrant_enum_calls;
+    return XR_ERROR_RUNTIME_FAILURE;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL reentrant_get_instance_proc_addr(
+    XrInstance instance,
+    const char* name,
+    PFN_xrVoidFunction* function) {
+    if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
+    *function = nullptr;
+    if (instance == XR_NULL_HANDLE &&
+        std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&reentrant_enumerate_extensions);
+        return XR_SUCCESS;
+    }
+    return g_reentrant_next_get_proc ? g_reentrant_next_get_proc(instance, name, function)
+                                     : XR_ERROR_HANDLE_INVALID;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL reentrant_create_api_layer_instance(
+    const XrInstanceCreateInfo* create_info,
+    const XrApiLayerCreateInfo* layer_info,
+    XrInstance* instance) {
+    if (!create_info || !layer_info || !layer_info->nextInfo || !instance) {
+        return XR_ERROR_INITIALIZATION_FAILED;
+    }
+    g_reentrant_next_get_proc = layer_info->nextInfo->nextGetInstanceProcAddr;
+    XrApiLayerCreateInfo next_info = *layer_info;
+    next_info.nextInfo = layer_info->nextInfo->next;
+    return layer_info->nextInfo->nextCreateApiLayerInstance(create_info, &next_info, instance);
+}
+
+// Simulates a runtime whose XR_NULL_HANDLE enumerator fails, paired with an
+// intermediate layer that provides a working enumerator (tests probe fallback).
+PFN_xrGetInstanceProcAddr g_working_next_get_proc = nullptr;
+
+XRAPI_ATTR XrResult XRAPI_CALL failing_runtime_get_instance_proc_addr(
+    XrInstance instance,
+    const char* name,
+    PFN_xrVoidFunction* function) {
+    if (instance == XR_NULL_HANDLE && name && function &&
+        std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&reentrant_enumerate_extensions);
+        return XR_SUCCESS;
+    }
+    return fake_get_instance_proc_addr(instance, name, function);
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL working_get_instance_proc_addr(
+    XrInstance instance,
+    const char* name,
+    PFN_xrVoidFunction* function) {
+    if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
+    *function = nullptr;
+    if (instance == XR_NULL_HANDLE &&
+        std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&fake_enumerate_extensions);
+        return XR_SUCCESS;
+    }
+    return g_working_next_get_proc ? g_working_next_get_proc(instance, name, function)
+                                   : XR_ERROR_HANDLE_INVALID;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL working_create_api_layer_instance(
+    const XrInstanceCreateInfo* create_info,
+    const XrApiLayerCreateInfo* layer_info,
+    XrInstance* instance) {
+    if (!create_info || !layer_info || !layer_info->nextInfo || !instance) {
+        return XR_ERROR_INITIALIZATION_FAILED;
+    }
+    g_working_next_get_proc = layer_info->nextInfo->nextGetInstanceProcAddr;
     XrApiLayerCreateInfo next_info = *layer_info;
     next_info.nextInfo = layer_info->nextInfo->next;
     return layer_info->nextInfo->nextCreateApiLayerInstance(create_info, &next_info, instance);
@@ -381,6 +472,139 @@ int main(int argc, char** argv) {
         if (!has_d3d12 || !has_clock) {
             std::cerr << "Bridge->broken chain failed to walk nextInfo:"
                       << " d3d12=" << has_d3d12 << " clock=" << has_clock << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 4. Chained OFXR-Bridge -> re-entrant loader trampoline layer -> Fake Runtime
+    //    (simulates Star Citizen Vulkan with openxr_loader.dll + OFXR_foveated).
+    //    Bottom-up nextInfo walk must hit the runtime directly without calling
+    //    the intermediate layer's failing re-entrant trampoline.
+    {
+        g_runtime = {};
+        g_reentrant_enum_calls = 0;
+        XrApiLayerNextInfo reentrant_next{};
+        reentrant_next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        reentrant_next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        reentrant_next.structSize = sizeof(reentrant_next);
+        strncpy_s(reentrant_next.layerName, kReentrantLayerName, _TRUNCATE);
+        reentrant_next.nextGetInstanceProcAddr = &fake_get_instance_proc_addr;
+        reentrant_next.nextCreateApiLayerInstance = &fake_create_api_layer_instance;
+        reentrant_next.next = nullptr;
+
+        XrApiLayerNextInfo bridge_next{};
+        bridge_next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        bridge_next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        bridge_next.structSize = sizeof(bridge_next);
+        strncpy_s(bridge_next.layerName, kBridgeLayerName, _TRUNCATE);
+        bridge_next.nextGetInstanceProcAddr = &reentrant_get_instance_proc_addr;
+        bridge_next.nextCreateApiLayerInstance = &reentrant_create_api_layer_instance;
+        bridge_next.next = &reentrant_next;
+
+        XrApiLayerCreateInfo layer_create_info{};
+        layer_create_info.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+        layer_create_info.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+        layer_create_info.structSize = sizeof(layer_create_info);
+        layer_create_info.nextInfo = &bridge_next;
+
+        const char* app_exts[] = {kVulkanEnable2ExtensionName};
+        XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+        strncpy_s(create_info.applicationInfo.applicationName, "StarCitizen-Vulkan-Test", _TRUNCATE);
+        create_info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+        create_info.enabledExtensionCount = 1;
+        create_info.enabledExtensionNames = app_exts;
+
+        XrInstance instance = XR_NULL_HANDLE;
+        const XrResult res =
+            bridge_req.createApiLayerInstance(&create_info, &layer_create_info, &instance);
+        if (XR_FAILED(res) || instance == XR_NULL_HANDLE) {
+            std::cerr << "Chained bridge->reentrant createApiLayerInstance failed: " << res << '\n';
+            return EXIT_FAILURE;
+        }
+
+        const bool has_vk2 = has_extension(
+            g_runtime.last_enabled_extensions, kVulkanEnable2ExtensionName);
+        const bool has_d3d12 = has_extension(
+            g_runtime.last_enabled_extensions, XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
+        const bool has_clock = has_extension(
+            g_runtime.last_enabled_extensions,
+            XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+
+        PFN_xrDestroyInstance destroy_fn = nullptr;
+        bridge_req.getInstanceProcAddr(
+            instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&destroy_fn));
+        if (destroy_fn) destroy_fn(instance);
+
+        if (!has_vk2 || !has_d3d12 || !has_clock || g_reentrant_enum_calls != 0) {
+            std::cerr << "Bridge->reentrant Vulkan chain failed:"
+                      << " vk2=" << has_vk2 << " d3d12=" << has_d3d12
+                      << " clock=" << has_clock
+                      << " reentrant_calls=" << g_reentrant_enum_calls << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 5. Probe fallback: if the bottom node returns a failing enumerator,
+    //    resolve_enumerate_instance_extensions must reject it and continue
+    //    walking upward to a working enumerator.
+    {
+        g_runtime = {};
+        g_reentrant_enum_calls = 0;
+        XrApiLayerNextInfo working_next{};
+        working_next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        working_next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        working_next.structSize = sizeof(working_next);
+        strncpy_s(working_next.layerName, kWorkingLayerName, _TRUNCATE);
+        working_next.nextGetInstanceProcAddr = &failing_runtime_get_instance_proc_addr;
+        working_next.nextCreateApiLayerInstance = &fake_create_api_layer_instance;
+        working_next.next = nullptr;
+
+        XrApiLayerNextInfo bridge_next{};
+        bridge_next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        bridge_next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        bridge_next.structSize = sizeof(bridge_next);
+        strncpy_s(bridge_next.layerName, kBridgeLayerName, _TRUNCATE);
+        bridge_next.nextGetInstanceProcAddr = &working_get_instance_proc_addr;
+        bridge_next.nextCreateApiLayerInstance = &working_create_api_layer_instance;
+        bridge_next.next = &working_next;
+
+        XrApiLayerCreateInfo layer_create_info{};
+        layer_create_info.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+        layer_create_info.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+        layer_create_info.structSize = sizeof(layer_create_info);
+        layer_create_info.nextInfo = &bridge_next;
+
+        const char* app_exts[] = {kVulkanEnable2ExtensionName};
+        XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+        strncpy_s(create_info.applicationInfo.applicationName, "ProbeFallback-Test", _TRUNCATE);
+        create_info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+        create_info.enabledExtensionCount = 1;
+        create_info.enabledExtensionNames = app_exts;
+
+        XrInstance instance = XR_NULL_HANDLE;
+        const XrResult res =
+            bridge_req.createApiLayerInstance(&create_info, &layer_create_info, &instance);
+        if (XR_FAILED(res) || instance == XR_NULL_HANDLE) {
+            std::cerr << "Chained bridge->working->failingRuntime createApiLayerInstance failed: "
+                      << res << '\n';
+            return EXIT_FAILURE;
+        }
+
+        const bool has_d3d12 = has_extension(
+            g_runtime.last_enabled_extensions, XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
+        const bool has_clock = has_extension(
+            g_runtime.last_enabled_extensions,
+            XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME);
+
+        PFN_xrDestroyInstance destroy_fn = nullptr;
+        bridge_req.getInstanceProcAddr(
+            instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&destroy_fn));
+        if (destroy_fn) destroy_fn(instance);
+
+        if (!has_d3d12 || !has_clock || g_reentrant_enum_calls == 0) {
+            std::cerr << "Probe fallback test failed:"
+                      << " d3d12=" << has_d3d12 << " clock=" << has_clock
+                      << " probed_failing_calls=" << g_reentrant_enum_calls << '\n';
             return EXIT_FAILURE;
         }
     }

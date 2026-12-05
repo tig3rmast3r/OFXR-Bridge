@@ -6147,36 +6147,54 @@ XrResult resolve_global_function(const char* name, PFN_xrVoidFunction* function)
     return XR_SUCCESS;
 }
 
-// During xrCreateApiLayerInstance an immediate downstream layer may reject or
-// fail XR_NULL_HANDLE lookups (for example when the app links openxr_loader
-// statically). Walk the loader's nextInfo chain so we still reach the runtime's
-// global extension enumerator before falling back to loader discovery.
+// During xrCreateApiLayerInstance an immediate downstream layer may reject
+// XR_NULL_HANDLE lookups (e.g. when openxr_loader is linked statically) or
+// return openxr_loader.dll's own trampoline, which fails when re-entered
+// inside xrCreateInstance. Walk nextInfo bottom-up so the runtime's own
+// enumerator is queried first, and probe each candidate before accepting it.
 [[nodiscard]] PFN_xrEnumerateInstanceExtensionProperties
 resolve_enumerate_instance_extensions(const XrApiLayerCreateInfo* layer_info) {
-    std::size_t depth = 0;
+    const auto probe = [](PFN_xrEnumerateInstanceExtensionProperties candidate) noexcept -> bool {
+        if (candidate == nullptr) {
+            return false;
+        }
+        std::uint32_t count = 0;
+        return XR_SUCCEEDED(candidate(nullptr, 0, &count, nullptr)) && count > 0;
+    };
+
+    std::array<const XrApiLayerNextInfo*, 32> nodes{};
+    std::size_t node_count = 0;
     for (const XrApiLayerNextInfo* node = layer_info ? layer_info->nextInfo : nullptr;
-         node != nullptr && depth < 32;
-         node = node->next, ++depth) {
+         node != nullptr && node_count < nodes.size();
+         node = node->next) {
         if (node->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO ||
             node->structVersion < XR_API_LAYER_NEXT_INFO_STRUCT_VERSION ||
             node->structSize < sizeof(XrApiLayerNextInfo) ||
             node->nextGetInstanceProcAddr == nullptr) {
             break;
         }
+        nodes[node_count++] = node;
+    }
+
+    for (std::size_t index = node_count; index > 0; --index) {
         PFN_xrEnumerateInstanceExtensionProperties enumerate = nullptr;
-        if (XR_SUCCEEDED(node->nextGetInstanceProcAddr(
+        if (XR_SUCCEEDED(nodes[index - 1]->nextGetInstanceProcAddr(
                 XR_NULL_HANDLE,
                 "xrEnumerateInstanceExtensionProperties",
                 reinterpret_cast<PFN_xrVoidFunction*>(&enumerate))) &&
-            enumerate != nullptr) {
+            probe(enumerate)) {
             return enumerate;
         }
     }
+
     PFN_xrVoidFunction global_fn = nullptr;
     if (XR_SUCCEEDED(resolve_global_function(
-            "xrEnumerateInstanceExtensionProperties", &global_fn)) &&
-        global_fn != nullptr) {
-        return reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+            "xrEnumerateInstanceExtensionProperties", &global_fn))) {
+        const auto enumerate =
+            reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+        if (probe(enumerate)) {
+            return enumerate;
+        }
     }
     return nullptr;
 }

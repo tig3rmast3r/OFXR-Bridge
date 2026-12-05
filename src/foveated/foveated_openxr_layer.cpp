@@ -797,32 +797,52 @@ XrResult resolve_global_function(const char* name, PFN_xrVoidFunction* function)
     return XR_SUCCESS;
 }
 
+// Walk nextInfo bottom-up so the runtime's own enumerator is queried before
+// any intermediate layer (which may return openxr_loader.dll's non-reentrant
+// trampoline during xrCreateInstance), and probe each candidate before use.
 [[nodiscard]] PFN_xrEnumerateInstanceExtensionProperties resolve_enumerate_instance_extensions(
     const XrApiLayerCreateInfo* layer_info) {
-    std::size_t depth = 0;
+    const auto probe = [](PFN_xrEnumerateInstanceExtensionProperties candidate) noexcept -> bool {
+        if (candidate == nullptr) {
+            return false;
+        }
+        uint32_t count = 0;
+        return XR_SUCCEEDED(candidate(nullptr, 0, &count, nullptr)) && count > 0;
+    };
+
+    std::array<const XrApiLayerNextInfo*, 32> nodes{};
+    std::size_t node_count = 0;
     for (const XrApiLayerNextInfo* node = layer_info ? layer_info->nextInfo : nullptr;
-         node != nullptr && depth < 32;
-         node = node->next, ++depth) {
+         node != nullptr && node_count < nodes.size();
+         node = node->next) {
         if (node->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO ||
             node->structVersion < XR_API_LAYER_NEXT_INFO_STRUCT_VERSION ||
             node->structSize < sizeof(XrApiLayerNextInfo) ||
             node->nextGetInstanceProcAddr == nullptr) {
             break;
         }
+        nodes[node_count++] = node;
+    }
+
+    for (std::size_t index = node_count; index > 0; --index) {
         PFN_xrEnumerateInstanceExtensionProperties fn = nullptr;
-        if (XR_SUCCEEDED(node->nextGetInstanceProcAddr(
+        if (XR_SUCCEEDED(nodes[index - 1]->nextGetInstanceProcAddr(
                 XR_NULL_HANDLE,
                 "xrEnumerateInstanceExtensionProperties",
                 reinterpret_cast<PFN_xrVoidFunction*>(&fn))) &&
-            fn != nullptr) {
+            probe(fn)) {
             return fn;
         }
     }
+
     PFN_xrVoidFunction global_fn = nullptr;
     if (XR_SUCCEEDED(resolve_global_function(
-            "xrEnumerateInstanceExtensionProperties", &global_fn)) &&
-        global_fn != nullptr) {
-        return reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+            "xrEnumerateInstanceExtensionProperties", &global_fn))) {
+        const auto fn =
+            reinterpret_cast<PFN_xrEnumerateInstanceExtensionProperties>(global_fn);
+        if (probe(fn)) {
+            return fn;
+        }
     }
     return nullptr;
 }
