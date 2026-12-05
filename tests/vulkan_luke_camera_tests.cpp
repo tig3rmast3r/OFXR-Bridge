@@ -1,4 +1,6 @@
 #include <vulkan/vulkan.h>
+#include <windows.h>
+#include <safetyhook.hpp>
 #include "../src/ingress/vulkan_luke_camera.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -143,8 +145,36 @@ void rdr2_history_tests() {
     middle.reset=true;require(!matches(),"opposite-eye reset joined old camera history");middle.reset=false;
     require(matches(),"restored RDR2 native source receipts failed");
 }
+void safetyhook_unaligned_free_region_tests() {
+    constexpr std::size_t kb = 1024;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2048 * kb, MEM_RESERVE, PAGE_NOACCESS));
+    require(base != nullptr, "reserve 2 MB test window");
+    VirtualFree(base, 0, MEM_RELEASE);
+    // Mimic a DLL whose SizeOfImage is 4 KB-aligned rather than 64 KB-aligned
+    // (such as nvoglv64.dll): the free gap starts at +1028 KB and contains an
+    // allocatable 64 KB-aligned block at +1088 KB.
+    auto* low = VirtualAlloc(base, 1028 * kb, MEM_RESERVE, PAGE_NOACCESS);
+    auto* high = VirtualAlloc(base + 1152 * kb, 896 * kb, MEM_RESERVE, PAGE_NOACCESS);
+    struct Guard {
+        void* a{};
+        void* b{};
+        ~Guard() {
+            if (a) VirtualFree(a, 0, MEM_RELEASE);
+            if (b) VirtualFree(b, 0, MEM_RELEASE);
+        }
+    } guard{low, high};
+    require(low == base && high == base + 1152 * kb, "reserve straddling regions around unaligned free gap");
+    const auto allocator = safetyhook::Allocator::create();
+    const auto allocated = allocator->allocate_near({base + 1024 * kb}, 16, 256 * kb);
+    require(allocated.has_value() && allocated->data() == base + 1088 * kb,
+        "safetyhook::Allocator::allocate_near skipped aligned block inside unaligned free region");
+    std::uint64_t detail{};
+    require(!initialize_guide_commands(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, nullptr, nullptr, &detail) &&
+        detail == 1, "initialize_guide_commands did not report failure detail");
+}
 int main(int argc,char** argv)try {
     if(argc==3&&std::string_view(argv[1])=="native-shader")return native_shader_test(argv[2]);
+    safetyhook_unaligned_free_region_tests();
     shader_layout_tests();
     rdr2_packet_tests();
     rdr2_history_tests();

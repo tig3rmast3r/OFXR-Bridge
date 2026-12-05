@@ -95,7 +95,7 @@ bool retain_recording(VkCommandBuffer original,std::shared_ptr<void> resources) 
 std::shared_ptr<RecordingReceipt> recording_receipt(VkCommandBuffer original) noexcept;
 // Minimal lifetime/submit observation: no draw/descriptor/image interception.
 bool initialize_guide_commands(VkInstance,VkPhysicalDevice,VkDevice,
-    PFN_vkGetInstanceProcAddr,PFN_vkGetDeviceProcAddr) noexcept;
+    PFN_vkGetInstanceProcAddr,PFN_vkGetDeviceProcAddr,uint64_t* failure_detail = nullptr) noexcept;
 std::shared_ptr<RecordingReceipt> guide_recording_receipt(VkCommandBuffer) noexcept;
 uint64_t guide_submission_cutoff() noexcept;
 using RecordCopyback = VkResult(*)(VkCommandBuffer continuation,void* context);

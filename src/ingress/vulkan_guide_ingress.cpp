@@ -67,35 +67,48 @@ struct VulkanApi {
     PFN_vkCmdCopyImageToBuffer copy_image_to_buffer{};
     PFN_vkCmdCopyBufferToImage copy_buffer_to_image{};
 
-    [[nodiscard]] bool load(const VulkanSessionBinding& session) noexcept {
+    [[nodiscard]] bool load(const VulkanSessionBinding& session, std::uint64_t* failure_detail = nullptr) noexcept {
+        const auto fail = [&](std::uint64_t stage, std::uint64_t detail = 0) {
+            if (failure_detail) *failure_detail = (stage << 32) | (detail & 0xFFFFFFFFULL);
+            return false;
+        };
+        if (failure_detail) *failure_detail = 0;
         binding = session;
         const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
         const auto gipa = loader != nullptr
             ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"))
             : nullptr;
-        if (gipa == nullptr || binding.instance == VK_NULL_HANDLE || binding.device == VK_NULL_HANDLE) return false;
+        if (gipa == nullptr || binding.instance == VK_NULL_HANDLE || binding.device == VK_NULL_HANDLE) return fail(1);
         const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(binding.instance, "vkGetDeviceProcAddr"));
         const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             gipa(binding.instance, "vkGetPhysicalDeviceMemoryProperties"));
-        if (gdpa == nullptr || properties == nullptr) return false;
-        if(!initialize_guide_commands(binding.instance,binding.physical_device,binding.device,gipa,gdpa))return false;
-        const auto get_queue=reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(binding.device,"vkGetDeviceQueue"));
-        if(!get_queue)return false;get_queue(binding.device,binding.queue_family,binding.queue_index,&producer_queue);
-        if(!producer_queue)return false;
+        if (gdpa == nullptr || properties == nullptr) return fail(2);
+        std::uint64_t command_detail{};
+        if (!initialize_guide_commands(binding.instance, binding.physical_device, binding.device, gipa, gdpa, &command_detail))
+            return fail(3, command_detail);
+        const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(binding.device, "vkGetDeviceQueue"));
+        if (!get_queue) return fail(4);
+        get_queue(binding.device, binding.queue_family, binding.queue_index, &producer_queue);
+        if (!producer_queue) return fail(5);
         properties(binding.physical_device, &memory);
+        std::uint64_t entry_index = 0;
         const auto load = [&](auto& target, const char* name) {
+            ++entry_index;
             target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(gdpa(binding.device, name));
             return target != nullptr;
         };
-        return load(create_image, "vkCreateImage") && load(destroy_image, "vkDestroyImage") &&
-            load(image_requirements, "vkGetImageMemoryRequirements") &&
-            load(allocate_memory, "vkAllocateMemory") && load(free_memory, "vkFreeMemory") &&
-            load(bind_image_memory, "vkBindImageMemory") && load(create_buffer, "vkCreateBuffer") &&
-            load(destroy_buffer, "vkDestroyBuffer") &&
-            load(buffer_requirements, "vkGetBufferMemoryRequirements") &&
-            load(bind_buffer_memory, "vkBindBufferMemory") && load(barrier, "vkCmdPipelineBarrier") &&
-            load(copy_image, "vkCmdCopyImage") && load(copy_image_to_buffer, "vkCmdCopyImageToBuffer") &&
-            load(copy_buffer_to_image, "vkCmdCopyBufferToImage");
+        if (!(load(create_image, "vkCreateImage") && load(destroy_image, "vkDestroyImage") &&
+              load(image_requirements, "vkGetImageMemoryRequirements") &&
+              load(allocate_memory, "vkAllocateMemory") && load(free_memory, "vkFreeMemory") &&
+              load(bind_image_memory, "vkBindImageMemory") && load(create_buffer, "vkCreateBuffer") &&
+              load(destroy_buffer, "vkDestroyBuffer") &&
+              load(buffer_requirements, "vkGetBufferMemoryRequirements") &&
+              load(bind_buffer_memory, "vkBindBufferMemory") && load(barrier, "vkCmdPipelineBarrier") &&
+              load(copy_image, "vkCmdCopyImage") && load(copy_image_to_buffer, "vkCmdCopyImageToBuffer") &&
+              load(copy_buffer_to_image, "vkCmdCopyBufferToImage"))) {
+            return fail(6, entry_index);
+        }
+        return true;
     }
 
     [[nodiscard]] std::uint32_t device_memory_type(std::uint32_t bits) const noexcept {
@@ -629,6 +642,8 @@ struct State {
     std::array<std::uint64_t, skip_count> skips{};
     std::uint64_t dropped{};
     std::atomic_bool configured{}, active{}, session_seen{};
+    VkDevice failed_load_device{VK_NULL_HANDLE};
+    std::uint64_t next_load_retry_ms{};
     // Last state recorded as vulkan_bridge 6: the layer configures every frame.
     std::atomic_int recorded{-1};
 };
@@ -1189,20 +1204,33 @@ void configure_guide_capture(const VulkanSessionBinding& binding, ID3D12Device* 
             return;
         }
         std::shared_ptr<VulkanApi> api;
+        const std::uint64_t now_ms = GetTickCount64();
         {
             std::scoped_lock lock(s.mutex);
-            if (s.api && s.api->binding.device == binding.device) api = s.api;
+            if (s.api && s.api->binding.device == binding.device) {
+                api = s.api;
+            } else if (s.failed_load_device == binding.device && now_ms < s.next_load_retry_ms) {
+                return;
+            }
         }
         if (!api) {
             auto created = std::make_shared<VulkanApi>();
-            if (!created->load(binding)) {
-                record_skip(entry_points);
+            std::uint64_t failure_detail{};
+            if (!created->load(binding, &failure_detail)) {
+                {
+                    std::scoped_lock lock(s.mutex);
+                    s.failed_load_device = binding.device;
+                    s.next_load_retry_ms = GetTickCount64() + 1000ULL;
+                }
+                record_skip(entry_points, failure_detail);
                 return;
             }
             api = std::move(created);
         }
         {
             std::scoped_lock lock(s.mutex);
+            s.failed_load_device = VK_NULL_HANDLE;
+            s.next_load_retry_ms = 0;
             if(s.device.Get()!=device||s.queue.Get()!=queue)for(auto& [handle,feature]:s.features)
                 if(feature.transport){s.retired.push_back(std::move(feature.transport));}
             s.api = api;

@@ -583,27 +583,42 @@ std::shared_ptr<RecordingReceipt> guide_recording_receipt(VkCommandBuffer origin
     return recording_receipt(original);
 }
 bool initialize_guide_commands(VkInstance instance,VkPhysicalDevice physical,VkDevice device,
-    PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa) noexcept {
+    PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,uint64_t* failure_detail) noexcept {
+    const auto set_detail=[&](uint64_t stage,uint64_t index=0,uint64_t error_type=0,uint64_t alloc_error=0) {
+        if(failure_detail)*failure_detail=(stage&0xFFULL)|((index&0xFFULL)<<8)|
+            ((error_type&0xFFULL)<<16)|((alloc_error&0xFFULL)<<24);
+    };
+    if(failure_detail)*failure_detail=0;
     try {
-        if(!initialize_commands(instance,physical,device,gipa,gdpa))return false;
+        if(!initialize_commands(instance,physical,device,gipa,gdpa)){set_detail(1);return false;}
         const char* names[]{"vkCreateCommandPool","vkAllocateCommandBuffers","vkBeginCommandBuffer",
             "vkEndCommandBuffer","vkResetCommandBuffer","vkFreeCommandBuffers","vkResetCommandPool",
             "vkDestroyCommandPool","vkQueueSubmit","vkQueueSubmit2","vkQueueSubmit2KHR"};
         auto& r=registry();
-        for(const char* name:names) {
+        for(unsigned i=0;i<std::size(names);++i) {
+            const char* name=names[i];
             const auto address=gdpa(device,name);if(!address)continue;
             const auto replacement=resolve_command(device,name,address);
-            if(address==replacement)return false;
+            if(address==replacement){set_detail(2,i);return false;}
             std::scoped_lock lock(r.mutex);auto* key=reinterpret_cast<void*>(address);
-            if(const auto found=r.guide_fallbacks.find(name);found!=r.guide_fallbacks.end()&&found->second!=address)return false;
+            if(const auto found=r.guide_fallbacks.find(name);found!=r.guide_fallbacks.end()&&found->second!=address) {
+                set_detail(3,i);return false;
+            }
             r.guide_fallbacks[name]=address;
             if(r.entry_hooks.contains(key))continue;
-            auto hook=safetyhook::create_inline(key,reinterpret_cast<void*>(replacement),SafetyHookInline::StartDisabled);
-            if(!hook)return false;r.entry_hooks.emplace(key,std::move(hook));
+            auto hook=SafetyHookInline::create(key,reinterpret_cast<void*>(replacement),SafetyHookInline::StartDisabled);
+            if(!hook) {
+                const auto& err=hook.error();
+                const uint64_t alloc_err=err.type==SafetyHookInline::Error::BAD_ALLOCATION
+                    ?static_cast<uint64_t>(err.allocator_error)+1ULL:0ULL;
+                set_detail(4,i,static_cast<uint64_t>(err.type)+1ULL,alloc_err);
+                return false;
+            }
+            r.entry_hooks.emplace(key,std::move(*hook));
         }
         std::scoped_lock lock(r.mutex);for(auto& [address,hook]:r.entry_hooks)(void)hook.enable();
         return true;
-    }catch(...){return false;}
+    }catch(...){set_detail(5);return false;}
 }
 CommandSplit split(VkCommandBuffer original,const CommandHandoff& handoff,
     RecordCopyback copyback,void* context) noexcept {

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1244.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1245.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -795,7 +795,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
     FetchContent_Declare(ofxr_safetyhook
         GIT_REPOSITORY https://github.com/cursey/safetyhook.git
-        GIT_TAG c3f3f306a0f12d1811c0b713ad2ed2a8ddc6cf55)
+        GIT_TAG 8cad1a1d545dadfe2944377c35c9d3cb6218c9e2)
     FetchContent_MakeAvailable(ofxr_safetyhook)
     set(XRFG_DLSSG_RUNTIME "${XRFG_DLSS_SDK_ROOT}/lib/Windows_x86_64/rel/nvngx_dlssg.dll")
     if(NOT EXISTS "${XRFG_DLSS_SDK_ROOT}/include/nvsdk_ngx_helpers_dlssg.h" OR
