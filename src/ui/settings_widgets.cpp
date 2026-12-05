@@ -476,6 +476,8 @@ constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported pri
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
 constexpr Help kHelpHud{"HUD fix","Keeps a HUD and cockpit instruments steady in generated frames, instead of smearing or doubling with the scene when you turn. The effect depends on the game: designed first for Star Citizen, and most useful at 3X and 4X. Uses additional GPU time."};
+constexpr Help kHelpHudStrength{"HUD strength","Controls how aggressively faint, translucent, or daylight HUD lines are detected and held (50% default). Increase for dim or daylight cockpit HUDs (e.g. DCS); decrease if world edges briefly stick during turns. Live."};
+constexpr Help kHelpHudMargin{"HUD edge margin","How far around detected HUD lines background warping is blocked (Exclude-only; does not freeze surrounding scenery). Tight: +-2 px. Balanced: +-4 px on bright HUDs (default). Wide: +-4 px on all detected HUD strokes (helps dim/daylight AA fringes). Max: +-6 px on bright bloom + +-4 px on all strokes. Live."};
 constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full quality. If the driver rejects C, OFXR tries A. A saved request does not verify the model loaded by NVIDIA; global overrides may still apply."};
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
@@ -830,6 +832,10 @@ bool generation(Panel& p) {
         show_flow=true;nvidia_flow=draft.hybrid_backend!=0;
         changed|=toggle_row(p,"Thin object fix","Thin object fix",draft.hybrid_depth_search,kHelpDepth);
         changed|=toggle_row(p,"HUD fix","HUD fix",draft.hybrid_hud_fix,kHelpHud);
+        if(draft.hybrid_hud_fix) {
+            changed|=slider_int(p,"HUD strength","HUD strength",draft.hybrid_hud_strength,0,100,"%d%%",kHelpHudStrength);
+            changed|=segmented(p,"HUD edge margin","HUD edge margin",draft.hybrid_hud_margin,{{"Tight"},{"Balanced"},{"Wide"},{"Max"}},kHelpHudMargin);
+        }
     }
 
     if(state.runtime.luke_detected && draft.afw_mode!=0 && !(draft.ofr_enabled && draft.enabled) &&

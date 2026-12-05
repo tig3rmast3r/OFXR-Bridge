@@ -210,10 +210,14 @@ std::atomic<bool> g_hybrid_depth_search{true};
 // parity, bit 25 of the mask passes' flags.
 constexpr UINT kHudFixFlag = 8U;
 constexpr UINT kStillMaskFlag = 64U;
-constexpr UINT kStillMaskSlicesPerImageSlice = 4U;
+// Six R8_UINT half-res slices per image slice: 0 raw built, 1 dilated,
+// 2/3 age ping-pong, 4 raw moving-HUD delta, 5 dilated moving-HUD delta.
+constexpr UINT kStillMaskSlicesPerImageSlice = 6U;
 constexpr UINT kStillMaskParityShift = 25U;
 // Off by default, as 0.2's switch; live for every synthesizer's next pair.
 std::atomic<bool> g_hybrid_hud_fix{false};
+std::atomic<int> g_hybrid_hud_strength{50};
+std::atomic<int> g_hybrid_hud_margin{1};
 constexpr UINT kNvidiaTimestampCount = 5;
 constexpr UINT kNvidiaTimestampPackBegin = 0;
 constexpr UINT kNvidiaTimestampPackEnd = 1;
@@ -4707,11 +4711,19 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetComputeRootSignature(root_signature.Get());
         const UINT parity = still_mask_parity << kStillMaskParityShift;
         still_mask_parity ^= 1U;
+        const UINT hud_strength = static_cast<UINT>(std::clamp(hybrid_hud_strength(), 0, 100));
+        const UINT hud_margin = static_cast<UINT>(std::clamp(hybrid_hud_margin(), 0, 3));
+        // StillMask compute passes do not read SynthesisFlags bits 8..23
+        // (synthesis_fraction is only read in SynthesizeHybrid / DepthSplat).
+        // Pack strength (bits 8..15), margin (bits 16..17), and valid bit (bit 18).
+        const UINT hud_tuning_bits = ((hud_strength & 0xFFU) << 8U) |
+            ((hud_margin & 0x3U) << 16U) | (1U << 18U);
         // Per view: its image slice and mapping, and its eye's block, whose
         // t6 holds the eye's vectors; the frames are at t0/t1 of every block.
         const auto bind = [&](UINT view_index) {
             SynthesisParameters parameters = draw_parameters;
-            parameters.synthesis_flags |= parity;
+            parameters.synthesis_flags =
+                (parameters.synthesis_flags & ~0x00FFFF00U) | parity | hud_tuning_bits;
             parameters.slice = resolved_array_slice(target_views[view_index], view_index,
                 target_views.size(), image_description.DepthOrArraySize);
             parameters.view_index = view_index;
@@ -9695,6 +9707,24 @@ void set_hybrid_hud_fix(bool enabled) noexcept {
 }
 bool hybrid_hud_fix_enabled() noexcept {
     return g_hybrid_hud_fix.load(std::memory_order_relaxed);
+}
+void set_hybrid_hud_tuning(int strength, int margin) noexcept {
+    const int clamped_strength = std::clamp(strength, 0, 100);
+    const int clamped_margin = std::clamp(margin, 0, 3);
+    const int prev_strength = g_hybrid_hud_strength.exchange(clamped_strength, std::memory_order_relaxed);
+    const int prev_margin = g_hybrid_hud_margin.exchange(clamped_margin, std::memory_order_relaxed);
+    if (prev_strength != clamped_strength || prev_margin != clamped_margin) {
+        bridge_flight_logger().event(
+            BridgeFlightOperation::embedded_configuration, 871,
+            2U | (static_cast<std::uint64_t>(clamped_strength) << 8U) |
+                (static_cast<std::uint64_t>(clamped_margin) << 16U));
+    }
+}
+int hybrid_hud_strength() noexcept {
+    return g_hybrid_hud_strength.load(std::memory_order_relaxed);
+}
+int hybrid_hud_margin() noexcept {
+    return g_hybrid_hud_margin.load(std::memory_order_relaxed);
 }
 
 }  // namespace xrfg

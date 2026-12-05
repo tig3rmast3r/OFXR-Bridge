@@ -63,6 +63,7 @@ inline void apply_runtime_settings() {
     e.rife_multiplier=runtime_multiplier(latched_settings);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
+    set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;
     e.rife_resolution=s.rife_resolution;
     if(e.hybrid) e.backend=s.hybrid_backend; // Hybrid's own engine, independent of OFXR's.

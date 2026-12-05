@@ -413,11 +413,27 @@ void route_profiles() {
         "the UI's Depth search change survives the merge into the saved settings");
     require(!Settings{}.hybrid_hud_fix && !parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_fix,
         "Hybrid's HUD fix is off by default, also for profiles saved before it");
-    Settings hud;select_generation(hud,3,0);hud.hybrid_hud_fix=true;
-    require(parse_settings(serialize_settings(hud)).hybrid_hud_fix,"Hybrid's HUD fix on is saved");
-    Settings hud_edited=depth;hud_edited.hybrid_hud_fix=true;
-    require(merge_changes(depth,depth,hud_edited).hybrid_hud_fix,
-        "the UI's HUD fix change survives the merge into the saved settings");
+    require(Settings{}.hybrid_hud_strength == 50 && Settings{}.hybrid_hud_margin == 1,
+        "Hybrid HUD tuning defaults to 50% strength and Balanced (1) edge margin");
+    require(parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_strength == 50 &&
+            parse_settings("[ofxr]\nframe_generation=3\n").hybrid_hud_margin == 1,
+        "legacy profiles default Hybrid HUD tuning to 50% / Balanced");
+    Settings hud;select_generation(hud,3,0);hud.hybrid_hud_fix=true;hud.hybrid_hud_strength=85;hud.hybrid_hud_margin=3;
+    const Settings hud_rt = parse_settings(serialize_settings(hud));
+    require(hud_rt.hybrid_hud_fix && hud_rt.hybrid_hud_strength == 85 && hud_rt.hybrid_hud_margin == 3,
+        "Hybrid's HUD fix and tuning controls round-trip through INI");
+    Settings hud_clamped = hud; hud_clamped.hybrid_hud_strength = 180; hud_clamped.hybrid_hud_margin = 9;
+    hud_clamped = sanitize(hud_clamped);
+    require(hud_clamped.hybrid_hud_strength == 100 && hud_clamped.hybrid_hud_margin == 3,
+        "Hybrid HUD tuning clamps upper bounds");
+    hud_clamped.hybrid_hud_strength = -15; hud_clamped.hybrid_hud_margin = -2;
+    hud_clamped = sanitize(hud_clamped);
+    require(hud_clamped.hybrid_hud_strength == 0 && hud_clamped.hybrid_hud_margin == 0,
+        "Hybrid HUD tuning clamps lower bounds");
+    Settings hud_edited=depth;hud_edited.hybrid_hud_fix=true;hud_edited.hybrid_hud_strength=75;hud_edited.hybrid_hud_margin=2;
+    const Settings hud_merged = merge_changes(depth,depth,hud_edited);
+    require(hud_merged.hybrid_hud_fix && hud_merged.hybrid_hud_strength == 75 && hud_merged.hybrid_hud_margin == 2,
+        "the UI's HUD fix and tuning changes survive the merge into the saved settings");
     Settings dlssg;dlssg.advanced_mode=true;dlssg.independent_pacing=false;select_generation(dlssg,2,0);dlssg.triple_frame_gen=true;dlssg=sanitize(dlssg);
     require(runtime_multiplier(dlssg)==2 && generation_multiplier(dlssg)==3,"Serial DLSS-G 3X stays on triple_frame_gen");
     dlssg.independent_pacing=true;dlssg=sanitize(dlssg);

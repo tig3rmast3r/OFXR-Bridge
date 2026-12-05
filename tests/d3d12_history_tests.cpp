@@ -7716,6 +7716,84 @@ int main(int argc, char** argv) {
             sc_fixture.require_no_debug_errors();
             return 0;
         }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-hud-tuning") {
+            D3D12WarpFixture tune_fixture(true);
+            const auto backend = xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+            // 1. DCS daylight green HUD (isoluminant over bright clouds): default 50%/Balanced
+            //    must already beat OFF via always-on chroma detection; 85%/Wide must stay strong.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            std::cout << "DCS daylight green | OFF hud=" << dcs_off.hud_mae << " wake=" << dcs_off.wake_mae << " ghost=" << dcs_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_def.hud_mae << " wake=" << dcs_def.wake_mae << " ghost=" << dcs_def.ghost_px
+                      << " | HIGH(85/Wide) hud=" << dcs_high.hud_mae << " wake=" << dcs_high.wake_mae << " ghost=" << dcs_high.ghost_px << '\n';
+            require(dcs_def.hud_mae < dcs_off.hud_mae * 0.5 && dcs_def.wake_mae < dcs_off.wake_mae * 0.6,
+                "Always-on chroma detection must stabilize daylight green HUD at default 50%/Balanced");
+            require(dcs_high.hud_mae <= dcs_def.hud_mae + 0.5 && dcs_high.wake_mae <= dcs_def.wake_mae + 0.5,
+                "High Strength + Wide margin must keep daylight green HUD clean");
+
+            // 2. DCS daylight cockpit HUD during head + stick turn (always-on cockpit compensation + chroma).
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_cockpit_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_cockpit_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_cockpit_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            std::cout << "DCS daylight cockpit turn | OFF hud=" << dcs_cockpit_off.hud_mae << " wake=" << dcs_cockpit_off.wake_mae
+                      << " | DEF(50/Bal) hud=" << dcs_cockpit_def.hud_mae << " wake=" << dcs_cockpit_def.wake_mae
+                      << " | HIGH(85/Wide) hud=" << dcs_cockpit_high.hud_mae << " wake=" << dcs_cockpit_high.wake_mae << '\n';
+            require(dcs_cockpit_def.hud_mae < dcs_cockpit_off.hud_mae * 0.6,
+                "Always-on cockpit head-turn compensation + chroma must stabilize daylight cockpit HUD");
+
+            // 3. Wide bloom 6 px skirt: Tight (0) -> Balanced (1) -> Max (3) progressively cuts halo/wake ghosts.
+            xrfg::set_hybrid_hud_fix(true);
+            xrfg::set_hybrid_hud_tuning(50, 0);
+            const auto bloom_tight = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto bloom_bal = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 3);
+            const auto bloom_max = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            std::cout << "Wide bloom 6px | Tight halo=" << bloom_tight.halo_mae << " wake=" << bloom_tight.wake_mae << " ghost=" << bloom_tight.ghost_px
+                      << " | Bal halo=" << bloom_bal.halo_mae << " wake=" << bloom_bal.wake_mae << " ghost=" << bloom_bal.ghost_px
+                      << " | Max halo=" << bloom_max.halo_mae << " wake=" << bloom_max.wake_mae << " ghost=" << bloom_max.ghost_px << '\n';
+            require(bloom_max.wake_mae <= bloom_bal.wake_mae && bloom_bal.wake_mae <= bloom_tight.wake_mae,
+                "Edge margin Tight -> Balanced -> Max must reduce wide-bloom wake ghosts");
+
+            // 4. DCS moving green horizon bar (+2 px/frame) over fast-moving clouds (+18 px/frame):
+            //    moving-stroke tracking must preserve the bar and cut wake ghosts vs OFF.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_move_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_move_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            std::cout << "DCS moving horizon bar (+2px/f over +18px clouds) | OFF hud=" << dcs_move_off.hud_mae
+                      << " wake=" << dcs_move_off.wake_mae << " ghost=" << dcs_move_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_move_def.hud_mae << " wake=" << dcs_move_def.wake_mae
+                      << " ghost=" << dcs_move_def.ghost_px << '\n';
+            require(dcs_move_def.hud_mae < dcs_move_off.hud_mae * 0.50,
+                "Moving HUD stroke tracking must preserve a moving green horizon bar over fast-moving clouds");
+            require(dcs_move_def.wake_mae < dcs_move_off.wake_mae * 0.85,
+                "Moving HUD stroke exclusion must suppress cloud-dragged ghosts");
+
+            // 5. Textured no-HUD false-positive guard across 50% and 85%.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto nohud_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto nohud_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            std::cout << "Textured no-HUD | DEF wake=" << nohud_def.wake_mae << " | HIGH(85/Wide) wake=" << nohud_high.wake_mae << '\n';
+            require(nohud_def.wake_mae < 2.0 && nohud_high.wake_mae < 3.0,
+                "High HUD strength must not corrupt moving textured world scenes without a HUD");
+
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            tune_fixture.require_no_debug_errors();
+            return 0;
+        }
         if (argc>1 && std::string_view(argv[1])=="r19-camera") {
             D3D12WarpFixture camera_fixture(true);
             for (const auto path : {SyntheticCameraPath::flow,SyntheticCameraPath::vectors,SyntheticCameraPath::nvidia,SyntheticCameraPath::native,SyntheticCameraPath::hybrid}) {

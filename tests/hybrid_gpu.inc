@@ -1066,6 +1066,10 @@ enum class ScHudScenario {
     thin_1px_diag_jitter,
     head_turn_cockpit,
     textured_no_hud,
+    dcs_daylight_green,
+    dcs_daylight_cockpit_turn,
+    dcs_moving_horizon_bar,
+    wide_bloom_6px,
 };
 
 struct ScHudMetrics {
@@ -1089,9 +1093,16 @@ ScHudMetrics test_star_citizen_hud_scenario(
     const bool dense = scenario == ScHudScenario::dense_ladder;
     const bool sweep = scenario == ScHudScenario::contrast_sweep;
     const bool jitter_diag = scenario == ScHudScenario::thin_1px_diag_jitter;
-    const bool cockpit = scenario == ScHudScenario::head_turn_cockpit;
+    const bool dcs_moving_bar = scenario == ScHudScenario::dcs_moving_horizon_bar;
+    const bool dcs_daylight = scenario == ScHudScenario::dcs_daylight_green ||
+                              scenario == ScHudScenario::dcs_daylight_cockpit_turn ||
+                              dcs_moving_bar;
+    const bool wide_bloom = scenario == ScHudScenario::wide_bloom_6px;
+    const bool cockpit = scenario == ScHudScenario::head_turn_cockpit ||
+                         scenario == ScHudScenario::dcs_daylight_cockpit_turn;
     const bool no_hud = scenario == ScHudScenario::textured_no_hud;
-    const int world_motion = fast_turn ? 96 : dense ? 28 : jitter_diag ? 20 : 24;
+    const int world_motion = fast_turn ? 96 : dense ? 28 : jitter_diag ? 20 : dcs_moving_bar ? 18 : 24;
+    const double hud_drift_y = dcs_moving_bar ? 2.0 : 0.0;
     constexpr float yaw_step = 0.025F, stick_step = 0.045F;
 
     auto srgb_to_linear = [](double s) {
@@ -1116,11 +1127,19 @@ ScHudMetrics test_star_citizen_hud_scenario(
                         std::tan(fov.angle_up), std::tan(fov.angle_down)};
     };
 
-    // Richly textured planet/station background (varies smoothly + sharply in x, y).
+    // Richly textured planet/station background (varies smoothly + sharply in x, y),
+    // or bright sunlit sky + moving clouds for DCS daylight scenarios.
     auto world_linear_rgb = [&](double wx, double wy, UINT eye, double bright_flash) {
         const double u = wx * 0.055 + eye * 0.7;
         const double v = wy * 0.065;
         const double ridge = 0.5 + 0.5 * std::sin(u) * std::cos(v * 0.8 + 0.4 * std::sin(u * 0.35));
+        if (dcs_daylight) {
+            const double cloud = 0.5 + 0.5 * std::sin(wx * 0.04 + wy * 0.03) * std::cos(wx * 0.025 - wy * 0.05);
+            const double sr = std::clamp(0.68 + 0.22 * cloud + 0.05 * ridge, 0.0, 0.96);
+            const double sg = std::clamp(0.76 + 0.16 * cloud + 0.04 * ridge, 0.0, 0.96);
+            const double sb = std::clamp(0.84 + 0.10 * cloud + 0.03 * ridge, 0.0, 0.96);
+            return std::array<double, 3>{srgb_to_linear(sr), srgb_to_linear(sg), srgb_to_linear(sb)};
+        }
         const double panel = ((static_cast<int>(std::floor(wx / 19.0)) +
                                static_cast<int>(std::floor(wy / 17.0))) & 1)
             ? 0.09 : 0.0;
@@ -1187,16 +1206,23 @@ ScHudMetrics test_star_citizen_hud_scenario(
         return {best, kind};
     };
 
-    const double core_half_width = jitter_diag ? 0.65 : 1.0;
-    const double bloom_sigma = fast_turn ? 2.2 : 2.6;
-    const double bloom_gain = no_hud ? 0.0 : 0.32;
-    const std::array<std::array<double, 3>, 2> hud_palette{{
-        // Bright Star Citizen cyan & bright amber in linear light.
-        {srgb_to_linear(0.38), srgb_to_linear(0.96), srgb_to_linear(1.00)},
-        {srgb_to_linear(1.00), srgb_to_linear(0.84), srgb_to_linear(0.24)},
-    }};
+    const double core_half_width = dcs_moving_bar ? 1.25 : (jitter_diag || dcs_daylight) ? 0.65 : 1.0;
+    const double bloom_sigma = wide_bloom ? 4.4 : fast_turn ? 2.2 : dcs_daylight ? 1.5 : 2.6;
+    const double bloom_gain = no_hud ? 0.0 : wide_bloom ? 0.48 : dcs_daylight ? 0.06 : 0.32;
+    const double core_strength = dcs_moving_bar ? 0.45 : dcs_daylight ? 0.28 : 0.82;
+    const std::array<std::array<double, 3>, 2> hud_palette = dcs_daylight
+        ? std::array<std::array<double, 3>, 2>{{
+            // Translucent DCS daylight collimated green HUD (low luma contrast over bright sky, strong Cg).
+            {srgb_to_linear(0.05), srgb_to_linear(0.96), srgb_to_linear(0.14)},
+            {srgb_to_linear(0.08), srgb_to_linear(0.92), srgb_to_linear(0.18)},
+        }}
+        : std::array<std::array<double, 3>, 2>{{
+            // Bright Star Citizen cyan & bright amber in linear light.
+            {srgb_to_linear(0.38), srgb_to_linear(0.96), srgb_to_linear(1.00)},
+            {srgb_to_linear(1.00), srgb_to_linear(0.84), srgb_to_linear(0.24)},
+        }};
 
-    auto render_frame = [&](double bg_shift, double head_yaw, double hud_jitter, double bright_flash) {
+    auto render_frame = [&](double bg_shift, double head_yaw, double hud_jitter, double bright_flash, double hud_y_shift = 0.0) {
         StereoPattern pattern;
         const ReprojectionViews views_at = make_reprojection_views(static_cast<float>(head_yaw));
         for (UINT eye = 0; eye < kEyeCount; ++eye) {
@@ -1207,8 +1233,9 @@ ScHudMetrics test_star_citizen_hud_scenario(
                 for (UINT x = 0; x < width; ++x) {
                     const double px = static_cast<double>(x) + 0.5;
                     const double py = static_cast<double>(y) + 0.5;
-                    double wx = px - bg_shift, wy = py;
-                    double hx = px + hud_jitter, hy = py + hud_jitter * 0.5;
+                    double wx = dcs_moving_bar ? px : (px - bg_shift);
+                    double wy = dcs_moving_bar ? (py - bg_shift) : py;
+                    double hx = px + hud_jitter, hy = py - hud_y_shift + hud_jitter * 0.5;
                     if (cockpit) {
                         const xrfg::Vec3 world_ray = rotate_vector(
                             yaw_rotation(static_cast<float>(-bg_shift)),
@@ -1228,9 +1255,9 @@ ScHudMetrics test_star_citizen_hud_scenario(
                     auto rgb = world_linear_rgb(wx, wy, eye, bright_flash);
                     const auto [dist, kind] = hud_distance(hx, hy);
                     const double core_alpha = dist <= core_half_width
-                        ? 0.82
+                        ? core_strength
                         : dist < core_half_width + 1.0
-                            ? 0.82 * (core_half_width + 1.0 - dist)
+                            ? core_strength * (core_half_width + 1.0 - dist)
                             : 0.0;
                     const double glow = dist < 10.0
                         ? bloom_gain * std::exp(-(dist * dist) / (2.0 * bloom_sigma * bloom_sigma))
@@ -1260,11 +1287,13 @@ ScHudMetrics test_star_citizen_hud_scenario(
         const double shift = cockpit ? static_cast<double>(stick_step) * frame
                                      : static_cast<double>(world_motion) * frame;
         const double yaw = cockpit ? static_cast<double>(yaw_step) * frame : 0.0;
-        return render_frame(shift, yaw, frame_jitter(frame), frame_flash(frame));
+        const double hud_y = hud_drift_y * static_cast<double>(frame);
+        return render_frame(shift, yaw, frame_jitter(frame), frame_flash(frame), hud_y);
     };
 
     auto game_motion = create_and_upload_game_motion_field(
         fixture, width, height, [&](UINT eye, UINT mx, UINT my) {
+            if (dcs_moving_bar) return std::array<float, 2>{0.0F, -static_cast<float>(world_motion)};
             if (!cockpit) return std::array<float, 2>{-static_cast<float>(world_motion), 0.0F};
             const ReprojectionViews views_a = make_reprojection_views(0.0F);
             const ReprojectionViews views_b = make_reprojection_views(yaw_step);
@@ -1394,7 +1423,8 @@ ScHudMetrics test_star_citizen_hud_scenario(
             ? static_cast<double>(yaw_step) * (synthetic_camera ? (warm_up_pairs + f) : static_cast<double>(judged))
             : 0.0;
         const double expected_flash = (1.0 - f) * frame_flash(warm_up_pairs) + f * frame_flash(judged);
-        const StereoPattern expected = render_frame(bg_shift, head_yaw, 0.0, expected_flash);
+        const double expected_hud_y = hud_drift_y * (warm_up_pairs + f);
+        const StereoPattern expected = render_frame(bg_shift, head_yaw, 0.0, expected_flash, expected_hud_y);
         const StereoPattern actual = readback_pattern(fixture, synthetic_destinations[output].Get(),
             D3D12_RESOURCE_STATE_RENDER_TARGET);
         const ReprojectionViews views_at = make_reprojection_views(static_cast<float>(head_yaw));
@@ -1403,7 +1433,7 @@ ScHudMetrics test_star_citizen_hud_scenario(
             for (int y = y_min; y < y_max; ++y) {
                 for (int x = x_min; x < x_max; ++x) {
                     const std::size_t off = (static_cast<std::size_t>(y) * width + static_cast<UINT>(x)) * kBytesPerPixel;
-                    double hx = x + 0.5, hy = y + 0.5;
+                    double hx = x + 0.5, hy = y + 0.5 - expected_hud_y;
                     if (cockpit) {
                         const xrfg::Vec3 room_ray = rotate_vector(views_at[eye].pose.orientation, {
                             static_cast<float>(t.left + (t.right - t.left) * hx / width),

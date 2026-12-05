@@ -230,6 +230,9 @@ void set_hybrid_depth_search(bool enabled) noexcept;
 // mask. Off by default; off, none of its passes run.
 void set_hybrid_hud_fix(bool enabled) noexcept;
 [[nodiscard]] bool hybrid_hud_fix_enabled() noexcept;
+void set_hybrid_hud_tuning(int strength, int margin) noexcept;
+[[nodiscard]] int hybrid_hud_strength() noexcept;
+[[nodiscard]] int hybrid_hud_margin() noexcept;
 
 struct D3D12ExtraSynthetic {
     std::uint32_t destination_index{};
