@@ -100,11 +100,45 @@ inline void set_synthesis_enabled(bool enabled) noexcept {
     return ever_enabled_flag().load(std::memory_order_acquire);
 }
 
+struct LastConfigCache {
+    std::mutex mutex;
+    RuntimeConfig config{};
+    bool valid{};
+};
+
+inline LastConfigCache& last_config_cache() noexcept {
+    static auto* c = new LastConfigCache();
+    return *c;
+}
+
 inline void configure_if_loaded(const RuntimeConfig& config) noexcept {
     enabled_flag().store(config.enabled, std::memory_order_release);
     if (config.enabled) ever_enabled_flag().store(true, std::memory_order_release);
+    {
+        auto& c = last_config_cache();
+        std::scoped_lock lock(c.mutex);
+        c.config = config;
+        c.valid = true;
+    }
     if (const auto api = resolve_api(); api && api->configure) {
         api->configure(&config);
+    }
+}
+
+// Re-push the cached RuntimeConfig into XR_APILAYER_OFXR_foveated.dll after
+// xrCreateInstance succeeds, so a companion DLL unloaded and reloaded by the
+// OpenXR loader across a failed throwaway instance (e.g. Star Citizen) still
+// receives the active configuration without requiring a settings toggle.
+inline void reapply_config_if_loaded() noexcept {
+    RuntimeConfig copy{};
+    {
+        auto& c = last_config_cache();
+        std::scoped_lock lock(c.mutex);
+        if (!c.valid) return;
+        copy = c.config;
+    }
+    if (const auto api = resolve_api(); api && api->configure) {
+        api->configure(&copy);
     }
 }
 

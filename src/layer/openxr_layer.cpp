@@ -7172,6 +7172,7 @@ XrResult layer_create_api_layer_instance_impl(
     if (XR_FAILED(result)) {
         return result;
     }
+    xrfg::foveated::reapply_config_if_loaded();
 
     const bool loaded =
         load_function(next_get_instance_proc_addr, created_instance, "xrDestroyInstance", dispatch->destroy_instance) &&
@@ -7838,6 +7839,7 @@ XrResult layer_create_session_impl(
     if (XR_FAILED(result)) {
         return result;
     }
+    xrfg::foveated::reapply_config_if_loaded();
     state->handle = created_session;
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::steamvr_queue_configuration,
         binding_queue_result, handle_value(created_session),

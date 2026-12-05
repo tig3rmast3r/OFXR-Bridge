@@ -45,7 +45,8 @@ using Microsoft::WRL::ComPtr;
 enum Skip : unsigned {
     unknown_feature = 1, missing_resources = 2, foreign_command_buffer = 3,
     transport_failed = 4, stage_failed = 5, placeholder_failed = 6, entry_points = 7,
-    skip_count = 8,
+    ngx_hook_failed = 8,
+    skip_count = 9,
 };
 
 struct VulkanApi {
@@ -609,6 +610,8 @@ using Create = NVSDK_NGX_Result (*)(VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NG
 using Create1 = NVSDK_NGX_Result (*)(VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
 using Evaluate = NVSDK_NGX_Result (*)(VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
 using Release = NVSDK_NGX_Result (*)(NVSDK_NGX_Handle*);
+using Shutdown = NVSDK_NGX_Result (*)();
+using Shutdown1 = NVSDK_NGX_Result (*)(VkDevice, void*, void*, void*);
 
 struct Feature {
     std::uint32_t identity{};
@@ -621,11 +624,13 @@ struct Feature {
 };
 
 struct Module {
-    SafetyHookInline create, create1, evaluate, evaluate_c, release;
+    SafetyHookInline create, create1, evaluate, evaluate_c, release, shutdown, shutdown1;
     Create make{};
     Create1 make1{};
     Evaluate eval{}, eval_c{};
     Release retire{};
+    Shutdown shut{};
+    Shutdown1 shut1{};
     HMODULE retained{};
     bool typed{}; // the module implements the export: its features are SR (0) or RR (1)
 };
@@ -913,6 +918,7 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
 
 thread_local unsigned evaluation_depth = 0;
 thread_local bool evaluation_captured = false;
+thread_local bool evaluation_foveated_handled = false;
 thread_local bool g_foveated_vk_guide_internal_ngx = false;
 
 struct FoveatedVkGuideInternalScope {
@@ -923,7 +929,10 @@ struct FoveatedVkGuideInternalScope {
 
 struct EvaluationScope {
     EvaluationScope() noexcept {
-        if (evaluation_depth++ == 0) evaluation_captured = false;
+        if (evaluation_depth++ == 0) {
+            evaluation_captured = false;
+            evaluation_foveated_handled = false;
+        }
     }
     ~EvaluationScope() { --evaluation_depth; }
 };
@@ -936,10 +945,10 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
     void* callback,
     Evaluate original_eval) {
     auto call_original = [&]() { return original_eval(buffer, handle, p, callback); };
-    if (evaluation_depth != 1 || !buffer || !handle || !p) return call_original();
+    if (evaluation_foveated_handled || !buffer || !handle || !p) return call_original();
 
     const std::uint64_t stream_key = reinterpret_cast<std::uintptr_t>(handle);
-    foveated::note_dlss_stream_eval(stream_key);
+    if (evaluation_depth == 1) foveated::note_dlss_stream_eval(stream_key);
 
     const bool fov_on = foveated::is_enabled();
     if (!fov_on) return call_original();
@@ -949,6 +958,7 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
     Feature feature{};
     VulkanSessionBinding binding{};
     bool is_sr = false;
+    bool recovered_new = false;
     {
         auto& s = state();
         std::scoped_lock lock(s.mutex);
@@ -956,10 +966,21 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
         if (it == s.features.end() && (Slot == 0 || Slot == 1) && s.modules[Slot].typed) {
             const auto rec_type = (Slot == 0) ? NVSDK_NGX_Feature_SuperSampling : NVSDK_NGX_Feature_RayReconstruction;
             auto recovered = creation_feature(rec_type, const_cast<NVSDK_NGX_Parameter*>(p));
-            if (recovered.flags_known) {
-                recovered.identity = native_ingress::allocate_handle_key();
-                it = s.features.emplace(handle, std::move(recovered)).first;
+            if (recovered.width == 0 || recovered.height == 0) {
+                if (const auto* color = image_view(p, NVSDK_NGX_Parameter_Color)) {
+                    recovered.width = color->Width;
+                    recovered.height = color->Height;
+                }
             }
+            if (recovered.out_width == 0 || recovered.out_height == 0) {
+                if (const auto* output = image_view(p, NVSDK_NGX_Parameter_Output)) {
+                    recovered.out_width = output->Width;
+                    recovered.out_height = output->Height;
+                }
+            }
+            recovered.identity = native_ingress::allocate_handle_key();
+            it = s.features.emplace(handle, std::move(recovered)).first;
+            recovered_new = true;
         }
         if (it != s.features.end() &&
             (it->second.type == NVSDK_NGX_Feature_SuperSampling ||
@@ -987,6 +1008,8 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
         : nullptr;
     if (!gipa || !gdpa) return call_original();
 
+    evaluation_foveated_handled = true;
+
     foveated::SourceFeatureInfo finfo{};
     finfo.handle_id = feature.identity;
     finfo.create_flags = feature.flags;
@@ -998,6 +1021,9 @@ NVSDK_NGX_Result run_with_foveated_vulkan(
     finfo.is_ray_reconstruction = (feature.type == NVSDK_NGX_Feature_RayReconstruction);
     finfo.luke_detected = false;
     finfo.eye_hint = foveated::lookup_stream_eye(stream_key);
+    if (recovered_new && fapi->on_vulkan_create) {
+        fapi->on_vulkan_create(&finfo);
+    }
 
     foveated::VulkanNgxDispatch dispatch{};
     dispatch.instance = binding.instance;
@@ -1120,6 +1146,45 @@ NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
     return result;
 }
 
+void flush_before_ngx_shutdown() noexcept {
+    try {
+        if (const auto fapi = foveated::resolve_api(); fapi && fapi->shutdown) {
+            FoveatedVkGuideInternalScope internal_scope;
+            fapi->shutdown();
+        }
+        auto& s = state();
+        std::vector<std::uint64_t> streams;
+        {
+            std::scoped_lock lock(s.mutex);
+            streams.reserve(s.features.size());
+            for (auto& [handle, feature] : s.features) {
+                streams.push_back(reinterpret_cast<std::uintptr_t>(handle));
+                if (feature.transport && !feature.transport->quiescent()) {
+                    s.retired.push_back(std::move(feature.transport));
+                }
+            }
+            s.features.clear();
+        }
+        for (const auto stream : streams) {
+            retire_dlss_motion_vector_stream(stream);
+            foveated::erase_stream_eye(stream);
+        }
+    } catch (...) {
+    }
+}
+
+template <std::size_t Slot>
+NVSDK_NGX_Result shutdown_ngx() {
+    flush_before_ngx_shutdown();
+    return state().modules[Slot].shut();
+}
+
+template <std::size_t Slot>
+NVSDK_NGX_Result shutdown1_ngx(VkDevice device, void* arg2, void* arg3, void* arg4) {
+    flush_before_ngx_shutdown();
+    return state().modules[Slot].shut1(device, arg2, arg3, arg4);
+}
+
 template <std::size_t Slot>
 void install(HMODULE module) noexcept {
     auto& m = state().modules[Slot];
@@ -1130,6 +1195,8 @@ void install(HMODULE module) noexcept {
         const auto e = GetProcAddress(module, "NVSDK_NGX_VULKAN_EvaluateFeature");
         const auto ec = GetProcAddress(module, "NVSDK_NGX_VULKAN_EvaluateFeature_C");
         const auto r = GetProcAddress(module, "NVSDK_NGX_VULKAN_ReleaseFeature");
+        const auto sh = GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown");
+        const auto sh1 = GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown1");
         if (!c || !e || !r) return;
         HMODULE implementation{};
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1142,12 +1209,27 @@ void install(HMODULE module) noexcept {
             m.evaluate_c = safetyhook::create_inline(ec, reinterpret_cast<void*>(&evaluate_c<Slot>), SafetyHookInline::StartDisabled);
         m.release = safetyhook::create_inline(r, reinterpret_cast<void*>(&release<Slot>), SafetyHookInline::StartDisabled);
         if (!m.create || !m.evaluate || !m.release || (c1 && !m.create1) || (separate_c && !m.evaluate_c)) {
+            const std::uint64_t fail_mask =
+                (!m.create ? 1ULL : 0ULL) |
+                ((c1 && !m.create1) ? 2ULL : 0ULL) |
+                (!m.evaluate ? 4ULL : 0ULL) |
+                ((separate_c && !m.evaluate_c) ? 8ULL : 0ULL) |
+                (!m.release ? 16ULL : 0ULL);
+            record_skip(ngx_hook_failed, (static_cast<std::uint64_t>(Slot) << 8U) | fail_mask);
             m.create = {};
             m.create1 = {};
             m.evaluate = {};
             m.evaluate_c = {};
             m.release = {};
             return;
+        }
+        if (sh) {
+            m.shutdown = safetyhook::create_inline(sh, reinterpret_cast<void*>(&shutdown_ngx<Slot>), SafetyHookInline::StartDisabled);
+            if (m.shutdown) m.shut = m.shutdown.original<Shutdown>();
+        }
+        if (sh1) {
+            m.shutdown1 = safetyhook::create_inline(sh1, reinterpret_cast<void*>(&shutdown1_ngx<Slot>), SafetyHookInline::StartDisabled);
+            if (m.shutdown1) m.shut1 = m.shutdown1.original<Shutdown1>();
         }
         m.make = m.create.original<Create>();
         m.make1 = c1 ? m.create1.original<Create1>() : nullptr;
@@ -1162,6 +1244,8 @@ void install(HMODULE module) noexcept {
         static_cast<void>(m.evaluate.enable());
         if (separate_c) static_cast<void>(m.evaluate_c.enable());
         static_cast<void>(m.release.enable());
+        if (m.shutdown) static_cast<void>(m.shutdown.enable());
+        if (m.shutdown1) static_cast<void>(m.shutdown1.enable());
     } catch (...) {
     }
 }
@@ -1182,7 +1266,7 @@ void note_session_binding(const VulkanSessionBinding& binding) noexcept {
             s.session_binding = binding;
         }
         s.session_seen.store(true, std::memory_order_release);
-        if (foveated::is_enabled()) poll_guide_capture();
+        if (foveated::is_enabled() || static_cast<bool>(foveated::resolve_api())) poll_guide_capture();
     } catch (...) {
     }
 }
@@ -1290,7 +1374,8 @@ void poll_guide_capture() noexcept {
         // Only once a bridged Vulkan session asked for it (or foveated DLSS is enabled
         // on an observed Vulkan OpenXR session); the hooks then stay.
         const bool need_hooks = state().configured.load(std::memory_order_acquire) ||
-            (state().session_seen.load(std::memory_order_acquire) && foveated::is_enabled());
+            (state().session_seen.load(std::memory_order_acquire) &&
+             (foveated::is_enabled() || static_cast<bool>(foveated::resolve_api())));
         if (!need_hooks || luke_vulkan_process()) return;
         static std::mutex installing;
         std::scoped_lock lock(installing);

@@ -1377,8 +1377,46 @@ bool vulkan_evaluate(
             } else {
                 auto it = s.handle_eye_assignment.find(meta.handle_id);
                 if (it == s.handle_eye_assignment.end()) {
-                    single_eye_slot = common::pick_auto_eye_slot(
-                        s.handle_eye_assignment, meta.handle_id, out_w, out_h, s.next_auto_eye);
+                    // When both stereo eyes lack an explicit eye hint and the higher
+                    // handle_id (Right eye) is evaluated before the lower handle_id
+                    // (Left eye) on the first frame, swap the earlier auto-only
+                    // assignment to eye 1 so creation order maps lower -> Left (0),
+                    // higher -> Right (1).
+                    std::uint32_t swap_other_id = 0u;
+                    bool eye1_occupied = false;
+                    for (const auto& [other_id, ob] : s.handle_eye_assignment) {
+                        if (other_id == meta.handle_id) continue;
+                        if (ob.out_w != out_w || ob.out_h != out_h) continue;
+                        if (ob.last_eye == 1) {
+                            eye1_occupied = true;
+                        } else if (ob.last_eye == 0 && !ob.explicit_seen && other_id > meta.handle_id) {
+                            swap_other_id = other_id;
+                        }
+                    }
+                    if (swap_other_id != 0u && !eye1_occupied) {
+                        auto& other_binding = s.handle_eye_assignment[swap_other_id];
+                        const std::uint64_t old_key =
+                            (static_cast<std::uint64_t>(swap_other_id) << 2) | 0ull;
+                        const std::uint64_t new_key =
+                            (static_cast<std::uint64_t>(swap_other_id) << 2) | 1ull;
+                        if (s.lanes.find(new_key) == s.lanes.end()) {
+                            if (auto lit = s.lanes.find(old_key); lit != s.lanes.end()) {
+                                VkEyeLane moved = std::move(lit->second);
+                                moved.debounce.has_prev_layout = false;
+                                moved.center.needs_reset = true;
+                                moved.periph.needs_reset = true;
+                                s.lanes.erase(lit);
+                                s.lanes.emplace(new_key, std::move(moved));
+                            }
+                        }
+                        other_binding.last_eye = 1;
+                        s.diag.log(kVkDiagLogFile, "eye_hint_bound", swap_other_id, 1u, 4u);
+                        single_eye_slot = 0;
+                        s.next_auto_eye = 1;
+                    } else {
+                        single_eye_slot = common::pick_auto_eye_slot(
+                            s.handle_eye_assignment, meta.handle_id, out_w, out_h, s.next_auto_eye);
+                    }
                     s.handle_eye_assignment[meta.handle_id] =
                         common::HandleEyeBinding{single_eye_slot, false, 0u, out_w, out_h};
                     s.diag.log(kVkDiagLogFile, "eye_hint_bound", meta.handle_id,
