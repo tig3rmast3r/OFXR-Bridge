@@ -118,7 +118,7 @@ inline void apply_runtime_settings() {
     n.debug_view=s.nr_debug_view; n.compare=s.nr_compare;
     n.compare_split=s.nr_compare_split; n.compare_zoom=s.nr_compare_zoom;
     n.compare_swap=s.nr_compare_swap;
-    n.foveated_enabled = s.foveated_enabled && s.foveated_nr;
+    n.foveated_enabled = s.foveated_nr;
     n.foveated_width = s.foveated_center_width;
     n.foveated_height = s.foveated_center_height;
     n.foveated_offset_x = s.foveated_offset_x;
@@ -143,9 +143,12 @@ inline void apply_runtime_settings() {
     fv.diagnostics = s.diagnostics;
     fv.gaze_smoothing = s.foveated_gaze_smoothing;
     fv.elliptical_mask = s.foveated_elliptical_mask;
-    fv.region_tracking_only = !s.foveated_enabled && n.foveated_enabled;
+    const bool synthesis_foveated = s.foveated_synthesis &&
+        ((s.enabled && s.frame_generation == 3) || (s.afw_mode != 0 && s.luke_osr == 2));
+    fv.region_tracking_only = !s.foveated_enabled &&
+        ((s.nr_enabled && n.foveated_enabled) || synthesis_foveated);
     foveated::configure_if_loaded(fv);
-    foveated::set_synthesis_enabled(s.foveated_enabled && s.foveated_synthesis);
+    foveated::set_synthesis_enabled(s.foveated_synthesis);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
     applied=incoming.revision;
     applied_runtime_revision.store(applied,std::memory_order_release);

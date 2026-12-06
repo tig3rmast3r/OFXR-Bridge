@@ -1182,6 +1182,8 @@ bool neural(Panel& p) {
         draft.nr_before_sr = (draft.nr_inject_point == 0);
         changed = true;
     }
+    changed|=toggle_row(p,"Foveated NR","Foveated NR",draft.foveated_nr,
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region (configured under Foveated DLSS) and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75% even when Foveated DLSS is off."});
     changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
     if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
@@ -1541,9 +1543,9 @@ bool foveated_section(Panel& p) {
 
     group_title(p,"Additional performance optimizations");
     changed|=toggle_row(p,"Neural Rendering (DLSS NR)","Foveated NR",draft.foveated_nr,
-        {"Foveated Neural Rendering","When both Foveated and Neural Rendering (DLSS NR) are enabled, runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75%."});
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery (even when Foveated DLSS is off), cutting NR GPU cost by ~65-75%."});
     changed|=toggle_row(p,"Hybrid depth search & OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
-        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it, improving Hybrid and OSR GPU performance with no visible loss in the center."});
+        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it (even when Foveated DLSS is off)."});
 
     if(draft.advanced_mode && disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
         changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
