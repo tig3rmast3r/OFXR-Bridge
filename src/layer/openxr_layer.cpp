@@ -39,6 +39,7 @@
 #include "xrfg/independent_pacing.hpp"
 #include "xrfg/dlssg_profile.hpp"
 #include "xrfg/fsr_cadence_probe.hpp"
+#include "xrfg/registry_teardown.hpp"
 #include "xrfg/luke_render_identity.hpp"
 #include "xrfg/eye_frame_metadata.h"
 #include "xrfg/eye_guide_binding.hpp"
@@ -3668,6 +3669,11 @@ struct ObservedSpace {
 };
 std::unordered_map<XrSpace, ObservedSpace> g_observed_spaces; // g_state_mutex
 std::atomic<std::uint64_t> g_space_sample_id{1};
+// Must follow every registry above: destroyed first at process exit, so
+// lookups made by element destructors see the teardown (registry_teardown.hpp).
+constinit std::atomic_bool g_registries_torn_down{false};
+xrfg::RegistryTeardownMarker g_registry_teardown_marker{g_registries_torn_down};
+[[nodiscard]] bool registries_live() noexcept { return xrfg::registries_live(g_registries_torn_down); }
 
 template <typename Function>
 [[nodiscard]] XrResult guard_c_api_boundary(Function&& function) noexcept {
@@ -3681,12 +3687,14 @@ template <typename Function>
 }
 
 [[nodiscard]] std::shared_ptr<Dispatch> find_dispatch(XrInstance instance) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_instances.find(instance);
     return iterator == g_instances.end() ? nullptr : iterator->second;
 }
 
 [[nodiscard]] std::shared_ptr<SessionState> find_session(XrSession session) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_sessions.find(session);
     return iterator == g_sessions.end() ? nullptr : iterator->second;
@@ -3853,6 +3861,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 }
 
 [[nodiscard]] std::shared_ptr<SwapchainState> find_swapchain(XrSwapchain swapchain) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_swapchains.find(swapchain);
     return iterator == g_swapchains.end() ? nullptr : iterator->second;
@@ -3861,6 +3870,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 [[nodiscard]] std::vector<std::shared_ptr<SwapchainState>> find_swapchains(
     const std::shared_ptr<SessionState>& session) {
     std::vector<std::shared_ptr<SwapchainState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_swapchains) {
         (void)handle;
@@ -3874,6 +3884,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 [[nodiscard]] std::vector<std::shared_ptr<SwapchainState>> find_swapchains(
     const std::shared_ptr<Dispatch>& dispatch) {
     std::vector<std::shared_ptr<SwapchainState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_swapchains) {
         (void)handle;
@@ -3952,6 +3963,7 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
 [[nodiscard]] std::vector<std::shared_ptr<SessionState>> find_sessions(
     const std::shared_ptr<Dispatch>& dispatch) {
     std::vector<std::shared_ptr<SessionState>> matches;
+    if (!registries_live()) return matches;
     std::scoped_lock lock(g_state_mutex);
     for (const auto& [handle, state] : g_sessions) {
         (void)handle;
@@ -6071,6 +6083,7 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_create_reference_space(XrSession session,
 
 template <typename Function>
 [[nodiscard]] Function panel_gesture_next(Function Dispatch::PanelGesture::*member) {
+    if (!registries_live()) return nullptr;
     std::scoped_lock lock(g_state_mutex);
     if(g_instances.size()!=1)return nullptr;
     for (const auto& [handle, dispatch] : g_instances) {

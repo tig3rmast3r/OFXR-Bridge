@@ -2,6 +2,9 @@
 // transport functions, not a second public API layer. Per-session Dispatch is
 // cloned: instance discovery and other runtimes retain their original table.
 std::shared_ptr<SessionState> private_chain_owner(XrSwapchain handle) {
+    // Reached from ~SessionState during g_sessions' static teardown (UEVR
+    // exits without xrDestroySession) via the overlay's swapchain destroy.
+    if(!registries_live())return {};
     std::scoped_lock lock(g_state_mutex);
     for(auto& [key,state]:g_sessions)
         if(state->private_runtime && state->private_runtime->owns(handle))return state;
