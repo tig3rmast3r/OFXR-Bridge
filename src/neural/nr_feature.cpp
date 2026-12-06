@@ -3392,6 +3392,23 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         }
     }
 
+    const bool directTargetRead = !fovea.active && !isHdrBuffer &&
+        (reduced || targetDesc.Format == scratchFormat) &&
+        (targetDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+    const bool directGuides = !fovea.active && !reduced &&
+        req.depth_x == 0 && req.depth_y == 0 && req.motion_x == 0 && req.motion_y == 0 &&
+        guideDepthW == workWidth && guideDepthH == workHeight &&
+        guideMotionW == workWidth && guideMotionH == workHeight &&
+        depthDesc.Width == workWidth && depthDesc.Height == workHeight &&
+        motionDesc.Width == workWidth && motionDesc.Height == workHeight;
+    const DXGI_FORMAT motionSmallFormat =
+        (motionDesc.Format == DXGI_FORMAT_R16G16_FLOAT || motionDesc.Format == DXGI_FORMAT_R16G16_TYPELESS ||
+         motionDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || motionDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+            ? DXGI_FORMAT_R16G16_FLOAT
+            : DXGI_FORMAT_R32G32_FLOAT;
+    if (nr.motionSmall && nr.motionSmall->GetDesc().Format != motionSmallFormat)
+        ParkNrResource(nr.motionSmall);
+
     if (nr.output == nullptr) {
         nr.output = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
         nr.workWidth = workWidth;
@@ -3400,14 +3417,14 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     if (isHdrBuffer && !nr.colorCopy) nr.colorCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (isHdrBuffer && !nr.hdrCopy) nr.hdrCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (reduced && !nr.colorSmall) nr.colorSmall = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
-    if (!nr.colorRegion) nr.colorRegion = CreateScratch(req.device, scratchFormat, width, height);
+    if (!directTargetRead && !nr.colorRegion) nr.colorRegion = CreateScratch(req.device, scratchFormat, width, height);
     if (!nr.resolveCopy) nr.resolveCopy = CreateScratch(req.device, scratchFormat, width, height);
     if (fovea.active && !nr.foveaFeatherCopy) nr.foveaFeatherCopy = CreateScratch(req.device, scratchFormat, width, height);
-    if (!nr.depthSmall) nr.depthSmall = CreateScratch(req.device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
-    if (!nr.motionSmall) nr.motionSmall = CreateScratch(req.device, DXGI_FORMAT_R32G32_FLOAT, workWidth, workHeight);
-    if (!nr.output || !nr.colorRegion || !nr.resolveCopy ||
+    if (!directGuides && !nr.depthSmall) nr.depthSmall = CreateScratch(req.device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
+    if (!directGuides && !nr.motionSmall) nr.motionSmall = CreateScratch(req.device, motionSmallFormat, workWidth, workHeight);
+    if (!nr.output || (!directTargetRead && !nr.colorRegion) || !nr.resolveCopy ||
         (isHdrBuffer && (!nr.colorCopy || !nr.hdrCopy)) ||
-        !nr.depthSmall || !nr.motionSmall || (reduced && !nr.colorSmall) ||
+        (!directGuides && (!nr.depthSmall || !nr.motionSmall)) || (reduced && !nr.colorSmall) ||
         (fovea.active && !nr.foveaFeatherCopy)) {
         return false;
     }
@@ -3534,26 +3551,35 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     TickNrRetired();
     const std::int64_t tAfterPrep = qpcNow();
 
-    // 1. Copy the active eye region from the finished OpenXR swapchain into nr.colorRegion.
-    Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap source copy");
-    Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap staging write");
-    {
-        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
-        src.pResource = req.target; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst.pResource = nr.colorRegion; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        const D3D12_BOX box{foveaX, foveaY, 0, foveaX + width, foveaY + height, 1};
-        cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    // 1. Copy the active eye region from the finished OpenXR swapchain into nr.colorRegion,
+    // or sample req.target directly on full-frame SDR to avoid a full-frame copy-in.
+    const bool targetNeedsSrvTransition = directTargetRead &&
+        (req.target_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    bool targetRestored = !directTargetRead;
+    if (directTargetRead) {
+        if (targetNeedsSrvTransition)
+            Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct source read");
+    } else {
+        Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap source copy");
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap staging write");
+        {
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = req.target; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.pResource = nr.colorRegion; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_BOX box{foveaX, foveaY, 0, foveaX + width, foveaY + height, 1};
+            cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_SOURCE, req.target_state, L"post-tonemap source restore");
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap staging ready");
     }
-    Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_SOURCE, req.target_state, L"post-tonemap source restore");
-    Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap staging ready");
 
-    // 2. Encode linear HDR buffers; SDR/UNORM swapchains use nr.colorRegion directly
+    // 2. Encode linear HDR buffers; SDR/UNORM swapchains use nr.colorRegion (or req.target) directly
     // (skipping the passthrough Encode compute pass and saving 2 full-size textures/eye).
     float autoExposureMin = 1.0f;
     const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, scratchFormat, autoExposureMin);
     const float whitePoint = cfg.DlssNrWhitePointScale.value_or_default();
-    ID3D12Resource* encodedColor = nr.colorRegion;
-    ID3D12Resource* originalColor = nr.colorRegion;
+    ID3D12Resource* encodedColor = directTargetRead ? req.target : nr.colorRegion;
+    ID3D12Resource* originalColor = directTargetRead ? req.target : nr.colorRegion;
     if (isHdrBuffer) {
         if (!PrepareNrExposure(nr, sourceHandleId, req.device, cmdList, nr.colorRegion, autoExposure, autoExposureMin)) {
             Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
@@ -3593,49 +3619,63 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         modelInput = nr.colorSmall;
     }
 
-    // 3. Resize matching cropped depth and motion guides into nr.depthSmall / nr.motionSmall.
-    const unsigned int dxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideDepthW / fullW));
-    const unsigned int dyOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideDepthH / fullH));
-    const unsigned int dwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideDepthW / fullW)));
-    const unsigned int dhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideDepthH / fullH)));
-    const unsigned int mxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideMotionW / fullW));
-    const unsigned int myOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideMotionH / fullH));
-    const unsigned int mwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideMotionW / fullW)));
-    const unsigned int mhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideMotionH / fullH)));
-
+    // 3. Resize matching cropped depth and motion guides into nr.depthSmall / nr.motionSmall,
+    // or bind req.depth / req.motion directly when they already match workWidth x workHeight.
     const bool depthNeedsTransition = (req.depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
     const bool motionNeedsTransition = (req.motion_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
-    if (depthNeedsTransition)
-        Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap depth read");
-    if (motionNeedsTransition)
-        Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap motion read");
-    DlssNrConstants resizeGuides{};
-    resizeGuides.Mode = DlssNrMode_ResizePrivateGuides;
-    resizeGuides.Width = workWidth;
-    resizeGuides.Height = workHeight;
-    resizeGuides.DepthX = req.depth_x + dxOff;
-    resizeGuides.DepthY = req.depth_y + dyOff;
-    resizeGuides.DepthWidth = std::min(dwCrop, static_cast<unsigned int>(depthDesc.Width) - resizeGuides.DepthX);
-    resizeGuides.DepthHeight = std::min(dhCrop, depthDesc.Height - resizeGuides.DepthY);
-    resizeGuides.MotionX = req.motion_x + mxOff;
-    resizeGuides.MotionY = req.motion_y + myOff;
-    resizeGuides.MotionWidth = std::min(mwCrop, static_cast<unsigned int>(motionDesc.Width) - resizeGuides.MotionX);
-    resizeGuides.MotionHeight = std::min(mhCrop, motionDesc.Height - resizeGuides.MotionY);
-    const bool guidesOk = nr.compose->Dispatch(cmdList, resizeGuides, req.depth, req.motion, nullptr, nullptr, nullptr,
-        nr.depthSmall, nr.motionSmall);
-    if (depthNeedsTransition)
-        Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap depth restore");
-    if (motionNeedsTransition)
-        Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap motion restore");
-    if (!guidesOk) {
-        cmdList->Close();
-        return false;
-    }
-    Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small depth ready");
-    Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small motion ready");
+    ID3D12Resource* modelDepth = nr.depthSmall;
+    ID3D12Resource* modelMotion = nr.motionSmall;
+    float modelScaleX = req.mv_scale_x;
+    float modelScaleY = req.mv_scale_y;
+    if (directGuides) {
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct depth read");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct motion read");
+        modelDepth = req.depth;
+        modelMotion = req.motion;
+    } else {
+        const unsigned int dxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideDepthW / fullW));
+        const unsigned int dyOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideDepthH / fullH));
+        const unsigned int dwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideDepthW / fullW)));
+        const unsigned int dhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideDepthH / fullH)));
+        const unsigned int mxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideMotionW / fullW));
+        const unsigned int myOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideMotionH / fullH));
+        const unsigned int mwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideMotionW / fullW)));
+        const unsigned int mhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideMotionH / fullH)));
 
-    const float modelScaleX = DlssNr::GuideScale(req.mv_scale_x, workWidth, std::max(1u, resizeGuides.MotionWidth));
-    const float modelScaleY = DlssNr::GuideScale(req.mv_scale_y, workHeight, std::max(1u, resizeGuides.MotionHeight));
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap depth read");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap motion read");
+        DlssNrConstants resizeGuides{};
+        resizeGuides.Mode = DlssNrMode_ResizePrivateGuides;
+        resizeGuides.Width = workWidth;
+        resizeGuides.Height = workHeight;
+        resizeGuides.DepthX = req.depth_x + dxOff;
+        resizeGuides.DepthY = req.depth_y + dyOff;
+        resizeGuides.DepthWidth = std::min(dwCrop, static_cast<unsigned int>(depthDesc.Width) - resizeGuides.DepthX);
+        resizeGuides.DepthHeight = std::min(dhCrop, depthDesc.Height - resizeGuides.DepthY);
+        resizeGuides.MotionX = req.motion_x + mxOff;
+        resizeGuides.MotionY = req.motion_y + myOff;
+        resizeGuides.MotionWidth = std::min(mwCrop, static_cast<unsigned int>(motionDesc.Width) - resizeGuides.MotionX);
+        resizeGuides.MotionHeight = std::min(mhCrop, motionDesc.Height - resizeGuides.MotionY);
+        const bool guidesOk = nr.compose->Dispatch(cmdList, resizeGuides, req.depth, req.motion, nullptr, nullptr, nullptr,
+            nr.depthSmall, nr.motionSmall);
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap depth restore");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap motion restore");
+        if (!guidesOk) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small depth ready");
+        Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small motion ready");
+
+        modelScaleX = DlssNr::GuideScale(req.mv_scale_x, workWidth, std::max(1u, resizeGuides.MotionWidth));
+        modelScaleY = DlssNr::GuideScale(req.mv_scale_y, workHeight, std::max(1u, resizeGuides.MotionHeight));
+    }
     const std::int64_t tAfterPre = qpcNow();
 
     NVSDK_NGX_Parameter* const evaluateParams = EvaluateParamsForCommandList(nr, cmdList, req.device);
@@ -3647,7 +3687,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0, nr.builtGlobalTone);
 
     const int result = EvaluateNrCaptured(0, sourceHandleId, false, 1, cfg, req.device, isHdrBuffer,
-        cmdList, nr.feature, evaluateParams, modelInput, nr.depthSmall, nr.motionSmall, nr.output,
+        cmdList, nr.feature, evaluateParams, modelInput, modelDepth, modelMotion, nr.output,
         workWidth, workHeight, workWidth, workHeight, req.depth_inverted ? 1 : 0,
         nr.reset ? 1 : 0, nr.builtIntensity, (int)nr.builtStyle,
         nr.builtLocalStructure, nr.builtLocalTone, nr.builtSkinStructure,
@@ -3657,7 +3697,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
     ID3D12Resource* finalModelOutput = nr.output;
     if (result == NVSDK_NGX_Result_Success && cfg.DlssNrSecondPass.value_or_default()) {
-        secondAccepted = EvaluateSecondPass(nr, sourceHandleId, req.device, cmdList, nr.depthSmall, nr.motionSmall,
+        secondAccepted = EvaluateSecondPass(nr, sourceHandleId, req.device, cmdList, modelDepth, modelMotion,
             workWidth, workHeight, workWidth, workHeight, createFlags, isHdrBuffer,
             modelScaleX, modelScaleY, cfg);
         if (secondAccepted) finalModelOutput = nr.second->output;
@@ -3683,7 +3723,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap model ready");
-        const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, originalColor, nr.motionSmall,
+        const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, originalColor, modelMotion,
             autoExposure ? nr.exposure : nullptr, nr.resolveCopy, nullptr);
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap model restore");
 
@@ -3708,13 +3748,17 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
             const unsigned int skipTop = (req.preserve_top_rows > foveaY) ? std::min(height, req.preserve_top_rows - foveaY) : 0u;
             if (skipTop < height) {
                 Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap copyback src");
-                Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap copyback dst");
+                const D3D12_RESOURCE_STATES targetBeforeCopy = targetNeedsSrvTransition
+                    ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    : req.target_state;
+                Barrier(cmdList, req.target, targetBeforeCopy, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap copyback dst");
                 D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
                 src.pResource = copySrc; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 dst.pResource = req.target; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 const D3D12_BOX rect{0, skipTop, 0, width, height, 1};
                 cmdList->CopyTextureRegion(&dst, foveaX, foveaY + skipTop, 0, &src, &rect);
                 Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_DEST, req.target_state, L"post-tonemap copyback dst restore");
+                targetRestored = true;
                 Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap copyback src restore");
                 applied = true;
                 ++g_successfulEvaluations;
@@ -3728,8 +3772,15 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
                   (uint32_t)result, NgxResultName((unsigned int)result));
     }
 
-    Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small depth restore");
-    Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small motion restore");
+    if (directGuides) {
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap direct depth restore");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap direct motion restore");
+    } else {
+        Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small depth restore");
+        Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small motion restore");
+    }
     if (reduced && nr.colorSmall)
         Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap downsample restore");
     if (isHdrBuffer) {
@@ -3737,6 +3788,9 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap color restore");
         if (autoExposure)
             Barrier(cmdList, nr.exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap exposure restore");
+    } else if (directTargetRead) {
+        if (!targetRestored && targetNeedsSrvTransition)
+            Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.target_state, L"post-tonemap direct source restore");
     } else {
         Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
     }
