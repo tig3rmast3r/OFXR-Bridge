@@ -890,6 +890,8 @@ struct SessionState {
         if (optical_reserve_timer) CloseHandle(optical_reserve_timer);
         if(source_admission_timer)CloseHandle(source_admission_timer);
         if(source_admission_event)CloseHandle(source_admission_event);
+        if(smooth_cpu_pace_timer)CloseHandle(smooth_cpu_pace_timer);
+        if(smooth_cpu_pace_event)CloseHandle(smooth_cpu_pace_event);
     }
 
     SessionState(const SessionState&) = delete;
@@ -1312,26 +1314,34 @@ struct SessionState {
     HANDLE presenter_pace_timer{};
     // Separate from the consumer timer: application WaitFrame may overlap output pacing.
     // All creation/signalling is protected by presenter_mutex; adaptive_wait_mutex
-    // serializes the sole waiter. Session teardown joins workers before destruction.
+    // serializes the WaitFrame waiter, and smooth_cpu_pace_mutex serializes the
+    // Smooth CPU EndFrame waiter on its own dedicated timer/event handles so a live
+    // priority transition never has two threads contending on one auto-reset timer.
+    // Session teardown joins workers before destruction.
     HANDLE source_admission_timer{}, source_admission_event{};
+    std::mutex smooth_cpu_pace_mutex;
+    HANDLE smooth_cpu_pace_timer{}, smooth_cpu_pace_event{};
     void wake_source_admission_locked() noexcept {
         if(source_admission_event) SetEvent(source_admission_event);
+        if(smooth_cpu_pace_event) SetEvent(smooth_cpu_pace_event);
     }
-    void wait_source_admission_until_locked(std::unique_lock<std::mutex>& lock,std::int64_t due) {
-        if(!source_admission_event)
-            source_admission_event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-        if(!source_admission_timer)
-            source_admission_timer=CreateWaitableTimerExW(nullptr,nullptr,
+    void wait_source_admission_until_locked(std::unique_lock<std::mutex>& lock,std::int64_t due,bool render_thread=false) {
+        HANDLE& event=render_thread?smooth_cpu_pace_event:source_admission_event;
+        HANDLE& timer=render_thread?smooth_cpu_pace_timer:source_admission_timer;
+        if(!event)
+            event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if(!timer)
+            timer=CreateWaitableTimerExW(nullptr,nullptr,
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
         LARGE_INTEGER relative{};
         relative.QuadPart=-std::max<LONGLONG>(1,(due-xrfg::NativeBatchAdmission::now()+99)/100);
-        if(source_admission_event && source_admission_timer &&
-           SetWaitableTimer(source_admission_timer,&relative,0,nullptr,nullptr,FALSE)) {
-            HANDLE handles[]{source_admission_event,source_admission_timer};
+        if(event && timer &&
+           SetWaitableTimer(timer,&relative,0,nullptr,nullptr,FALSE)) {
+            HANDLE handles[]{event,timer};
             lock.unlock();
             const auto waited=WaitForMultipleObjects(2,handles,FALSE,INFINITE);
             lock.lock();
-            CancelWaitableTimer(source_admission_timer);
+            CancelWaitableTimer(timer);
             if(waited==WAIT_FAILED)
                 presenter_condition.wait_for(lock,std::chrono::nanoseconds(std::max<std::int64_t>(1,due-xrfg::NativeBatchAdmission::now())));
         } else {
@@ -8327,8 +8337,11 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
 [[nodiscard]] bool independent_smooth_cpu_active(const SessionState& state) noexcept {
     // Low Latency is always enforced for single-threaded games (or before
     // multi-threaded Wait/End split is confirmed), regardless of settings.
+    // Use state.menu_enabled (updated at the apply_embedded_control boundary)
+    // rather than polling live desired settings mid-frame so WaitFrame and
+    // EndFrame agree on which thread owns source pacing.
     return state.independent_pacing && state.private_runtime &&
-        state.menu_enabled && temporal_generation_requested() &&
+        state.menu_enabled &&
         state.application_thread_model.load(std::memory_order_acquire) == 2U &&
         state.independent_pacing_priority.load(std::memory_order_acquire) == 1;
 }
@@ -8336,7 +8349,8 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
 void pace_independent_source_appointment(SessionState& state,
     std::unique_lock<std::mutex>* held_frame_lock,
     std::int64_t target, std::int64_t physical, unsigned divisor,
-    bool menu_enabled, bool ofr_enabled, bool paired, bool stereo) {
+    bool menu_enabled, bool ofr_enabled, bool paired, bool stereo,
+    bool render_thread = false) {
     const auto wait_for_source_appointment = [&](std::int64_t appointment) {
         const auto wait_start = xrfg::interface_clock_ns();
         if (wait_start >= appointment) return;
@@ -8348,7 +8362,7 @@ void pace_independent_source_appointment(SessionState& state,
             std::unique_lock lock(state.presenter_mutex);
             while (xrfg::interface_clock_ns() < appointment &&
                    !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure))
-                state.wait_source_admission_until_locked(lock, appointment);
+                state.wait_source_admission_until_locked(lock, appointment, render_thread);
         }
         if (held_frame_lock && !held_frame_lock->owns_lock()) held_frame_lock->lock();
         if (state.auto_multiplier_active.load(std::memory_order_relaxed)) {
@@ -12993,6 +13007,7 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         state->presenter_schedule_valid = false;
         state->presenter_display_period = 0;
         state->presenter_stop_requested = false;
+        if(state->smooth_cpu_pace_event) ResetEvent(state->smooth_cpu_pace_event);
         state->presenter_demoting = false;
         state->presenter_active = true;
         if (ordinary_djules_route(*state) && state->vdxr_legacy)
@@ -20479,6 +20494,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     // Keep the selected preference for re-enable, but no director deadlines,
     // held phase or sole-director framework policy may remain effective OFF.
     state->menu_enabled = SUCCEEDED(result) && control.desired.enabled;
+    state->independent_pacing_priority.store(control.desired.pacing_priority, std::memory_order_release);
     state->auto_multiplier_requested = control.desired.auto_multiplier;
     state->auto_allow_1x_requested = control.desired.auto_allow_1x;
     state->auto_max_multiplier_requested = std::clamp(control.desired.auto_max_multiplier, 2, 4);
@@ -21174,11 +21190,12 @@ XrResult layer_end_frame_impl(
     struct SmoothCpuPacingScope {
         const std::shared_ptr<SessionState>& state;
         bool armed{};
+        bool skip_transition_frame{};
         std::int64_t physical{};
         unsigned divisor{1};
         bool menu_enabled{}, ofr_enabled{}, paired{}, stereo{};
         void arm(const SessionState& s) noexcept {
-            if (!independent_smooth_cpu_active(s)) return;
+            if (skip_transition_frame || !independent_smooth_cpu_active(s)) return;
             const auto load_period = s.private_runtime ? s.private_runtime->independent_load().period : 0;
             const auto raw_period = load_period >= 2'000'000 && load_period <= 50'000'000
                 ? load_period : s.history_capture_wait_period.load(std::memory_order_relaxed);
@@ -21197,6 +21214,7 @@ XrResult layer_end_frame_impl(
         }
         ~SmoothCpuPacingScope() {
             if (!armed) return;
+            std::unique_lock smooth_lock(state->smooth_cpu_pace_mutex);
             std::int64_t target{};
             {
                 const auto now = xrfg::interface_clock_ns();
@@ -21204,7 +21222,7 @@ XrResult layer_end_frame_impl(
                 target = state->independent_source_clock.claim(now, physical, divisor);
             }
             pace_independent_source_appointment(*state, nullptr, target, physical, divisor,
-                menu_enabled, ofr_enabled, paired, stereo);
+                menu_enabled, ofr_enabled, paired, stereo, true);
         }
     } smooth_cpu_pacing{state};
 
@@ -21315,7 +21333,13 @@ XrResult layer_end_frame_impl(
             xrfg::BridgeFlightOperation::luke_frame_contract,
             S_OK, 126,
             startup_request->stream, startup_request->epoch);
+    const int prior_pacing_priority = state->independent_pacing_priority.load(std::memory_order_acquire);
     const HRESULT control_result = apply_embedded_control(state, startup_request.has_value(), end_info);
+    // When switching Low Latency -> Smooth CPU live, MainThread's xrWaitFrame
+    // may already have claimed/be waiting on this frame's source appointment.
+    // Let RenderThread take over on the next frame to avoid double-claiming.
+    if (prior_pacing_priority == 0 && state->independent_pacing_priority.load(std::memory_order_acquire) == 1)
+        smooth_cpu_pacing.skip_transition_frame = true;
     if(state->nvidia_options.ofr)interface_stamp.aer_evidence=std::atomic_load(&xrfg::embedded::ofr_evidence);
     if(state->private_runtime && requested_ordered_multiframe(desired_control.desired) &&
         pipelined_presenter_mode && !state->pipelined_presenter_mode) {
