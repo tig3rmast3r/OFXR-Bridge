@@ -440,7 +440,7 @@ struct BridgeFlightLogger::Impl {
         const bool control_transition=record.operation==BridgeFlightOperation::embedded_configuration && (record.result==89830 || record.result==89910 || record.result<0);
         const bool allocation_failure=record.operation==BridgeFlightOperation::swapchain_eligibility && record.result==13;
         const bool hybrid_guide_receipt=record.operation==BridgeFlightOperation::luke_afw_stage &&
-            ((record.a==1496 && record.result>=0) || (record.a>=1490 && record.a<=1492));
+            ((record.a==1496 && record.result>=0) || record.a==1498 || (record.a>=1490 && record.a<=1492));
         // Preserve OSR gaps and measured-camera qualification/cost in normal
         // diagnostic logs without requiring an on-demand capture.
         const bool osr_continuity = record.operation==BridgeFlightOperation::luke_afw_stage &&

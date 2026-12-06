@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1256.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1257.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -158,6 +158,10 @@ if(XRFG_BUILD_TESTS)
     add_test(NAME xrfg_registry_teardown_tests COMMAND xrfg_registry_teardown_tests)
     set_tests_properties(xrfg_registry_teardown_tests PROPERTIES
         PASS_REGULAR_EXPRESSION "static teardown clean" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_executable(xrfg_half_rate_guide_cadence_tests tests/half_rate_guide_cadence_tests.cpp)
+    target_include_directories(xrfg_half_rate_guide_cadence_tests PRIVATE include)
+    target_compile_features(xrfg_half_rate_guide_cadence_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_half_rate_guide_cadence_tests COMMAND xrfg_half_rate_guide_cadence_tests)
     add_executable(xrfg_independent_startup_replay_tests tests/independent_startup_replay_tests.cpp)
     target_include_directories(xrfg_independent_startup_replay_tests PRIVATE include)
     target_compile_features(xrfg_independent_startup_replay_tests PRIVATE cxx_std_20)

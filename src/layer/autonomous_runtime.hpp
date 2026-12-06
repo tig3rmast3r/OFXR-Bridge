@@ -263,6 +263,11 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     const bool post_afw = !(afw.desired.ofr && control.desired.enabled) && out.luke_detected && afw.desired.mode != 0;
     if (post_afw && (out.generation_mode == 0 || out.generation_mode == 3))
         out.motion_source = 0; // Complete post-AFW color pair, no native peer-eye guides.
+    // UEVR Alternate Framewarp: per-eye guides arrive every other frame, so
+    // every pair deliberately runs on optical flow. Not a guide fallback.
+    if (guides.status == DlssMotionVectorStatus::half_rate_guides &&
+        (out.generation_mode == 0 || out.generation_mode == 3))
+        out.motion_source = 0;
     if (!control.desired.enabled) generation=GenerationState::paused;
     const bool consumer_guides=consumer_guides_ms && now>=consumer_guides_ms && now-consumer_guides_ms<2000;
     if ((generation==GenerationState::ready || generation==GenerationState::waiting) &&

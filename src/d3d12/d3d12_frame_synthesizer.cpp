@@ -7,6 +7,7 @@
 #include "xrfg/uevr_aer_guide_geometry.hpp"
 #include "xrfg/d3d12_guide_composer.hpp"
 #include "xrfg/d3d12_guide_ownership.hpp"
+#include "xrfg/half_rate_guide_cadence.hpp"
 #include "xrfg/fsr_frame_generation.hpp"
 #include "xrfg/gpu_flight_diagnostics.hpp"
 #include "xrfg/two_frame_capture.hpp"
@@ -4862,6 +4863,31 @@ struct D3D12FrameSynthesizer::Impl {
             previous_source, current_source, expected_eye_count) == 0;
     }
 
+    // The current source carries the previous source's guide set unchanged:
+    // same stream, epoch and serial for every eye (UEVR AFW's warped frame).
+    [[nodiscard]] static bool game_guides_reused(
+        const RollingSource& previous_source,
+        const RollingSource& current_source) noexcept {
+        const auto& previous_vectors = previous_source.motion_vectors;
+        const auto& current = current_source.motion_vectors;
+        if (!previous_vectors || !current || current->eye_count == 0 ||
+            previous_vectors->eye_count != current->eye_count) return false;
+        for (UINT eye = 0; eye < std::min<UINT>(current->eye_count, kDlssMotionVectorEyeCount); ++eye) {
+            const auto& a = previous_vectors->eyes[eye];
+            const auto& b = current->eyes[eye];
+            if (!a || !b || a->stream != b->stream || a->epoch != b->epoch ||
+                a->serial == 0 || b->serial != a->serial) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static std::uint64_t first_guide_serial(const RollingSource& source) noexcept {
+        return source.motion_vectors && source.motion_vectors->eye_count != 0 &&
+            source.motion_vectors->eyes[0] ? source.motion_vectors->eyes[0]->serial : 0;
+    }
+
+    HalfRateGuideCadence guide_cadence; // record_pair (synthesis worker) only
+
     [[nodiscard]] bool has_complete_game_motion_set(
         const RollingSource& source) const noexcept {
         const auto& frames = source.motion_vectors;
@@ -6949,9 +6975,25 @@ struct D3D12FrameSynthesizer::Impl {
             else slot.eye_order_pending = false; // its list never runs
             return result;
         }
+        // UEVR Alternate Framewarp refreshes each eye's guides every other
+        // frame, so game-vector pairs would alternate with rejected ones and
+        // the accepted vectors span two frames. While that cadence is latched
+        // every pair runs on optical flow (half_rate_guide_cadence.hpp).
+        if (previous_source.motion_vectors && current_source.motion_vectors) {
+            const auto change = guide_cadence.observe(game_guides_reused(previous_source, current_source));
+            if (change != HalfRateGuideCadence::Change::none) {
+                // 1498: half-rate guide cadence, result 1 entered (game
+                // vectors unused) / 0 left, b the current first eye's guide
+                // serial, c the previous one's.
+                bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
+                    change == HalfRateGuideCadence::Change::entered ? 1 : 0, 1498,
+                    first_guide_serial(current_source), first_guide_serial(previous_source));
+            }
+        }
+        const bool half_rate_guides = guide_cadence.latched();
         // The hybrid runs this backend's flow below and composes with the
         // game's vectors as well.
-        const bool hybrid = nvidia_options.hybrid &&
+        const bool hybrid = nvidia_options.hybrid && !half_rate_guides &&
             valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount)) &&
             current_source.motion_vectors &&
             current_source.motion_vectors->eye_count == target_views.size();
@@ -6967,15 +7009,12 @@ struct D3D12FrameSynthesizer::Impl {
             static std::atomic<std::uint64_t> last_code{~0ULL};
             const unsigned n = records.fetch_add(1, std::memory_order_relaxed);
             if (n < 16 || last_code.exchange(code, std::memory_order_relaxed) != code || (n & 255U) == 0) {
-                const auto serial = [](const RollingSource& source) -> std::uint64_t {
-                    return source.motion_vectors && source.motion_vectors->eye_count != 0 &&
-                        source.motion_vectors->eyes[0] ? source.motion_vectors->eyes[0]->serial : 0;
-                };
                 bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
-                    static_cast<std::int64_t>(code), 1496, serial(current_source), serial(previous_source));
+                    static_cast<std::int64_t>(code), 1496, first_guide_serial(current_source),
+                    first_guide_serial(previous_source));
             }
         }
-        if (!hybrid && valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount))) {
+        if (!hybrid && !half_rate_guides && valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount))) {
             const HRESULT result = record_game_motion_pair(slot, previous_source,
                 current_source, target_views, synthetic_destination_index,
                 current_destination_index, debug_marker);
@@ -6985,7 +7024,8 @@ struct D3D12FrameSynthesizer::Impl {
             }
             report_dlss_motion_vector_status(DlssMotionVectorStatus::invalid_input);
         } else if (!hybrid && current_source.motion_vectors) {
-            report_dlss_motion_vector_status(DlssMotionVectorStatus::temporal_mismatch);
+            report_dlss_motion_vector_status(half_rate_guides ? DlssMotionVectorStatus::half_rate_guides :
+                DlssMotionVectorStatus::temporal_mismatch);
         }
         if (backend == D3D12OpticalFlowBackend::nvidia || native_dlss) {
             const bool nvidia_hybrid = hybrid && !native_dlss;

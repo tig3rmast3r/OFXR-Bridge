@@ -407,6 +407,9 @@ enum class DlssMotionVectorStatus : std::uint32_t {
     multi_frame_unsupported,
     native_evaluate_failed,
     native_resizing,
+    // Each eye's guides refresh every other frame (UEVR Alternate Framewarp);
+    // game vectors are deliberately unused and optical flow runs every pair.
+    half_rate_guides,
 };
 
 struct DlssMotionVectorStatistics {
