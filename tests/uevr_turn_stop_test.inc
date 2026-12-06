@@ -255,6 +255,90 @@ static int uevr_turn_stop_test() {
     UevrAfrOsrState protected_route;pair(protected_route,0,2);
     pair(protected_route,4,2);pair(protected_route,8,2);
     check(pair(protected_route,12,0,true,true,1.)==2,"measured yaw duplicated a moving head's relocation");
+    // Normal UEVR profile (Dead Island 2): UEVR adds HMD yaw on top of base_yaw
+    // (camera.rotation[1] - base_rotation[1] tracks -xr_yaw), so game_yaw is
+    // head-independent and a stick-turn stop while the head moves must not snap back.
+    {
+        const auto xr_yaw_quat = [](double xr_deg) {
+            const float half = static_cast<float>(xr_deg * 0.5 * 3.14159265358979323846 / 180.0);
+            return std::array<float, 4>{0.0F, std::sin(half), 0.0F, std::cos(half)};
+        };
+        const auto xr_pair = [&](UevrAfrOsrState& afr, double base, double actual_half_step,
+            double xr_yaw0, double slot0, double slot1, bool uevr_adds_head, double pair_turn = 0.0) {
+            xrfg::UevrEyeCamera camera{};
+            camera.xr_valid = true;
+            camera.xr_eyes[0].orientation = camera.xr_eyes[1].orientation = xr_yaw_quat(xr_yaw0);
+            camera.game_yaw_valid = true;
+            camera.game_camera = 7;
+            camera.base_rotation[1] = base;
+            camera.rotation[1] = uevr_adds_head ? (base - xr_yaw0) : base;
+            camera.game_yaw = base;
+            camera.game_frame = ++serial;
+            afr.eye_releases = 0;
+            double carried{};
+            check(uevr_afr_stick_yaw(*session, afr, camera, true, carried, slot0, 0.0) == 0,
+                "first frame must retain observed engine camera");
+            camera.game_yaw += actual_half_step;
+            camera.game_frame = ++serial;
+            afr.eye_releases = 1;
+            return uevr_afr_stick_yaw(*session, afr, camera, true, carried, slot1, pair_turn);
+        };
+        UevrAfrOsrState di2;
+        // Two pairs with moving head where UEVR adds HMD yaw -> qualifies head-independence.
+        xr_pair(di2, 0.0, 2.0,  0.0,  0.0, -0.4, true);
+        xr_pair(di2, 4.0, 2.0, -0.8, -0.8, -1.2, true);
+        xr_pair(di2, 8.0, 2.0, -1.6, -1.6, -2.0, true);
+        check((di2.game_yaw_status & 8u) != 0, "head-independent UEVR camera did not qualify");
+        // Continuous turn while head moves by 0.6 deg/frame -> exact measured step.
+        check(std::abs(xr_pair(di2, 12.0, 2.0, -2.4, -2.4, -3.0, true) - 2.0) < 1e-6 &&
+            (di2.game_yaw_status & 4u) != 0, "head-independent turn lost measured half-step");
+        // Full stick-turn stop while head moves 0.7 deg -> 0.0 deg (NO snap-back!).
+        check(std::abs(xr_pair(di2, 16.0, 0.0, -3.6, -3.6, -4.3, true)) < 1e-6 &&
+            (di2.game_yaw_status & 4u) != 0, "head-independent stop snapped back while head moved");
+        // Subtle 0.08 deg head drift at stop -> 0.0 deg (NO snap-back!).
+        xr_pair(di2, 16.0, 3.0, -4.3, -4.3, -4.38, true);
+        check(std::abs(xr_pair(di2, 22.0, 0.0, -4.46, -4.46, -4.54, true)) < 1e-6 &&
+            (di2.game_yaw_status & 4u) != 0, "small head drift at turn stop caused snap-back");
+        // If pair_turn > 0.08 deg appears on Eye 1, fall back safely to prediction.
+        xr_pair(di2, 22.0, 2.0, -4.6, -4.6, -4.6, true);
+        check(std::abs(xr_pair(di2, 26.0, 0.0, -5.0, -5.0, -5.6, true, 0.5) - 2.0) < 1e-6 &&
+            (di2.game_yaw_status & 8u) == 0, "large pair_turn must block head-independent measured yaw");
+
+        // HMD-aiming profile (Atomic Heart): base_yaw carries head turn, added_yaw stays 0.
+        UevrAfrOsrState atomic;
+        xr_pair(atomic, 0.0, 2.0,  0.0,  0.0,  0.0, false);
+        xr_pair(atomic, 4.0, 2.0,  0.0,  0.0,  0.0, false);
+        xr_pair(atomic, 8.0, 2.0,  0.0,  0.0,  0.0, false);
+        check((atomic.game_yaw_status & 4u) != 0, "HMD-aiming profile still works when head is quiet");
+        // Head turns +2.0 deg (xr_yaw -2.0) carried into base_yaw (+4 stick +2 head = +6 step, added_yaw = 0).
+        check(std::abs(xr_pair(atomic, 14.0, 0.0, -2.0, -2.0, -2.5, false) - 2.0) < 1e-4 &&
+            (atomic.game_yaw_status & 8u) == 0, "HMD-aiming profile must not qualify as head-independent");
+
+        // Mid-session switch from head-independent to HMD-aiming (added_yaw
+        // freezes at +5 deg while base_yaw carries +2 deg of head + 4 deg stick)
+        // must drop head-independence immediately.
+        {
+            xrfg::UevrEyeCamera camera{};
+            camera.xr_valid = true;
+            camera.xr_eyes[0].orientation = camera.xr_eyes[1].orientation = xr_yaw_quat(-7.0);
+            camera.game_yaw_valid = true;
+            camera.game_camera = 7;
+            camera.base_rotation[1] = 32.0;
+            camera.rotation[1] = 37.0; // added_yaw stays frozen at 5.0 (added_step = 0)
+            camera.game_yaw = 32.0;
+            camera.game_frame = ++serial;
+            di2.eye_releases = 0;
+            double carried{};
+            check(uevr_afr_stick_yaw(*session, di2, camera, true, carried, -7.0, 0.0) == 0,
+                "first frame of HMD-aiming transition must return 0");
+            check(std::abs(carried - 2.0) < 1e-4, "carried head turn not detected on transition");
+            camera.game_yaw += 0.0;
+            camera.game_frame = ++serial;
+            di2.eye_releases = 1;
+            check(std::abs(uevr_afr_stick_yaw(*session, di2, camera, true, carried, -7.6, 0.0) - 2.0) < 1e-4 &&
+                (di2.game_yaw_status & 8u) == 0, "carried head turn must immediately drop head-independence");
+        }
+    }
     session->menu_enabled=false;
     check(pair(protected_route,16,0)==2,"OSR-only policy changed");
     session->menu_enabled=true;session->hybrid_requested=false;

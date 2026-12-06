@@ -608,7 +608,7 @@ struct UevrAfrOsrState {
     double pair_game_yaw{}, game_yaw_offset{}, pair_slot_yaw{}, game_yaw_delta{};
     std::uintptr_t game_camera{};
     std::uint64_t pair_game_frame{};
-    unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_status{};
+    unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_head_independent_checks{}, game_yaw_status{};
     bool pair_game_valid{};
     xrfg::UevrHeldCamera held_camera;
     xrfg::UevrFollowedJump followed_jump;
@@ -664,7 +664,7 @@ void uevr_afr_source_gap(UevrAfrOsrState& afr) noexcept {
     afr.reset_pending = true;
     afr.pair_view_valid = afr.pair_yaw_valid = afr.pair_head_valid = false;
     afr.pair_game_valid = false;
-    afr.game_yaw_matches = afr.game_yaw_motion_checks = 0;
+    afr.game_yaw_matches = afr.game_yaw_motion_checks = afr.game_yaw_head_independent_checks = 0;
     afr.held_camera = {};
 }
 
@@ -1132,7 +1132,8 @@ void uevr_afr_before_release(const std::shared_ptr<SwapchainState>& chain) {
 // half-step that smooths stick turns. HMD motion is relocated separately.
 // Keep this policy separate from GPU reconstruction for regression coverage.
 double uevr_afr_stick_yaw(const SessionState& session, UevrAfrOsrState& afr,
-    const xrfg::UevrEyeCamera& camera, bool relocated, double& carried, double slot_yaw = 0) noexcept {
+    const xrfg::UevrEyeCamera& camera, bool relocated, double& carried, double slot_yaw = 0,
+    double pair_turn = 0) noexcept {
     const double base_yaw = camera.base_rotation[1];
     const bool hybrid = session.menu_enabled && session.hybrid_requested &&
         session.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr && session.nvidia_options.rife_model < 0;
@@ -1149,6 +1150,22 @@ double uevr_afr_stick_yaw(const SessionState& session, UevrAfrOsrState& afr,
             const double added_step = xrfg::uevr_wrap_degrees(added_yaw - afr.pair_added_yaw);
             stick = xrfg::uevr_stick_yaw_step(step, head_step, added_step);
             carried = step - stick;
+            // Distinguish games where UEVR adds HMD yaw on top of base_yaw
+            // (so PlayerCameraManager yaw is head-independent) from HMD-aiming
+            // profiles where the engine camera carries HMD rotation itself.
+            if (std::abs(head_step) >= 0.05) {
+                if (std::abs(carried) < 0.05 && head_step * added_step > 0 &&
+                    std::abs(added_step) >= 0.5 * std::abs(head_step)) {
+                    afr.game_yaw_head_independent_checks =
+                        std::min(3U, afr.game_yaw_head_independent_checks + 1);
+                } else if (std::abs(carried) >= 0.15 ||
+                    (std::abs(head_step) >= 0.15 &&
+                     (head_step * added_step <= 0 || std::abs(added_step) < 0.35 * std::abs(head_step)))) {
+                    afr.game_yaw_head_independent_checks = 0;
+                }
+            }
+        } else if (!camera.xr_valid) {
+            afr.game_yaw_head_independent_checks = 0;
         }
         afr.pair_yaw_step = std::abs(stick) < 30 ? stick : 0;
         afr.pair_yaw = base_yaw;
@@ -1159,6 +1176,7 @@ double uevr_afr_stick_yaw(const SessionState& session, UevrAfrOsrState& afr,
         afr.pair_game_valid = hybrid && camera.game_yaw_valid && camera.game_camera && camera.game_frame;
         if (afr.pair_game_valid) {
             const double offset = xrfg::uevr_wrap_degrees(base_yaw - camera.game_yaw);
+            if (afr.game_camera != camera.game_camera) afr.game_yaw_head_independent_checks = 0;
             if (afr.game_camera == camera.game_camera && afr.game_yaw_matches &&
                 std::abs(xrfg::uevr_wrap_degrees(offset - afr.game_yaw_offset)) < .25)
                 afr.game_yaw_matches = std::min(3U, afr.game_yaw_matches + 1);
@@ -1166,12 +1184,17 @@ double uevr_afr_stick_yaw(const SessionState& session, UevrAfrOsrState& afr,
             afr.game_yaw_offset = offset; afr.game_camera = camera.game_camera;
             afr.pair_game_yaw = camera.game_yaw; afr.pair_game_frame = camera.game_frame;
             afr.pair_slot_yaw = slot_yaw;
-        } else { afr.game_yaw_matches = afr.game_yaw_motion_checks = 0; }
+        } else { afr.game_yaw_matches = afr.game_yaw_motion_checks = afr.game_yaw_head_independent_checks = 0; }
     } else if (afr.pair_yaw_valid && std::abs(xrfg::uevr_wrap_degrees(base_yaw - afr.pair_yaw)) < 1e-3 && relocated) {
         const double predicted = afr.pair_yaw_step * .5;
+        const double slot_delta = std::abs(xrfg::uevr_wrap_degrees(slot_yaw - afr.pair_slot_yaw));
+        const bool head_quiet = slot_delta < .05;
+        const bool head_independent = camera.xr_valid &&
+            afr.game_yaw_head_independent_checks >= 2 && pair_turn <= .08 && slot_delta < 15.0;
+        if (head_independent) afr.game_yaw_status |= 8;
         if (hybrid && afr.pair_game_valid && camera.game_yaw_valid && afr.game_yaw_matches >= 2 &&
             camera.game_camera == afr.game_camera && camera.game_frame > afr.pair_game_frame &&
-            std::abs(xrfg::uevr_wrap_degrees(slot_yaw - afr.pair_slot_yaw)) < .05) {
+            (head_quiet || head_independent)) {
             const double observed = xrfg::uevr_wrap_degrees(camera.game_yaw - afr.pair_game_yaw);
             afr.game_yaw_delta = observed; afr.game_yaw_status |= 2;
             // A stale pair-held cache must never disable smooth turning.
@@ -1377,9 +1400,34 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     }
     if (frame.reset || !camera || session.menu_enabled) afr.held_camera = {};
     if (camera) {
+        // Both frames of a pair are rendered for one head pose and should sit
+        // on one world: the second frame's camera where the first frame's
+        // would be from its eye. In Atomic Heart (aim from a controller, the
+        // pawn's control rotation) UEVR adds the head's turn on the first
+        // frame only and the second keeps the engine's, 1-1.3 deg behind
+        // while turning (r40 log); every frame of OSR shows both eyes from
+        // one source, so the view alternated and doubled sideways (F8: 20-52
+        // px back on each second frame). Computed before uevr_afr_stick_yaw so
+        // head-independent game_yaw checks see pair_turn, and applied after.
+        double pair_turn = 0, pair_turn_yaw = 0;
+        xrfg::UevrTurn pair_turn_matrix{};
+        bool apply_pair_turn = false;
+        if (afr.eye_releases == 0) {
+            afr.pair_view = frame.source_view_to_world;
+            afr.pair_pose = uevr_xr_pose(poses[physical_source]);
+            afr.pair_pose_time = camera->xr_valid ? camera->xr_time : 0;
+            afr.pair_view_valid = camera->xr_valid && !frame.reset;
+        } else if (afr.pair_view_valid && camera->xr_valid && camera->xr_time == afr.pair_pose_time && !frame.reset) {
+            const auto expected = xrfg::uevr_multiply(
+                xrfg::uevr_eye_to_eye(uevr_xr_pose(poses[physical_source]), afr.pair_pose, units), frame.source_view_to_world);
+            pair_turn_matrix = xrfg::uevr_turn_between(expected, afr.pair_view);
+            pair_turn = xrfg::uevr_turn_degrees(pair_turn_matrix);
+            pair_turn_yaw = xrfg::uevr_turn_yaw_degrees(pair_turn_matrix);
+            apply_pair_turn = pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees;
+        }
         const double base_yaw = camera->base_rotation[1];
         extra_yaw = uevr_afr_stick_yaw(session, afr, *camera, relocated, carried,
-            xrfg::uevr_xr_yaw_degrees(uevr_xr_pose(slot[0]).orientation));
+            xrfg::uevr_xr_yaw_degrees(uevr_xr_pose(slot[0]).orientation), pair_turn);
         std::optional<xrfg::UevrHeldCamera::Correction> measured;
         if (!session.menu_enabled && !frame.reset)
             measured = afr.held_camera.observe(*camera, afr.eye_releases == 0, frame.relocate_same,
@@ -1389,31 +1437,9 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             frame.same_view_to_world = xrfg::uevr_yaw_about_up(frame.same_view_to_world, extra_yaw);
             frame.destination_engine_to_world = xrfg::uevr_yaw_about_up(frame.destination_engine_to_world, extra_yaw);
         }
-        // Both frames of a pair are rendered for one head pose and should sit
-        // on one world: the second frame's camera where the first frame's
-        // would be from its eye. In Atomic Heart (aim from a controller, the
-        // pawn's control rotation) UEVR adds the head's turn on the first
-        // frame only and the second keeps the engine's, 1-1.3 deg behind
-        // while turning (r40 log); every frame of OSR shows both eyes from
-        // one source, so the view alternated and doubled sideways (F8: 20-52
-        // px back on each second frame). Turned onto the first frame's world
-        // here; where both agree (Dead Island 2) the turn is nil.
-        double pair_turn = 0, pair_turn_yaw = 0;
-        if (afr.eye_releases == 0) {
-            afr.pair_view = frame.source_view_to_world;
-            afr.pair_pose = uevr_xr_pose(poses[physical_source]);
-            afr.pair_pose_time = camera->xr_valid ? camera->xr_time : 0;
-            afr.pair_view_valid = camera->xr_valid && !frame.reset;
-        } else if (afr.pair_view_valid && camera->xr_valid && camera->xr_time == afr.pair_pose_time && !frame.reset) {
-            const auto expected = xrfg::uevr_multiply(
-                xrfg::uevr_eye_to_eye(uevr_xr_pose(poses[physical_source]), afr.pair_pose, units), frame.source_view_to_world);
-            const auto turn = xrfg::uevr_turn_between(expected, afr.pair_view);
-            pair_turn = xrfg::uevr_turn_degrees(turn);
-            pair_turn_yaw = xrfg::uevr_turn_yaw_degrees(turn);
-            if (pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees) {
-                frame.destination_view_to_world = xrfg::uevr_turn_in_place(frame.destination_view_to_world, turn);
-                frame.same_view_to_world = xrfg::uevr_turn_in_place(frame.same_view_to_world, turn);
-            }
+        if (apply_pair_turn) {
+            frame.destination_view_to_world = xrfg::uevr_turn_in_place(frame.destination_view_to_world, pair_turn_matrix);
+            frame.same_view_to_world = xrfg::uevr_turn_in_place(frame.same_view_to_world, pair_turn_matrix);
         }
         if (afr.eye_releases != 0) {
             // 1417: the pair's second frame. result = source eye; b = float
@@ -1422,7 +1448,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             const auto bits = [](float v) { std::uint32_t b{}; std::memcpy(&b, &v, sizeof(b)); return static_cast<std::uint64_t>(b); };
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1417,
                 (bits(static_cast<float>(pair_turn)) << 32) | bits(static_cast<float>(pair_turn_yaw)),
-                pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees ? 1 : 0);
+                apply_pair_turn ? 1 : 0);
         }
         // 1413: result = source eye; b = float bits of the last pair's stick
         // yaw step << 32 | float bits of the yaw added to this frame;
@@ -1477,7 +1503,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             (bits(static_cast<float>(afr.pair_yaw_step)) << 32) | bits(static_cast<float>(extra_yaw)),
             (bits(static_cast<float>(carried)) << 32) | bits(static_cast<float>(base_yaw)));
         // 1422: raw game yaw | measured held-frame delta as float bits;
-        // c = frame serial << 8 | valid(1), matched(2), measured yaw used(4).
+        // c = frame serial << 8 | valid(1), matched(2), measured yaw used(4), head-independent(8).
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1422,
             (bits(static_cast<float>(camera->game_yaw)) << 32) | bits(static_cast<float>(afr.game_yaw_delta)),
             (camera->game_frame << 8) | afr.game_yaw_status);
