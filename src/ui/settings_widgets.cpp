@@ -1183,7 +1183,36 @@ bool neural(Panel& p) {
         changed = true;
     }
     changed|=toggle_row(p,"Foveated NR","Foveated NR",draft.foveated_nr,
-        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region (configured under Foveated DLSS) and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75% even when Foveated DLSS is off."});
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region (configured under Foveated) and feathers it seamlessly onto the periphery, cutting NR GPU cost by ~65-75% even when Foveated DLSS is off."});
+    if(draft.foveated_nr) {
+        const auto pos = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float btn_w = p.compact ? 104.F : std::round(110.F * p.scale);
+        const float row_h = p.m.control + 8.F;
+        ImGui::GetWindowDrawList()->AddRectFilled(pos, {pos.x + w, pos.y + row_h}, p.c.raised, kCardRadius);
+        char summary[96]{};
+        std::snprintf(summary, sizeof(summary), "Shared region: %s  %d%% x %d%%",
+            draft.foveated_mode == 1 ? "Dynamic" : "Fixed",
+            static_cast<int>(std::lround(draft.foveated_center_width * 100.F)),
+            static_cast<int>(std::lround(draft.foveated_center_height * 100.F)));
+        ImGui::SetCursorScreenPos({pos.x + 12.F, pos.y + (row_h - p.m.label) * .5F});
+        {
+            FaceScope scope(face_sans, p.m.label);
+            ImGui::TextDisabled("%s", summary);
+        }
+        ImGui::SetCursorScreenPos({pos.x + w - btn_w - 6.F, pos.y + 4.F});
+        if(ImGui::Button("Edit region##nr_edit_fovea", ImVec2(btn_w, p.m.control))) {
+            ui.section = 3;
+        }
+        ImGui::SetCursorScreenPos({pos.x, pos.y + row_h + p.m.gap});
+    } else if(draft.nr_enabled && draft.nr_inject_point == 2) {
+        notice(p, Tone::warn, "Post-tonemap NR on the full eye image is GPU-heavy. Enable Foveated NR or lower Resolution to 50-70%.");
+        if(ImGui::Button("Enable Foveated NR##nr_quick_fov", ImVec2(p.compact ? 164.F : std::round(176.F * p.scale), p.m.control))) {
+            draft.foveated_nr = true;
+            changed = true;
+        }
+        ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+    }
     changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
     if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
@@ -1231,94 +1260,38 @@ bool foveated_section(Panel& p) {
     const auto& state=p.state;
     const auto& rt=state.runtime;
     bool changed=false;
-    title(p,"Foveated DLSS");
-    changed|=toggle_row(p,"Enable Foveated DLSS","Enable Foveated DLSS",draft.foveated_enabled,
+    const float right=right_edge();
+    title(p,"Foveated");
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(right-kSwitchWidth);
+    bool any_foveated = draft.foveated_enabled || draft.foveated_nr || draft.foveated_synthesis;
+    if(switch_control(p,"Enable Foveated",any_foveated,
+        {"Foveated","Turns all three foveated features (DLSS, Neural Rendering, and Hybrid / OSR) on or off in one click. You can still customize each feature individually below."})) {
+        draft.foveated_enabled = any_foveated;
+        draft.foveated_nr = any_foveated;
+        draft.foveated_synthesis = any_foveated;
+        changed = true;
+    }
+    group_title(p,"Active for");
+    changed|=toggle_row(p,"Foveated DLSS","Enable Foveated DLSS",draft.foveated_enabled,
         {"Foveated DLSS","Splits D3D12, D3D11, and Vulkan DLSS Super Resolution into a high-quality center box and a lower-cost periphery pass. Runs in the companion XR_APILAYER_OFXR_foveated layer; off by default."});
+    changed|=toggle_row(p,"Neural Rendering (DLSS NR)","Foveated NR",draft.foveated_nr,
+        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery (even when Foveated DLSS is off), cutting NR GPU cost by ~65-75%."});
+    changed|=toggle_row(p,"Hybrid depth search & OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
+        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it (even when Foveated DLSS is off)."});
 
-    // Standout Live Gain Card (real GPU timestamp timing when active; instant workload estimate while tuning).
-    {
-        const auto& tm = rt.telemetry;
-        const float fallback_frame_ms = (state.connected && tm.rates_valid && tm.game_fps > 1.0F)
-            ? (1000.0F / tm.game_fps) : 0.0F;
-        const auto gain = xrfg::foveated::compute_foveated_gain(
-            state.connected && draft.foveated_enabled && rt.foveated_active && rt.foveated_gpu_timing_valid,
-            rt.foveated_baseline_ms, rt.foveated_dlss_ms, rt.foveated_passes_per_frame,
-            rt.foveated_eval_interval_ms, fallback_frame_ms,
-            draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
-            draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
-        const bool positive = gain.dlss_reduction_pct >= 0.0F;
-        const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
-        const bool live_measured = gain.gpu_measured;
-        const float card_w = ImGui::GetContentRegionAvail().x;
-        const float card_h = p.compact ? 74.F : std::round(68.F * p.scale);
-        const ImVec2 pos = ImGui::GetCursorScreenPos();
-        auto* list = ImGui::GetWindowDrawList();
-        const ImU32 fill = live_measured
-            ? (positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft))
-            : (draft.foveated_enabled ? p.c.accent_soft : p.c.raised);
-        const ImU32 edge = live_measured
-            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
-            : (draft.foveated_enabled ? p.c.accent : p.c.line);
-        const ImU32 hero_col = live_measured
-            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
-            : (positive ? p.c.accent : p.c.warn);
-        list->AddRectFilled(pos, {pos.x + card_w, pos.y + card_h}, fill, kCardRadius);
-        list->AddRect(pos, {pos.x + card_w, pos.y + card_h}, edge, kCardRadius, 0, p.m.border * 1.5F);
-
-        char hero[48]{}, sub1[112]{}, sub2[112]{};
-        if (live_measured && cnn_upgrade) {
-            std::snprintf(hero, sizeof(hero), "DLSS %s",
-                xrfg::foveated::center_preset_short_name(draft.foveated_center_preset));
-            std::snprintf(sub1, sizeof(sub1), "Transformer center (%+.2f ms vs CNN baseline)",
-                -gain.saved_ms_per_frame);
-            std::snprintf(sub2, sizeof(sub2), "Measured %.2f ms vs %.2f ms  |  Lower-cost Transformer upgrade",
-                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
-        } else if (live_measured && gain.fps_gain_valid) {
-            std::snprintf(hero, sizeof(hero), "%+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
-            std::snprintf(sub1, sizeof(sub1), "DLSS GPU time: %.2f ms vs %.2f ms (%s%d%%)",
-                gain.dlss_foveated_ms, gain.dlss_baseline_ms,
-                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
-                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
-            std::snprintf(sub2, sizeof(sub2), "Measured GPU headroom: %+.2f ms / frame saved", gain.saved_ms_per_frame);
-        } else if (live_measured) {
-            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
-                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
-                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
-            std::snprintf(sub1, sizeof(sub1), "Measured DLSS GPU time: %.2f ms vs %.2f ms baseline",
-                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
-            std::snprintf(sub2, sizeof(sub2), "Estimated %+.2f ms / frame saved", gain.saved_ms_per_frame);
-        } else {
-            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
-                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
-                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
-            std::snprintf(sub1, sizeof(sub1), "Estimated DLSS workload reduction (updates live with sliders)");
-            std::snprintf(sub2, sizeof(sub2), draft.foveated_enabled
-                ? "Real GPU ms & FPS gain appear automatically once DLSS frames are timed"
-                : "Enable Foveated DLSS in-game to measure real GPU ms & FPS gain");
-        }
-
-        const float pad_x = 14.F * p.scale;
-        const float hero_size = p.m.value * 1.25F;
-        {
-            FaceScope mono(face_mono, hero_size);
-            const auto sz = ImGui::CalcTextSize(hero);
-            list->AddText({pos.x + pad_x, pos.y + (card_h - sz.y) * .5F}, hero_col, hero);
-            const float text_x = pos.x + pad_x + sz.x + 16.F * p.scale;
-            const float line_h = p.m.label * 1.35F;
-            const float top_y = pos.y + (card_h - line_h * 2.F) * .5F;
-            {
-                FaceScope semi(face_semibold, p.m.label);
-                list->AddText({text_x, top_y}, p.c.ink, sub1);
-            }
-            {
-                FaceScope reg(face_sans, p.m.label);
-                list->AddText({text_x, top_y + line_h}, p.c.muted, sub2);
-            }
-        }
-        ImGui::Dummy(ImVec2(card_w, card_h + 4.F));
-        label_help(p, {"Foveated DLSS Gain",
-            "Measures real GPU timestamps of the full baseline DLSS pass vs the foveated split-pass (pack + center + periphery + composite), and estimates the resulting FPS gain from current frame time."},
-            pos, {pos.x + card_w, pos.y + card_h});
+    if(!draft.foveated_enabled && (draft.foveated_nr || draft.foveated_synthesis)) {
+        const bool nr_fov_active = draft.nr_enabled && draft.foveated_nr;
+        const bool synth_fov_active = draft.foveated_synthesis &&
+            ((draft.enabled && draft.frame_generation == 3) || (draft.afw_mode != 0 && draft.luke_osr == 2));
+        if(nr_fov_active && synth_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Neural Rendering and Hybrid / OSR.");
+        else if(nr_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Foveated Neural Rendering.");
+        else if(synth_fov_active)
+            notice(p, Tone::ok, "Foveated DLSS is off; the tracking and region settings below are active for Hybrid / OSR.");
+        else
+            notice(p, Tone::idle, "Foveated DLSS is off; the tracking and region settings below will apply once the selected feature is enabled.");
     }
 
     if(draft.foveated_enabled) {
@@ -1354,7 +1327,7 @@ bool foveated_section(Panel& p) {
             notice(p,Tone::warn,"An NVIDIA driver / App DLSS preset override is active for this game and may override Center / Periphery preset hints.");
     }
 
-    group_title(p,"Mode");
+    group_title(p,"Shared region & tracking");
     int mode=draft.foveated_mode;
     if(segmented(p,"Tracking","Foveated mode",mode,{
             {"Fixed",false,{"Fixed foveated","Centers the high-quality box on each eye's optical center plus your X/Y offsets."}},
@@ -1505,7 +1478,92 @@ bool foveated_section(Panel& p) {
     }
     ui.scale_editing|=ImGui::IsItemActive();
 
-    group_title(p,"DLSS presets");
+    group_title(p,"DLSS Super Resolution");
+    // Standout Live Gain Card (real GPU timestamp timing when active; instant workload estimate while tuning).
+    {
+        const auto& tm = rt.telemetry;
+        const float fallback_frame_ms = (state.connected && tm.rates_valid && tm.game_fps > 1.0F)
+            ? (1000.0F / tm.game_fps) : 0.0F;
+        const auto gain = xrfg::foveated::compute_foveated_gain(
+            state.connected && draft.foveated_enabled && rt.foveated_active && rt.foveated_gpu_timing_valid,
+            rt.foveated_baseline_ms, rt.foveated_dlss_ms, rt.foveated_passes_per_frame,
+            rt.foveated_eval_interval_ms, fallback_frame_ms,
+            draft.foveated_center_width, draft.foveated_center_height, draft.foveated_history_guard,
+            draft.foveated_center_preset, draft.foveated_periphery_preset, draft.foveated_periphery_scale);
+        const bool positive = gain.dlss_reduction_pct >= 0.0F;
+        const bool cnn_upgrade = gain.transformer_upgrade_over_cnn;
+        const bool live_measured = gain.gpu_measured;
+        const float card_w = ImGui::GetContentRegionAvail().x;
+        const float card_h = p.compact ? 74.F : std::round(68.F * p.scale);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        auto* list = ImGui::GetWindowDrawList();
+        const ImU32 fill = live_measured
+            ? (positive ? rgb(0x10332b) : (cnn_upgrade ? p.c.accent_soft : p.c.warn_soft))
+            : (draft.foveated_enabled ? p.c.accent_soft : p.c.raised);
+        const ImU32 edge = live_measured
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
+            : (draft.foveated_enabled ? p.c.accent : p.c.line);
+        const ImU32 hero_col = live_measured
+            ? (positive ? p.c.ok : (cnn_upgrade ? p.c.accent : p.c.warn))
+            : (positive ? p.c.accent : p.c.warn);
+        list->AddRectFilled(pos, {pos.x + card_w, pos.y + card_h}, fill, kCardRadius);
+        list->AddRect(pos, {pos.x + card_w, pos.y + card_h}, edge, kCardRadius, 0, p.m.border * 1.5F);
+
+        char hero[48]{}, sub1[112]{}, sub2[112]{};
+        if (live_measured && cnn_upgrade) {
+            std::snprintf(hero, sizeof(hero), "DLSS %s",
+                xrfg::foveated::center_preset_short_name(draft.foveated_center_preset));
+            std::snprintf(sub1, sizeof(sub1), "Transformer center (%+.2f ms vs CNN baseline)",
+                -gain.saved_ms_per_frame);
+            std::snprintf(sub2, sizeof(sub2), "Measured %.2f ms vs %.2f ms  |  Lower-cost Transformer upgrade",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+        } else if (live_measured && gain.fps_gain_valid) {
+            std::snprintf(hero, sizeof(hero), "%+d%% FPS", static_cast<int>(std::lround(gain.est_fps_gain_pct)));
+            std::snprintf(sub1, sizeof(sub1), "DLSS GPU time: %.2f ms vs %.2f ms (%s%d%%)",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms,
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub2, sizeof(sub2), "Measured GPU headroom: %+.2f ms / frame saved", gain.saved_ms_per_frame);
+        } else if (live_measured) {
+            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub1, sizeof(sub1), "Measured DLSS GPU time: %.2f ms vs %.2f ms baseline",
+                gain.dlss_foveated_ms, gain.dlss_baseline_ms);
+            std::snprintf(sub2, sizeof(sub2), "Estimated %+.2f ms / frame saved", gain.saved_ms_per_frame);
+        } else {
+            std::snprintf(hero, sizeof(hero), "%s%d%% DLSS",
+                gain.dlss_reduction_pct >= 0.0F ? "-" : "+",
+                static_cast<int>(std::lround(std::fabs(gain.dlss_reduction_pct))));
+            std::snprintf(sub1, sizeof(sub1), "Estimated DLSS workload reduction (updates live with sliders)");
+            std::snprintf(sub2, sizeof(sub2), draft.foveated_enabled
+                ? "Real GPU ms & FPS gain appear automatically once DLSS frames are timed"
+                : "Enable Foveated DLSS in-game to measure real GPU ms & FPS gain");
+        }
+
+        const float pad_x = 14.F * p.scale;
+        const float hero_size = p.m.value * 1.25F;
+        {
+            FaceScope mono(face_mono, hero_size);
+            const auto sz = ImGui::CalcTextSize(hero);
+            list->AddText({pos.x + pad_x, pos.y + (card_h - sz.y) * .5F}, hero_col, hero);
+            const float text_x = pos.x + pad_x + sz.x + 16.F * p.scale;
+            const float line_h = p.m.label * 1.35F;
+            const float top_y = pos.y + (card_h - line_h * 2.F) * .5F;
+            {
+                FaceScope semi(face_semibold, p.m.label);
+                list->AddText({text_x, top_y}, p.c.ink, sub1);
+            }
+            {
+                FaceScope reg(face_sans, p.m.label);
+                list->AddText({text_x, top_y + line_h}, p.c.muted, sub2);
+            }
+        }
+        ImGui::Dummy(ImVec2(card_w, card_h + 4.F));
+        label_help(p, {"Foveated DLSS Gain",
+            "Measures real GPU timestamps of the full baseline DLSS pass vs the foveated split-pass (pack + center + periphery + composite), and estimates the resulting FPS gain from current frame time."},
+            pos, {pos.x + card_w, pos.y + card_h});
+    }
     changed|=segmented(p,"Center preset","Center DLSS preset",draft.foveated_center_preset,{
             {"Game"},{"E"},{"F"},{"J"},{"K"},{"L"},{"M"}},
         {"Center DLSS preset","DLSS Super Resolution preset for the foveal center box. K / J / M / L are Transformer presets; E / F are faster CNN presets."});
@@ -1540,12 +1598,6 @@ bool foveated_section(Panel& p) {
             changed=true;
         }
     }
-
-    group_title(p,"Additional performance optimizations");
-    changed|=toggle_row(p,"Neural Rendering (DLSS NR)","Foveated NR",draft.foveated_nr,
-        {"Foveated Neural Rendering","Runs DLSS NR only inside the foveal region and feathers it seamlessly onto the periphery (even when Foveated DLSS is off), cutting NR GPU cost by ~65-75%."});
-    changed|=toggle_row(p,"Hybrid depth search & OSR warp","Foveated Hybrid / OSR warp",draft.foveated_synthesis,
-        {"Hybrid depth search & OSR warp","Focuses Hybrid's Thin object fix (depth search) and high-detail OSR warp/hole fill on the foveal region while using fast peripheral shading outside it (even when Foveated DLSS is off)."});
 
     if(draft.advanced_mode && disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
         changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
@@ -2382,11 +2434,25 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
     case 2:
         live=state.connected && draft.nr_enabled && state.runtime.nr_running;
         alert=state.connected && draft.nr_enabled && state.runtime.nr_model_missing;
-        return alert ? "Model missing" : draft.nr_enabled ? "On" : "Off";
+        return alert ? "Model missing" : draft.nr_enabled ? (draft.foveated_nr ? "On (Foveated)" : "On") : "Off";
     case 3: {
+        if(!draft.foveated_enabled) {
+            if(draft.foveated_nr && draft.foveated_synthesis) {
+                live = state.connected && ((draft.nr_enabled && state.runtime.nr_running) || state.runtime.afw_running || interface_generation_active(state));
+                return "NR + Hybrid/OSR";
+            }
+            if(draft.foveated_nr) {
+                live = state.connected && draft.nr_enabled && state.runtime.nr_running;
+                return "NR only";
+            }
+            if(draft.foveated_synthesis) {
+                live = state.connected && (state.runtime.afw_running || interface_generation_active(state));
+                return "Hybrid / OSR";
+            }
+            return "Off";
+        }
         live=state.connected && draft.foveated_enabled && state.runtime.foveated_active;
         alert=state.connected && draft.foveated_enabled && (!state.runtime.foveated_layer_loaded || state.runtime.foveated_fallback);
-        if(!draft.foveated_enabled)return "Off";
         if(alert)return state.runtime.foveated_layer_loaded ? "Fallback" : "Not loaded";
         if(live && state.runtime.foveated_gpu_timing_valid) {
             const auto& tm = state.runtime.telemetry;
@@ -2413,8 +2479,12 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
                     xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset));
             return sb;
         }
-        return std::string(xrfg::foveated::center_preset_short_name(draft.foveated_center_preset)) + " / " +
+        const std::string presets = std::string(xrfg::foveated::center_preset_short_name(draft.foveated_center_preset)) + "/" +
             xrfg::foveated::periphery_preset_short_name(draft.foveated_periphery_preset);
+        if(draft.foveated_nr && draft.foveated_synthesis) return "All (" + presets + ")";
+        if(draft.foveated_nr) return "DLSS (" + presets + ") + NR";
+        if(draft.foveated_synthesis) return "DLSS (" + presets + ") + OSR";
+        return "DLSS (" + presets + ")";
     }
     case 4: return "SteamVR";
     case 5: return draft.overlay_enabled ? "Counter on" : "Counter off";

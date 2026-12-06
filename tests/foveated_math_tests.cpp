@@ -180,8 +180,8 @@ void test_settings_roundtrip_and_manifests() {
     s.foveated_use_optical_center = false;
     s.foveated_gaze_smoothing = 0.42f;
     s.foveated_elliptical_mask = true;
-    s.foveated_nr = false;
-    s.foveated_synthesis = false;
+    s.foveated_nr = true;
+    s.foveated_synthesis = true;
 
     const std::string ini = serialize_settings(s, false);
     const Settings parsed = parse_settings(ini);
@@ -202,8 +202,8 @@ void test_settings_roundtrip_and_manifests() {
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
     expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");
     expect(parsed.foveated_elliptical_mask == true, "INI roundtrip elliptical_mask");
-    expect(parsed.foveated_nr == false, "INI roundtrip foveated_nr");
-    expect(parsed.foveated_synthesis == false, "INI roundtrip foveated_synthesis");
+    expect(parsed.foveated_nr == true, "INI roundtrip foveated_nr");
+    expect(parsed.foveated_synthesis == true, "INI roundtrip foveated_synthesis");
 
     const std::filesystem::path main_manifest =
         L"C:\\Users\\test\\AppData\\Local\\ofxr-bridge\\RuntimeLayer\\v1189\\XR_APILAYER_OFXRBridge_manual-1234-5678.json";
