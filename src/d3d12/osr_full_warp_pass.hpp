@@ -317,6 +317,8 @@ public:
     ID3D12Resource* output() const noexcept { return output_.resource.Get(); }
     ID3D12Resource* stereo_depth() const noexcept { return stereo_.resource.Get(); }
     D3D12_RESOURCE_STATES stereo_depth_state() const noexcept { return stereo_.state; }
+    ID3D12Resource* history_splat_depth() const noexcept { return history_splat_.resource.Get(); }
+    D3D12_RESOURCE_STATES history_splat_depth_state() const noexcept { return history_splat_.state; }
     ID3D12Resource* resolved() const noexcept { return resolved_.resource.Get(); }
     ID3D12Resource* history_color(unsigned eye) const noexcept { return history_color_[eye&1].resource.Get(); }
     ID3D12Resource* history_depth(unsigned eye) const noexcept { return history_depth_[eye&1].resource.Get(); }

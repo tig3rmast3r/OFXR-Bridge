@@ -76,13 +76,18 @@ void copy_whole(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 }
 
+// First-person melee weapons (cleaver ~0.66 m) and rifle barrels (~0.97 m)
+// extend past the generic 0.6 m Luke Ross cutoff; keep UEVR's camera-attached
+// zone at 1.0 m so both OSR history and FG guides cover the whole weapon.
+constexpr float kUevrLockedDistanceMetres = 1.0F;
 void store(float* destination, const UevrMatrix& m) noexcept { std::memcpy(destination, m.data(), sizeof(float) * 16); }
 UevrMatrix load(const std::array<float, 16>& m) noexcept { return m; }
 }  // namespace
 
 struct UevrOsrRenderer::Impl {
     static constexpr UINT kSlots = 3;
-    static constexpr UINT kInputDescriptors = 4, kGuideDescriptors = 5;
+    static constexpr UINT kInputDescriptors = 4, kGuideDescriptors = 6;
+    static constexpr UINT kGuideCbvStride = 512;
     struct BorrowedResources {
         ComPtr<ID3D12Resource> depth, motion, color, other_color;
         std::shared_ptr<DlssSnapshotRetention> depth_retention, motion_retention;
@@ -152,15 +157,19 @@ struct UevrOsrRenderer::Impl {
         float shown_to_previous[16];
         float shown_to_source[16];
         float source_to_history[16];
+        float attached_to_previous[16];
         std::uint32_t size[2];
         float motion_scale[2];
         float object_weight;
+        float locked_depth;
         std::uint32_t flags;
     };
-    static_assert(sizeof(GuideConstants) == 54 * sizeof(std::uint32_t));
+    static_assert(sizeof(GuideConstants) <= kGuideCbvStride);
     ComPtr<ID3D12RootSignature> guide_root;
     ComPtr<ID3D12PipelineState> guide_pipeline;
     ComPtr<ID3D12DescriptorHeap> guide_heap;
+    ComPtr<ID3D12Resource> guide_cbv;
+    std::uint8_t* guide_cbv_mapped{};
     bool guide_failed{};
     std::array<std::array<ComPtr<ID3D12Resource>, kGuideSlots>, 2> guide_motion{}, guide_depth{};
     UINT guide_width{}, guide_height{};
@@ -170,8 +179,8 @@ struct UevrOsrRenderer::Impl {
     float guide_near{};
     // Each eye's camera as last shown (the guide's previous frame) and the
     // real eye's render camera as last rendered (where its vectors point).
-    std::array<bool, 2> shown_valid{}, render_valid{};
-    std::array<UevrMatrix, 2> shown_view_to_world{}, shown_view_to_clip{};
+    std::array<bool, 2> shown_valid{}, shown_engine_valid{}, render_valid{};
+    std::array<UevrMatrix, 2> shown_view_to_world{}, shown_view_to_clip{}, shown_engine_to_world{};
     std::array<UevrMatrix, 2> render_view_to_world{}, render_view_to_clip{};
 
     HRESULT ensure_guides(UINT width, UINT height) noexcept {
@@ -179,15 +188,15 @@ struct UevrOsrRenderer::Impl {
         HRESULT hr = S_OK;
         if (!guide_pipeline) {
             D3D12_DESCRIPTOR_RANGE ranges[2]{};
-            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 3;
+            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 4;
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[1].NumDescriptors = 2;
-            ranges[1].OffsetInDescriptorsFromTableStart = 3;
+            ranges[1].OffsetInDescriptorsFromTableStart = 4;
             D3D12_ROOT_PARAMETER parameters[2]{};
             parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             parameters[0].DescriptorTable.NumDescriptorRanges = 2;
             parameters[0].DescriptorTable.pDescriptorRanges = ranges;
-            parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            parameters[1].Constants.Num32BitValues = sizeof(GuideConstants) / sizeof(std::uint32_t);
+            parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            parameters[1].Descriptor.ShaderRegister = 0;
             D3D12_ROOT_SIGNATURE_DESC signature{};
             signature.NumParameters = 2;
             signature.pParameters = parameters;
@@ -208,7 +217,27 @@ struct UevrOsrRenderer::Impl {
                 desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 hr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(guide_heap.GetAddressOf()));
             }
-            if (FAILED(hr)) { guide_failed = true; guide_pipeline.Reset(); return hr; }
+            if (SUCCEEDED(hr)) {
+                D3D12_HEAP_PROPERTIES heap_props{};
+                heap_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+                D3D12_RESOURCE_DESC buf{};
+                buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buf.Width = static_cast<UINT64>(kSlots) * 2 * kGuideCbvStride;
+                buf.Height = 1;
+                buf.DepthOrArraySize = 1;
+                buf.MipLevels = 1;
+                buf.SampleDesc.Count = 1;
+                buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                hr = device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &buf,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(guide_cbv.GetAddressOf()));
+                if (SUCCEEDED(hr)) {
+                    void* mapped = nullptr;
+                    D3D12_RANGE empty{0, 0};
+                    hr = guide_cbv->Map(0, &empty, &mapped);
+                    if (SUCCEEDED(hr)) guide_cbv_mapped = static_cast<std::uint8_t*>(mapped);
+                }
+            }
+            if (FAILED(hr)) { guide_failed = true; guide_pipeline.Reset(); guide_cbv.Reset(); guide_cbv_mapped = nullptr; return hr; }
         }
         if (guide_width != width || guide_height != height) {
             for (UINT eye = 0; eye < 2 && SUCCEEDED(hr); ++eye)
@@ -218,7 +247,7 @@ struct UevrOsrRenderer::Impl {
                 }
             if (FAILED(hr)) { guide_width = guide_height = 0; return hr; }
             guide_width = width; guide_height = height;
-            shown_valid = {}; render_valid = {};
+            shown_valid = {}; shown_engine_valid = {}; render_valid = {};
             ++guide_epoch;
         }
         return S_OK;
@@ -445,6 +474,7 @@ void UevrOsrRenderer::reset_history() noexcept {
     // A source gap also breaks the generated guides' camera/motion chain.
     // Never advertise motion back to an OSR endpoint from before that gap.
     impl_->shown_valid = {};
+    impl_->shown_engine_valid = {};
     impl_->render_valid = {};
     impl_->guide_serial = {};
     impl_->guide_near = 0;
@@ -618,7 +648,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         in.history_dejitter[0] = history.dejitter[0];
         in.history_dejitter[1] = history.dejitter[1];
         in.locked_depth = osr_full_depth_at(frame.destination_view_to_clip.data(),
-            kOsrFullLockedDistanceMetres * frame.units_per_metre);
+            kUevrLockedDistanceMetres * frame.units_per_metre);
         in.debug = frame.debug;
         in.lower_quality = frame.lower_quality;
         // The weapon hangs on the game camera, not the view: the warp, of this
@@ -758,7 +788,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             store(same.backward_source, uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view, frame.same_view_to_world),
                 source_world_to_view), frame.source_view_to_clip));
             same.locked_depth = osr_full_depth_at(frame.source_view_to_clip.data(),
-                kOsrFullLockedDistanceMetres * frame.units_per_metre);
+                kUevrLockedDistanceMetres * frame.units_per_metre);
             s.osr_same.record(s.device.Get(), list, same);
             barriers.add(same_destination, same_state, D3D12_RESOURCE_STATE_COPY_DEST);
             barriers.add(s.osr_same.output(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -804,13 +834,19 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         std::array<UINT, 2> guide_slots{};
         bool guides_recorded = false;
         if (frame.publish_guides && relocate && frame.cameras_valid && SUCCEEDED(s.ensure_guides(s.grid_width, s.grid_height))) {
-            if (frame.reset) { s.shown_valid = {}; s.render_valid = {}; ++s.guide_epoch; }
+            if (frame.reset) { s.shown_valid = {}; s.shown_engine_valid = {}; s.render_valid = {}; ++s.guide_epoch; }
             if (s.guide_near <= 0) s.guide_near = guide.camera_near > 0 ? guide.camera_near : 10.0F;
             const auto same_world_to_view = uevr_rigid_inverse(frame.same_view_to_world);
+            const auto same_locked_depth = osr_full_depth_at(frame.source_view_to_clip.data(),
+                kUevrLockedDistanceMetres * frame.units_per_metre);
             ID3D12Resource* const shown_depth[2]{s.osr_same.stereo_depth(), s.osr.stereo_depth()}; // [0] source, [1] destination
             const D3D12_RESOURCE_STATES shown_state[2]{s.osr_same.stereo_depth_state(), s.osr.stereo_depth_state()};
+            ID3D12Resource* const history_splat = history_usable ? s.osr.history_splat_depth() : nullptr;
+            const D3D12_RESOURCE_STATES history_splat_state = history_splat ? s.osr.history_splat_depth_state() : D3D12_RESOURCE_STATE_COMMON;
             for (int i = 0; i < 2; ++i)
                 barriers.add(shown_depth[i], shown_state[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (history_splat)
+                barriers.add(history_splat, history_splat_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             for (UINT e = 0; e < 2; ++e) {
                 guide_slots[e] = (s.guide_slot[e] + 1) % Impl::kGuideSlots;
                 barriers.add(s.guide_motion[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -828,11 +864,20 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                 const auto& shown_c2v = i == 0 ? source_clip_to_view : destination_clip_to_view;
                 Impl::GuideConstants c{};
                 c.size[0] = s.grid_width; c.size[1] = s.grid_height;
+                c.locked_depth = i == 0 ? same_locked_depth : in.locked_depth;
                 if (s.shown_valid[eye]) {
                     store(c.shown_to_previous, uevr_multiply(uevr_multiply(uevr_multiply(shown_c2v, shown_v2w),
                         uevr_rigid_inverse(s.shown_view_to_world[eye])), s.shown_view_to_clip[eye]));
                     c.flags |= 1u;
+                    if (frame.engine_valid && s.shown_engine_valid[eye]) {
+                        store(c.attached_to_previous, uevr_multiply(uevr_multiply(uevr_multiply(uevr_multiply(uevr_multiply(
+                            shown_c2v, shown_v2w),
+                            uevr_rigid_inverse(frame.destination_engine_to_world)), s.shown_engine_to_world[eye]),
+                            uevr_rigid_inverse(s.shown_view_to_world[eye])), s.shown_view_to_clip[eye]));
+                        c.flags |= 2u;
+                    }
                 }
+                if (i == 1 && history_splat) c.flags |= 4u;
                 if (i == 0)
                     store(c.shown_to_source, uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view, frame.same_view_to_world),
                         source_world_to_view), frame.source_view_to_clip));
@@ -850,7 +895,8 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                     c.motion_scale[1] = guide.scale_y * float(guide.depth_height) / float(guide.motion_height);
                     c.object_weight = 0.5F;
                 }
-                const UINT offset = (s.current_slot * 2 + i) * Impl::kGuideDescriptors * s.increment;
+                const UINT slot_index = s.current_slot * 2 + i;
+                const UINT offset = slot_index * Impl::kGuideDescriptors * s.increment;
                 auto cpu = s.guide_heap->GetCPUDescriptorHandleForHeapStart();
                 cpu.ptr += offset;
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -863,22 +909,34 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                 s.device->CreateShaderResourceView(s.depth.Get(), &srv, cpu); cpu.ptr += s.increment;
                 srv.Format = DXGI_FORMAT_R16G16_FLOAT;
                 s.device->CreateShaderResourceView(s.motion.Get(), &srv, cpu); cpu.ptr += s.increment;
+                srv.Format = DXGI_FORMAT_R32_UINT;
+                s.device->CreateShaderResourceView(i == 1 && history_splat ? history_splat : shown_depth[i], &srv, cpu); cpu.ptr += s.increment;
                 D3D12_UNORDERED_ACCESS_VIEW_DESC guide_uav{};
                 guide_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 guide_uav.Format = DXGI_FORMAT_R16G16_FLOAT;
                 s.device->CreateUnorderedAccessView(s.guide_motion[eye][guide_slots[eye]].Get(), nullptr, &guide_uav, cpu); cpu.ptr += s.increment;
                 guide_uav.Format = DXGI_FORMAT_R32_FLOAT;
                 s.device->CreateUnorderedAccessView(s.guide_depth[eye][guide_slots[eye]].Get(), nullptr, &guide_uav, cpu);
+                const UINT cbv_offset = slot_index * Impl::kGuideCbvStride;
+                std::memcpy(s.guide_cbv_mapped + cbv_offset, &c, sizeof(c));
                 auto gpu = s.guide_heap->GetGPUDescriptorHandleForHeapStart();
                 gpu.ptr += offset;
                 list->SetComputeRootDescriptorTable(0, gpu);
-                list->SetComputeRoot32BitConstants(1, sizeof(c) / sizeof(std::uint32_t), &c, 0);
+                list->SetComputeRootConstantBufferView(1, s.guide_cbv->GetGPUVirtualAddress() + cbv_offset);
                 list->Dispatch((s.grid_width + 7) / 8, (s.grid_height + 7) / 8, 1);
                 s.shown_view_to_world[eye] = shown_v2w;
                 s.shown_view_to_clip[eye] = shown_v2c;
+                if (frame.engine_valid) {
+                    s.shown_engine_to_world[eye] = frame.destination_engine_to_world;
+                    s.shown_engine_valid[eye] = true;
+                } else {
+                    s.shown_engine_valid[eye] = false;
+                }
             }
             for (int i = 0; i < 2; ++i)
                 barriers.add(shown_depth[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, shown_state[i]);
+            if (history_splat)
+                barriers.add(history_splat, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, history_splat_state);
             for (UINT e = 0; e < 2; ++e) {
                 barriers.add(s.guide_motion[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 barriers.add(s.guide_depth[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
