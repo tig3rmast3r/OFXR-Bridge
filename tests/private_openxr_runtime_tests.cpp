@@ -298,6 +298,7 @@ struct Fixture {
     }
     unsigned scene_projection_layer{};
     bool extra_projection{};
+    bool allow_quad_only{};
     static XrResult XRAPI_CALL end(XrSession,const XrFrameEndInfo* info) {
         // Timestamp native entry before fixture validation/bookkeeping, so its
         // work cannot masquerade as an early subsequent runtime handoff.
@@ -340,7 +341,7 @@ struct Fixture {
             check(info->displayTime>=prediction && (info->displayTime-prediction)%period==0,"End uses its own runtime prediction, advancing whole physical periods only if expired");
         if(info->displayTime>prediction)++f.advanced_predictions;
         unsigned color{},overlay_color{};bool has_overlay{};float position{};
-        if(info->layerCount) {
+        if(info->layerCount && !(f.allow_quad_only && info->layers[0]->type==XR_TYPE_COMPOSITION_LAYER_QUAD)) {
             auto* p=reinterpret_cast<const XrCompositionLayerProjection*>(info->layers[f.scene_projection_layer]);
             check(p->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION && p->viewCount==f.expected_views,"owned projection metadata");
             auto& chain=f.chains.at(p->views[0].subImage.swapchain);position=p->views[0].pose.position.x;
@@ -606,7 +607,44 @@ void content_refusal_limit(bool directed) {
     std::printf("Content refusal limit: contract=%d director_only=%d directed=%d PASS\n",
         native_contract_fixture_mode,native_director_only_fixture_mode,directed);
 }
+void invalid_rect_layer_dropped() {
+    Fixture f(true);f.throttled=false;f.allow_expired_end=true;f.allow_quad_only=true;f.unblock();
+    auto quad_chain=f.make_chain();auto proj_chain=f.make_chain();
+    f.write(proj_chain,42);
+    unsigned inspected{};
+    f.inspect_layers=[&](const XrFrameEndInfo* info) {
+        check(info && info->layerCount==1 && info->layers[0] &&
+            info->layers[0]->type==XR_TYPE_COMPOSITION_LAYER_QUAD,
+            "invalid-rect projection layer is dropped while valid quad survives");
+        ++inspected;
+    };
+    const unsigned frames=xrfg::kPrivateRefusedFrameLimit+8;
+    for(unsigned n=1;n<=frames;++n) {
+        f.write(quad_chain,(n%127)+1);
+        XrFrameState state{XR_TYPE_FRAME_STATE};
+        xr_ok(f.transport->wait_frame(nullptr,&state),"wait succeeds while dropping invalid-rect layers");
+        xr_ok(f.transport->begin_frame(nullptr),"begin succeeds while dropping invalid-rect layers");
+        XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        quad.space=reinterpret_cast<XrSpace>(9);quad.pose.orientation.w=1;quad.size={1,1};
+        quad.subImage.swapchain=quad_chain;quad.subImage.imageRect.extent={1,1};
+        XrCompositionLayerProjectionView view{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        view.pose.orientation.w=1;view.subImage.swapchain=proj_chain;view.subImage.imageRect.extent={0,0};
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        projection.space=reinterpret_cast<XrSpace>(9);projection.viewCount=1;projection.views=&view;
+        std::array<const XrCompositionLayerBaseHeader*,2> layers={
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad),
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection)};
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        info.displayTime=epoch+ns();info.layerCount=2;info.layers=layers.data();
+        info.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        xr_ok(f.transport->end_frame(&info),"end succeeds with invalid-rect projection dropped");
+    }
+    f.wait_count(frames);xr_ok(f.transport->drain(),"drain succeeds after dropping invalid-rect layers");
+    check(inspected==frames,"every frame delivered the valid quad without latching a refusal");
+    std::puts("Invalid-rect projection layer dropped without latching session error PASS");
+}
 void content_refusal_paths() {
+    invalid_rect_layer_dropped();
     const auto run=[](bool directed) {
         content_refusal(directed,1);content_refusal(directed,xrfg::kPrivateRefusedFrameLimit-1);content_refusal_limit(directed);
     };

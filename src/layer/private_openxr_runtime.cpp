@@ -565,6 +565,16 @@ struct PrivateOpenXrRuntime::Impl {
         if(source.next || (source.layerCount && !source.layers))return XR_ERROR_VALIDATION_FAILURE;
         packet.info=source;packet.copies.reserve(source.layerCount);packet.layers.reserve(source.layerCount);
         auto take=[&](XrSwapchain h){return lease(packet,h);};
+        auto valid_sub_image=[&](const XrSwapchainSubImage& sub)->bool {
+            const auto& r=sub.imageRect;
+            if(r.offset.x<0 || r.offset.y<0 || r.extent.width<=0 || r.extent.height<=0)return false;
+            const auto found=chains.find(sub.swapchain);
+            if(found==chains.end())return true;
+            const auto& ci=found->second->info;
+            const auto right=static_cast<std::uint64_t>(r.offset.x)+static_cast<std::uint64_t>(r.extent.width);
+            const auto bottom=static_cast<std::uint64_t>(r.offset.y)+static_cast<std::uint64_t>(r.extent.height);
+            return sub.imageArrayIndex<ci.arraySize && right<=ci.width && bottom<=ci.height;
+        };
         for(unsigned i=0;i<source.layerCount;++i) {
             auto* header=source.layers[i];if(!header)return XR_ERROR_LAYER_INVALID;
             if(header->type==XR_TYPE_COMPOSITION_LAYER_QUAD) {
@@ -576,6 +586,23 @@ struct PrivateOpenXrRuntime::Impl {
                     if(tracing())options.trace(102,xr_handle_bits(handle),found->second->released?*found->second->released+1:0,0);
                     continue;
                 }
+            }
+            if(header->type==XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                const auto* p=reinterpret_cast<const XrCompositionLayerProjection*>(header);
+                if(!p->views || !p->viewCount)return XR_ERROR_LAYER_INVALID;
+                bool valid_views=true;
+                for(unsigned v=0;v<p->viewCount;++v) {
+                    if(!valid_sub_image(p->views[v].subImage)){valid_views=false;break;}
+                }
+                if(!valid_views)continue;
+            } else if(header->type==XR_TYPE_COMPOSITION_LAYER_QUAD) {
+                if(!valid_sub_image(reinterpret_cast<const XrCompositionLayerQuad*>(header)->subImage))continue;
+            } else if(header->type==XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+                if(!valid_sub_image(reinterpret_cast<const XrCompositionLayerCylinderKHR*>(header)->subImage))continue;
+            } else if(header->type==XR_TYPE_COMPOSITION_LAYER_EQUIRECT_KHR) {
+                if(!valid_sub_image(reinterpret_cast<const XrCompositionLayerEquirectKHR*>(header)->subImage))continue;
+            } else if(header->type==XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR) {
+                if(!valid_sub_image(reinterpret_cast<const XrCompositionLayerEquirect2KHR*>(header)->subImage))continue;
             }
             packet.copies.emplace_back();auto& copy=packet.copies.back();
             if(header->next){auto* next=static_cast<const XrCompositionLayerColorScaleBiasKHR*>(header->next);
@@ -593,7 +620,8 @@ struct PrivateOpenXrRuntime::Impl {
                         auto* ext=static_cast<const XrCompositionLayerDepthInfoKHR*>(view.next);
                         if(ext->type!=XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR || ext->next)return XR_ERROR_LAYER_INVALID;
                         const auto depth_chain=chains.find(ext->subImage.swapchain);
-                        if(depth_chain!=chains.end() && depth_chain->second->unshared_d11_depth) {
+                        if((depth_chain!=chains.end() && depth_chain->second->unshared_d11_depth) ||
+                           !valid_sub_image(ext->subImage)) {
                             view.next=nullptr;
                         } else {
                             copy.depths[v]=*ext;view.next=&copy.depths[v];
@@ -617,7 +645,7 @@ struct PrivateOpenXrRuntime::Impl {
             packet.layers.push_back(copy.header());
         }
         packet.info.layerCount=static_cast<std::uint32_t>(packet.layers.size());
-        packet.info.layers=packet.layers.data();return XR_SUCCESS;
+        packet.info.layers=packet.layers.empty()?nullptr:packet.layers.data();return XR_SUCCESS;
     }
     // The preparer may fill the next acquired real image while EndFrame uses
     // the previously released image. Keep that next image WAITED, unreleased:
