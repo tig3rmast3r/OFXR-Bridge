@@ -59,7 +59,7 @@ static int independent_stereo_recovery_test() {
     {auto s=make_state();s->nvidia_options.rife_model=0;check(!independent_stereo_recovery(*s),"RIFE policy changed");}
     {auto s=make_state();s->djules_route=true;check(!independent_stereo_recovery(*s),"legacy engine policy changed");}
     {auto s=make_state();s->graphics_binding=SessionGraphicsBinding::d3d11;check(!independent_stereo_recovery(*s),"D11 policy changed");}
-    {auto s=make_state();s->d3d11_bridge=std::make_unique<SessionState::D3D11Bridge>();check(!independent_stereo_recovery(*s),"D11 interop policy changed");}
+    {auto s=make_state();s->d3d11_bridge=std::make_unique<SessionState::D3D11Bridge>();check(independent_stereo_recovery(*s),"D11 bridge stereo recovery did not qualify");}
     {auto s=make_state();s->vulkan_bridge=std::make_unique<SessionState::VulkanBridge>();check(!independent_stereo_recovery(*s),"Vulkan interop policy changed");}
     for(auto mode:{xrfg::D3D12FrameGenerationMode::fsr3,xrfg::D3D12FrameGenerationMode::native_dlss}) {
         auto s=make_state();s->frame_generation_mode=mode;check(!independent_stereo_recovery(*s),"FSR/DLSS-G policy changed");

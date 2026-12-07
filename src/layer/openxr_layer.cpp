@@ -2270,7 +2270,7 @@ unsigned rife_frames(const SessionState& state) noexcept {
         !reduced_native_outputs(state);
     const bool independent_optical_bank=state.independent_pacing && state.private_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.luke_afw_enabled &&
-        !state.d3d11_bridge && !state.vulkan_bridge && !state.nvidia_options.ofr &&
+        !state.vulkan_bridge && !state.nvidia_options.ofr &&
         state.nvidia_options.rife_model<0 && !reduced_native_outputs(state) &&
         independent_optical_second_bank_fits(state,info);
     return (panel || native_rife_bank || independent_optical_bank || native_optical_batch_overlap(state)) && ordered_multiframe(state) && rife_frames(state)>2
@@ -2514,7 +2514,7 @@ bool independent_osr_optical_pair(const SessionState& state) {
 bool independent_stereo_recovery(const SessionState& state) noexcept {
     return state.independent_pacing && state.menu_enabled &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 &&
-        !state.d3d11_bridge && !state.vulkan_bridge && !state.djules_route &&
+        !state.vulkan_bridge && !state.djules_route &&
         !state.luke_afw_enabled && !state.nvidia_options.ofr && state.nvidia_options.rife_model<0 &&
         state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
         native_frame_multiplier(state)>=2 && native_frame_multiplier(state)<=4;
@@ -15644,7 +15644,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         const auto& endpoint=state->session->private_runtime;
         const bool private_acquire_eligible=worker_submission && state->session->independent_pacing &&
             state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
-            !state->session->d3d11_bridge && !state->session->vulkan_bridge &&
+            !state->session->vulkan_bridge &&
             !generation->d3d11_interop && !generation->panel_queue && endpoint &&
             endpoint->owns(current_image.handle) && (!request_pair || endpoint->owns(synthetic_image.handle)) &&
             (!request_extra || endpoint->owns(extra_image.handle)) && (!request_third || endpoint->owns(third_image.handle));
