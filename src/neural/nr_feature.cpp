@@ -2428,8 +2428,16 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
-        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
+        if (cmpMode == 1u) {
+            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
+            // render a 50/50 in-place left/right split instead.
+            resolveParams.CompareMode = 2u;
+            resolveParams.CompareSplit = 0.5f;
+        } else {
+            resolveParams.CompareMode = cmpMode;
+            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        }
         resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
         resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 
@@ -3167,8 +3175,16 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
-        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
+        if (cmpMode == 1u) {
+            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
+            // render a 50/50 in-place left/right split instead.
+            resolveParams.CompareMode = 2u;
+            resolveParams.CompareSplit = 0.5f;
+        } else {
+            resolveParams.CompareMode = cmpMode;
+            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        }
         resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
         resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 
@@ -3830,8 +3846,16 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
-        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
+        if (cmpMode == 1u) {
+            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
+            // render a 50/50 in-place left/right split instead.
+            resolveParams.CompareMode = 2u;
+            resolveParams.CompareSplit = 0.5f;
+        } else {
+            resolveParams.CompareMode = cmpMode;
+            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+        }
         resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
         resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 

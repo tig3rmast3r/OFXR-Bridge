@@ -1245,12 +1245,12 @@ bool neural(Panel& p) {
         disclosure_end();
     }
     if(disclosure(p,"Compare and inspect",draft.nr_compare||draft.nr_debug_view ? "On" : "Off")) {
-        changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},{});
+        changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},
+            {"Compare","Side by side splits each eye 50/50 left/right in place (original vs NR) for stereo VR. Wipe lets you move the split line."});
         if(draft.nr_compare!=0) {
             changed|=toggle_row(p,"Swap sides","Swap sides",draft.nr_compare_swap,{});
-            if(draft.nr_compare==1)
-                changed|=slider(p,"Compare zoom","Compare zoom",draft.nr_compare_zoom,1,2,"%.2fx",{});
-            else changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
+            if(draft.nr_compare==2)
+                changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
         }
         changed|=segmented(p,"Inspect","Inspect",draft.nr_debug_view,{{"Off"},{"Model input"},{"Raw output"},{"Difference"}},{});
         disclosure_end();
