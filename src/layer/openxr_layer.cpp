@@ -1959,7 +1959,9 @@ private:
     // 0.2 V576: the 32-bit layer has NVIDIA optical flow alone - FidelityFX,
     // NGX (DLSS-G), FSR's provider and RIFE are x64 only - and 32-bit games
     // publish no DLSS guides. FidelityFX's choice runs on NVIDIA 0.3.0.
-    if (requested.backend == 0) requested.backend = 2;
+    if (state.independent_pacing) requested.backend = 1;
+    else if (requested.backend == 0) requested.backend = 2;
+    requested.ofr = false;
     requested.frame_generation = 0;
     requested.hybrid = false;
     requested.motion_vectors = 0;

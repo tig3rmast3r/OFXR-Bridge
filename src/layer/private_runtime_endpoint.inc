@@ -89,6 +89,16 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     // The endpoint owns D3D images. A session still on a non-D3D binding (a
     // Vulkan session the bridge declined, OpenGL) has no device for it: pass
     // the valid runtime session through instead of failing xrCreateSession.
+#if !defined(_WIN64)
+    // 0.2 V576: the 32-bit layer bridges D3D11 alone. Leave any non-D3D11
+    // session unbound and pass through rather than failing xrCreateSession
+    // under Independent pacing.
+    if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
+        state->graphics_binding!=SessionGraphicsBinding::d3d12) {
+        state->independent_pacing=false;
+        return S_FALSE;
+    }
+#endif
     if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
         state->graphics_binding!=SessionGraphicsBinding::d3d12)return state->independent_pacing?E_NOTIMPL:S_FALSE;
     state->uevr_application=GetModuleHandleW(L"UEVRBackend.dll")!=nullptr;

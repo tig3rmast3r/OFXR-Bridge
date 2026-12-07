@@ -1,10 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1272,
+    [int]$Version=1273,
     [string]$SourceDir,
     [string]$CrtSource,
-    [switch]$StandaloneInstaller
+    [switch]$StandaloneInstaller,
+    [switch]$AllowMissingX86Layer
 )
 $ErrorActionPreference='Stop'
 if(-not $SourceDir){$SourceDir=Split-Path -Parent $PSScriptRoot}
@@ -88,12 +89,14 @@ $providers=[ordered]@{
     'ofxr_amd_fidelityfx_framegeneration_dx12.dll'='12a5081257ec95b0b53ad51b4a87fb3c03f97fe0bbb59f9496968f8d50ef93a6'
 }
 foreach($name in $binaries.Values){Require-X64 (Join-Path $release $name)}
-# 0.2 V576: the 32-bit layer for 32-bit games, when the build bundled one.
+# 0.2 V576: the 32-bit layer for 32-bit games (required unless -AllowMissingX86Layer).
 $x86Layer=Join-Path $release 'ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll'
 if(Test-Path -LiteralPath $x86Layer){
     $bytes=[IO.File]::ReadAllBytes($x86Layer);$offset=[BitConverter]::ToInt32($bytes,60)
     if([BitConverter]::ToUInt16($bytes,$offset+4) -ne 0x14c){throw 'ofxr_x86 holds a layer that is not 32-bit.'}
     $binaries['ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll']='ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll'
+}elseif(-not $AllowMissingX86Layer){
+    throw 'Missing 32-bit layer (ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll). Build with Build-Autonomous.ps1 (without -SkipX86Layer) before packaging.'
 }
 $versionInfo=[Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $release 'OFXRBridgeTray.exe'))
 if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 4 -or $versionInfo.FileBuildPart -ne 0 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.4.0 build.'}
