@@ -23,6 +23,7 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
@@ -84,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 127501;
+constexpr std::uint32_t kAbi = 127601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -288,13 +289,13 @@ public:
                 UnmapViewOfFile(data);
                 data = nullptr;
             } else {
-                Shared initial{};
-                initial.magic = kMagic;
-                initial.abi = kAbi;
-                initial.bytes = sizeof(Shared);
-                initial.snapshot.desired = load(file);
-                wcsncpy_s(initial.configuration_file,file.c_str(),_TRUNCATE);
-                *data = initial;
+                auto initial = std::make_unique<Shared>();
+                initial->magic = kMagic;
+                initial->abi = kAbi;
+                initial->bytes = sizeof(Shared);
+                initial->snapshot.desired = load(file);
+                wcsncpy_s(initial->configuration_file,file.c_str(),_TRUNCATE);
+                *data = *initial;
             }
         }
         ReleaseMutex(mutex);
@@ -732,11 +733,11 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
 
 std::filesystem::path global_configuration_path() {
 #ifdef _WIN32
-    wchar_t override_directory[32768]{};
+    std::vector<wchar_t> override_directory(32768);
     const auto override_length = GetEnvironmentVariableW(L"OFXR_BRIDGE_PROFILE_DIR",
-        override_directory, static_cast<DWORD>(std::size(override_directory)));
-    if (override_length && override_length < std::size(override_directory)) {
-        const std::filesystem::path override_path(override_directory);
+        override_directory.data(), static_cast<DWORD>(override_directory.size()));
+    if (override_length && override_length < override_directory.size()) {
+        const std::filesystem::path override_path(override_directory.data());
         if (override_path.is_absolute()) return override_path / L"ofxr-bridge.ini";
     }
     PWSTR local = nullptr;
@@ -821,7 +822,7 @@ bool initialize_game_configuration(const std::filesystem::path& executable) noex
         if(process_profile_bound.load(std::memory_order_acquire))return true;
         auto game=executable;
 #ifdef _WIN32
-        if(game.empty()) {wchar_t name[32768]{};const auto size=GetModuleFileNameW(nullptr,name,32768);if(!size || size>=32768)return false;game=name;}
+        if(game.empty()) {std::vector<wchar_t> name(32768);const auto size=GetModuleFileNameW(nullptr,name.data(),static_cast<DWORD>(name.size()));if(!size || size>=name.size())return false;game=name.data();}
 #endif
         const auto file=game_configuration_path(game);
         // Serialize only game settings. Never clone tray/benchmark/driver state.
@@ -1134,9 +1135,9 @@ std::string utf8_path(const std::filesystem::path& p) {
 std::filesystem::path benchmark_game_path(unsigned pid) {
     const auto handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
     if(!handle)return {};
-    wchar_t path[32768]{};DWORD size=32768;
-    const bool found=QueryFullProcessImageNameW(handle,0,path,&size)!=FALSE;
-    CloseHandle(handle);return found ? std::filesystem::path(path) : std::filesystem::path{};
+    std::vector<wchar_t> path(32768);DWORD size=static_cast<DWORD>(path.size());
+    const bool found=QueryFullProcessImageNameW(handle,0,path.data(),&size)!=FALSE;
+    CloseHandle(handle);return found ? std::filesystem::path(path.data()) : std::filesystem::path{};
 }
 bool suite_process_alive(unsigned pid) noexcept {
     const auto process=OpenProcess(SYNCHRONIZE,FALSE,pid);

@@ -180,7 +180,7 @@ template <typename Handle>
                 &module)) {
             return {};
         }
-        std::array<wchar_t, 32768> path{};
+        std::vector<wchar_t> path(32768);
         const DWORD length = GetModuleFileNameW(
             module, path.data(), static_cast<DWORD>(path.size()));
         if (length == 0 || length >= path.size()) {
