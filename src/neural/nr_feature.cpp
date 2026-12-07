@@ -2479,6 +2479,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
                 fp.TransferStrength = fovea.featherU;
                 fp.ColourStrength = fovea.featherV;
                 fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
                 const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
                     nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
                 Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -3212,6 +3213,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
                 fp.TransferStrength = fovea.featherU;
                 fp.ColourStrength = fovea.featherV;
                 fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
                 const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
                     nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
                 Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -3875,6 +3877,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
                 fp.TransferStrength = fovea.featherU;
                 fp.ColourStrength = fovea.featherV;
                 fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
                 const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, originalColor,
                     nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
                 Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap feather restore");
@@ -4254,6 +4257,7 @@ void configure(const Settings& settings) {
     c.DlssNrFoveatedOffsetY=std::clamp(settings.foveated_offset_y,-.25f,.25f);
     c.DlssNrFoveatedTransition=std::clamp(settings.foveated_transition,.02f,.25f);
     c.DlssNrFoveatedElliptical=settings.foveated_elliptical;
+    c.DlssNrFoveatedDebugBox=settings.foveated_debug_box;
     c.LogToFile=settings.diagnostic_logging;
     NrFlightTrace::SetEnabled(settings.diagnostic_logging);
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);

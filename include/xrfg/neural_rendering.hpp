@@ -47,6 +47,7 @@ struct Settings {
     float foveated_offset_y = 0.0f;
     float foveated_transition = 0.10f;
     bool foveated_elliptical = true;
+    bool foveated_debug_box = false;
 };
 struct SubmissionReceipt {
     unsigned int handle = 0;

@@ -125,6 +125,7 @@ inline void apply_runtime_settings() {
     n.foveated_offset_y = s.foveated_offset_y;
     n.foveated_transition = s.foveated_transition;
     n.foveated_elliptical = s.foveated_elliptical_mask;
+    n.foveated_debug_box = s.foveated_debug_box;
     neural_rendering::configure(n);
     foveated::RuntimeConfig fv{};
     fv.enabled = s.foveated_enabled;
