@@ -7277,15 +7277,15 @@ XrResult layer_create_api_layer_instance_impl(
     }
 
 #if !defined(_WIN64)
-    // 0.2 V576: the 32-bit layer is for 32-bit games, which are D3D11 ones. An
-    // instance that cannot make a D3D11 session gets the runtime's functions
-    // as they are, with the layer kept only to drop its record at
-    // xrDestroyInstance. A D3D11 instance that makes another session is
-    // handled at xrCreateSession.
-    if (!asked_d3d11) {
+    // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer bridges
+    // D3D11 and Vulkan sessions. An instance that cannot make either gets the
+    // runtime's functions as they are, with the layer kept only to drop its
+    // record at xrDestroyInstance. A D3D11/Vulkan instance that makes another
+    // session type is handled at xrCreateSession.
+    if (!asked_d3d11 && !asked_vulkan) {
         XrInstance passthrough_instance = XR_NULL_HANDLE;
         const XrResult passthrough_result = next_create_api_layer_instance(
-            forwarded_create_info, &next_layer_info, &passthrough_instance);
+            create_info, &next_layer_info, &passthrough_instance);
         if (XR_FAILED(passthrough_result)) return passthrough_result;
         if (!load_function(next_get_instance_proc_addr, passthrough_instance,
                 "xrDestroyInstance", dispatch->destroy_instance)) {
@@ -7688,12 +7688,11 @@ XrResult layer_create_session_impl(
                 break;
             }
 #if !defined(_WIN64)
-            // 0.2 V576: the 32-bit layer bridges D3D11 alone. A D3D12 or Vulkan
-            // session is left with no binding, as one the layer does not
-            // recognise is: its swapchains are ineligible and its frames pass
-            // through.
-            if (next->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR ||
-                next->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) {
+            // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer
+            // bridges D3D11 and Vulkan alone. A D3D12 session is left with no
+            // binding, as one the layer does not recognise is: its swapchains
+            // are ineligible and its frames pass through.
+            if (next->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) {
                 binding_structure_type = next->type;
                 break;
             }
