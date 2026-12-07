@@ -66,6 +66,8 @@ enum class CopyFormatGroup {
     none,
     rgba8,
     bgra8,
+    rgba16f,
+    r10g10b10a2,
 };
 
 [[nodiscard]] CopyFormatGroup copy_format_group(DXGI_FORMAT format) noexcept {
@@ -78,6 +80,12 @@ enum class CopyFormatGroup {
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
             return CopyFormatGroup::bgra8;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return CopyFormatGroup::rgba16f;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return CopyFormatGroup::r10g10b10a2;
         default:
             return CopyFormatGroup::none;
     }

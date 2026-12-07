@@ -6466,6 +6466,68 @@ void test_srgb_synthesis_preserves_brightness(
     }
 }
 
+void test_hdr_swapchain_formats(D3D12WarpFixture& fixture) {
+    constexpr UINT width = 256, height = 128;
+    const auto views = make_reprojection_views();
+    const auto run_case = [&](DXGI_FORMAT storage_format, DXGI_FORMAT view_format, const char* label) {
+        auto a = create_source_texture(fixture, width, height, storage_format);
+        auto b = create_source_texture(fixture, width, height, storage_format);
+        auto real_a = create_source_texture(fixture, width, height, storage_format);
+        auto real_b = create_source_texture(fixture, width, height, storage_format);
+        auto synthetic = create_source_texture(fixture, width, height, storage_format);
+        std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+        std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+        std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+            sources, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+            std::string(label) + ": history init failed");
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+            history, real, generated, view_format,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, xrfg::D3D12OpticalFlowBackend::fidelity_fx)),
+            std::string(label) + ": synthesizer init failed");
+
+        xrfg::D3D12HistoryCaptureTicket ca{}, cb{};
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(history->capture(0, &ca)) &&
+            operation_succeeded(history->commit(ca)) &&
+            operation_succeeded(synth.submit_prime(ca, views, 0, &prime)),
+            std::string(label) + ": prime failed");
+        require_frame_start_gate(synth, std::string(label) + " prime gate");
+        require(operation_succeeded(history->capture(1, &cb)) &&
+            operation_succeeded(history->commit(cb)) &&
+            operation_succeeded(synth.submit_pair(cb, views, views, 0, 1, &pair)),
+            std::string(label) + ": pair failed");
+        require_hresult(synth.wait_for_idle(), (std::string(label) + " idle drain").c_str());
+        require_hresult(history->invalidate(), (std::string(label) + " history invalidate").c_str());
+    };
+
+    run_case(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_TYPELESS/FLOAT");
+    run_case(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT/FLOAT");
+    run_case(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_TYPELESS/UNORM");
+
+    // Verify mismatched storage/view format is still rejected with E_INVALIDARG.
+    auto a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto synthetic = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+    std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+    std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+        sources, D3D12_RESOURCE_STATE_RENDER_TARGET)), "mismatch history init failed");
+    xrfg::D3D12FrameSynthesizer mismatch;
+    require(mismatch.initialize(fixture.device(), fixture.queue(), history, real, generated,
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        xrfg::D3D12OpticalFlowBackend::fidelity_fx) == E_INVALIDARG,
+        "mismatched R16G16B16A16_TYPELESS / R8G8B8A8_UNORM was not rejected with E_INVALIDARG");
+    fixture.require_no_debug_errors();
+}
+
 
 static void await_rife_model(xrfg::D3D12FrameSynthesizer& synth,xrfg::D3D12SwapchainHistory& history,
     const ReprojectionViews& views,xrfg::D3D12HistoryCaptureTicket& ca,xrfg::D3D12HistoryCaptureTicket& cb,
@@ -8011,6 +8073,12 @@ int main(int argc, char** argv) {
                 xrfg::D3D12OpticalFlowBackend::fidelity_fx,true);
             fixture.require_no_debug_errors();
             std::cout<<"Packed game vectors: both eyes consumed, opposite motion, output-space scaling and work-slot reuse passed\n";
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "hdr-swapchain-formats") {
+            D3D12WarpFixture fixture;
+            test_hdr_swapchain_formats(fixture);
+            std::cout << "D3D12 HDR/10-bit typeless swapchain format tests passed\n";
             return 0;
         }
         if (argc > 1 && std::string_view(argv[1]) == "release-bound-guides") {
