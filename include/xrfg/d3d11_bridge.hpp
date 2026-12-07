@@ -102,6 +102,11 @@ public:
     // queue - the history capture - reads the shared texture in order.
     [[nodiscard]] HRESULT release(std::uint32_t index) noexcept;
 
+    // Copies the shared texture into the runtime image again after in-place
+    // layer edits (e.g. Post-tonemap Neural Rendering) so the runtime presents
+    // the edited image even when frame generation is disabled.
+    [[nodiscard]] HRESULT copy_to_runtime(std::uint32_t index) noexcept;
+
     // F8 only: snapshot the application-side shared image after release(),
     // ordered on this bridge's own queue and before the existing mark_read().
     // This is distinct from the runtime image and from AFW's history mirror.

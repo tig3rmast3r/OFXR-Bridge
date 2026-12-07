@@ -501,8 +501,18 @@ struct D3D11BridgeSwapchain::Impl {
             enabled = false;
             return result;
         }
+        return copy_shared_to_runtime(index);
+    }
+
+    [[nodiscard]] HRESULT copy_shared_to_runtime(std::uint32_t index) noexcept {
+        if (!enabled || index >= runtime_images.size()) {
+            return E_INVALIDARG;
+        }
+        if (path == D3D11BridgePath::depth_private) {
+            return S_OK;
+        }
         CopyList* copy = nullptr;
-        result = take_copy_list(&copy);
+        HRESULT result = take_copy_list(&copy);
         if (FAILED(result)) {
             return result;
         }
@@ -679,6 +689,15 @@ HRESULT D3D11BridgeSwapchain::release(std::uint32_t index) noexcept {
     try {
         std::scoped_lock lock(impl_->mutex);
         return impl_->release(index);
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+HRESULT D3D11BridgeSwapchain::copy_to_runtime(std::uint32_t index) noexcept {
+    try {
+        std::scoped_lock lock(impl_->mutex);
+        return impl_->copy_shared_to_runtime(index);
     } catch (...) {
         return E_FAIL;
     }

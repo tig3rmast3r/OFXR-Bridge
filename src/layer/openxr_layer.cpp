@@ -10478,7 +10478,9 @@ XrResult release_swapchain_image_locked(
                         nr_target_state = D3D12_RESOURCE_STATE_COMMON;
                     } else if (*candidate_index < state->enumerated_d3d12_images.size()) {
                         nr_target = state->enumerated_d3d12_images[*candidate_index].Get();
-                        nr_target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        nr_target_state = bridge
+                            ? D3D12_RESOURCE_STATE_COMMON
+                            : D3D12_RESOURCE_STATE_RENDER_TARGET;
                     }
                     if (nr_target) {
                         std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
@@ -10546,6 +10548,9 @@ XrResult release_swapchain_image_locked(
                             }
                             req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
                             post_tonemap_applied = xrfg::neural_rendering::post_tonemap(req);
+                            if (post_tonemap_applied && bridge) {
+                                static_cast<void>(bridge->copy_to_runtime(*candidate_index));
+                            }
                         }
                     }
                 }
@@ -10627,7 +10632,9 @@ XrResult release_swapchain_image_locked(
             req.device = state->session->d3d12_device.Get();
             req.queue = state->session->d3d12_queue.Get();
             req.target = nr_target;
-            req.target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            req.target_state = bridge
+                ? D3D12_RESOURCE_STATE_COMMON
+                : D3D12_RESOURCE_STATE_RENDER_TARGET;
             Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
             if (guide && guide->depth && guide->motion_vectors) {
                 req.depth = guide->depth.Get();
@@ -10653,7 +10660,9 @@ XrResult release_swapchain_image_locked(
                     *state->session, state->handle, req);
             }
             req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
-            static_cast<void>(xrfg::neural_rendering::post_tonemap(req));
+            if (xrfg::neural_rendering::post_tonemap(req) && bridge) {
+                static_cast<void>(bridge->copy_to_runtime(*candidate_index));
+            }
         }
     }
 
