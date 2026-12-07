@@ -424,6 +424,29 @@ int main() {
         expect((transport[0].resource(xrfg::D3D11GuideTransport::output)->GetDesc().Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)==0,"BGRA support controls actual resource flags");
         require(transport[0].submit(),"BGRA submission");require(transport[0].copy_back(xrfg::D3D11GuideTransport::output,bgra.Get()),"BGRA copyback");
         require(transport[0].drain(),"BGRA GPU retirement");
+        // Back-to-back pipelined submissions without intermediate CPU drain,
+        // exercising ring-buffered allocators, GPU-side done11 wait, and resize drain.
+        {
+            xrfg::D3D11GuideTransport pipelined;
+            require(pipelined.initialize(context.Get(),d12.Get(),queue.Get()),"pipelined transport init");
+            auto mv_a=texture(d11.Get(),DXGI_FORMAT_R16G16_FLOAT,2,.25f);
+            auto mv_b=texture(d11.Get(),DXGI_FORMAT_R16G16_FLOAT,2,.75f);
+            auto dep_a=texture(d11.Get(),DXGI_FORMAT_R32_FLOAT,1,.5f);
+            for (unsigned i=0;i<10;++i) {
+                require(pipelined.begin(),"pipelined begin without drain");
+                require(pipelined.copy(xrfg::D3D11GuideTransport::motion,(i&1)?mv_b.Get():mv_a.Get()),"pipelined motion copy");
+                require(pipelined.copy(xrfg::D3D11GuideTransport::depth,dep_a.Get()),"pipelined depth copy");
+                require(pipelined.submit(),"pipelined batched submit");
+            }
+            // Resize while submissions are still in flight must drain safely before replacing backing.
+            D3D11_TEXTURE2D_DESC big_desc{};big_desc.Width=16;big_desc.Height=16;big_desc.MipLevels=1;big_desc.ArraySize=1;
+            big_desc.Format=DXGI_FORMAT_R16G16_FLOAT;big_desc.SampleDesc.Count=1;big_desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> mv_big;require(d11->CreateTexture2D(&big_desc,nullptr,mv_big.GetAddressOf()),"pipelined resize texture");
+            require(pipelined.begin(),"pipelined begin before resize");
+            require(pipelined.copy(xrfg::D3D11GuideTransport::motion,mv_big.Get()),"pipelined resize copy");
+            require(pipelined.submit(),"pipelined resize submit");
+            require(pipelined.drain(),"pipelined final retirement");
+        }
         expect(SUCCEEDED(d12->GetDeviceRemovedReason()),"GPU device remains healthy");
         unsigned validation_errors{};
         ComPtr<ID3D11InfoQueue> info11;if (validation11 && SUCCEEDED(d11.As(&info11))) {

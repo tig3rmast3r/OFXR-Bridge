@@ -451,18 +451,23 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
         nr_guides(t,true);
         neural_rendering::before_sr(f->identity,t.list(),&shadow,queue.Get());
         nr_guides(t,false);
-    }
-    if(const auto hr=t.submit();FAILED(hr)){if(daysgone_packet)note(12,hr);return raw();}
-    if(need_pre_nr)if(const auto hr=t.copy_back(D3D11GuideTransport::color,color.Get());FAILED(hr)){
-        if(daysgone_packet)note(13,hr);return raw();
+        if(const auto hr=t.submit();FAILED(hr)){if(daysgone_packet)note(12,hr);return raw();}
+        if(const auto hr=t.copy_back(D3D11GuideTransport::color,color.Get());FAILED(hr)){
+            if(daysgone_packet)note(13,hr);return raw();
+        }
     }
     unsigned render_probe_before{},render_probe_after{};
     const auto selected_before=daysgone_packet?query_daysgone_camera_render(g.camera_position,&render_probe_before):std::optional<LukeRenderIdentity>{};
-    const auto result=raw();if(NVSDK_NGX_FAILED(result)){if(daysgone_packet)note(14,E_FAIL,static_cast<std::uint32_t>(result));return result;}
+    const auto result=raw();
+    if(NVSDK_NGX_FAILED(result)){
+        if(!need_pre_nr)(void)t.submit();
+        if(daysgone_packet)note(14,E_FAIL,static_cast<std::uint32_t>(result));
+        return result;
+    }
     if(daysgone_packet)if(const auto identity=stable_real_vr_render_identity(selected_before,
         query_daysgone_camera_render(g.camera_position,&render_probe_after)))
         g.eye_render={identity->object,identity->render,OFXR_EYE_SOURCE_REAL_VR,true};
-    if(const auto hr=t.begin();FAILED(hr)){if(daysgone_packet)note(15,hr);return result;}
+    if(need_pre_nr)if(const auto hr=t.begin();FAILED(hr)){if(daysgone_packet)note(15,hr);return result;}
     if(const auto hr=t.copy(D3D11GuideTransport::output,output.Get());FAILED(hr)){
         if(daysgone_packet)note(16,hr);(void)t.submit();return result;
     }
