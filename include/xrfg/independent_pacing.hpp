@@ -597,11 +597,18 @@ class IndependentDeliveryClock {
     std::int64_t period_{},target_{},last_handoff_{};
     std::int64_t paired_earliest_{};
     std::int64_t minimum_next_{};
+    std::int64_t wait_anchor_{},wait_anchor_at_{},wait_anchor_period_{};
+    std::int64_t wait_block_last_{},wait_cooldown_until_{};
+    unsigned wait_block_count_{};
     bool delivered_{};
 public:
     std::int64_t claim(std::int64_t now,std::int64_t period,bool distinct_prediction=true) noexcept {
         period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
-        if(period_!=period || !target_){period_=period;target_=now;last_handoff_=paired_earliest_=minimum_next_=0;delivered_=false;}
+        if(period_!=period || !target_){
+            period_=period;target_=now;last_handoff_=paired_earliest_=minimum_next_=0;
+            wait_anchor_=wait_anchor_at_=wait_anchor_period_=wait_block_last_=wait_cooldown_until_=0;wait_block_count_=0;
+            delivered_=false;
+        }
         if(!distinct_prediction)paired_earliest_=0;
         // Skip whole missed appointments, never manufacture a catch-up burst.
         if(now>target_+period_/2)target_+=((now-target_+period_/2)/period_)*period_;
@@ -647,6 +654,61 @@ public:
         target_+=step;
         return step;
     }
+    // On runtimes without an OpenVR physical VSync anchor (e.g. VirtualDesktopXR),
+    // crystal drift or dynamic latency adjustments can walk the open-loop grid
+    // onto the runtime's frame-start tick, causing prefetched xrWaitFrame calls
+    // to alternate between 0ms and 1-4ms blocking and straddling the runtime's
+    // compositor pickup edge. Latch the outer edge of blocking wakeups (debounced
+    // across 3 samples within 1s, with a post-slew settle cooldown) and slew
+    // target_ smoothly past it into the non-blocking post-tick window.
+    void observe_wait_boundary(std::int64_t wait_enter,std::int64_t wait_leave,std::int64_t period) noexcept {
+        if(!delivered_ || period<2'000'000 || period>50'000'000 || wait_enter<=0 || wait_leave<=wait_enter)return;
+        const auto wait_cost=wait_leave-wait_enter;
+        if(wait_cost<750'000 || wait_cost>=period/2)return;
+        if(!wait_anchor_ && wait_cooldown_until_>0 && wait_leave<wait_cooldown_until_)return;
+        if(!wait_block_last_ || wait_leave<wait_block_last_ || wait_leave-wait_block_last_>1'000'000'000LL) {
+            wait_block_last_=wait_leave;wait_block_count_=1;return;
+        }
+        wait_block_last_=wait_leave;
+        if(++wait_block_count_<3)return;
+        if(!wait_anchor_ || wait_anchor_period_!=period || wait_leave-wait_anchor_at_>2'000'000'000LL) {
+            wait_anchor_=wait_leave;wait_anchor_at_=wait_leave;wait_anchor_period_=period;
+            return;
+        }
+        // Only push the latched edge forward so jitter within the blocking band
+        // cannot pull the slew target backward before we clear the outer edge.
+        auto ahead=(wait_leave-wait_anchor_)%period;
+        if(ahead>period*3/4)ahead-=period;
+        else if(ahead<=-period/4)ahead+=period;
+        if(ahead>0) {
+            wait_anchor_=wait_leave;wait_anchor_at_=wait_leave;
+        }
+    }
+    std::int64_t sync_wait_boundary(std::int64_t now,std::int64_t period) noexcept {
+        if(!delivered_ || !target_ || !wait_anchor_ || period<2'000'000 || period>50'000'000)return 0;
+        period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
+        if(wait_anchor_period_!=period || (now>0 && now-wait_anchor_at_>2'000'000'000LL)) {
+            wait_anchor_=wait_anchor_at_=wait_anchor_period_=0;
+            wait_block_count_=0;wait_block_last_=0;
+            return 0;
+        }
+        const auto post_margin=std::min<std::int64_t>(500'000,period/24);
+        const auto anchor=wait_anchor_+post_margin;
+        auto rem=(anchor-target_)%period;
+        if(rem>period*3/4)rem-=period;
+        else if(rem<=-period/4)rem+=period;
+        constexpr std::int64_t deadband=100'000;
+        if(rem<=deadband) {
+            wait_anchor_=wait_anchor_at_=wait_anchor_period_=0;
+            wait_block_count_=0;wait_block_last_=0;
+            if(now>0)wait_cooldown_until_=now+1'500'000'000LL;
+            return 0;
+        }
+        const auto max_step=std::min<std::int64_t>(100'000,period/128);
+        const auto step=std::min(rem,max_step);
+        target_+=step;
+        return step;
+    }
     void finish(std::int64_t handoff=0,bool pair_head=false,bool protect_spacing=false) noexcept {
         // The first real handoff seeds phase once, including after loading.
         if(handoff) {
@@ -665,6 +727,19 @@ public:
         minimum_next_=protect_spacing && handoff?handoff+period_/2:0;
     }
 };
+// Filter small sub-refresh jitter in (predictedDisplayTime - wait_leave) when
+// Independent pacing seeds virtual application predictions. Alternating 0ms vs
+// 1-4ms xrWaitFrame blocks (e.g. VDXR) would otherwise inject +/-3-4ms sawtooth
+// jitter into app xrLocateViews() timestamps while genuine multi-frame jumps
+// (> period, e.g. pause/recenter) still snap immediately.
+inline std::int64_t smooth_independent_anchor_offset(
+    std::int64_t current,std::int64_t raw,std::int64_t period,bool seeded) noexcept {
+    if(!seeded || period<=0)return raw;
+    const auto diff=raw-current;
+    const auto abs_diff=diff>=0?diff:-diff;
+    if(abs_diff>period)return raw;
+    return current+diff/8;
+}
 // At a source appointment, allow one outstanding batch plus earned reserve.
 // The new source will add the next batch; allocated capacity is never a target.
 inline std::int64_t independent_recovery_delay(unsigned work,unsigned divisor,

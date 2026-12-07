@@ -230,6 +230,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
     std::atomic<std::int64_t> independent_cycle_at{};
+    std::atomic<std::int64_t> independent_wait_slew_ns{};
     std::atomic_uint optional_work_active{};
     std::atomic<std::int64_t> optional_work_finished{};
     std::atomic<std::int64_t> generation_initialized_at{};
@@ -290,6 +291,7 @@ struct PrivateOpenXrRuntime::Impl {
     XrResult failure{XR_SUCCESS};
     XrFrameState anchor{XR_TYPE_FRAME_STATE};
     std::int64_t anchor_at{};
+    std::int64_t anchor_offset{};
     XrTime virtual_time{};
     unsigned waits{},begun{};
     // Renewal discards a native cycle and Waits again. SteamVR with VRto3D on
@@ -1100,7 +1102,14 @@ struct PrivateOpenXrRuntime::Impl {
         XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
         auto result=options.real.wait(options.real.session,&wait,&prediction);
         if(XR_SUCCEEDED(result)) {
-            std::scoped_lock lock(mutex);anchor=prediction;anchor.next=nullptr;anchor_at=clock_ns();seeded=true;changed.notify_all();
+            const auto now=clock_ns();
+            std::scoped_lock lock(mutex);
+            const auto interval=period(prediction.predictedDisplayPeriod);
+            const auto raw_offset=prediction.predictedDisplayTime-now;
+            anchor_offset=options.independent_pacing
+                ? smooth_independent_anchor_offset(anchor_offset,raw_offset,interval,seeded)
+                : raw_offset;
+            anchor=prediction;anchor.next=nullptr;anchor_at=now;seeded=true;changed.notify_all();
         }
         return result;
     }
@@ -1404,6 +1413,7 @@ struct PrivateOpenXrRuntime::Impl {
         last_end_display.store(0);
         last_end_prediction=0;
         last_native_cycle_prediction=0;
+        independent_wait_slew_ns.store(0,std::memory_order_relaxed);
         XrFrameState prediction{XR_TYPE_FRAME_STATE};
         IndependentDeliveryReserve reserve;
         IndependentDeliveryClock cadence;
@@ -1516,6 +1526,11 @@ struct PrivateOpenXrRuntime::Impl {
                         phys->period?phys->period:last_period);
                     if(step && tracing())options.trace(107,0,step,cadence.target());
                 }
+                if(!has_physical_clock) {
+                    const auto step=cadence.sync_wait_boundary(clock_ns(),last_period);
+                    if(step>0)independent_wait_slew_ns.fetch_add(step,std::memory_order_relaxed);
+                    if(step && tracing())options.trace(107,1,step,cadence.target());
+                }
                 cadence.claim(clock_ns(),last_period);
                 const bool fast_wait=last_wait_cost<last_period/2;
                 const auto boundary=fast_wait?cadence.entry(clock_ns(),true,false):clock_ns();
@@ -1548,6 +1563,7 @@ struct PrivateOpenXrRuntime::Impl {
                 if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
                 const auto physical=period(prediction.predictedDisplayPeriod);
                 last_wait_cost=wait_leave-wait_enter;last_period=physical;
+                if(!has_physical_clock)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
                 cadence.claim(begun_at,physical,prediction.predictedDisplayTime>last_end_prediction);
                 FinishCycle cycle{cadence};
                 // A prefetched prediction can arrive during the prior End.
@@ -2792,6 +2808,9 @@ PrivateOpenXrRuntime::IndependentLoad PrivateOpenXrRuntime::independent_load() c
         s.prepared.size(),s.independent_ready_residence.load(),s.independent_delivered_count.load(),s.independent_idle_count.load(),s.independent_pair_head,
         s.independent_starved_count.load()};
 }
+std::int64_t PrivateOpenXrRuntime::consume_wait_boundary_slew_ns() noexcept {
+    return impl_->independent_wait_slew_ns.exchange(0,std::memory_order_acq_rel);
+}
 XrResult PrivateOpenXrRuntime::wait_frame(const XrFrameWaitInfo* info,XrFrameState* output) {
     if(!valid(info,XR_TYPE_FRAME_WAIT_INFO) || !output || output->type!=XR_TYPE_FRAME_STATE || output->next)return XR_ERROR_VALIDATION_FAILURE;
     const auto admitted=wait_for_clean_admission();if(XR_FAILED(admitted))return admitted;
@@ -2826,7 +2845,9 @@ XrResult PrivateOpenXrRuntime::predict_frame(XrFrameState* output) {
     s.changed.wait(lock,[&]{return s.stopping || s.seeded;});
     if(XR_FAILED(s.failure))return s.failure;if(s.stopping)return XR_ERROR_SESSION_NOT_RUNNING;
     const auto interval=s.period(s.anchor.predictedDisplayPeriod);
-    auto target=s.anchor.predictedDisplayTime+std::max<std::int64_t>(0,clock_ns()-s.anchor_at)+(s.options.independent_pacing?0:static_cast<XrDuration>(s.pending)*interval);
+    auto target=s.options.independent_pacing
+        ? clock_ns()+s.anchor_offset
+        : s.anchor.predictedDisplayTime+std::max<std::int64_t>(0,clock_ns()-s.anchor_at)+static_cast<XrDuration>(s.pending)*interval;
     target=std::max(target,s.virtual_time+1);s.virtual_time=target;
     output->predictedDisplayTime=target;output->predictedDisplayPeriod=interval;output->shouldRender=s.anchor.shouldRender;return XR_SUCCESS;
 }

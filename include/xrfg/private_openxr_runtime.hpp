@@ -191,6 +191,7 @@ public:
         std::size_t prepared{};std::int64_t ready_residence{};std::uint64_t delivered{},idle{};
         IndependentPairHead pair_head{};std::uint64_t starved{};};
     [[nodiscard]] IndependentLoad independent_load() const;
+    [[nodiscard]] std::int64_t consume_wait_boundary_slew_ns() noexcept;
     // One-off generator construction is not recurring source lateness. Expire
     // affected outputs normally, but exclude their source batch from training.
     void finish_generation_initialization() noexcept;

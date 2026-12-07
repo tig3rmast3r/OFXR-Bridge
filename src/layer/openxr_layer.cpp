@@ -8512,6 +8512,13 @@ void pace_independent_source_appointment(SessionState& state,
         std::int64_t prev_cushion{}, step{}, cushion{};
         {
             std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+            const auto wait_slew = std::clamp<std::int64_t>(
+                state.private_runtime->consume_wait_boundary_slew_ns(), 0, physical);
+            if (wait_slew > 0) {
+                if (paired || stereo) target = std::max(target, observed);
+                state.independent_source_clock.postpone(wait_slew);
+                target += wait_slew;
+            }
             prev_cushion = state.independent_source_phase.cushion();
             step = state.independent_source_phase.observe(observed, physical, divisor,
                 // Split AER counts only completed FIFO entries. Its native
@@ -8556,6 +8563,7 @@ void pace_independent_source_appointment(SessionState& state,
         }
     } else {
         std::scoped_lock pacing_lock(state.independent_source_pacing_mutex);
+        static_cast<void>(state.private_runtime->consume_wait_boundary_slew_ns());
         state.independent_source_phase.reset();
         state.independent_source_cushion.store(0, std::memory_order_relaxed);
     }
@@ -8618,6 +8626,7 @@ XrResult layer_wait_frame_impl(
         if(XR_FAILED(admitted))return admitted;
         if(!continuous_presenter_active(state)) {
             std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
             state->independent_source_clock.reset();
             state->independent_source_phase.reset();
             state->independent_source_cushion.store(0, std::memory_order_relaxed);
@@ -8634,6 +8643,8 @@ XrResult layer_wait_frame_impl(
         }
     } else if(state->independent_pacing && clean_bypass) {
         std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+        if (state->private_runtime)
+            static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
         state->independent_source_clock = {};
         state->independent_source_phase.reset();
         state->independent_source_cushion.store(0, std::memory_order_relaxed);
@@ -13184,6 +13195,8 @@ void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexce
         lock.unlock();
         {
             std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            if (state->private_runtime)
+                static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
             state->independent_source_clock.reset();
             state->independent_source_phase.reset();
             state->independent_source_cushion.store(0, std::memory_order_relaxed);
@@ -13258,6 +13271,8 @@ void stop_continuous_presenter(
         }
         {
             std::scoped_lock pacing_lock(state->independent_source_pacing_mutex);
+            if (state->private_runtime)
+                static_cast<void>(state->private_runtime->consume_wait_boundary_slew_ns());
             state->independent_source_clock.reset();
             state->independent_source_phase.reset();
             state->independent_source_cushion.store(0, std::memory_order_relaxed);

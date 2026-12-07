@@ -115,6 +115,120 @@ static void physical_clock_lock_tests() {
  }
  std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
 }
+static void wait_boundary_phase_lock_tests() {
+ for(const std::int64_t p:{6'944'444LL,11'111'111LL,13'888'888LL}) {
+  const auto max_step=std::min<std::int64_t>(100'000,p/128);
+  const auto post_margin=std::min<std::int64_t>(500'000,p/24);
+  constexpr std::int64_t base=20'000'000'000LL;
+  // 1. Fewer than 3 blocking samples, sub-threshold (<750us) OS jitter, and
+  // blocking-Wait runtimes (>= P/2) must NOT slew the grid.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   grid.observe_wait_boundary(base,base+1'500'000,p);
+   grid.observe_wait_boundary(base+p,base+p+1'500'000,p);
+   check(grid.sync_wait_boundary(base+2*p,p)==0);
+   for(int i=1;i<=5;++i)grid.observe_wait_boundary(base+i*p,base+i*p+600'000,p);
+   check(grid.sync_wait_boundary(base+6*p,p)==0);
+   // Blocking-Wait runtime (>= P/2): ignored even on repeated samples.
+   for(int i=1;i<=5;++i)grid.observe_wait_boundary(base+i*p,base+i*p+p*3/4,p);
+   check(grid.sync_wait_boundary(base+6*p,p)==0);
+  }
+  // 2. VDXR-style straddling (alternating 0ms and 1..3.5ms blocking wakeups)
+  // must latch the outer edge, slew forward monotonically past tick + margin,
+  // and settle cleanly with 0 blocking frames.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   const std::int64_t tick_offset=std::min<std::int64_t>(3'200'000,p*3/8);
+   std::int64_t prev=base;
+   int blocked_after_settle=0;
+   for(int i=1;i<=160;++i) {
+    const auto step=grid.sync_wait_boundary(prev+p,p);
+    check(step>=0 && step<=max_step);
+    const auto t=grid.claim(prev+1,p);
+    check(t-prev>=p/2+grid.lead());
+    const auto tick=base+i*p+tick_offset+(i%3==0?400'000:0);
+    // Blocking occurs when t arrives before tick (like VDXR).
+    const auto w_enter=t;
+    const auto w_leave=(w_enter<tick && (i%2==0 || i<=5))?tick:(w_enter+20'000);
+    if(i>90 && w_leave-w_enter>=750'000)++blocked_after_settle;
+    grid.observe_wait_boundary(w_enter,w_leave,p);
+    grid.finish(t);
+    prev=t;
+   }
+   check(blocked_after_settle==0);
+   // Verify target cleared outer tick + post_margin (within deadband + outer jitter).
+   const auto outer_tick=base+161*p+tick_offset+400'000;
+   auto ahead=(grid.target()-outer_tick)%p;
+   if(ahead>p*3/4)ahead-=p;
+   else if(ahead<=-p/4)ahead+=p;
+   check(ahead>=post_margin-200'000 && ahead<=post_margin+500'000);
+  }
+  // 2b. Settle resets block count and enforces a 1.5s cooldown against
+  // isolated post-slew hits before re-arming only on 3 new hits within 1s.
+  {
+   xrfg::IndependentDeliveryClock grid;
+   grid.claim(base,p);grid.finish(base);
+   for(int i=1;i<=3;++i) {
+    const auto t=grid.claim(base+(i-1)*p+1,p);
+    grid.observe_wait_boundary(t,t+1'500'000,p);
+    grid.finish(t);
+   }
+   std::int64_t at=base+4*p;
+   int slews=0;
+   for(int i=0;i<100;++i) {
+    const auto step=grid.sync_wait_boundary(at,p);
+    if(step>0){++slews;at+=p;}
+    else break;
+   }
+   check(slews>0);
+   const std::int64_t settled_at=at;
+   // Inside 1.5s cooldown: 4 blocking samples must NOT trigger a slew.
+   for(int i=1;i<=4;++i) {
+    const auto enter=grid.claim(settled_at+i*p,p);
+    grid.observe_wait_boundary(enter,enter+1'500'000,p);
+    grid.finish(enter);
+    check(grid.sync_wait_boundary(enter+p,p)==0);
+   }
+   // Past 1.5s cooldown: first 2 hits still stay quiet (count was reset),
+   // and the 3rd blocking sample within 1s re-arms a bounded positive slew.
+   const auto a1=grid.claim(settled_at+2'000'000'000LL,p);
+   grid.observe_wait_boundary(a1,a1+1'500'000,p);
+   grid.finish(a1);
+   check(grid.sync_wait_boundary(a1+p,p)==0);
+   const auto a2=grid.claim(a1+1,p);
+   grid.observe_wait_boundary(a2,a2+1'500'000,p);
+   grid.finish(a2);
+   check(grid.sync_wait_boundary(a2+p,p)==0);
+   const auto a3=grid.claim(a2+1,p);
+   grid.observe_wait_boundary(a3,a3+1'500'000,p);
+   grid.finish(a3);
+   const auto rearmed=grid.sync_wait_boundary(a3+p,p);
+   check(rearmed>0 && rearmed<=max_step);
+  }
+  // 3. Smooth anchor offset attenuates +/-3.6ms wait-bounce sawtooth while
+  // snapping immediately on real multi-frame discontinuities (> P).
+  {
+   const std::int64_t nominal=48'000'000;
+   std::int64_t off=xrfg::smooth_independent_anchor_offset(0,nominal,p,false);
+   check(off==nominal);
+   std::int64_t max_step_diff=0;
+   for(int i=0;i<40;++i) {
+    const auto raw=(i%2==0)?nominal:(nominal-3'600'000);
+    const auto next=xrfg::smooth_independent_anchor_offset(off,raw,p,true);
+    const auto d=next>=off?next-off:off-next;
+    max_step_diff=std::max(max_step_diff,d);
+    off=next;
+   }
+   check(max_step_diff<=500'000); // attenuated from 3.6ms to <= 0.5ms
+   // Large jump (> P, e.g. pause/recenter) snaps immediately.
+   const auto jumped=xrfg::smooth_independent_anchor_offset(off,off+p*2,p,true);
+   check(jumped==off+p*2);
+  }
+ }
+ std::puts("WAIT_BOUNDARY_PHASE_LOCK debounce, VDXR straddle escape, and anchor smoothing PASS");
+}
 static void osr_binding_reserve_tests() {
  const std::int64_t p=11'111'111,due=1'000'000'000;
  xrfg::IndependentDeliveryReserve precise,legacy;
@@ -583,6 +697,7 @@ static void dynamic_jitter_cushion_tests() {
 
 int main(){
  physical_clock_lock_tests();
+ wait_boundary_phase_lock_tests();
  physical_replay_cutoff_tests();
  dynamic_jitter_cushion_tests();
  spacing_replay_tests();
