@@ -282,6 +282,167 @@ int main()try {
         if (codec.bindings_created() != bindingsBefore + 1)
             throw std::runtime_error("constant-only ROI shifts must reuse the cached descriptor binding");
     }
+    // Verify synthetic optical-flow + fallback depth shaders for non-DLSS Post-tonemap NR.
+    {
+        const UINT sw = 64, sh = 64, fw = 16, fh = 16;
+        auto texDesc = texture;
+        texDesc.Width = sw; texDesc.Height = sh; texDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        ComPtr<ID3D12Resource> curTex, prevTex, curUp, prevUp, flowTex, depthTex, motionTex, rbDepth, rbMotion;
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&curTex)));
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&prevTex)));
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpColor{};
+        UINT64 colorBytes{};
+        device->GetCopyableFootprints(&texDesc, 0, 1, 0, &fpColor, &rows, &rowbytes, &colorBytes);
+        auto upBuf = buffer; upBuf.Width = colorBytes;
+        demand(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upBuf, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&curUp)));
+        demand(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upBuf, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&prevUp)));
+        auto fillSquare = [&](ID3D12Resource* up, int cx, int cy) {
+            demand(up->Map(0, &empty, &mapped));
+            for (UINT y = 0; y < sh; ++y) {
+                auto* row = reinterpret_cast<float*>(static_cast<char*>(mapped) + fpColor.Offset + y * fpColor.Footprint.RowPitch);
+                for (UINT x = 0; x < sw; ++x) {
+                    const bool inside = (int(x) >= cx - 8 && int(x) < cx + 8 && int(y) >= cy - 8 && int(y) < cy + 8);
+                    const float v = inside ? 0.9f : 0.05f;
+                    row[x * 4 + 0] = v; row[x * 4 + 1] = v; row[x * 4 + 2] = v; row[x * 4 + 3] = 1.0f;
+                }
+            }
+            up->Unmap(0, nullptr);
+        };
+        fillSquare(curUp.Get(), 34, 34); // top-left corner at (26, 26), dead-center of flow cell (6, 6)
+        fillSquare(prevUp.Get(), 40, 30); // prevPos - curPos = (+6, -4)
+
+        auto flowDesc = texture; flowDesc.Width = fw; flowDesc.Height = fh; flowDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
+        auto depthDesc = texture; depthDesc.Width = sw; depthDesc.Height = sh; depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+        auto mvDesc = texture; mvDesc.Width = sw; mvDesc.Height = sh; mvDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &flowDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&flowTex)));
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &depthDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&depthTex)));
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &mvDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&motionTex)));
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fpDepth{}, fpMv{};
+        UINT64 depthBytes{}, mvBytes{};
+        device->GetCopyableFootprints(&depthDesc, 0, 1, 0, &fpDepth, &rows, &rowbytes, &depthBytes);
+        device->GetCopyableFootprints(&mvDesc, 0, 1, 0, &fpMv, &rows, &rowbytes, &mvBytes);
+        auto rbD = buffer; rbD.Width = depthBytes;
+        auto rbM = buffer; rbM.Width = mvBytes;
+        demand(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &rbD, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbDepth)));
+        demand(device->CreateCommittedResource(&read_heap, D3D12_HEAP_FLAG_NONE, &rbM, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbMotion)));
+
+        demand(allocator->Reset());
+        demand(list->Reset(allocator.Get(), nullptr));
+        D3D12_TEXTURE_COPY_LOCATION dCur{curTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION sCur{curUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fpColor};
+        D3D12_TEXTURE_COPY_LOCATION dPrev{prevTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION sPrev{prevUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fpColor};
+        list->CopyTextureRegion(&dCur, 0, 0, 0, &sCur, nullptr);
+        list->CopyTextureRegion(&dPrev, 0, 0, 0, &sPrev, nullptr);
+        transition(list.Get(), curTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(list.Get(), prevTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        codec.begin_recording();
+        DlssNrConstants fc{};
+        fc.Mode = DlssNrMode_SyntheticFlowCoarse;
+        fc.Width = fw; fc.Height = fh; fc.GuideWidth = sw; fc.GuideHeight = sh; fc.Passthrough = 1u;
+        if (!codec.Dispatch(list.Get(), fc, curTex.Get(), prevTex.Get(), nullptr, nullptr, nullptr, flowTex.Get(), nullptr))
+            throw std::runtime_error("synthetic flow coarse dispatch");
+        transition(list.Get(), flowTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        DlssNrConstants sg{};
+        sg.Mode = DlssNrMode_SyntheticGuides;
+        sg.Width = sw; sg.Height = sh;
+        if (!codec.Dispatch(list.Get(), sg, flowTex.Get(), nullptr, nullptr, nullptr, nullptr, depthTex.Get(), motionTex.Get()))
+            throw std::runtime_error("synthetic guides dispatch");
+        transition(list.Get(), depthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(list.Get(), motionTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION rdDst{rbDepth.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fpDepth};
+        D3D12_TEXTURE_COPY_LOCATION rdSrc{depthTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION rmDst{rbMotion.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fpMv};
+        D3D12_TEXTURE_COPY_LOCATION rmSrc{motionTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        list->CopyTextureRegion(&rdDst, 0, 0, 0, &rdSrc, nullptr);
+        list->CopyTextureRegion(&rmDst, 0, 0, 0, &rmSrc, nullptr);
+        demand(list->Close());
+        codec.end_recording();
+        queue->ExecuteCommandLists(1, submitted);
+        demand(queue->Signal(fence.Get(), ++serial));
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        demand(fence->SetEventOnCompletion(serial, event));
+        waited = WaitForSingleObject(event, 10000);
+        CloseHandle(event);
+        if (waited != WAIT_OBJECT_0) throw std::runtime_error("synthetic guides GPU retirement");
+
+        D3D12_RANGE rdRange{0, size_t(depthBytes)};
+        demand(rbDepth->Map(0, &rdRange, &mapped));
+        const float dVal = *reinterpret_cast<const float*>(static_cast<const char*>(mapped) + fpDepth.Offset + 32 * fpDepth.Footprint.RowPitch + 32 * 4);
+        rbDepth->Unmap(0, &empty);
+        if (std::fabs(dVal - 0.5f) > 1e-4f) throw std::runtime_error("synthetic fallback depth must be 0.5");
+
+        D3D12_RANGE rmRange{0, size_t(mvBytes)};
+        demand(rbMotion->Map(0, &rmRange, &mapped));
+        auto mvAt = [&](UINT x, UINT y) {
+            return reinterpret_cast<const float*>(static_cast<const char*>(mapped) + fpMv.Offset + y * fpMv.Footprint.RowPitch + x * 8);
+        };
+        const float* flatMv = mvAt(2, 2);
+        const float* cornerMv = mvAt(26, 26); // top-left corner of bright square has strong 2D contrast
+        if (std::fabs(flatMv[0]) > 0.01f || std::fabs(flatMv[1]) > 0.01f)
+            throw std::runtime_error("synthetic flow flat background must be zero");
+        if (std::fabs(cornerMv[0] - 6.0f) > 1.5f || std::fabs(cornerMv[1] - (-4.0f)) > 1.5f) {
+            char msg[128]{};
+            std::snprintf(msg, sizeof(msg), "synthetic flow corner got (%.2f, %.2f), expected (+6, -4)", cornerMv[0], cornerMv[1]);
+            throw std::runtime_error(msg);
+        }
+        rbMotion->Unmap(0, &empty);
+        verified += 3;
+
+        // Also verify DlssNrMode_SyntheticGuides with Passthrough=1u + real OpenXR depth ROI.
+        ComPtr<ID3D12Resource> xrDepthTex, xrDepthUp;
+        auto xrDepthDesc = depthDesc; xrDepthDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        demand(device->CreateCommittedResource(&local, D3D12_HEAP_FLAG_NONE, &xrDepthDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&xrDepthTex)));
+        auto upD = buffer; upD.Width = depthBytes;
+        demand(device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &upD, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&xrDepthUp)));
+        {
+            void* p{}; demand(xrDepthUp->Map(0, &empty, &p));
+            for (UINT y = 0; y < sh; ++y) {
+                auto* row = reinterpret_cast<float*>(static_cast<char*>(p) + fpDepth.Offset + y * fpDepth.Footprint.RowPitch);
+                for (UINT x = 0; x < sw; ++x) row[x] = 0.1f + 0.005f * float(x) + 0.002f * float(y);
+            }
+            xrDepthUp->Unmap(0, nullptr);
+        }
+        demand(allocator->Reset());
+        demand(list->Reset(allocator.Get(), nullptr));
+        D3D12_TEXTURE_COPY_LOCATION dXrD{xrDepthTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION sXrD{xrDepthUp.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, fpDepth};
+        list->CopyTextureRegion(&dXrD, 0, 0, 0, &sXrD, nullptr);
+        transition(list.Get(), xrDepthTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(list.Get(), depthTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(list.Get(), motionTex.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        codec.begin_recording();
+        DlssNrConstants sgXr{};
+        sgXr.Mode = DlssNrMode_SyntheticGuides;
+        sgXr.Width = sw; sgXr.Height = sh;
+        sgXr.DepthX = 16; sgXr.DepthY = 8; sgXr.DepthWidth = 32; sgXr.DepthHeight = 32;
+        sgXr.Passthrough = 1u;
+        if (!codec.Dispatch(list.Get(), sgXr, flowTex.Get(), xrDepthTex.Get(), nullptr, nullptr, nullptr, depthTex.Get(), motionTex.Get()))
+            throw std::runtime_error("synthetic guides with xr depth dispatch");
+        transition(list.Get(), depthTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyTextureRegion(&rdDst, 0, 0, 0, &rdSrc, nullptr);
+        demand(list->Close());
+        codec.end_recording();
+        queue->ExecuteCommandLists(1, submitted);
+        demand(queue->Signal(fence.Get(), ++serial));
+        event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        demand(fence->SetEventOnCompletion(serial, event));
+        waited = WaitForSingleObject(event, 10000);
+        CloseHandle(event);
+        if (waited != WAIT_OBJECT_0) throw std::runtime_error("synthetic guides xr depth GPU retirement");
+        demand(rbDepth->Map(0, &rdRange, &mapped));
+        const float xrDVal = *reinterpret_cast<const float*>(static_cast<const char*>(mapped) + fpDepth.Offset + 32 * fpDepth.Footprint.RowPitch + 32 * 4);
+        rbDepth->Unmap(0, &empty);
+        // Output (32, 32) of 64x64 -> UV (32.5/64, 32.5/64) -> ROI (16 + 16, 8 + 16) = (32, 24)
+        const float expectedXrD = 0.1f + 0.005f * 32.0f + 0.002f * 24.0f;
+        if (std::fabs(xrDVal - expectedXrD) > 0.006f) {
+            char msg[128]{};
+            std::snprintf(msg, sizeof(msg), "synthetic xr depth ROI got %.4f, expected %.4f", xrDVal, expectedXrD);
+            throw std::runtime_error(msg);
+        }
+        verified += 1;
+    }
     unsigned errors{};
     if(messages)for(UINT64 i=0;i<messages->GetNumStoredMessages();++i) {
         SIZE_T size{};messages->GetMessage(i,nullptr,&size);std::vector<char> storage(size);

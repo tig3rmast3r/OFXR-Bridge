@@ -14,6 +14,8 @@ class DlssNr_Dx12 {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> _guidePipelineState;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> _clampPipelineState;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> _featherPipelineState;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> _syntheticFlowPipelineState;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> _syntheticGuidesPipelineState;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> _exposurePipelineState;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> _exposureConstantsRoot;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> _exposureConstantsPipeline;
@@ -24,6 +26,8 @@ class DlssNr_Dx12 {
     uint64_t _bindingsCreated = 0;
     bool _clampAttempted=false; // bindings mutex; failure never invalidates the accepted codec
     bool _featherAttempted=false;
+    bool _syntheticFlowAttempted=false;
+    bool _syntheticGuidesAttempted=false;
     bool _init=false;
     uint64_t _recording{};
 public:

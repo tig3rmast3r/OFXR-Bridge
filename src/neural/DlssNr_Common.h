@@ -21,7 +21,9 @@ enum DlssNrMode : uint32_t
     DlssNrMode_Downsample = 2, // the proxy -> a smaller proxy, when the model works below full size
     DlssNrMode_MeasureExposure = 5, // packed HDR proxy calibration, GPU only
     DlssNrMode_ClampEncoded = 4, // bounded encoded RGB between independent model passes
-    DlssNrMode_FoveatedFeather = 6 // feather foveated NR crop back onto untouched original crop
+    DlssNrMode_FoveatedFeather = 6, // feather foveated NR crop back onto untouched original crop
+    DlssNrMode_SyntheticFlowCoarse = 7, // coarse optical flow for non-DLSS Post-tonemap NR
+    DlssNrMode_SyntheticGuides = 8 // upsample coarse flow + constant depth for non-DLSS NR
 };
 
 // What the composition shader reads.

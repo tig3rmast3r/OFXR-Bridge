@@ -877,6 +877,16 @@ struct SessionState {
     };
     std::unique_ptr<D3D11Bridge> d3d11_bridge;
     std::atomic<bool> has_private_depth_swapchain{false};
+    struct XrDepthBinding {
+        XrSwapchain depth_swapchain{XR_NULL_HANDLE};
+        std::uint32_t x{};
+        std::uint32_t y{};
+        std::uint32_t width{};
+        std::uint32_t height{};
+        bool depth_inverted{};
+    };
+    std::mutex xr_depth_bindings_mutex;
+    std::unordered_map<XrSwapchain, XrDepthBinding> xr_depth_bindings;
     explicit SessionState(std::shared_ptr<Dispatch> next_dispatch)
         : dispatch(std::move(next_dispatch)), manual_control(current_layer_directory()),
           fsr_cadence(current_layer_directory()) {}
@@ -3865,6 +3875,113 @@ void bind_private_delivery_metrics(const std::shared_ptr<SessionState>& state) {
     std::scoped_lock lock(g_state_mutex);
     const auto iterator = g_swapchains.find(swapchain);
     return iterator == g_swapchains.end() ? nullptr : iterator->second;
+}
+
+void observe_projection_depth_bindings(
+    SessionState& state,
+    const XrFrameEndInfo* end_info) {
+    if (end_info == nullptr || end_info->layers == nullptr) return;
+    std::unordered_map<XrSwapchain, SessionState::XrDepthBinding> observed;
+    for (std::uint32_t layer_index = 0; layer_index < end_info->layerCount; ++layer_index) {
+        const auto* layer = end_info->layers[layer_index];
+        if (layer == nullptr || layer->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(layer);
+        if (projection->views == nullptr) continue;
+        for (std::uint32_t view_index = 0; view_index < projection->viewCount; ++view_index) {
+            const auto& view = projection->views[view_index];
+            const XrSwapchain color_swapchain = view.subImage.swapchain;
+            if (color_swapchain == XR_NULL_HANDLE) continue;
+            const auto* node = static_cast<const XrBaseInStructure*>(view.next);
+            while (node != nullptr) {
+                if (node->type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) {
+                    const auto* depth_info =
+                        reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(node);
+                    const XrSwapchain depth_swapchain = depth_info->subImage.swapchain;
+                    const auto& rect = depth_info->subImage.imageRect;
+                    if (depth_swapchain != XR_NULL_HANDLE &&
+                        depth_info->subImage.imageArrayIndex == 0 &&
+                        rect.offset.x >= 0 && rect.offset.y >= 0 &&
+                        rect.extent.width > 0 && rect.extent.height > 0) {
+                        const auto rx = static_cast<std::uint32_t>(rect.offset.x);
+                        const auto ry = static_cast<std::uint32_t>(rect.offset.y);
+                        const auto rw = static_cast<std::uint32_t>(rect.extent.width);
+                        const auto rh = static_cast<std::uint32_t>(rect.extent.height);
+                        const bool inverted =
+                            (depth_info->nearZ > depth_info->farZ && depth_info->farZ >= 0.0f) ||
+                            (depth_info->minDepth > depth_info->maxDepth);
+                        auto it = observed.find(color_swapchain);
+                        if (it == observed.end()) {
+                            observed.emplace(color_swapchain, SessionState::XrDepthBinding{
+                                depth_swapchain, rx, ry, rw, rh, inverted});
+                        } else if (it->second.depth_swapchain == depth_swapchain) {
+                            // Double-wide swapchain: merge both eye rects into their union.
+                            const std::uint32_t min_x = std::min(it->second.x, rx);
+                            const std::uint32_t min_y = std::min(it->second.y, ry);
+                            const std::uint32_t max_x = std::max(it->second.x + it->second.width, rx + rw);
+                            const std::uint32_t max_y = std::max(it->second.y + it->second.height, ry + rh);
+                            it->second.x = min_x;
+                            it->second.y = min_y;
+                            it->second.width = max_x - min_x;
+                            it->second.height = max_y - min_y;
+                            it->second.depth_inverted = it->second.depth_inverted || inverted;
+                        }
+                    }
+                    break;
+                }
+                node = node->next;
+            }
+        }
+    }
+    if (!observed.empty()) {
+        std::scoped_lock lock(state.xr_depth_bindings_mutex);
+        for (const auto& [color_sc, binding] : observed) {
+            state.xr_depth_bindings[color_sc] = binding;
+        }
+    }
+}
+
+[[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> resolve_xr_depth_for_nr(
+    SessionState& session,
+    XrSwapchain color_swapchain,
+    xrfg::neural_rendering::PostTonemapRequest& req) {
+    SessionState::XrDepthBinding binding{};
+    {
+        std::scoped_lock lock(session.xr_depth_bindings_mutex);
+        const auto it = session.xr_depth_bindings.find(color_swapchain);
+        if (it == session.xr_depth_bindings.end()) return nullptr;
+        binding = it->second;
+    }
+    if (binding.depth_swapchain == XR_NULL_HANDLE || binding.depth_swapchain == color_swapchain) {
+        return nullptr;
+    }
+    const auto depth_chain = find_swapchain(binding.depth_swapchain);
+    if (!depth_chain) return nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> depth_res;
+    {
+        std::scoped_lock lock(depth_chain->mutex);
+        if (!depth_chain->last_released_index) return nullptr;
+        const std::uint32_t idx = *depth_chain->last_released_index;
+        if (idx >= depth_chain->enumerated_d3d12_images.size()) return nullptr;
+        depth_res = depth_chain->enumerated_d3d12_images[idx];
+    }
+    if (!depth_res) return nullptr;
+    const D3D12_RESOURCE_DESC desc = depth_res->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        desc.SampleDesc.Count != 1 ||
+        desc.DepthOrArraySize != 1 ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+        return nullptr;
+    }
+    req.depth = depth_res.Get();
+    req.depth_state = depth_chain->bridge
+        ? D3D12_RESOURCE_STATE_COMMON
+        : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    req.depth_x = binding.x;
+    req.depth_y = binding.y;
+    req.depth_width = binding.width;
+    req.depth_height = binding.height;
+    req.depth_inverted = binding.depth_inverted;
+    return depth_res;
 }
 
 [[nodiscard]] std::vector<std::shared_ptr<SwapchainState>> find_swapchains(
@@ -10387,7 +10504,7 @@ XrResult release_swapchain_image_locked(
                                 state->session->d3d12_queue.Get(),
                                 state->session->d3d12_device.Get());
                         }
-                        if (guide && guide->depth && guide->motion_vectors) {
+                        {
                             int phys_eye = -1;
                             if (state->dlss_logical_eye_index) phys_eye = static_cast<int>(*state->dlss_logical_eye_index);
                             else {
@@ -10403,24 +10520,30 @@ XrResult release_swapchain_image_locked(
                             req.queue = state->session->d3d12_queue.Get();
                             req.target = nr_target;
                             req.target_state = nr_target_state;
-                            req.depth = guide->depth.Get();
-                            req.depth_state = guide->depth_resource_state;
-                            req.depth_x = guide->depth_x;
-                            req.depth_y = guide->depth_y;
-                            req.depth_width = guide->depth_width;
-                            req.depth_height = guide->depth_height;
-                            req.motion = guide->motion_vectors.Get();
-                            req.motion_state = guide->resource_state;
-                            req.motion_x = guide->motion_x;
-                            req.motion_y = guide->motion_y;
-                            req.motion_width = guide->motion_width;
-                            req.motion_height = guide->motion_height;
-                            req.mv_scale_x = guide->scale_x;
-                            req.mv_scale_y = guide->scale_y;
-                            req.depth_inverted = guide->depth_inverted;
-                            req.reset = guide->reset;
-                            req.guide_fence = guide->producer_fence.Get();
-                            req.guide_fence_value = guide->producer_fence_value;
+                            Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
+                            if (guide && guide->depth && guide->motion_vectors) {
+                                req.depth = guide->depth.Get();
+                                req.depth_state = guide->depth_resource_state;
+                                req.depth_x = guide->depth_x;
+                                req.depth_y = guide->depth_y;
+                                req.depth_width = guide->depth_width;
+                                req.depth_height = guide->depth_height;
+                                req.motion = guide->motion_vectors.Get();
+                                req.motion_state = guide->resource_state;
+                                req.motion_x = guide->motion_x;
+                                req.motion_y = guide->motion_y;
+                                req.motion_width = guide->motion_width;
+                                req.motion_height = guide->motion_height;
+                                req.mv_scale_x = guide->scale_x;
+                                req.mv_scale_y = guide->scale_y;
+                                req.depth_inverted = guide->depth_inverted;
+                                req.reset = guide->reset;
+                                req.guide_fence = guide->producer_fence.Get();
+                                req.guide_fence_value = guide->producer_fence_value;
+                            } else {
+                                xr_depth_keepalive = resolve_xr_depth_for_nr(
+                                    *state->session, state->handle, req);
+                            }
                             req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
                             post_tonemap_applied = xrfg::neural_rendering::post_tonemap(req);
                         }
@@ -10492,7 +10615,7 @@ XrResult release_swapchain_image_locked(
                 state->session->d3d12_queue.Get(),
                 state->session->d3d12_device.Get());
         }
-        if (guide && guide->depth && guide->motion_vectors) {
+        {
             const int phys_eye = state->dlss_logical_eye_index
                 ? static_cast<int>(*state->dlss_logical_eye_index)
                 : ((proj_eye == 0 || proj_eye == 1) ? proj_eye : -1);
@@ -10505,24 +10628,30 @@ XrResult release_swapchain_image_locked(
             req.queue = state->session->d3d12_queue.Get();
             req.target = nr_target;
             req.target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            req.depth = guide->depth.Get();
-            req.depth_state = guide->depth_resource_state;
-            req.depth_x = guide->depth_x;
-            req.depth_y = guide->depth_y;
-            req.depth_width = guide->depth_width;
-            req.depth_height = guide->depth_height;
-            req.motion = guide->motion_vectors.Get();
-            req.motion_state = guide->resource_state;
-            req.motion_x = guide->motion_x;
-            req.motion_y = guide->motion_y;
-            req.motion_width = guide->motion_width;
-            req.motion_height = guide->motion_height;
-            req.mv_scale_x = guide->scale_x;
-            req.mv_scale_y = guide->scale_y;
-            req.depth_inverted = guide->depth_inverted;
-            req.reset = guide->reset;
-            req.guide_fence = guide->producer_fence.Get();
-            req.guide_fence_value = guide->producer_fence_value;
+            Microsoft::WRL::ComPtr<ID3D12Resource> xr_depth_keepalive;
+            if (guide && guide->depth && guide->motion_vectors) {
+                req.depth = guide->depth.Get();
+                req.depth_state = guide->depth_resource_state;
+                req.depth_x = guide->depth_x;
+                req.depth_y = guide->depth_y;
+                req.depth_width = guide->depth_width;
+                req.depth_height = guide->depth_height;
+                req.motion = guide->motion_vectors.Get();
+                req.motion_state = guide->resource_state;
+                req.motion_x = guide->motion_x;
+                req.motion_y = guide->motion_y;
+                req.motion_width = guide->motion_width;
+                req.motion_height = guide->motion_height;
+                req.mv_scale_x = guide->scale_x;
+                req.mv_scale_y = guide->scale_y;
+                req.depth_inverted = guide->depth_inverted;
+                req.reset = guide->reset;
+                req.guide_fence = guide->producer_fence.Get();
+                req.guide_fence_value = guide->producer_fence_value;
+            } else {
+                xr_depth_keepalive = resolve_xr_depth_for_nr(
+                    *state->session, state->handle, req);
+            }
             req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
             static_cast<void>(xrfg::neural_rendering::post_tonemap(req));
         }
@@ -21255,6 +21384,7 @@ XrResult layer_end_frame_impl(
     mark_application_release(state.get());
     { std::scoped_lock lock(state->binding_join_mutex);
       state->app_end_frame_release_value = state->app_release_counter; }
+    observe_projection_depth_bindings(*state, end_info);
     PrivateDepthStrip private_depth_storage;
     end_info = strip_private_depth(*state, end_info, private_depth_storage);
     if (state->steamvr_delivery && end_info && end_info->layerCount &&

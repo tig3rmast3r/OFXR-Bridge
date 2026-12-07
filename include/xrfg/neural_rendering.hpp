@@ -63,6 +63,7 @@ struct Status {
     // nvngx_dlssnr.dll, which OFXR cannot ship, was found neither beside OFXR
     // nor beside the game.
     bool model_missing = false;
+    bool post_tonemap_fallback = false;
 };
 // Configuration is serialized with evaluation; feature creation settings retain
 // the accepted debounce/rebuild behavior and one history per native SR handle.

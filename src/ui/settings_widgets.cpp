@@ -493,7 +493,7 @@ constexpr Help kHelpDebug{"Debug framewarp","Tints previous-frame pixels green a
 constexpr Help kHelpShading{"AFW shading rate","Beta6: reduces Combined warping work; output resolution stays unchanged. A quality change rebuilds AFW history while the game stays open."};
 constexpr Help kHelpIgnore{"Ignore motion","Threshold for ignoring per-object motion vectors."};
 constexpr Help kHelpDilation{"Depth dilation","Reduces ghosting and flicker, with less precise object silhouettes. Off by default."};
-constexpr Help kHelpNeural{"Neural Rendering","Runs NVIDIA's model on compatible DLSS frames."};
+constexpr Help kHelpNeural{"Neural Rendering","Runs NVIDIA's Neural Rendering model. Post-tonemap works on both DLSS and non-DLSS OpenXR games (using built-in optical flow when DLSS guides are absent)."};
 constexpr Help kHelpSecondPass{"2x NR","Runs Neural Rendering twice with the same settings and working resolution. Uses additional GPU time and VRAM."};
 constexpr Help kHelpBeforeSr{"Before SR","Runs the model before super resolution."};
 constexpr Help kHelpFps{"On-screen FPS counter","Shows the counter in the headset."};
@@ -1160,7 +1160,11 @@ bool neural(Panel& p) {
         notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
             "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
     else if(draft.nr_enabled && !state.runtime.nr_running)
-        notice(p,Tone::idle,"Waiting for compatible DLSS frames and the Neural Rendering runtime");
+        notice(p,Tone::idle,draft.nr_inject_point==2
+            ? "Waiting for compatible OpenXR frames and the Neural Rendering runtime"
+            : "Waiting for DLSS SR (auto-falls back to Post-tonemap if no DLSS SR is detected)");
+    else if(state.runtime.nr_running && state.runtime.nr_post_tonemap_fallback)
+        notice(p,Tone::warn,"Neural Rendering active via Post-tonemap fallback (no DLSS SR detected — using synthetic flow / OpenXR depth)");
     else if(state.runtime.nr_running)
         notice(p,Tone::ok,"Neural Rendering active");
     group_title(p,"Strength");
@@ -1205,7 +1209,7 @@ bool neural(Panel& p) {
             ui.section = 3;
         }
         ImGui::SetCursorScreenPos({pos.x, pos.y + row_h + p.m.gap});
-    } else if(draft.nr_enabled && draft.nr_inject_point == 2) {
+    } else if(draft.nr_enabled && (draft.nr_inject_point == 2 || state.runtime.nr_post_tonemap_fallback)) {
         notice(p, Tone::warn, "Post-tonemap NR on the full eye image is GPU-heavy. Enable Foveated NR or lower Resolution to 50-70%.");
         if(ImGui::Button("Enable Foveated NR##nr_quick_fov", ImVec2(p.compact ? 164.F : std::round(176.F * p.scale), p.m.control))) {
             draft.foveated_nr = true;
