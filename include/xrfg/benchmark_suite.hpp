@@ -128,7 +128,10 @@ inline std::vector<BenchmarkStep> benchmark_plan_for_options(const BenchmarkOpti
             const std::string prefix = osr_variant >= 0
                 ? (osr_variant ? "OSR faster / " : "OSR / ")
                 : (raw_aer ? "AER / " : "");
-            step.label = prefix + name + " " + std::to_string(factor) + "X";
+            const std::string suffix = raw_aer
+                ? (factor == 4 ? " 2X FPS" : " Stereo (1X FPS)")
+                : (" " + std::to_string(factor) + "X");
+            step.label = prefix + name + suffix;
         }
         steps.push_back(std::move(step));
     };

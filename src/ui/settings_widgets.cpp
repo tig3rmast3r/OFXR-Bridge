@@ -482,7 +482,7 @@ constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full qu
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
 constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
+constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nModes:\n- Stereo only (1X FPS): fills the missing eye at native FPS (no FPS boost).\n- Stereo + 2X FPS: fills the missing eye and inserts an extra stereo frame to double FPS.\n\nGame (AER):     L | R | L | R\nStereo (1X):    L+gR | gL+R | L+gR | gL+R\nStereo+2X FPS:  L+gR | gL+gR | gL+R | gL+gR\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -507,6 +507,8 @@ constexpr Help kHelpOutput{"Output FPS","SteamVR uses compositor presents. VDXR 
 constexpr Help kHelpLukeOutput{"New submitted FPS","Distinct new images accepted by the OpenXR runtime per second; held images and repeats excluded. This measures delivery to the runtime, not physical headset scanout. N/A only when source identity is unavailable."};
 constexpr Help kHelpReal{"Real","Successfully submitted real frames. Luke OFXR counter preserved; AFW-only held source identities are excluded."};
 constexpr Help kHelpGeneratedRate{"Generated","Successfully submitted generated frames with native GPU confirmation."};
+constexpr Help kHelpRealEyes{"Real eyes","Real eye images per second. In AER Stereo (1X FPS), each stereo frame combines 1 real eye and 1 generated eye (e.g. 45 + 45 = 90 stereo FPS)."};
+constexpr Help kHelpGenEyes{"Gen eyes","Generated eye images per second. In AER Stereo (1X FPS), fills the missing eye on every frame (1X FPS); in AER 2X FPS, also supplies the extra stereo frame."};
 constexpr Help kHelpHzSteam{"Display Hz","SteamVR physical display frequency."};
 constexpr Help kHelpHzOpenXr{"Display Hz","OpenXR shortest observed predicted display period; may reflect runtime throttling."};
 
@@ -676,7 +678,7 @@ bool generation(Panel& p) {
         changed|=toggle_row(p,"Swap","AER Swap",draft.ofr_swap,kHelpOfrSwap,!draft.ofr_enabled);
     }
     if(draft.ofr_enabled && controls_enabled) {
-        notice(p,Tone::idle,"AER framegen uses the selected generator, quality and pacing. OSR/AFW are bypassed while framegen is enabled.");
+        notice(p,Tone::idle,"AER Frame Gen replaces OSR/AFW by generating the missing eye for full stereo. Select Stereo + 2X FPS below if you also want to double FPS.");
         if(state.connected) {
             const auto now=GetTickCount64();
             if(state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision &&
@@ -759,16 +761,31 @@ bool generation(Panel& p) {
             reason(p,"4X requires a GPU with DLSS multi-frame generation; otherwise Auto caps at the highest multiplier the GPU supports.");
         }
     };
-    if(draft.independent_pacing && draft.ofr_enabled) {
-        int multiplier=(draft.frame_generation==4?draft.rife_multiplier:draft.frame_multiplier)==4?1:0;
-        constexpr Help aer_four{"AER multiplier","2X reconstructs the alternating eye. 4X also generates a complete stereo pair between coherent reconstructed pairs. Additional GPU work; 3X is unavailable."};
-        if(segmented(p,"Multiplier","AER multiplier",multiplier,{{"2X"},{"4X"}},aer_four)) {
-            if(draft.frame_generation==4)draft.rife_multiplier=multiplier?4:2;
-            else draft.frame_multiplier=multiplier?4:2;
+    if(draft.ofr_enabled) {
+        const bool can_double=draft.independent_pacing;
+        int aer_mode=(can_double && (draft.frame_generation==4?draft.rife_multiplier:draft.frame_multiplier)==4)?1:0;
+        constexpr Help kHelpAerStereo{"Stereo only (1X FPS)","Generates the missing eye so every frame is full stereo without increasing headset FPS (e.g. 90 AER submissions -> 90 stereo FPS). Internally 2X per-eye synthesis."};
+        constexpr Help kHelpAerDouble{"Stereo + 2X FPS","Generates the missing eye and inserts a complete synthetic stereo pair between reconstructed pairs to double headset FPS (e.g. 45 AER submissions -> 90 stereo FPS). Internally 4X per-eye synthesis; uses additional GPU work."};
+        std::array<Card,2> aer_cards{{
+            {"Stereo only","1X FPS - fills missing eye",false,kHelpAerStereo,false},
+            {"Stereo + 2X FPS",can_double ? "2X FPS - fills eye & doubles FPS" : "Requires Independent pacing",false,kHelpAerDouble,!can_double}}};
+        group_title(p,"AER output");
+        if(cards(p,"AER mode",aer_mode,aer_cards)) {
+            if(draft.frame_generation==4)draft.rife_multiplier=aer_mode?4:2;
+            else draft.frame_multiplier=aer_mode?4:2;
             changed=true;
         }
-        if(multiplier && state.connected) {
-            constexpr const char* stages[]{"4X stereo stage: off","4X stereo stage: warming up","4X stereo stage: generated pair ready","4X stereo stage: unavailable; coherent 2X retained"};
+        const int hz=(state.connected && state.runtime.telemetry.display_hz>0.5F)
+            ? static_cast<int>(std::lround(state.runtime.telemetry.display_hz)) : 90;
+        const int half_hz=std::max(1,(hz+1)/2);
+        char preview[160]{};
+        if(aer_mode)
+            std::snprintf(preview,sizeof(preview),"Generates the missing eye and inserts an extra stereo frame to double FPS (e.g. %d AER -> %d stereo FPS). Higher GPU cost.",half_hz,hz);
+        else
+            std::snprintf(preview,sizeof(preview),"Generates the missing eye for smooth stereo — no FPS boost (e.g. %d AER -> %d stereo FPS).",hz,hz);
+        reason(p,preview);
+        if(aer_mode && state.connected) {
+            constexpr const char* stages[]{"2X FPS stage: off","2X FPS stage: warming up","2X FPS stage: active","2X FPS stage: unavailable; staying at Stereo (1X FPS)"};
             reason(p,stages[std::min(state.runtime.independent_aer_double_state,3U)]);
         }
     } else if(draft.frame_generation==4) {
@@ -2048,7 +2065,7 @@ bool tests(Panel& p) {
     // Mode selector: Stereo vs AER (supports Luke Ross, UEVR AFR, and Mutar / generic AER).
     group_title(p,"Mode");
     int mode_idx=ui.bench_options.mode==BenchmarkMode::aer ? 1 : 0;
-    constexpr Help mode_help{"Test mode","Stereo tests normal stereo frame generation (2X/3X/4X). AER tests Alternate-Eye Rendering (AER Frame Gen 2X/4X, plus OSR comparison when Luke Ross or UEVR AFR is detected)."};
+    constexpr Help mode_help{"Test mode","Stereo tests normal stereo frame generation (2X/3X/4X). AER tests Alternate-Eye Rendering (AER Stereo 1X FPS and AER 2X FPS, plus OSR comparison when Luke Ross or UEVR AFR is detected)."};
     if(segmented(p,"Rendering","Benchmark mode",mode_idx,{{"Stereo"},{"AER (Luke / UEVR / Mutar)"}},mode_help,active)) {
         ui.bench_options.mode=mode_idx==1 ? BenchmarkMode::aer : BenchmarkMode::stereo;
         ui.bench_mode_manual=true;
@@ -2058,7 +2075,7 @@ bool tests(Panel& p) {
     if(state.connected) {
         const char* source_text=state.runtime.luke_detected ? "Detected: Luke Ross (OSR + AER available)"
             : state.runtime.uevr_osr ? "Detected: UEVR Alternating/AFR (OSR + AER available)"
-            : aer_mode ? "Mode: Generic AER (e.g. Mutar mods — AER Frame Gen 2X/4X)"
+            : aer_mode ? "Mode: Generic AER (e.g. Mutar mods — AER Stereo 1X FPS / 2X FPS)"
             : "Mode: Standard Stereo";
         reason(p,source_text);
         if(has_osr && !aer_mode)
@@ -2118,7 +2135,9 @@ bool tests(Panel& p) {
         }
         if(!aer_mode || (co.include_osr && has_osr))
             toggle_row(p,"Include 3X","Bench 3X",co.include_3x,{},active);
-        toggle_row(p,"Include 4X","Bench 4X",co.include_4x,{},active);
+        const char* four_x_label=!aer_mode ? "Include 4X"
+            : (co.include_osr && has_osr) ? "Include 4X / AER 2X FPS" : "Include AER 2X FPS";
+        toggle_row(p,four_x_label,"Bench 4X",co.include_4x,{},active);
         if(suite(p,"Run custom selection","Run###Run custom tests",count_for(co),locked))
             launch=co;
         disclosure_end();
@@ -2139,7 +2158,7 @@ bool tests(Panel& p) {
 
     if(disclosure(p,"How tests work","")) {
         reason(p,"10 seconds per configuration: 2.5 seconds settling, then 7.5 seconds measured. Compilation and route setup finish before this interval. Diagnostic logging can remain off.");
-        reason(p,"Independent pacing only. Stereo tests normal stereo 2X/3X/4X. AER tests AER Frame Gen (2X/4X, for Luke Ross, UEVR AFR and Mutar mods) and compares OSR Normal/Faster when Luke Ross or UEVR AFR is attached.");
+        reason(p,"Independent pacing only. Stereo tests normal stereo 2X/3X/4X. AER tests AER Frame Gen (Stereo 1X FPS / 2X FPS, for Luke Ross, UEVR AFR and Mutar mods) and compares OSR Normal/Faster when Luke Ross or UEVR AFR is attached.");
         reason(p,"Without vectors tests OpticalFlow and RIFE. Complete adds Hybrid, DLSS-G and FSR. On Radeon GPUs, OpticalFlow and Hybrid use FidelityFX automatically. Your chosen RIFE model and quality are preserved.");
         reason(p,"Fail-fast skips unavailable routes (missing DLSS guides, RIFE errors, unsupported multi-frame) instead of waiting out the full 10 seconds or aborting the suite. Enable 'Stop once refresh is reached' to skip 3X/4X once 2X locks headset Hz.");
         reason(p,"Close the menu and keep the same test scene. Stop restores original settings. Completion restores them unless Auto pick best one selects a valid result, and you can apply any completed row from the Results table.");
@@ -2235,8 +2254,11 @@ void status_pane(Panel& p) {
     const auto cell_help=[&](float x,float top,Help help) {
         label_help(p,help,{base.x+x,base.y+top},{base.x+x+cell,base.y+top+row_height});
     };
-    value_cell(p,"Real",rates.real,current && m.rates_valid,true,left,y);cell_help(left,y,kHelpReal);
-    value_cell(p,"Generated",rates.generated,current && m.rates_valid,true,left+cell,y);cell_help(left+cell,y,kHelpGeneratedRate);
+    const bool eye_equiv = current && m.aer_eye_equivalents;
+    value_cell(p,eye_equiv ? "Real eyes" : "Real",rates.real,current && m.rates_valid,true,left,y);
+    cell_help(left,y,eye_equiv ? kHelpRealEyes : kHelpReal);
+    value_cell(p,eye_equiv ? "Gen eyes" : "Generated",rates.generated,current && m.rates_valid,true,left+cell,y);
+    cell_help(left+cell,y,eye_equiv ? kHelpGenEyes : kHelpGeneratedRate);
     y+=row_height;
     value_cell(p,"Display Hz",m.display_hz,current && m.display_hz>0,true,left,y);
     cell_help(left,y,m.display_source==InterfaceSource::steamvr_display ? kHelpHzSteam : kHelpHzOpenXr);
@@ -2419,12 +2441,13 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
-        if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
+        if(draft.ofr_enabled) {
+            text+=(generation_multiplier(draft)==4) ? " / AER 2X FPS" : " / AER Stereo";
+        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
             if(state.connected && state.runtime.auto_multiplier_active)
                 text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,4U))+"X)";
             else text+=" Auto";
         } else if(draft.frame_generation!=1)text+=" "+std::to_string(generation_multiplier(draft))+"X";
-        if(draft.ofr_enabled)text+=" / AER";
         return text;
     }
     case 1: {

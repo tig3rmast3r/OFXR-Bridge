@@ -879,9 +879,19 @@ void independent_widgets() {
             settings=snapshot().desired;settings.frame_generation=method;settings.ofr_enabled=true;
             require(request(settings),"Independent AER multiplier setup");view.draw();view.draw(true);
             for(int factor:{4,2}) {
-                view.choose("AER multiplier",factor==4?1:0,factor==4?"4X":"2X");
+                view.choose("AER mode",factor==4?1:0,factor==4?"Stereo + 2X FPS":"Stereo only");
+                view.draw(true);
                 require(generation_multiplier(snapshot().desired)==factor && runtime_multiplier(snapshot().desired)==2,
                     "AER has two/four output cadence while first reconstruction stays 2X");
+                require(view.rendered_text.find("Stereo only")!=std::string::npos &&
+                    view.rendered_text.find("Stereo + 2X FPS")!=std::string::npos,
+                    "AER output shows both outcome-based cards");
+                if(factor==4)
+                    require(view.rendered_text.find("double FPS")!=std::string::npos,
+                        "AER 2X FPS card explains doubling");
+                else
+                    require(view.rendered_text.find("no FPS boost")!=std::string::npos,
+                        "AER Stereo card explains no FPS boost");
             }
         }
         view.select_tab("Logging");view.draw();view.draw(true);
@@ -1041,6 +1051,24 @@ void aer_framegen_widgets() {
         sample.runtime.uevr_blocker_mask=0;view.draw(true);
         require(view.rendered_text.find("Enable Ghosting Fix in UEVR")==std::string::npos,
             "clearing UEVR blockers hides the warning");
+        Snapshot aer_sample=sample;
+        aer_sample.desired.independent_pacing=true;
+        aer_sample.desired.frame_generation=3;
+        aer_sample.desired.frame_multiplier=4;
+        aer_sample.runtime.independent_aer_double_state=2;
+        aer_sample.runtime.telemetry.updated_ms=GetTickCount64();
+        aer_sample.runtime.telemetry.aer_eye_equivalents=true;
+        aer_sample.runtime.telemetry.rates_valid=true;
+        aer_sample.runtime.telemetry.game_fps=45.0F;
+        aer_sample.runtime.telemetry.generated_fps=45.0F;
+        aer_sample.runtime.telemetry.output_fps=90.0F;
+        ++aer_sample.revision;
+        view.injected_snapshot=&aer_sample;view.draw();view.draw(true);
+        require(view.rendered_text.find("2X FPS stage: active")!=std::string::npos,
+            "AER 2X FPS active stage message appears");
+        require(view.rendered_text.find("Real eyes")!=std::string::npos &&
+            view.rendered_text.find("Gen eyes")!=std::string::npos,
+            "status pane shows Real eyes and Gen eyes when aer_eye_equivalents is active");
     }
     settings=saved;
     settings.frame_generation=4;settings.enabled=true;settings.advanced_mode=false;
@@ -1070,9 +1098,11 @@ void aer_framegen_widgets() {
         require(snapshot().desired.ofr_enabled && !snapshot().desired.ofr_swap,"returning to Basic preserves AER and clears Advanced-only Swap");
         require(view.rendered_text.find("AER Frame Gen (Luke Ross, UEVR, Mutar...)")!=std::string::npos && view.rendered_text.find("Swap")==std::string::npos,"returning to Basic keeps AER visible and hides Swap");
         settings=snapshot().desired;settings.advanced_mode=true;settings.independent_pacing=false;
-        require(request(settings),"restore Advanced legacy for disabled-control coverage");view.draw();view.draw();
+        require(request(settings),"restore Advanced legacy for disabled-control coverage");view.draw();view.draw(true);
+        require(view.rendered_text.find("Requires Independent pacing")!=std::string::npos,
+            "legacy pacing marks Stereo + 2X FPS card as requiring Independent pacing");
         const auto multiplier=snapshot().desired.rife_multiplier;
-        view.choose("RIFE multiplier",1,"3X");
+        view.choose("AER mode",1,"Stereo + 2X FPS");
         require(snapshot().desired.rife_multiplier==multiplier && generation_multiplier(snapshot().desired)==2,"AER disables higher multiplier buttons: before="+std::to_string(multiplier)+" after="+std::to_string(snapshot().desired.rife_multiplier)+" aer="+std::to_string(snapshot().desired.ofr_enabled)+" fg="+std::to_string(snapshot().desired.frame_generation));
         view.select_tab("Reconstruction");view.draw(true);
         require(view.rendered_text.find("OFR")==std::string::npos && view.rendered_text.find("OFR size")==std::string::npos,"Reconstruction no longer contains separate OFR method");
