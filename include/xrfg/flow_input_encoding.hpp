@@ -17,6 +17,24 @@ enum class D3D12OpticalFlowInputEncoding {
                            : D3D12OpticalFlowInputEncoding::reference_linear;
 }
 
+// Perceptual sRGB flow packing (0.2 V416 / 08bcfc40) applies to every modern
+// optical-flow route: FidelityFX (whose dispatch declares SRGB transfer),
+// Independent Pacing (which maps NVIDIA to backend 1 internally), and the
+// NVIDIA 0.3.0 / 0.2.13 routes (backend >= 2). Only serial-pacing legacy
+// NVIDIA 0.2.1 retains reference_linear.
+[[nodiscard]] constexpr D3D12OpticalFlowInputEncoding flow_encoding_for_session(
+    bool fidelity_fx, bool independent_pacing, bool nvidia_new_route) noexcept {
+    return flow_encoding_for_route(fidelity_fx || independent_pacing || nvidia_new_route);
+}
+
+// Independent Pacing collapses NVIDIA OpticalFlow/Hybrid to backend 1 for
+// pacing policy; restore NVIDIA's 0.3.0 grayscale + pose-compensated input
+// there while leaving serial-pacing legacy NVIDIA 0.2.1 untouched.
+[[nodiscard]] constexpr bool nvidia_enhanced_flow_input(
+    bool independent_pacing, bool nvidia_new_route) noexcept {
+    return independent_pacing || nvidia_new_route;
+}
+
 // Bit 0 and bits 8-23 keep their existing repeat/fraction meaning. The shared
 // CPU/HLSL constant layout does not grow. UNORM/float inputs remain unchanged.
 [[nodiscard]] constexpr std::uint32_t flow_input_flags(

@@ -7606,11 +7606,17 @@ XrResult layer_create_session_impl(
     state->djules_triple_requested=game_preferences.triple_frame_gen;
     state->djules_deep_pipeline=state->djules_triple_requested || game_preferences.prefer_fps;
     xrfg::embedded::register_djules_pipeline(state->control_id, state->djules_deep_pipeline, state->djules_triple_requested);
+    const bool fidelity_fx_backend =
+        state->optical_flow_backend == xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+    const bool enhanced_nvidia_input =
+        xrfg::nvidia_enhanced_flow_input(state->independent_pacing, state->nvidia_new_route);
+    const auto flow_encoding = xrfg::flow_encoding_for_session(
+        fidelity_fx_backend, state->independent_pacing, state->nvidia_new_route);
     state->nvidia_options = {
         static_cast<xrfg::D3D12NvidiaPerformancePreset>(initial_control.desired.preset),
         static_cast<xrfg::D3D12NvidiaInputScale>(initial_control.desired.scale),
         initial_control.desired.backward,
-        state->nvidia_new_route, xrfg::flow_encoding_for_route(state->nvidia_new_route), state->nvidia_new_route, initial_control.desired.native_scale};
+        enhanced_nvidia_input, flow_encoding, enhanced_nvidia_input, initial_control.desired.native_scale};
     state->nvidia_options.ofr=initial_control.desired.ofr&&initial_control.desired.enabled;
     state->nvidia_options.ofr_swap=initial_control.desired.ofr_swap;
     state->independent_aer_double_requested=initial_control.desired.independent_aer_double;
@@ -20279,10 +20285,16 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     const bool nvidia_new_route = control.desired.backend >= 2;
     const bool djules_route = control.desired.backend == 3;
     const auto generation_mode = static_cast<xrfg::D3D12FrameGenerationMode>(control.desired.frame_generation);
+    const bool fidelity_fx_backend =
+        backend == xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+    const bool enhanced_nvidia_input =
+        xrfg::nvidia_enhanced_flow_input(state->independent_pacing, nvidia_new_route);
+    const auto flow_encoding = xrfg::flow_encoding_for_session(
+        fidelity_fx_backend, state->independent_pacing, nvidia_new_route);
     xrfg::D3D12NvidiaOpticalFlowOptions options{
         static_cast<xrfg::D3D12NvidiaPerformancePreset>(control.desired.preset),
         static_cast<xrfg::D3D12NvidiaInputScale>(control.desired.scale), control.desired.backward,
-        nvidia_new_route, xrfg::flow_encoding_for_route(nvidia_new_route), nvidia_new_route, control.desired.native_scale};
+        enhanced_nvidia_input, flow_encoding, enhanced_nvidia_input, control.desired.native_scale};
     options.ofr=control.desired.ofr&&control.desired.enabled;options.ofr_swap=control.desired.ofr_swap;
     options.rife_model=control.desired.rife_model;
     options.rife_resolution_percent=control.desired.rife_resolution;
@@ -20314,6 +20326,9 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         options.input_scale != state->nvidia_options.input_scale ||
         options.bidirectional != state->nvidia_options.bidirectional ||
         options.native_scale != state->nvidia_options.native_scale ||
+        options.input_encoding != state->nvidia_options.input_encoding ||
+        options.pose_compensated_input != state->nvidia_options.pose_compensated_input ||
+        options.grayscale_input != state->nvidia_options.grayscale_input ||
         generation_mode != state->frame_generation_mode ||
         nvidia_new_route != state->nvidia_new_route || djules_route != state->djules_route ||
         state->separate_synthesis != effective_separation || state->lower_vram != effective_reduction;
