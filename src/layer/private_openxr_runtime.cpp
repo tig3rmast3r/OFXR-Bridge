@@ -1613,14 +1613,17 @@ struct PrivateOpenXrRuntime::Impl {
                 const auto spaced=cadence.entry(entry_checked,use_grid);
                 auto granted=std::max(early_begin?boundary:std::int64_t{},
                     cadence.entry_in_window(entry_checked,use_grid,cutoff));
-                // On SteamVR (physical clock), independent_window_end caps window at
-                // window_start+P even though predicted_qpc is 6-8 refreshes ahead. If
-                // the grid appointment (granted) lands slightly past that 1P cap while
-                // predicted_qpc is still well ahead, extend window to cover granted
-                // instead of discarding this begun cycle (which triggers an 83-89ms
-                // SteamVR XR_FRAME_DISCARDED stall on the next xrBeginFrame).
-                if(granted>=cutoff && has_physical_clock && predicted_qpc &&
-                   *predicted_qpc>granted+1'250'000) {
+                // Both SteamVR (physical clock) and multi-refresh non-physical-clock
+                // runtimes (e.g. VDXR, ~5-6 refreshes ahead) cap window at
+                // window_start+P. When a blocking Wait (use_grid == false) delivers
+                // early before cadence.target() and the next prefetched Wait returns
+                // fast (use_grid == true), granted can land 1-4ms past
+                // window_start+P-1.25ms while predicted_qpc is still well ahead.
+                // Extend window (bounded to 2*physical on non-physical runtimes)
+                // instead of discarding the begun cycle into a self-sustaining
+                // discard + blocking-wait + duplicate-prediction loop.
+                if(granted>=cutoff && predicted_qpc && *predicted_qpc>granted+1'250'000 &&
+                   (has_physical_clock || granted<=window_start+2*physical)) {
                     window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
                     cutoff=window-1'250'000;
                     entry_deadline=window-250'000;

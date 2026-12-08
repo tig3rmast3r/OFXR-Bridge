@@ -2977,6 +2977,61 @@ void independent_expired_renewal_test(bool d12) {
     independent_fixture_mode=false;
 }
 
+void independent_vdxr_window_extend_test(bool d12) {
+    const auto saved_period=period;
+    period=13'888'888; // 72 Hz VDXR non-physical-clock runtime
+    independent_fixture_mode=true;
+    independent_fixture_buffer=0;
+    {
+        std::atomic_uint* discards_ptr{};
+        std::atomic_uint last_discards{};
+        auto variable_wait=[&](unsigned n) -> int {
+            if(n==1)return 0;      // fast seed wait
+            if(n==2)return 10'000; // 10 ms blocking wait (>= P/2 -> early use_grid=false end)
+            if(n==3)return 0;      // fast prefetched wait (-> use_grid=true, granted past 1P cap)
+            if(discards_ptr) {
+                const auto d=discards_ptr->load();
+                if(d>last_discards.exchange(d))return 10'000;
+            }
+            return 0;
+        };
+        Fixture f(d12,true,variable_wait,false,true,false,8,false);
+        discards_ptr=&f.discarded_clocks;
+        f.throttled=false;
+        f.prediction_horizon_ns=5*period; // ~70 ms multi-refresh pose horizon (VDXR)
+        const auto chain=f.make_chain();
+        f.unblock();
+
+        // 1. Seed cadence and initial handoff.
+        f.begin_virtual();f.write(chain,40);
+        xr_ok(f.submit(chain,1),"seed VDXR Independent cadence");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"seed frame drains");
+
+        // 2. Submit frames 2..6 immediately while Wait #2 blocks 10 ms so Wait #2
+        // delivers early (before cadence.target()) and Wait #3 sees granted past
+        // window_start+P-1.25ms while predicted_qpc is still ~5P ahead.
+        for(unsigned k=2;k<=6;++k) {
+            f.begin_virtual();f.write(chain,20*(k+1));
+            xr_ok(f.submit(chain,float(k)),"submit VDXR multi-refresh frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"all VDXR frames drain");
+        const auto active_empty_ends=f.empty_ends.load();
+        f.transport->stop();
+        check(f.discarded_clocks.load()==0,
+            "non-physical multi-refresh runtime must extend 1P window instead of discarding begun cycles");
+        check(active_empty_ends==0,"non-physical window extend must not emit 0-layer frames");
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}) &&
+            f.positions==std::vector<float>({1,2,3,4,5,6}),
+            "VDXR non-physical window extend preserves exact pixels and monotonic poses");
+        std::printf("Independent %s VDXR non-physical window extend: discarded=%u empty_ends=%u PASS\n",
+            d12?"D12":"D11",f.discarded_clocks.load(),active_empty_ends);
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
 void independent_steamvr_idle_recovery_test(bool d12) {
     const auto saved_period=period;
     period=11'111'111; // 90 Hz SteamVR physical clock
@@ -3279,6 +3334,7 @@ int main(int argc,char** argv){
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-vdxr-window-extend") {independent_vdxr_window_extend_test(true);independent_vdxr_window_extend_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
     if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}
