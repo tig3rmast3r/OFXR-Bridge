@@ -1087,7 +1087,6 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     int explicitEye = -1) noexcept {
     NrFoveatedCropPlan plan{};
     if (!cfg.DlssNrFoveated.value_or_default() ||
-        cfg.DlssNrCompare.value_or_default() != 0u ||
         cfg.DlssNrDebugView.value_or_default() != 0u ||
         fullW < 512u || fullH < 512u || fullW >= fullH * 2u) {
         nr.foveaLockedValid = false;
@@ -1173,6 +1172,35 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     plan.featherV = std::clamp(feather[1] / std::max(spanV, 0.05f), 0.04f, 0.40f);
     plan.elliptical = elliptical;
     return plan;
+}
+
+void ApplyNrCompareParams(
+    DlssNrConstants& resolveParams,
+    const NrConfiguration& cfg,
+    int eyeIndex,
+    const NrFoveatedCropPlan& fovea,
+    unsigned int fullW) noexcept {
+    const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
+    if (cmpMode == 0u) {
+        resolveParams.CompareMode = 0u;
+        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+    } else {
+        float optUv[2]{0.5f, 0.5f};
+        const bool hasOpt = (eyeIndex == 0 || eyeIndex == 1) &&
+            xrfg::foveated::query_eye_optical_center_if_loaded(eyeIndex, optUv);
+        resolveParams.CompareMode = 2u;
+        resolveParams.CompareSplit = DlssNr::ComputeNrCompareSplit(
+            cmpMode,
+            cfg.DlssNrCompareSplit.value_or_default(),
+            optUv[0],
+            hasOpt,
+            fovea.active,
+            fovea.x,
+            fovea.w,
+            fullW);
+    }
+    resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
+    resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 }
 
 bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCommandList* list,
@@ -2486,18 +2514,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
-        if (cmpMode == 1u) {
-            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
-            // render a 50/50 in-place left/right split instead.
-            resolveParams.CompareMode = 2u;
-            resolveParams.CompareSplit = 0.5f;
-        } else {
-            resolveParams.CompareMode = cmpMode;
-            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
-        }
-        resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
-        resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+        ApplyNrCompareParams(resolveParams, cfg, resolvedEye, fovea, fullPreWidth);
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-model-output-ready");
@@ -3288,18 +3305,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
-        if (cmpMode == 1u) {
-            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
-            // render a 50/50 in-place left/right split instead.
-            resolveParams.CompareMode = 2u;
-            resolveParams.CompareSplit = 0.5f;
-        } else {
-            resolveParams.CompareMode = cmpMode;
-            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
-        }
-        resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
-        resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+        ApplyNrCompareParams(resolveParams, cfg, resolvedEye, fovea, fullOutWidth);
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-SR-model-output-ready");
@@ -3973,18 +3979,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
-        if (cmpMode == 1u) {
-            // In VR, flat-screen dual-panel side-by-side breaks stereo fusion;
-            // render a 50/50 in-place left/right split instead.
-            resolveParams.CompareMode = 2u;
-            resolveParams.CompareSplit = 0.5f;
-        } else {
-            resolveParams.CompareMode = cmpMode;
-            resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
-        }
-        resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
-        resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+        ApplyNrCompareParams(resolveParams, cfg, req.physical_eye, fovea, fullW);
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap model ready");
         const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, originalColor, modelMotion,

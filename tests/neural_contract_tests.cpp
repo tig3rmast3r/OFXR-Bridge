@@ -99,5 +99,29 @@ int main() {
     check(IsPostTonemapHandleId(0xF0000001u)&&IsPostTonemapHandleId(0xF0005D60u)&&
           !IsPostTonemapHandleId(0u)&&!IsPostTonemapHandleId(6u)&&!IsPostTonemapHandleId(8u),
         "post-tonemap synthetic view handles distinguished from NGX stream handles");
+    // Optical-center-anchored CompareSplit (RoN Pimax 4884x4820 per eye: L=0.596, R=0.403)
+    const float ronFullL = ComputeNrCompareSplit(1u, 0.5f, 0.596f, true, false, 0u, 4884u, 4884u);
+    const float ronFullR = ComputeNrCompareSplit(1u, 0.5f, 0.403f, true, false, 0u, 4884u, 4884u);
+    check(ronFullL > 0.595f && ronFullL < 0.597f && ronFullR > 0.402f && ronFullR < 0.404f,
+        "full-eye VR side-by-side split anchors to each eye's canted optical center");
+    const float ronFovL = ComputeNrCompareSplit(1u, 0.5f, 0.596f, true, true, 2176u, 1472u, 4884u);
+    const float ronFovR = ComputeNrCompareSplit(1u, 0.5f, 0.403f, true, true, 1232u, 1472u, 4884u);
+    check(ronFovL > 0.495f && ronFovL < 0.505f && ronFovR > 0.495f && ronFovR < 0.505f,
+        "foveated VR side-by-side split centers inside each eye's foveal crop");
+    // Dynamic eye-tracking crop shift (+80px) keeps divider pinned at the same head-space pixel
+    const float shiftedFovL = ComputeNrCompareSplit(1u, 0.5f, 0.596f, true, true, 2256u, 1472u, 4884u);
+    const float splitPx0 = 2176.0f + ronFovL * 1472.0f;
+    const float splitPx1 = 2256.0f + shiftedFovL * 1472.0f;
+    check(splitPx0 - splitPx1 > -1.0f && splitPx0 - splitPx1 < 1.0f,
+        "dynamic gaze crop shift keeps compare divider stationary in head space");
+    // When gaze shifts the crop wholly past the split, sentinel -1/2 suppresses edge divider artifact
+    check(ComputeNrCompareSplit(1u, 0.5f, 0.596f, true, true, 3200u, 1472u, 4884u) < 0.0f &&
+          ComputeNrCompareSplit(1u, 0.5f, 0.596f, true, true, 100u, 1472u, 4884u) > 1.5f,
+        "out-of-crop compare split returns sentinel without stray border line");
+    // Wipe offset shifts symmetrically from each eye's optical center
+    const float wipeL = ComputeNrCompareSplit(2u, 0.35f, 0.596f, true, false, 0u, 4884u, 4884u);
+    const float wipeR = ComputeNrCompareSplit(2u, 0.35f, 0.403f, true, false, 0u, 4884u, 4884u);
+    check(wipeL > 0.445f && wipeL < 0.447f && wipeR > 0.252f && wipeR < 0.254f,
+        "wipe slider offsets equally around each eye's optical center");
     printf("Neural rendering contracts: %u/%u passed\n",checks-failures,checks);return failures?1:0;
 }

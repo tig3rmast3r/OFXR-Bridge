@@ -221,6 +221,13 @@ struct ApiV1 {
         std::int32_t rect_w, std::int32_t rect_h,
         std::uint32_t eye_tex_w, std::uint32_t eye_tex_h,
         std::uint32_t eye_origin_x, std::uint32_t eye_origin_y) noexcept;
+
+    // Query the static straight-ahead optical center for one eye in full
+    // eye-buffer UV [0, 1]^2 (OpenXR XrFovf + cant orientation mapped through
+    // subImage.imageRect, independent of Dynamic gaze or foveated enable state).
+    bool (*query_eye_optical_center)(
+        int eye_index,
+        float out_uv[2]) noexcept;
 };
 
 using PFN_OFXR_GetFoveatedApiV1 = const ApiV1* (*)() noexcept;

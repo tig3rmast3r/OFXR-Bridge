@@ -1292,6 +1292,24 @@ void api_update_projection_subimage(
     globals().geometry.sub_image[static_cast<std::size_t>(eye_index)] = rect;
 }
 
+bool api_query_eye_optical_center(int eye_index, float out_uv[2]) noexcept {
+    if (!out_uv || (eye_index != 0 && eye_index != 1)) return false;
+    EyeOpticalCenter opt{};
+    EyeSubImageRect sub{};
+    {
+        std::scoped_lock lock(globals().mutex);
+        const auto idx = static_cast<std::size_t>(eye_index);
+        opt = globals().geometry.optical[idx];
+        sub = globals().geometry.sub_image[idx];
+    }
+    if (!opt.valid) return false;
+    const EyeOpticalCenter mapped = map_fov_uv_to_eye_buffer(opt, sub);
+    if (!mapped.valid) return false;
+    out_uv[0] = mapped.u;
+    out_uv[1] = mapped.v;
+    return true;
+}
+
 const ApiV1 kExportedApi{
     kApiVersion,
     sizeof(ApiV1),
@@ -1315,6 +1333,7 @@ const ApiV1 kExportedApi{
     &api_shutdown,
     &api_query_eye_region,
     &api_update_projection_subimage,
+    &api_query_eye_optical_center,
 };
 
 } // namespace

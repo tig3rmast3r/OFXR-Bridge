@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 namespace DlssNr {
 
 struct NrFoveatedSubrectEyeInputs {
@@ -82,6 +84,37 @@ inline constexpr unsigned int kPostTonemapHandleBase = 0xF0000000u;
 
 [[nodiscard]] inline bool IsPostTonemapHandleId(unsigned int handleId) noexcept {
     return handleId >= kPostTonemapHandleBase;
+}
+
+// Compute shader CompareSplit for VR Side-by-side (mode 1) or Wipe (mode 2),
+// anchored to each eye's static straight-ahead optical center so canted/asymmetric
+// HMDs (e.g. Pimax) fuse the divider at visual center instead of splitting apart.
+// When foveated NR is active, transforms the full-eye split X into crop-local UV
+// so the divider stays fixed in head space even under Dynamic eye tracking; returns
+// -1.0f / 2.0f when the split lies wholly left/right of the crop so no stray 1-px
+// divider line is drawn on the crop border.
+[[nodiscard]] inline float ComputeNrCompareSplit(
+    unsigned int compareMode,
+    float userSplit,
+    float eyeOpticalU,
+    bool eyeOpticalValid,
+    bool foveaActive,
+    unsigned int foveaX,
+    unsigned int foveaW,
+    unsigned int fullW) noexcept {
+    const float centerU = eyeOpticalValid ? std::clamp(eyeOpticalU, 0.05f, 0.95f) : 0.5f;
+    const float clampedUser = std::clamp(userSplit, 0.0f, 1.0f);
+    const float fullEyeSplit = (compareMode == 1u)
+        ? centerU
+        : std::clamp(centerU + (clampedUser - 0.5f), 0.0f, 1.0f);
+    if (!foveaActive || foveaW == 0u || fullW == 0u) {
+        return fullEyeSplit;
+    }
+    const float splitPx = fullEyeSplit * static_cast<float>(fullW);
+    const float localU = (splitPx - static_cast<float>(foveaX)) / static_cast<float>(foveaW);
+    if (localU <= 0.0f) return -1.0f;
+    if (localU >= 1.0f) return 2.0f;
+    return localU;
 }
 
 } // namespace DlssNr
