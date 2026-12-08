@@ -580,6 +580,28 @@ void test_companion_dll_unload_reload() {
     expect(!resolve_api(), "resolve_api returns empty after second unload");
 }
 
+void test_shared_afr_cross_eye_crop_shift_mv() {
+    // Verify that shared single-handle AFR cross-eye canted crop hops (e.g. Pimax
+    // ±10° canted Eye 0 cx=1492 <-> Eye 1 cx=676) cancel the game's cross-eye MV
+    // (+813 px from optical center 2253 -> 1440) regardless of MV_Scale sign/units.
+    constexpr int eye0_cx = 1492;
+    constexpr int eye1_cx = 676;
+    constexpr float eye0_obj_x = 2253.0f; // local x = 761
+    constexpr float eye1_obj_x = 1440.0f; // local x = 764
+    constexpr float game_mv_px_0_to_1 = eye0_obj_x - eye1_obj_x; // +813 px (prev - curr)
+    constexpr int dx_0_to_1 = eye1_cx - eye0_cx;                 // -816 px (curr_origin - prev_origin)
+
+    for (float mv_scale : {1.0f, -1.0f, 3819.0f, -3819.0f}) {
+        const float raw_mv = game_mv_px_0_to_1 / mv_scale;
+        const auto delta = xrfg::foveated::compute_crop_shift_mv_delta(dx_0_to_1, 0, mv_scale, mv_scale);
+        const float local_curr = eye1_obj_x - static_cast<float>(eye1_cx);
+        const float local_prev_predicted = local_curr + (raw_mv + delta[0]) * mv_scale;
+        const float local_prev_expected = eye0_obj_x - static_cast<float>(eye0_cx);
+        expect(near(local_prev_predicted, local_prev_expected, 1e-3f),
+            "shared AFR cross-eye crop shift cancels canted MV for all MV_Scale conventions");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -592,6 +614,7 @@ int main() {
     test_subimage_crop_mapping();
     test_optiscaler_typed_passthrough();
     test_companion_dll_unload_reload();
+    test_shared_afr_cross_eye_crop_shift_mv();
     if (failures > 0) {
         std::fprintf(stderr, "foveated_math_tests: %d failure(s)\n", failures);
         return EXIT_FAILURE;

@@ -201,6 +201,7 @@ struct StreamEyeRegistry {
     // multi-handle Native Stereo titles (e.g. RE3, Stellar Blade / UEVR).
     std::unordered_map<std::uint64_t, std::uint64_t> recent_eval_ms;
     std::uint64_t eval_count{};
+    std::uint64_t last_eval_stream{};
     int last_released_eye{-1};
     std::uint8_t released_eye_mask{};
     std::uint64_t release_seq{};
@@ -219,6 +220,7 @@ inline void note_dlss_stream_eval(std::uint64_t stream) noexcept {
     const std::uint64_t now = GetTickCount64();
     std::scoped_lock lock(r.mutex);
     r.recent_eval_ms[stream] = now;
+    r.last_eval_stream = stream;
     ++r.eval_count;
     // Prune streams idle for > 2000 ms so a replaced stream doesn't linger.
     for (auto it = r.recent_eval_ms.begin(); it != r.recent_eval_ms.end();) {
@@ -230,13 +232,20 @@ inline void note_dlss_stream_eval(std::uint64_t stream) noexcept {
     }
 }
 
-inline void note_swapchain_eye_release(int eye) noexcept {
+inline void note_swapchain_eye_release(int eye, bool known_afr = false) noexcept {
     if (eye != 0 && eye != 1) return;
     auto& r = stream_eye_registry();
     std::scoped_lock lock(r.mutex);
     r.last_released_eye = eye;
     r.released_eye_mask |= static_cast<std::uint8_t>(1u << eye);
     ++r.release_seq;
+    // Known AFR mods (stock REFramework Use AFR / UEVR AFR) evaluate one eye
+    // right before releasing its OpenXR swapchain. Recording the stream on both
+    // real eye releases locks shared_exact=true even when OSR is off (AER mode)
+    // or the engine creates multiple transient DLSS handles within 2 seconds.
+    if (known_afr && r.last_eval_stream != 0u) {
+        r.exact_stream_eye_mask[r.last_eval_stream] |= static_cast<std::uint8_t>(1u << eye);
+    }
 }
 
 inline void report_stream_eye_exact(std::uint64_t stream, int eye) noexcept {
@@ -252,6 +261,7 @@ inline void erase_stream_eye(std::uint64_t stream) noexcept {
     std::scoped_lock lock(r.mutex);
     r.exact_stream_eye_mask.erase(stream);
     r.recent_eval_ms.erase(stream);
+    if (r.last_eval_stream == stream) r.last_eval_stream = 0u;
 }
 
 [[nodiscard]] inline int lookup_stream_eye(std::uint64_t stream, bool allow_single_stream_afr = false) noexcept {

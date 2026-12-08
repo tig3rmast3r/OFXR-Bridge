@@ -500,9 +500,12 @@ struct EyeLane {
     int committed_periph_scale{50};
     ULONGLONG pending_change_since{};
     bool change_pending{};
-    // Phase 2 dynamic eye-tracking state & previous crop origin for MV delta compensation.
-    GazeFilterState gaze_filter{};
+    // Phase 2 dynamic eye-tracking state (indexed per physical eye so shared
+    // single-handle AFR lanes keep independent Left/Right gaze smoothing) &
+    // previous crop origin for MV delta compensation.
+    std::array<GazeFilterState, 2> gaze_filter{};
     bool has_prev_crop{};
+    int prev_eye_idx{-1};
     std::uint32_t prev_center_rx{};
     std::uint32_t prev_center_ry{};
     std::uint32_t prev_center_mv_ox{};
@@ -1340,6 +1343,8 @@ bool d3d12_evaluate(
             : infer_perf_quality(is_sbs ? (render_w / 2u) : render_w, is_sbs ? (out_w / 2u) : out_w);
 
         int single_eye_slot = 0;
+        bool shared_afr_history = false;
+        int shared_afr_lane_eye = 0;
         if (!is_sbs) {
             if (out_w != s.last_eye_assign_out_w || out_h != s.last_eye_assign_out_h) {
                 s.last_eye_assign_out_w = out_w;
@@ -1395,10 +1400,27 @@ bool d3d12_evaluate(
                 binding.explicit_seen = true;
                 binding.out_w = out_w;
                 binding.out_h = out_h;
+                if (binding.first_explicit_eye < 0) {
+                    binding.first_explicit_eye = single_eye_slot;
+                }
                 const std::uint8_t bit = static_cast<std::uint8_t>(1u << single_eye_slot);
                 if ((binding.logged_mask & bit) == 0u) {
                     binding.logged_mask |= bit;
                     diag_log(s, "eye_hint_bound", meta.handle_id, static_cast<std::uint64_t>(single_eye_slot), bind_source);
+                }
+                // Single-handle non-SBS AFR (e.g. stock REFramework Use AFR / stock UEVR AFR
+                // without Ghosting Fix): the game has one engine view state and one DLSS handle,
+                // so its motion vectors point to the opposite eye (frame N-1). Keep one shared
+                // DLSS temporal lane while still alternating eye_idx for canted optical center
+                // and gaze placement; never engages on 2-handle Native Stereo or SBS atlases.
+                if (!s.sbs_input_atlas_seen && !is_right_subrect &&
+                    binding.logged_mask == 3u && binding.first_explicit_eye >= 0) {
+                    shared_afr_history = true;
+                    shared_afr_lane_eye = binding.first_explicit_eye;
+                    if (!binding.shared_afr_logged) {
+                        binding.shared_afr_logged = true;
+                        diag_log(s, "shared_afr_lane", meta.handle_id, static_cast<std::uint64_t>(shared_afr_lane_eye), bind_source);
+                    }
                 }
             } else {
                 auto it = s.handle_eye_assignment.find(meta.handle_id);
@@ -1446,8 +1468,9 @@ bool d3d12_evaluate(
 
         for (int pass = 0; pass < eye_count; ++pass) {
             const int eye_idx = is_sbs ? pass : single_eye_slot;
+            const int lane_eye = (!is_sbs && shared_afr_history) ? shared_afr_lane_eye : eye_idx;
             const std::uint64_t lane_key =
-                (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(eye_idx);
+                (static_cast<std::uint64_t>(meta.handle_id) << 2) | static_cast<std::uint64_t>(lane_eye);
             EyeLane& lane = s.lanes[lane_key];
 
             // Debounce size/preset changes (rebuild triggers) while letting offset/feather/debug update live.
@@ -1541,7 +1564,7 @@ bool d3d12_evaluate(
                         dlss_proj);
                 }
                 const EyeOpticalCenter filtered = filter_gaze_uv(
-                    lane.gaze_filter,
+                    lane.gaze_filter[static_cast<std::size_t>(eye_idx & 1)],
                     raw_gaze.u, raw_gaze.v,
                     fresh_tracked && raw_gaze.valid,
                     fb_u, fb_v,
@@ -1679,11 +1702,14 @@ bool d3d12_evaluate(
             const float caller_mv_scale_y = get_or<float>(caller_params, NVSDK_NGX_Parameter_MV_Scale_Y, 1.0f);
             std::array<float, 2> mv_delta_render{0.0f, 0.0f};
             std::array<float, 2> mv_delta_full{0.0f, 0.0f};
+            const bool cross_eye_hop = shared_afr_history &&
+                lane.prev_eye_idx >= 0 && lane.prev_eye_idx != eye_idx;
             if (lane.has_prev_crop && !lane.center.needs_reset) {
                 const int dx_r = static_cast<int>(layout.center_render_x) - static_cast<int>(lane.prev_center_rx);
                 const int dy_r = static_cast<int>(layout.center_render_y) - static_cast<int>(lane.prev_center_ry);
-                if (std::abs(dx_r) >= static_cast<int>(layout.center_render_w) ||
-                    std::abs(dy_r) >= static_cast<int>(layout.center_render_h)) {
+                if (!cross_eye_hop &&
+                    (std::abs(dx_r) >= static_cast<int>(layout.center_render_w) ||
+                     std::abs(dy_r) >= static_cast<int>(layout.center_render_h))) {
                     // Extreme teleport jump with zero history overlap -> clean DLSS reset.
                     lane.center.needs_reset = true;
                 } else {
@@ -1694,6 +1720,7 @@ bool d3d12_evaluate(
                 }
             }
             lane.has_prev_crop = true;
+            lane.prev_eye_idx = eye_idx;
             lane.prev_center_rx = layout.center_render_x;
             lane.prev_center_ry = layout.center_render_y;
             lane.prev_center_mv_ox = mv_crop_x;

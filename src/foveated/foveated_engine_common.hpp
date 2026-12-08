@@ -39,6 +39,8 @@ struct HandleEyeBinding {
     std::uint8_t logged_mask{}; // bit 0 = eye 0 logged, bit 1 = eye 1 logged
     std::uint32_t out_w{};
     std::uint32_t out_h{};
+    int first_explicit_eye{-1}; // first explicit eye bound on this handle (shared AFR lane anchor)
+    bool shared_afr_logged{};
 };
 
 // Choose an eye slot (0 = Left, 1 = Right) for a newly observed single-eye DLSS

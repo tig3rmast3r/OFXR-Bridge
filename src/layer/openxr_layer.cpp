@@ -10962,6 +10962,9 @@ XrResult release_swapchain_image_locked(
         int foveated_released_eye = -1;
         const bool internal_osr_release =
             uevr_afr_inside(*state->session) || ref_afr_inside(*state->session);
+        const bool known_afr_release = !internal_osr_release &&
+            ((state->session->uevr_afr && uevr_reports_aer()) ||
+             (state->session->ref_afr && ref_reports_aer()));
         {
             std::scoped_lock lock(state->mutex);
             if (state->ownership_tracking_valid && state->waited_count > 0 &&
@@ -10995,7 +10998,7 @@ XrResult release_swapchain_image_locked(
             }
         }
         if (foveated_released_eye == 0 || foveated_released_eye == 1) {
-            xrfg::foveated::note_swapchain_eye_release(foveated_released_eye);
+            xrfg::foveated::note_swapchain_eye_release(foveated_released_eye, known_afr_release);
         }
 
         if (pending_capture && history) {

@@ -224,6 +224,60 @@ void test_single_handle_foveated_eye_alternation() {
     check(xrfg::foveated::lookup_stream_eye(kStream, true) == 1,
         "after real Eye 0 release, next shared-stream eval is Eye 1");
     xrfg::foveated::erase_stream_eye(kStream);
+
+    // Known AFR (stock REFramework Use AFR with OSR OFF / AER mode) when RE9 has
+    // multiple recent DLSS handles (e.g. handles 1, 3, 5, 7 within 2 seconds):
+    // known_afr=true locks shared_exact on the active VR stream after one eye pair.
+    constexpr std::uint64_t kOldHandle = 0x5245465700000001ULL;
+    constexpr std::uint64_t kActiveHandle = 0x5245465700000005ULL;
+    constexpr std::uint64_t kNativeStreamA = 0x5245465700000010ULL;
+    constexpr std::uint64_t kNativeStreamB = 0x5245465700000011ULL;
+    xrfg::foveated::erase_stream_eye(kOldHandle);
+    xrfg::foveated::erase_stream_eye(kActiveHandle);
+    xrfg::foveated::erase_stream_eye(kNativeStreamA);
+    xrfg::foveated::erase_stream_eye(kNativeStreamB);
+
+    // Non-AFR multi-stream stays conservative (-1).
+    xrfg::foveated::note_dlss_stream_eval(kNativeStreamA);
+    xrfg::foveated::note_swapchain_eye_release(0, false);
+    xrfg::foveated::note_dlss_stream_eval(kNativeStreamB);
+    xrfg::foveated::note_swapchain_eye_release(1, false);
+    check(xrfg::foveated::lookup_stream_eye(kNativeStreamA, true) == -1,
+        "known_afr=false does not guess eye when multiple streams are recent");
+
+    // Known AFR single-handle with a stale handle still in recent_eval_ms.
+    xrfg::foveated::note_dlss_stream_eval(kOldHandle);
+    xrfg::foveated::note_dlss_stream_eval(kActiveHandle);
+    xrfg::foveated::note_swapchain_eye_release(0, true);
+    xrfg::foveated::note_dlss_stream_eval(kActiveHandle);
+    xrfg::foveated::note_swapchain_eye_release(1, true);
+    check(xrfg::foveated::lookup_stream_eye(kActiveHandle, true) == 0,
+        "known_afr=true alternates to Eye 0 after Eye 1 release despite multiple recent handles");
+    xrfg::foveated::note_dlss_stream_eval(kActiveHandle);
+    xrfg::foveated::note_swapchain_eye_release(0, true);
+    check(xrfg::foveated::lookup_stream_eye(kActiveHandle, true) == 1,
+        "known_afr=true alternates to Eye 1 after Eye 0 release despite multiple recent handles");
+
+    // Known AFR dual-handle: each handle locks to its own exact eye.
+    constexpr std::uint64_t kDualLeft = 0x5245465700000020ULL;
+    constexpr std::uint64_t kDualRight = 0x5245465700000021ULL;
+    xrfg::foveated::erase_stream_eye(kDualLeft);
+    xrfg::foveated::erase_stream_eye(kDualRight);
+    xrfg::foveated::note_dlss_stream_eval(kDualLeft);
+    xrfg::foveated::note_swapchain_eye_release(0, true);
+    xrfg::foveated::note_dlss_stream_eval(kDualRight);
+    xrfg::foveated::note_swapchain_eye_release(1, true);
+    check(xrfg::foveated::lookup_stream_eye(kDualLeft, true) == 0,
+        "known_afr=true keeps dual-handle left stream bound to Eye 0");
+    check(xrfg::foveated::lookup_stream_eye(kDualRight, true) == 1,
+        "known_afr=true keeps dual-handle right stream bound to Eye 1");
+
+    xrfg::foveated::erase_stream_eye(kOldHandle);
+    xrfg::foveated::erase_stream_eye(kActiveHandle);
+    xrfg::foveated::erase_stream_eye(kNativeStreamA);
+    xrfg::foveated::erase_stream_eye(kNativeStreamB);
+    xrfg::foveated::erase_stream_eye(kDualLeft);
+    xrfg::foveated::erase_stream_eye(kDualRight);
 }
 
 }  // namespace
