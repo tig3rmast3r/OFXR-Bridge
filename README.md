@@ -372,9 +372,9 @@ part of those images; SteamVR overlays use a separate path.
 
 #### status.json and AutoFPS
 
-Enable **Export status.json** under **Settings / Logging** to write OFXR's live
-state once a second, including whether it is enabled or paused, the multiplier,
-game and headset frame rates, and the latency.
+**Export status.json** under **Settings / Logging** is enabled by default and
+writes OFXR's live state every 1.0 s, including whether it is enabled or paused,
+the multiplier, game and headset frame rates, and the latency.
 [MSFS AutoFPS](https://github.com/ResetXPDR/MSFS_AutoFPS) can read it to maintain the
 simulator's target frame rate. See the [status.json format](docs/STATUS_JSON.md).
 

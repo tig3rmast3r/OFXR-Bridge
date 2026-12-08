@@ -11,9 +11,10 @@ format and adds `latency_ms`.
 ## Where and when
 
 - **Path:** `%LOCALAPPDATA%\ofxr-bridge\status.json`, next to `tray.ini`.
-- **Opt-in:** enable **Export status.json** in the **Logging** tab.
-  It defaults OFF and follows the active game profile.
-- **Written by the tray** once a second while enabled, and on arm/pause changes.
+- **Enabled by default:** controlled by **Export status.json** in the **Logging** tab.
+  It defaults ON and follows the active game profile.
+- **Written by the tray** on a steady 1.0 s phase-locked cadence while enabled,
+  and immediately on arm/pause changes.
   The exporter keeps its own FPS/latency measurement request alive when panels
   are closed. Turning it OFF releases that request and removes the current file;
   other open panels and active benchmarks keep their own requests.
@@ -40,7 +41,7 @@ A game running in 3X:
   "display_hz": 90.0,
   "latency_ms": 41.3,
   "updated": "2026-10-28T09:12:03.512Z",
-  "ofxr": { "build": 1280 },
+  "ofxr": { "build": 1281 },
   "session": {
     "process": "FlightSimulator2024.exe",
     "pid": 23456,
@@ -64,7 +65,7 @@ With no game running, the game's fields are `null`:
   "display_hz": null,
   "latency_ms": null,
   "updated": "2026-10-28T09:15:41.007Z",
-  "ofxr": { "build": 1280 },
+  "ofxr": { "build": 1281 },
   "session": null
 }
 ```

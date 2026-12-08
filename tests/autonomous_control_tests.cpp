@@ -184,7 +184,7 @@ void codec() {
     invalid_cap.pacing_buffer=-1;
     require(xrfg::autonomous::sanitize(invalid_cap).pacing_buffer==0,"negative cap clamps to None");
     require(desired.benchmark_auto_pick,"automatic benchmark choice defaults on");
-    require(!desired.status_json,"status export defaults off");
+    require(desired.status_json,"status export defaults on");
     auto hidden_counter=desired;hidden_counter.overlay_enabled=false;hidden_counter.overlay_position=5;
     const auto counter_saved=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(hidden_counter));
     require(!counter_saved.overlay_enabled && counter_saved.overlay_position==5,"hidden counter retains its selected type across restart");
@@ -195,11 +195,13 @@ void codec() {
     const auto counter_merged=xrfg::autonomous::merge_changes(other_counter,desired,visibility_only);
     require(!counter_merged.overlay_enabled && counter_merged.overlay_position==3,
         "visibility toggle preserves a concurrent counter type edit");
-    auto exported=desired;exported.status_json=true;
-    require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(exported)).status_json,"status exporter setting roundtrips in game profile");
+    auto unexported=desired;unexported.status_json=false;
+    require(!xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(unexported)).status_json,"status exporter opt-out roundtrips in game profile");
+    require(xrfg::autonomous::parse_settings("[ofxr]\nstatus_json=0\nhybrid_flow_revision=1\n").status_json,"pre-v1281 profile migrates status exporter to default on once");
+    require(!xrfg::autonomous::parse_settings("[ofxr]\nstatus_json=0\nstatus_json_default_revision=1\n").status_json,"post-migration status exporter opt-out stays off");
     auto concurrent_export=desired;concurrent_export.nr_enabled=true;
-    const auto merged_export=xrfg::autonomous::merge_changes(concurrent_export,desired,exported);
-    require(merged_export.status_json&&merged_export.nr_enabled,"export edit preserves concurrent generation settings");
+    const auto merged_export=xrfg::autonomous::merge_changes(concurrent_export,desired,unexported);
+    require(!merged_export.status_json&&merged_export.nr_enabled,"export edit preserves concurrent generation settings");
     auto automatic=desired;automatic.benchmark_auto_pick=true;
     require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(automatic)).benchmark_auto_pick,
         "automatic benchmark preference roundtrips in the existing game INI");

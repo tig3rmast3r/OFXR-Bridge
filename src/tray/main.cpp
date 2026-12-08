@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,7 @@ constexpr wchar_t kCleanupArgument[] = L"--cleanup-manual-arm";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT_PTR kTrayId = 1;
 constexpr UINT_PTR kBenchmarkTimer = 558;
+constexpr UINT_PTR kStatusTimer = 559;
 constexpr UINT_PTR kRifeSetupTimer = 837;
 constexpr int kPauseHotkeyId = 1;
 constexpr UINT kArmPollMilliseconds = 250;
@@ -112,6 +114,7 @@ struct AppState {
     UINT taskbar_created_message{};
     bool armed{};
     bool status_export_active{};
+    xrfg::standalone::StatusSchedule status_schedule;
     std::wstring crash_debug_status;
     struct RifeOperation {
         HANDLE process{};
@@ -1315,6 +1318,11 @@ void prepare_crash_debug(AppState& state,const std::filesystem::path& game={}) {
     }
 }
 
+[[nodiscard]] std::int64_t monotonic_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // status.json beside tray.ini (docs/STATUS_JSON.md): the tray's state and the
 // running game as its layer reports it through the control channel, the
 // settings. Written to a temporary file and moved over the old one, so a
@@ -1614,6 +1622,26 @@ LRESULT CALLBACK window_procedure(
         return 0;
     case WM_TIMER:
         if(wparam==kRifeSetupTimer){poll_rife_operation(*state);return 0;}
+        if(wparam==kStatusTimer) {
+            const bool exporting=xrfg::autonomous::snapshot().desired.status_json;
+            xrfg::autonomous::set_interface_visible(xrfg::autonomous::InterfaceSurface::status_export,exporting);
+            if(exporting) {
+                state->status_export_active=true;
+                const auto fired_ms=monotonic_ms();
+                write_status(*state);
+                const auto after_ms=monotonic_ms();
+                SetTimer(window,kStatusTimer,state->status_schedule.next_delay(fired_ms,after_ms),nullptr);
+            } else {
+                KillTimer(window,kStatusTimer);
+                state->status_schedule.reset();
+                if(state->status_export_active) {
+                    state->status_export_active=false;
+                    std::error_code ignored;
+                    std::filesystem::remove(state->local_directory/L"status.json",ignored);
+                }
+            }
+            return 0;
+        }
         if(wparam==kBenchmarkTimer) {
             // Desktop controller only; no disk/profile work on the game's frame thread.
             static unsigned remembered_game{};
@@ -1654,12 +1682,18 @@ LRESULT CALLBACK window_procedure(
             } catch (...) {}
             const bool exporting=xrfg::autonomous::snapshot().desired.status_json;
             xrfg::autonomous::set_interface_visible(xrfg::autonomous::InterfaceSurface::status_export,exporting);
-            static ULONGLONG next_status{};
             if(exporting) {
-                state->status_export_active=true;
-                if(now>=next_status){next_status=now+1000;write_status(*state);}
+                if(!state->status_export_active) {
+                    state->status_export_active=true;
+                    const auto started_ms=monotonic_ms();
+                    write_status(*state);
+                    const auto after_ms=monotonic_ms();
+                    SetTimer(window,kStatusTimer,state->status_schedule.start(started_ms,after_ms),nullptr);
+                }
             } else if(state->status_export_active) {
                 state->status_export_active=false;
+                KillTimer(window,kStatusTimer);
+                state->status_schedule.reset();
                 std::error_code ignored;
                 std::filesystem::remove(state->local_directory/L"status.json",ignored);
             }
@@ -1704,6 +1738,8 @@ LRESULT CALLBACK window_procedure(
     case WM_DESTROY: {
         close_rife_process(*state);
         KillTimer(window,kBenchmarkTimer);
+        KillTimer(window,kStatusTimer);
+        state->status_schedule.reset();
         xrfg::autonomous::stop_benchmark();xrfg::autonomous::tick_benchmark();
         xrfg::autonomous::close_settings_window();
         std::wstring error;

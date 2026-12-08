@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 128001;
+constexpr std::uint32_t kAbi = 128101;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -750,6 +750,7 @@ Settings parse_settings(std::string_view text) {
     // Before Hybrid had a flow resolution of its own, its FidelityFX flow ran
     // at a quarter per axis whatever its route said.
     bool hybrid_flow_revision_seen{};
+    bool status_json_default_revision_seen{};
     bool nr_inject_point_seen{};
     bool nr_before_sr_seen{};
     int legacy_single_director=-1;
@@ -790,6 +791,7 @@ Settings parse_settings(std::string_view text) {
         if(key=="pacing_mode") pacing_seen=true;
         if(key=="scale") flat_scale_seen=true;
         if(key=="hybrid_flow_revision") hybrid_flow_revision_seen=number>=1;
+        if(key=="status_json_default_revision") status_json_default_revision_seen=number>=1;
         if(key=="nr_inject_point") nr_inject_point_seen=true;
         if(key=="nr_before_sr") nr_before_sr_seen=true;
         if(key=="AdvancedMode")value.advanced_mode=number!=0;
@@ -834,6 +836,11 @@ Settings parse_settings(std::string_view text) {
         // The resolution Hybrid ran at, not the unused one its route held.
         value.generation_profiles[6].scale=3;
         if(value.frame_generation==3)value.scale=value.generation_profiles[6].scale;
+    }
+    if(!status_json_default_revision_seen) {
+        // Pre-v1281 profiles serialized the old off default (status_json=0);
+        // migrate them once to default-on while preserving future opt-outs.
+        value.status_json=true;
     }
     if(!pacing_seen && legacy_single_director>=0)value.pacing_mode=legacy_single_director?1:2;
     if(!flat_separation_seen) value.separate_synthesis=value.lower_vram;
@@ -887,6 +894,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(luke_shared_swapchains)
 #undef WRITE_FIELD
     output << "hybrid_flow_revision=1\n";
+    output << "status_json_default_revision=1\n";
     for (std::size_t i = 0; i < profile_sections.size(); ++i) {
         output << '\n' << profile_sections[i] << '\n';
         const auto& p = value.generation_profiles[i];

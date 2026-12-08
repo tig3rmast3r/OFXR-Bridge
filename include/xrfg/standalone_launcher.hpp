@@ -143,6 +143,60 @@ struct StatusInputs {
 };
 [[nodiscard]] std::string build_status_json(const StatusInputs& inputs);
 
+// Phase-locked 1.0 s schedule for status.json writes: advances on a fixed
+// monotonic 1000 ms grid so Windows timer quantization (15.625 ms ticks) and
+// MoveFileExW flush latency never accumulate into a ~1.1 s drift.
+struct StatusSchedule {
+    static constexpr std::int64_t kIntervalMs = 1000;
+    static constexpr unsigned kMinDelayMs = 10;
+    static constexpr unsigned kMaxDelayMs = 1100;
+    std::int64_t next_due_ms{};
+    bool active{};
+
+    void reset() noexcept {
+        next_due_ms = 0;
+        active = false;
+    }
+
+    // Anchor on `started_ms` after an immediate write and return the delay
+    // from `after_write_ms` until the next 1.0 s grid point.
+    [[nodiscard]] unsigned start(
+        std::int64_t started_ms, std::int64_t after_write_ms) noexcept {
+        active = true;
+        next_due_ms = started_ms + kIntervalMs;
+        if (after_write_ms >= next_due_ms) {
+            next_due_ms = after_write_ms + kIntervalMs;
+        }
+        return delay_until(after_write_ms);
+    }
+
+    // Advance the fixed 1000 ms grid for a tick firing at `fired_ms`, then
+    // return the delay from `after_write_ms` so write/flush latency is absorbed
+    // into the interval. If a full interval was missed (e.g. sleep/stall) or
+    // the write itself overran the next deadline, re-anchor without bursting.
+    [[nodiscard]] unsigned next_delay(
+        std::int64_t fired_ms, std::int64_t after_write_ms) noexcept {
+        if (!active) return start(fired_ms, after_write_ms);
+        if (fired_ms >= next_due_ms + kIntervalMs) {
+            next_due_ms = fired_ms + kIntervalMs;
+        } else {
+            next_due_ms += kIntervalMs;
+        }
+        if (after_write_ms >= next_due_ms) {
+            next_due_ms = after_write_ms + kIntervalMs;
+        }
+        return delay_until(after_write_ms);
+    }
+
+private:
+    [[nodiscard]] unsigned delay_until(std::int64_t now_ms) const noexcept {
+        const std::int64_t remaining = next_due_ms - now_ms;
+        if (remaining <= kMinDelayMs) return kMinDelayMs;
+        if (remaining > kMaxDelayMs) return kMaxDelayMs;
+        return static_cast<unsigned>(remaining);
+    }
+};
+
 // A key chord for RegisterHotKey: `modifiers` in its MOD_ALT (1),
 // MOD_CONTROL (2), MOD_SHIFT (4), MOD_WIN (8) bits and a virtual-key code.
 using Hotkey = xrfg::KeybindChord;

@@ -121,7 +121,7 @@ struct Settings {
     bool nr_compare_swap{};
     bool r19_camera{}; // opt-in own camera for every FG route; live pair snapshot
     bool diagnostics{};
-    bool status_json{}; // explicit external telemetry/export request; per profile, default off
+    bool status_json{true}; // external telemetry/export request; per profile, default on
     bool benchmark_csv{true}; // automatic suite CSV; independent of the flight log
     bool benchmark_auto_pick{true}; // per-profile, apply a measured winner only on completion
     bool overlay_enabled{true};
