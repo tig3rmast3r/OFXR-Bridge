@@ -1939,7 +1939,8 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         // Only guide/color ownership moves to the public boundary. NR retains
         // its existing typed-native before/after SR execution points.
         if(sr && witness && scope.public_guide_parent()) {
-            try {if(!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get());}
+            const int nr_eye=foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
+            try {if(!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get(),nr_eye);}
             catch(...){log("native_pre_sr_exception");}
             NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
             if(!(!replacement.active() && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result))) {
@@ -1947,7 +1948,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
                 result=forward_public();
             } else {invocation_camera.finish_public(result);result=gta_final.complete(result);}
             report_replacement(result);
-            if(NVSDK_NGX_SUCCEED(result))try {if(!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get());}
+            if(NVSDK_NGX_SUCCEED(result))try {if(!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get(),nr_eye);}
             catch(...){log("native_completion_exception");}
             if(gta_enhanced_process())GtaFinalColorScope::native_complete(evaluation_metadata,
                 native_list_identity.Get(),native_device_identity.Get(),list,p,
@@ -2028,7 +2029,9 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         if(!public_transaction&&(!logical_production || production_sequence))frame=capture(list,h,p,production_sequence,guide_stream,
             kcd_production?&invocation_camera:nullptr,public_production,nullptr,nullptr,nullptr,
             (original_public||replacement.outermost())?1U:0U);
-        if(!delegate_nr&&!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get());
+        const int nr_eye_stream=foveated::lookup_stream_eye(guide_stream);
+        const int nr_eye=(nr_eye_stream==0||nr_eye_stream==1)?nr_eye_stream:foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
+        if(!delegate_nr&&!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get(),nr_eye);
     }catch(...){log("native_pre_sr_exception");}
     if(original_public&&gta_enhanced_process())
         GtaFinalColorScope::record(evaluation_metadata,native_list_identity.Get(),native_device_identity.Get(),frame,hdr,
@@ -2041,7 +2044,9 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
     } else result=outlaws_invocation.complete(result);
     report_replacement(result);
     if(sr&&NVSDK_NGX_SUCCEED(result))try {
-        if(!delegate_nr&&!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get());
+        const int nr_eye_stream=foveated::lookup_stream_eye(guide_stream);
+        const int nr_eye=(nr_eye_stream==0||nr_eye_stream==1)?nr_eye_stream:foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
+        if(!delegate_nr&&!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get(),nr_eye);
         // GTA's enclosing final-caller scope marks after wrapper composition.
         if(scope.can_complete()&&replacement.completed()&&!public_transaction&&!outlaws_family&&
             !(original_public&&gta_enhanced_process())) {

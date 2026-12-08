@@ -75,9 +75,11 @@ std::shared_ptr<void> observe_device_removal(IUnknown* owner) noexcept;
 // Only call for an exactly identified native SR/RR handle, never DLSS-G.
 // The caller's parameter table is read only; Color/Output are edited in place.
 void before_sr(unsigned int native_handle_id, ID3D12GraphicsCommandList* list,
-    const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr);
+    const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr,
+    int explicit_eye = -1);
 void after_sr(unsigned int native_handle_id, ID3D12GraphicsCommandList* list,
-    const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr);
+    const NVSDK_NGX_Parameter* parameters, ID3D12CommandQueue* queue = nullptr,
+    int explicit_eye = -1);
 struct PostTonemapRequest {
     unsigned int view_id = 0;
     int physical_eye = -1; // 0=Left, 1=Right, -1=unknown
@@ -85,6 +87,7 @@ struct PostTonemapRequest {
     ID3D12CommandQueue* queue = nullptr;
     ID3D12Resource* target = nullptr;
     D3D12_RESOURCE_STATES target_state = D3D12_RESOURCE_STATE_COMMON;
+    unsigned int target_x = 0, target_y = 0, target_width = 0, target_height = 0;
     ID3D12Resource* depth = nullptr;
     D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     unsigned int depth_x = 0, depth_y = 0, depth_width = 0, depth_height = 0;

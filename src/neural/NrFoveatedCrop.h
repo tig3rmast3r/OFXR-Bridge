@@ -1,0 +1,87 @@
+#pragma once
+
+namespace DlssNr {
+
+struct NrFoveatedSubrectEyeInputs {
+    unsigned int colorX{};
+    unsigned int colorWidth{};
+    unsigned int colorTextureWidth{};
+    unsigned int colorTextureHeight{};
+    unsigned int depthX{};
+    unsigned int depthWidth{};
+    unsigned int depthTextureWidth{};
+    unsigned int depthTextureHeight{};
+    unsigned int outputX{};
+    unsigned int outputWidth{};
+    unsigned int outputTextureWidth{};
+    unsigned int outputTextureHeight{};
+    unsigned int motionX{};
+    unsigned int motionWidth{};
+    unsigned int motionTextureWidth{};
+    unsigned int motionTextureHeight{};
+};
+
+// Detects whether a single-eye DLSS subrect lies in the left (0) or right (1)
+// half of a double-wide side-by-side atlas. Returns -1 when no double-wide SBS
+// atlas is detected (preserving explicit per-eye stream identity on separate
+// per-eye textures, including dynamic-resolution pooled render targets).
+[[nodiscard]] inline int DetectSbsAtlasSubrectEye(const NrFoveatedSubrectEyeInputs& in) noexcept {
+    // Any subrect starting at or past one full view width is unambiguously the
+    // right eye of a side-by-side atlas.
+    if ((in.colorWidth > 0u && in.colorX >= in.colorWidth) ||
+        (in.outputWidth > 0u && in.outputX >= in.outputWidth) ||
+        (in.depthWidth > 0u && in.depthX >= in.depthWidth) ||
+        (in.motionWidth > 0u && in.motionX >= in.motionWidth)) {
+        return 1;
+    }
+    // Otherwise only claim left eye (0) when the backing texture itself is a
+    // double-wide SBS surface (width >= 2 * viewWidth AND width >= 2 * height).
+    const auto is_sbs_left = [](unsigned int x, unsigned int w, unsigned int texW, unsigned int texH) noexcept -> bool {
+        return w > 0u && texH > 0u && texW >= w * 2u && texW >= texH * 2u && x < w;
+    };
+    if (is_sbs_left(in.colorX, in.colorWidth, in.colorTextureWidth, in.colorTextureHeight) ||
+        is_sbs_left(in.outputX, in.outputWidth, in.outputTextureWidth, in.outputTextureHeight) ||
+        is_sbs_left(in.depthX, in.depthWidth, in.depthTextureWidth, in.depthTextureHeight) ||
+        is_sbs_left(in.motionX, in.motionWidth, in.motionTextureWidth, in.motionTextureHeight)) {
+        return 0;
+    }
+    return -1;
+}
+
+// Resolves physical eye (0 = Left, 1 = Right) for foveated NR.
+// Priority:
+// 1) Double-wide SBS atlas subrect offset (authoritative even when a game swaps
+//    NGX handles between eyes mid-session).
+// 2) Explicit caller eye hint (from Post-Tonemap OpenXR eye or NGX stream_eye registry).
+// 3) Fallback stream-eye lookup, defaulting to Left (0).
+[[nodiscard]] inline int ResolveNrFoveatedEye(
+    const NrFoveatedSubrectEyeInputs& subrects,
+    int explicitEye,
+    int fallbackMappedEye = -1) noexcept {
+    const int sbsEye = DetectSbsAtlasSubrectEye(subrects);
+    if (sbsEye == 0 || sbsEye == 1) return sbsEye;
+    if (explicitEye == 0 || explicitEye == 1) return explicitEye;
+    if (fallbackMappedEye == 0 || fallbackMappedEye == 1) return fallbackMappedEye;
+    return 0;
+}
+
+// Returns true when an OpenXR swapchain with unknown single-eye identity is a
+// double-wide side-by-side stereo surface that Post-Tonemap NR should split
+// into independent Left (eye 0) and Right (eye 1) passes.
+[[nodiscard]] inline bool ShouldSplitPostTonemapSbs(
+    int physicalEye,
+    unsigned int swapchainWidth,
+    unsigned int swapchainHeight) noexcept {
+    return physicalEye < 0 &&
+           swapchainHeight >= 256u &&
+           swapchainWidth >= swapchainHeight * 2u &&
+           (swapchainWidth % 2u) == 0u;
+}
+
+inline constexpr unsigned int kPostTonemapHandleBase = 0xF0000000u;
+
+[[nodiscard]] inline bool IsPostTonemapHandleId(unsigned int handleId) noexcept {
+    return handleId >= kPostTonemapHandleBase;
+}
+
+} // namespace DlssNr

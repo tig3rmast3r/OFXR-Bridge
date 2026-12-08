@@ -1,4 +1,5 @@
 #include "NrBeforeSrContract.h"
+#include "NrFoveatedCrop.h"
 #include "NrGuideRegion.h"
 #include "NrSubmissionLedger.h"
 #include "NrHistoryContract.h"
@@ -60,5 +61,43 @@ int main() {
     NrRetirementCadence cadence;cadence.Observe(3,true,false,false);cadence.Observe(8,false,true,true);
     check(cadence.calls==2&&cadence.waits==1&&cadence.skipped==1&&cadence.pending==1&&
         cadence.totalMs==11&&cadence.maximumMs==8,"bounded retirement diagnostics");
+    // Foveated NR SBS atlas subrect & eye resolution contracts
+    NrFoveatedSubrectEyeInputs steamLeft{};
+    steamLeft.colorX=0;steamLeft.colorWidth=2808;steamLeft.colorTextureWidth=5616;steamLeft.colorTextureHeight=2708;
+    NrFoveatedSubrectEyeInputs steamRight=steamLeft;steamRight.colorX=2808;
+    check(DetectSbsAtlasSubrectEye(steamLeft)==0&&ResolveNrFoveatedEye(steamLeft,-1)==0,
+        "SteamVR SBS left subrect resolves to eye 0");
+    check(DetectSbsAtlasSubrectEye(steamRight)==1&&ResolveNrFoveatedEye(steamRight,-1)==1,
+        "SteamVR SBS right subrect resolves to eye 1 even without explicit eye");
+    // Pimax RoN 6648x3280 SBS (3322x3278 per eye, right starts at x=3324)
+    NrFoveatedSubrectEyeInputs pimaxLeft{};
+    pimaxLeft.colorX=0;pimaxLeft.colorWidth=3322;pimaxLeft.colorTextureWidth=6648;pimaxLeft.colorTextureHeight=3280;
+    NrFoveatedSubrectEyeInputs pimaxRight=pimaxLeft;pimaxRight.colorX=3324;
+    check(ResolveNrFoveatedEye(pimaxLeft,1)==0&&ResolveNrFoveatedEye(pimaxRight,0)==1,
+        "SBS subrect overrides stale explicit eye after mid-session handle swap");
+    // Separate per-eye non-SBS textures preserve explicit eye
+    NrFoveatedSubrectEyeInputs perEye{};
+    perEye.colorX=0;perEye.colorWidth=4124;perEye.colorTextureWidth=4124;perEye.colorTextureHeight=3304;
+    check(DetectSbsAtlasSubrectEye(perEye)==-1&&ResolveNrFoveatedEye(perEye,1)==1&&ResolveNrFoveatedEye(perEye,0)==0,
+        "separate per-eye textures use explicit stream eye");
+    // Single-eye DRS pooled texture (texW >= 2*w but texW < 2*texH) must NOT be treated as SBS left
+    NrFoveatedSubrectEyeInputs drsPooled{};
+    drsPooled.colorX=0;drsPooled.colorWidth=1400;drsPooled.colorTextureWidth=3072;drsPooled.colorTextureHeight=2560;
+    check(DetectSbsAtlasSubrectEye(drsPooled)==-1&&ResolveNrFoveatedEye(drsPooled,1)==1,
+        "single-eye DRS pooled texture preserves right explicit eye");
+    // Fallback chain when SBS and explicit eye are absent
+    check(ResolveNrFoveatedEye({},-1,1)==1&&ResolveNrFoveatedEye({},-1,-1)==0,
+        "fallback mapped eye used before defaulting to eye 0");
+    // Post-tonemap SBS split detection (DI2 Native Stereo 8248x3304 & RoN Pimax 9768x4820)
+    check(ShouldSplitPostTonemapSbs(-1,8248,3304)&&ShouldSplitPostTonemapSbs(-1,9768,4820),
+        "double-wide SBS swapchains split into independent per-eye post-tonemap passes");
+    check(!ShouldSplitPostTonemapSbs(0,4124,3304)&&!ShouldSplitPostTonemapSbs(1,4124,3304),
+        "single-eye swapchains do not split");
+    check(!ShouldSplitPostTonemapSbs(-1,4001,2000)&&!ShouldSplitPostTonemapSbs(-1,1920,1080)&&
+          !ShouldSplitPostTonemapSbs(-1,512,200),
+        "odd-width, flat 16:9, and tiny swapchains do not split");
+    check(IsPostTonemapHandleId(0xF0000001u)&&IsPostTonemapHandleId(0xF0005D60u)&&
+          !IsPostTonemapHandleId(0u)&&!IsPostTonemapHandleId(6u)&&!IsPostTonemapHandleId(8u),
+        "post-tonemap synthetic view handles distinguished from NGX stream handles");
     printf("Neural rendering contracts: %u/%u passed\n",checks-failures,checks);return failures?1:0;
 }

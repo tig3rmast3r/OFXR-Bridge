@@ -1724,7 +1724,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         auto* list=s->lists[0].Get();for(auto role:{motion,depth,color})copy_d12(list,s->surfaces[role],false);
         g.producer_command_list=list;frame=publish_dlss_motion_vectors(g);
         for(auto role:{color,motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        neural_rendering::before_sr(f.identity,list,&shadow,d->queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(g.stream);
+        neural_rendering::before_sr(f.identity,list,&shadow,d->queue.Get(),nr_eye);
         for(auto role:{color,motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         copy_d12(list,s->surfaces[color],true);
         Copyback copy{d.get(),&s->surfaces[color],color,native_family};
@@ -1840,7 +1841,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         for(auto role:{motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if(!native_marker)d12_barrier(list,output_surface.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Parameters final_parameters(original_capture?original_capture->parameters.get():p,s.get());
-        if(nr_enabled)neural_rendering::after_sr(identity,list,&final_parameters,d->queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(g.stream);
+        if(nr_enabled)neural_rendering::after_sr(identity,list,&final_parameters,d->queue.Get(),nr_eye);
         bool marker=true;
         LukeColorOriginRect written_rectangle{};
         if(frame&&g.protect_snapshot_lifetime&&origin_requested) {

@@ -449,7 +449,8 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     }
     if(need_pre_nr) {
         nr_guides(t,true);
-        neural_rendering::before_sr(f->identity,t.list(),&shadow,queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(handle));
+        neural_rendering::before_sr(f->identity,t.list(),&shadow,queue.Get(),nr_eye);
         nr_guides(t,false);
         if(const auto hr=t.submit();FAILED(hr)){if(daysgone_packet)note(12,hr);return raw();}
         if(const auto hr=t.copy_back(D3D11GuideTransport::color,color.Get());FAILED(hr)){
@@ -481,7 +482,8 @@ template<unsigned Slot>NVSDK_NGX_Result evaluate(ID3D11DeviceContext* context,co
     if(need_post_nr) {
         nr_guides(t,true);
         barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        neural_rendering::after_sr(f->identity,t.list(),&shadow,queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(handle));
+        neural_rendering::after_sr(f->identity,t.list(),&shadow,queue.Get(),nr_eye);
         barrier(t,D3D11GuideTransport::output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         nr_guides(t,false);
     }
