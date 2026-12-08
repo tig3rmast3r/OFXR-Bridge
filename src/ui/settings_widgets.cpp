@@ -1247,6 +1247,19 @@ bool neural(Panel& p) {
         }
         disclosure_end();
     }
+    changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},
+        {"Compare","Side by side splits each eye 50/50 left/right in place (original vs NR) for stereo VR. Wipe lets you move the split line."});
+    if(draft.nr_compare!=0) {
+        changed|=toggle_row(p,"Swap sides","Swap sides",draft.nr_compare_swap,{});
+        if(draft.nr_compare==2)
+            changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
+    }
+    if(draft.advanced_mode) {
+        changed|=segmented(p,"Inspect","Inspect",draft.nr_debug_view,{{"Off"},{"Model input"},{"Raw output"},{"Difference"}},{});
+    } else if(draft.nr_debug_view!=0) {
+        draft.nr_debug_view=0;
+        changed=true;
+    }
     if(disclosure(p,"Model options","")) {
         changed|=slider(p,"Local structure","Local structure",draft.nr_local_structure,0,2,"%.2f",{});
         changed|=slider(p,"Local tone","Local tone",draft.nr_local_tone,0,2,"%.2f",{});
@@ -1259,17 +1272,6 @@ bool neural(Panel& p) {
             {"HDR exposure","Default uses auto-exposure on packed R11G11B10 HDR only. Manual uses Paper white directly. Auto (all) adapts exposure on all linear HDR formats including FP16 and lifts dark scenes."});
         changed|=slider(p,"Paper white","Paper white",draft.nr_white_point_scale,.25F,4,"%.2fx",{});
         changed|=slider(p,"Luminance limit","Luminance limit",draft.nr_max_ratio,1,8,"%.2fx",{});
-        disclosure_end();
-    }
-    if(disclosure(p,"Compare and inspect",draft.nr_compare||draft.nr_debug_view ? "On" : "Off")) {
-        changed|=segmented(p,"Compare","Compare",draft.nr_compare,{{"Off"},{"Side by side"},{"Wipe"}},
-            {"Compare","Side by side splits each eye 50/50 left/right in place (original vs NR) for stereo VR. Wipe lets you move the split line."});
-        if(draft.nr_compare!=0) {
-            changed|=toggle_row(p,"Swap sides","Swap sides",draft.nr_compare_swap,{});
-            if(draft.nr_compare==2)
-                changed|=slider(p,"Wipe position","Wipe position",draft.nr_compare_split,0,1,"%.2f",{});
-        }
-        changed|=segmented(p,"Inspect","Inspect",draft.nr_debug_view,{{"Off"},{"Model input"},{"Raw output"},{"Difference"}},{});
         disclosure_end();
     }
     return changed;

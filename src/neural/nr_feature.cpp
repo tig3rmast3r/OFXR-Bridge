@@ -1087,7 +1087,6 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     int explicitEye = -1) noexcept {
     NrFoveatedCropPlan plan{};
     if (!cfg.DlssNrFoveated.value_or_default() ||
-        cfg.DlssNrDebugView.value_or_default() != 0u ||
         fullW < 512u || fullH < 512u || fullW >= fullH * 2u) {
         nr.foveaLockedValid = false;
         nr.foveaLastEye = -1;

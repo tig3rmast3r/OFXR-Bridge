@@ -342,9 +342,10 @@ void basic_defaults_policy() {
     dirty.lower_vram=1;dirty.nr_enabled=true;dirty.nr_colour_strength=.3F;dirty.nr_debug_view=2;
     for(auto& route:dirty.generation_profiles){route.preset=2;route.scale=3;route.backward=true;route.motion_vectors=1;}
     const auto advanced=sanitize(dirty);
-    require(advanced.preset==0&&advanced.scale==3&&advanced.backward&&advanced.afw_debug&&advanced.afw_mode==2,
-        "Advanced retains editable optical and reconstruction settings");
+    require(advanced.preset==0&&advanced.scale==3&&advanced.backward&&advanced.afw_debug&&advanced.afw_mode==2&&advanced.nr_debug_view==2,
+        "Advanced retains editable optical, reconstruction, and NR inspect settings");
     dirty.advanced_mode=false;const auto basic=sanitize(dirty);const Settings defaults;
+    require(defaults.nr_debug_view==0, "NR Inspect defaults to Off");
     require(basic.preset==0&&basic.scale==3&&!basic.backward&&!basic.motion_vectors,
         "Basic retains visible Slow/size and resets hidden backward/native controls");
     require(basic.afw_mode==3&&!basic.afw_debug&&!basic.afw_clear_before_warping&&
@@ -352,10 +353,10 @@ void basic_defaults_policy() {
         basic.afw_depth_dilate_mode==0&&basic.afw_shading_rate==0&&!basic.luke_advanced,
         "Basic resets every hidden reconstruction sub-control");
     require(!basic.r19_camera&&basic.pacing_mode==1&&basic.rife_model==3&&
-        basic.luke_osr_cover==0&&basic.luke_osr_trim==0&&basic.luke_osr_fill==2,
-        "Basic resets hidden experimental, model, pacing and retired band choices");
+        basic.luke_osr_cover==0&&basic.luke_osr_trim==0&&basic.luke_osr_fill==2&&basic.nr_debug_view==0,
+        "Basic resets hidden experimental, model, pacing, NR inspect, and retired band choices");
     require(basic.rife_resolution==25&&basic.rife_multiplier==3&&basic.increase_buffer&&
-        basic.lower_vram==1&&basic.nr_enabled&&basic.nr_colour_strength==.3F&&basic.nr_debug_view==2,
+        basic.lower_vram==1&&basic.nr_enabled&&basic.nr_colour_strength==.3F,
         "Basic retains controls still visible in normal mode");
     for(unsigned i=0;i<basic.generation_profiles.size();++i) {
         const auto& route=basic.generation_profiles[i];

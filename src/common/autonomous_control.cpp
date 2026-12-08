@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 128501;
+constexpr std::uint32_t kAbi = 128601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -667,7 +667,7 @@ Settings sanitize(Settings value) noexcept {
     value.nr_max_ratio = bounded(value.nr_max_ratio, 1.F, 8.F, 2.F);
     value.nr_working_scale = bounded(value.nr_working_scale, .25F, 1.F, 1.F);
     value.nr_white_point_scale = bounded(value.nr_white_point_scale, .25F, 4.F, 1.F);
-    value.nr_debug_view = std::clamp(value.nr_debug_view, 0, 3);
+    value.nr_debug_view = value.advanced_mode ? std::clamp(value.nr_debug_view, 0, 3) : 0;
     value.nr_compare = std::clamp(value.nr_compare, 0, 2);
     value.nr_compare_split = bounded(value.nr_compare_split, 0.F, 1.F, .5F);
     value.nr_compare_zoom = bounded(value.nr_compare_zoom, 1.F, 2.F, 1.F);
