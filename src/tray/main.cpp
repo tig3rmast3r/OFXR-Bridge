@@ -91,6 +91,11 @@ struct AppState {
     // The Vulkan layer's manifest, registered beside the OpenXR one while
     // Vulkan support is on; empty otherwise.
     std::filesystem::path armed_vulkan_manifest;
+    // Companion Foveated DLSS layer manifest and retry state when staging or
+    // registration hits a transient lock during arming.
+    std::filesystem::path armed_foveated_manifest;
+    bool foveated_arm_retry_pending{};
+    unsigned foveated_arm_retry_attempts{};
     xrfg::implicit_layer::RegistryScope armed_scope{
         xrfg::implicit_layer::RegistryScope::current_user};
     HANDLE arm_signal{};
@@ -271,6 +276,12 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     return write_text_atomic(destination, configuration, error);
 }
 
+[[nodiscard]] bool stage_foveated_layer_files(
+    const AppState& state,
+    const std::filesystem::path& main_manifest,
+    std::filesystem::path* out_manifest,
+    std::wstring* error_out);
+
 // `x86_manifest` comes back set when the package carries the 32-bit layer
 // (0.2 V576) and it was prepared; its failure is logged, never the arm's.
 [[nodiscard]] bool prepare_runtime_layer(
@@ -401,23 +412,12 @@ void log_lifecycle(const std::filesystem::path& local_directory,
         }
         // Companion Foveated DLSS OpenXR layer: always armed alongside OFXR-Bridge
         // as a zero-overhead passthrough when disabled.
-        const auto source_foveated_dll = state.executable_directory / L"ofxr" /
-            xrfg::implicit_layer::kFoveatedLayerDllName;
-        if (foveated_manifest && std::filesystem::is_regular_file(source_foveated_dll)) {
-            const auto runtime_foveated_dll = directory / xrfg::implicit_layer::kFoveatedLayerDllName;
-            const auto generated_foveated_manifest =
-                xrfg::implicit_layer::foveated_manifest_for(generated_manifest);
+        if (foveated_manifest) {
+            std::filesystem::path staged_foveated_manifest;
             std::wstring fov_error;
-            if (!xrfg::standalone::install_runtime_layer_dll(source_foveated_dll, runtime_foveated_dll)) {
-                log_lifecycle(state.local_directory, L"foveated-layer",
-                    last_error_message(L"Installing the foveated layer"));
-            } else if (!write_text_atomic(generated_foveated_manifest,
-                           xrfg::standalone::build_foveated_layer_manifest(
-                               runtime_foveated_dll, kImplementationVersion),
-                           &fov_error)) {
-                log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
-            } else {
-                *foveated_manifest = generated_foveated_manifest;
+            if (stage_foveated_layer_files(
+                    state, generated_manifest, &staged_foveated_manifest, &fov_error)) {
+                *foveated_manifest = std::move(staged_foveated_manifest);
             }
         }
         return true;
@@ -449,20 +449,90 @@ void register_x86_manifest(
         x86_manifest, scope, &ignored, state.registry_subkey));
 }
 
-void register_foveated_manifest(
+[[nodiscard]] bool stage_foveated_layer_files(
+    const AppState& state,
+    const std::filesystem::path& main_manifest,
+    std::filesystem::path* out_manifest,
+    std::wstring* error_out) {
+    if (out_manifest) out_manifest->clear();
+    const auto source_foveated_dll = state.executable_directory / L"ofxr" /
+        xrfg::implicit_layer::kFoveatedLayerDllName;
+    if (!std::filesystem::is_regular_file(source_foveated_dll)) {
+        log_lifecycle(state.local_directory, L"foveated-layer",
+            L"Bundled foveated layer is missing: " + source_foveated_dll.wstring());
+        return true;
+    }
+    const auto runtime_foveated_dll =
+        main_manifest.parent_path() / xrfg::implicit_layer::kFoveatedLayerDllName;
+    const auto generated_foveated_manifest =
+        xrfg::implicit_layer::foveated_manifest_for(main_manifest);
+    if (generated_foveated_manifest.empty()) {
+        if (error_out) *error_out = L"Unable to derive foveated manifest path.";
+        log_lifecycle(state.local_directory, L"foveated-layer",
+            L"Unable to derive foveated manifest path.");
+        return false;
+    }
+    std::wstring fov_error;
+    if (!xrfg::standalone::install_runtime_layer_dll(source_foveated_dll, runtime_foveated_dll)) {
+        const auto detail = last_error_message(L"Installing the foveated layer");
+        log_lifecycle(state.local_directory, L"foveated-layer", detail);
+        if (error_out) *error_out = detail;
+        return false;
+    }
+    if (!write_text_atomic(generated_foveated_manifest,
+            xrfg::standalone::build_foveated_layer_manifest(
+                runtime_foveated_dll, kImplementationVersion),
+            &fov_error)) {
+        log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+        if (error_out) *error_out = fov_error;
+        return false;
+    }
+    if (out_manifest) *out_manifest = generated_foveated_manifest;
+    return true;
+}
+
+[[nodiscard]] bool register_foveated_manifest(
     const AppState& state,
     const std::filesystem::path& foveated_manifest,
-    xrfg::implicit_layer::RegistryScope scope) {
-    if (foveated_manifest.empty()) return;
+    xrfg::implicit_layer::RegistryScope scope,
+    std::wstring* error_out = nullptr) {
+    if (foveated_manifest.empty()) return false;
     std::wstring fov_error;
     if (xrfg::implicit_layer::register_manifest(
             foveated_manifest, scope, &fov_error, state.registry_subkey)) {
-        return;
+        log_lifecycle(state.local_directory, L"foveated-layer");
+        return true;
     }
     log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+    if (error_out) *error_out = fov_error;
     std::wstring ignored;
     static_cast<void>(xrfg::implicit_layer::retire_manifest(
         foveated_manifest, scope, &ignored, state.registry_subkey));
+    return false;
+}
+
+[[nodiscard]] bool stage_and_register_foveated_layer(
+    AppState& state,
+    const std::filesystem::path& main_manifest,
+    xrfg::implicit_layer::RegistryScope scope,
+    std::wstring* error_out) {
+    std::filesystem::path generated_foveated_manifest;
+    if (!stage_foveated_layer_files(state, main_manifest, &generated_foveated_manifest, error_out)) {
+        return false;
+    }
+    if (generated_foveated_manifest.empty()) {
+        state.armed_foveated_manifest.clear();
+        state.foveated_arm_retry_pending = false;
+        state.foveated_arm_retry_attempts = 0;
+        return true;
+    }
+    if (!register_foveated_manifest(state, generated_foveated_manifest, scope, error_out)) {
+        return false;
+    }
+    state.armed_foveated_manifest = generated_foveated_manifest;
+    state.foveated_arm_retry_pending = false;
+    state.foveated_arm_retry_attempts = 0;
+    return true;
 }
 
 [[nodiscard]] bool spawn_cleanup_helper(
@@ -684,6 +754,9 @@ void close_pause_signal(AppState& state) {
     state.armed = false;
     state.armed_manifest.clear();
     state.armed_vulkan_manifest.clear();
+    state.armed_foveated_manifest.clear();
+    state.foveated_arm_retry_pending = false;
+    state.foveated_arm_retry_attempts = 0;
     state.armed_scope = xrfg::implicit_layer::RegistryScope::current_user;
     refresh_tray_icon(state);
     return true;
@@ -754,7 +827,20 @@ void close_pause_signal(AppState& state) {
         return false;
     }
     register_x86_manifest(state, x86_manifest, scope);
-    register_foveated_manifest(state, foveated_manifest, scope);
+    const bool foveated_bundled = std::filesystem::is_regular_file(
+        state.executable_directory / L"ofxr" /
+        xrfg::implicit_layer::kFoveatedLayerDllName);
+    const bool foveated_registered = !foveated_manifest.empty() &&
+        register_foveated_manifest(state, foveated_manifest, scope);
+    if (foveated_registered) {
+        state.armed_foveated_manifest = foveated_manifest;
+        state.foveated_arm_retry_pending = false;
+        state.foveated_arm_retry_attempts = 0;
+    } else if (foveated_bundled) {
+        state.armed_foveated_manifest.clear();
+        state.foveated_arm_retry_pending = true;
+        state.foveated_arm_retry_attempts = 0;
+    }
     state.armed = true;
     register_pause_hotkey(state);
     state.armed_manifest = manifest;
@@ -1522,6 +1608,22 @@ LRESULT CALLBACK window_procedure(
             const auto now = GetTickCount64();
             if (now >= next_game_check) try {
                 next_game_check = now + 1000;
+                if (state->armed && !state->armed_manifest.empty() &&
+                    state->foveated_arm_retry_pending) {
+                    std::wstring fov_retry_error;
+                    if (stage_and_register_foveated_layer(
+                            *state, state->armed_manifest, state->armed_scope,
+                            &fov_retry_error)) {
+                        log_lifecycle(state->local_directory, L"foveated-layer-recovered");
+                    } else if (++state->foveated_arm_retry_attempts >= 10) {
+                        state->foveated_arm_retry_pending = false;
+                        show_balloon(
+                            *state,
+                            L"OFXR 0.4.0 warning",
+                            L"The foveated companion layer could not be armed. Check tray-lifecycle.log or disable and re-enable OFXR.",
+                            NIIF_WARNING);
+                    }
+                }
                 const auto current = xrfg::autonomous::snapshot();
                 if (!current.connected) remembered_game=0;
                 else if (current.runtime.process_id != remembered_game) {

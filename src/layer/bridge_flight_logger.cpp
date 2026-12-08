@@ -211,7 +211,7 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
         operation == BridgeFlightOperation::native_dlssg_provider ||
         operation == BridgeFlightOperation::negotiation ||
         (operation == BridgeFlightOperation::d3d11_bridge && result != 4) ||
-        (operation == BridgeFlightOperation::presenter_transition && result >= 600 && result <= 604) ||
+        (operation == BridgeFlightOperation::presenter_transition && result >= 600 && result <= 605) ||
         operation == BridgeFlightOperation::vulkan_bridge;
 }
 
@@ -424,7 +424,7 @@ struct BridgeFlightLogger::Impl {
              record.result==5734 || record.result==5741 || record.result==5750 || record.result==5751 || record.result==9230 ||
              record.result==5756 || record.result==5757 || record.result==5758 || record.result==110010 || (record.result>=112900 && record.result<=112903) || record.result==98610 || record.result==112000 ||
              (record.result>=5793 && record.result<=5795) || (record.result>=5806 && record.result<=5821) || (record.result>=111000 && record.result<=111119) || record.result==110740 || record.result==110741 ||
-             (record.result>=110100 && record.result<=110141) || record.result==110400);
+             (record.result>=110100 && record.result<=110141) || record.result==110400 || record.result==605);
         const bool rife_timing=record.phase=='E' &&
             (record.operation==BridgeFlightOperation::rife_pack_wait ||
              record.operation==BridgeFlightOperation::rife_infer ||

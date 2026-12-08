@@ -1319,7 +1319,7 @@ bool foveated_section(Panel& p) {
         if(!state.connected)
             notice(p,Tone::idle,"Waiting for an OpenXR game with DLSS Super Resolution or Ray Reconstruction (D3D12 / D3D11 / Vulkan)");
         else if(!rt.foveated_layer_loaded)
-            notice(p,Tone::warn,"Foveated companion layer is not loaded in this game. Restart the game while OFXR is armed.");
+            notice(p,Tone::warn,"Foveated companion layer is not loaded in this game. Restart the game while OFXR is armed (or disable/re-enable OFXR in the tray if it persists).");
         else if(rt.foveated_fallback)
             notice(p,Tone::warn,rt.foveated_message[0] ? rt.foveated_message : "Foveated DLSS fell back to the game's original DLSS.");
         else if(rt.foveated_active) {
@@ -1361,7 +1361,7 @@ bool foveated_section(Panel& p) {
         if(!state.connected)
             notice(p,Tone::idle,"Dynamic eye tracking uses XR_EXT_eye_gaze_interaction when a headset with eye tracking is connected.");
         else if(!rt.foveated_layer_loaded)
-            notice(p,Tone::warn,"Foveated companion layer is not loaded. Restart the game while OFXR is armed for Dynamic eye tracking.");
+            notice(p,Tone::warn,"Foveated companion layer is not loaded. Restart the game while OFXR is armed for Dynamic eye tracking (or disable/re-enable OFXR in the tray).");
         else if(!rt.foveated_eye_tracking_supported)
             notice(p,Tone::warn,"Eye tracking (XR_EXT_eye_gaze_interaction) is not advertised by this headset/OpenXR runtime — holding Fixed center.");
         else if(rt.foveated_eye_tracking_active)

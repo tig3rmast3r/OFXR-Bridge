@@ -762,6 +762,34 @@ std::filesystem::path runtime_version_directory(
     return local_directory / L"RuntimeLayer" / (L"v" + version);
 }
 
+[[nodiscard]] bool is_transient_copy_lock(DWORD error) noexcept {
+    return error == ERROR_SHARING_VIOLATION ||
+           error == ERROR_ACCESS_DENIED ||
+           error == ERROR_LOCK_VIOLATION;
+}
+
+[[nodiscard]] bool copy_with_transient_retries(
+    const std::filesystem::path& source,
+    const std::filesystem::path& destination,
+    DWORD* out_error) noexcept {
+    constexpr int kMaxAttempts = 5;
+    constexpr DWORD kRetryDelayMs = 60;
+    DWORD last_error = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (CopyFileW(source.c_str(), destination.c_str(), FALSE)) {
+            if (out_error) *out_error = ERROR_SUCCESS;
+            return true;
+        }
+        last_error = GetLastError();
+        if (!is_transient_copy_lock(last_error) || attempt + 1 >= kMaxAttempts) {
+            break;
+        }
+        Sleep(kRetryDelayMs);
+    }
+    if (out_error) *out_error = last_error;
+    return false;
+}
+
 bool install_runtime_layer_dll(
     const std::filesystem::path& source,
     const std::filesystem::path& destination) noexcept {
@@ -771,12 +799,16 @@ bool install_runtime_layer_dll(
         if (files_identical(source, destination)) {
             return true;
         }
-        if (CopyFileW(source.c_str(), destination.c_str(), FALSE)) {
+        DWORD copy_error = ERROR_SUCCESS;
+        if (copy_with_transient_retries(source, destination, &copy_error)) {
             return true;
         }
-        const DWORD copy_error = GetLastError();
-        if (copy_error != ERROR_SHARING_VIOLATION &&
-            copy_error != ERROR_USER_MAPPED_FILE) {
+        const bool destination_exists =
+            GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!destination_exists ||
+            (copy_error != ERROR_SHARING_VIOLATION &&
+             copy_error != ERROR_USER_MAPPED_FILE)) {
+            SetLastError(copy_error);
             return false;
         }
         // Windows renames a loaded DLL but will not overwrite it. Whoever has
@@ -786,7 +818,11 @@ bool install_runtime_layer_dll(
         if (!MoveFileExW(destination.c_str(), aside.c_str(), 0)) {
             return false;
         }
-        return CopyFileW(source.c_str(), destination.c_str(), FALSE) != FALSE;
+        if (!copy_with_transient_retries(source, destination, &copy_error)) {
+            SetLastError(copy_error);
+            return false;
+        }
+        return true;
     } catch (...) {
         return false;
     }

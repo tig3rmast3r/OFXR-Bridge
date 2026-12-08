@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1276;
+        idle.build = 1277;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1276") ||
+            !contains(without, "\"build\": 1277") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -639,6 +639,38 @@ int main(int argc,char** argv) {
                   << replaced_while_loaded << " kept=" << kept_while_loaded
                   << " cleaned=" << cleaned_after_release << '\n';
         return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    }
+
+    // Fresh copy, repeat copy, overwrite, and error preservation on missing source.
+    {
+        const auto copy_dir = std::filesystem::temp_directory_path() /
+            (L"ofxr-runtime-copy-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                std::to_wstring(GetTickCount64()));
+        const auto missing_src = copy_dir / L"missing.dll";
+        const auto copy_src = copy_dir / L"src.dll";
+        const auto copy_dst = copy_dir / L"dst" / L"layer.dll";
+        SetLastError(ERROR_SUCCESS);
+        const bool missing_ok = install_runtime_layer_dll(missing_src, copy_dst);
+        const DWORD missing_err = GetLastError();
+        write_file(copy_src, "payload-v1");
+        const bool fresh_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v1";
+        const bool repeat_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v1";
+        write_file(copy_src, "payload-v2-updated");
+        const bool overwrite_ok = install_runtime_layer_dll(copy_src, copy_dst) &&
+            read_file(copy_dst) == "payload-v2-updated";
+        cleanup_error.clear();
+        std::filesystem::remove_all(copy_dir, cleanup_error);
+        if (missing_ok ||
+            (missing_err != ERROR_FILE_NOT_FOUND && missing_err != ERROR_PATH_NOT_FOUND) ||
+            !fresh_ok || !repeat_ok || !overwrite_ok) {
+            std::cerr << "runtime DLL copy/error-preservation failed: missing_ok="
+                      << missing_ok << " missing_err=" << missing_err
+                      << " fresh=" << fresh_ok << " repeat=" << repeat_ok
+                      << " overwrite=" << overwrite_ok << '\n';
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
     }
 
     // Complete helper staging is file-only: never load or register a runtime.

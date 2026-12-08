@@ -7138,6 +7138,102 @@ void create_panel_gesture(
     }
 }
 
+void log_foveated_companion_status() noexcept {
+    try {
+        std::uint64_t flags = 0;
+        std::uint64_t enabled_count = 0;
+        std::uint64_t disabled_count = 0;
+        {
+            HMODULE mod = nullptr;
+            if (GetModuleHandleExW(0, xrfg::foveated::kFoveatedLayerDllName, &mod) && mod) {
+                flags |= (1ULL << 0);
+                FreeLibrary(mod);
+            }
+        }
+        if (xrfg::foveated::resolve_api()) {
+            flags |= (1ULL << 1);
+        }
+        const auto dir = current_layer_directory();
+        if (!dir.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(
+                    dir / xrfg::foveated::kFoveatedLayerDllName, ec)) {
+                flags |= (1ULL << 2);
+            }
+            const std::wstring_view fov_prefix(xrfg::implicit_layer::kFoveatedManifestPrefix);
+            const std::wstring_view suffix(xrfg::implicit_layer::kManifestSuffix);
+            for (std::filesystem::directory_iterator it(dir, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                const std::wstring name = it->path().filename().wstring();
+                if (name.size() > fov_prefix.size() + suffix.size() &&
+                    _wcsnicmp(name.c_str(), fov_prefix.data(), fov_prefix.size()) == 0 &&
+                    _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.data()) == 0) {
+                    flags |= (1ULL << 6);
+                    break;
+                }
+            }
+        }
+        std::vector<wchar_t> name_buf(32768);
+        const std::wstring_view fov_prefix(xrfg::implicit_layer::kFoveatedManifestPrefix);
+        for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+            HKEY key = nullptr;
+            if (RegOpenKeyExW(
+                    root,
+                    xrfg::implicit_layer::kRegistrySubkey,
+                    0,
+                    KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                    &key) != ERROR_SUCCESS) {
+                continue;
+            }
+            for (DWORD index = 0;; ++index) {
+                DWORD count = static_cast<DWORD>(name_buf.size());
+                DWORD type = 0;
+                DWORD value = 0;
+                DWORD value_size = sizeof(value);
+                const LSTATUS st = RegEnumValueW(
+                    key,
+                    index,
+                    name_buf.data(),
+                    &count,
+                    nullptr,
+                    &type,
+                    reinterpret_cast<BYTE*>(&value),
+                    &value_size);
+                if (st == ERROR_NO_MORE_ITEMS) break;
+                if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) break;
+                if (st != ERROR_SUCCESS) continue;
+                const std::wstring_view full_path(name_buf.data(), count);
+                const std::size_t sep = full_path.find_last_of(L"\\/");
+                const std::wstring_view filename =
+                    sep == std::wstring_view::npos ? full_path : full_path.substr(sep + 1);
+                if (filename.size() >= fov_prefix.size() &&
+                    _wcsnicmp(filename.data(), fov_prefix.data(), fov_prefix.size()) == 0 &&
+                    type == REG_DWORD && value_size == sizeof(DWORD)) {
+                    if (value == 0) {
+                        flags |= (1ULL << 3);
+                        ++enabled_count;
+                    } else {
+                        flags |= (1ULL << 4);
+                        ++disabled_count;
+                    }
+                }
+            }
+            RegCloseKey(key);
+        }
+        wchar_t env_buf[8]{};
+        if (GetEnvironmentVariableW(L"OFXR_DISABLE_FOVEATED_LAYER", env_buf, 8) > 0) {
+            flags |= (1ULL << 5);
+        }
+        xrfg::bridge_flight_logger().event(
+            xrfg::BridgeFlightOperation::presenter_transition,
+            605,
+            flags,
+            enabled_count,
+            disabled_count);
+    } catch (...) {
+    }
+}
+
 XrResult layer_create_api_layer_instance_impl(
     const XrInstanceCreateInfo* create_info,
     const XrApiLayerCreateInfo* layer_info,
@@ -7315,6 +7411,7 @@ XrResult layer_create_api_layer_instance_impl(
         return result;
     }
     xrfg::foveated::reapply_config_if_loaded();
+    log_foveated_companion_status();
 
     const bool loaded =
         load_function(next_get_instance_proc_addr, created_instance, "xrDestroyInstance", dispatch->destroy_instance) &&
