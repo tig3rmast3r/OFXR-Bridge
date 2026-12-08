@@ -11,6 +11,7 @@ namespace xrfg::foveated {
 struct XrEyeGeometry {
     std::array<EyeOpticalCenter, 2> optical{};
     std::array<EyeFovAngles, 2> fov{};
+    std::array<EyeSubImageRect, 2> sub_image{};
     // Static orientation of each eye relative to VIEW space (identity on parallel HMDs,
     // yaw-rotated on canted HMDs like Pimax). Stored as {x, y, z, w}.
     std::array<std::array<float, 4>, 2> eye_orient_view{{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}};

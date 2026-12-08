@@ -277,6 +277,103 @@ struct EyeProjectionInfo {
     return out;
 }
 
+// Normalized position of an OpenXR projection view's subImage.imageRect inside
+// its eye swapchain texture [0, 1]^2. When an app/mod (e.g. UEVR) renders a
+// symmetric oversized eye texture and submits a cropped subImage.imageRect
+// corresponding to the asymmetric HMD XrFovf, FOV/gaze UVs in [0, 1]^2 live in
+// imageRect space and must be mapped into full eye-buffer UV space via
+//   u_buf = u0 + u_fov * (u1 - u0)
+//   v_buf = v0 + v_fov * (v1 - v0)
+// so both eyes fuse on the straight-ahead optical axis instead of double-shifting.
+struct EyeSubImageRect {
+    float u0{0.0f};
+    float v0{0.0f};
+    float u1{1.0f};
+    float v1{1.0f};
+    std::uint32_t eye_tex_w{0};
+    std::uint32_t eye_tex_h{0};
+    std::uint32_t rect_w{0};
+    std::uint32_t rect_h{0};
+    bool valid{false};
+
+    [[nodiscard]] bool is_cropped() const noexcept {
+        return valid &&
+            (u1 - u0) > 0.1f && (v1 - v0) > 0.1f &&
+            (u0 > 1e-3f || v0 > 1e-3f || u1 < 1.0f - 1e-3f || v1 < 1.0f - 1e-3f);
+    }
+};
+
+[[nodiscard]] inline EyeSubImageRect make_eye_sub_image_rect(
+    std::int32_t rect_x, std::int32_t rect_y,
+    std::int32_t rect_w, std::int32_t rect_h,
+    std::uint32_t eye_tex_w, std::uint32_t eye_tex_h,
+    std::uint32_t eye_origin_x = 0u, std::uint32_t eye_origin_y = 0u) noexcept {
+    EyeSubImageRect out{};
+    if (rect_w <= 0 || rect_h <= 0 || eye_tex_w < 64u || eye_tex_h < 64u) return out;
+    const float rx0 = static_cast<float>(rect_x - static_cast<std::int32_t>(eye_origin_x));
+    const float ry0 = static_cast<float>(rect_y - static_cast<std::int32_t>(eye_origin_y));
+    const float u0 = rx0 / static_cast<float>(eye_tex_w);
+    const float v0 = ry0 / static_cast<float>(eye_tex_h);
+    const float u1 = (rx0 + static_cast<float>(rect_w)) / static_cast<float>(eye_tex_w);
+    const float v1 = (ry0 + static_cast<float>(rect_h)) / static_cast<float>(eye_tex_h);
+    if (!std::isfinite(u0) || !std::isfinite(v0) || !std::isfinite(u1) || !std::isfinite(v1)) return out;
+    if (u0 < -0.01f || v0 < -0.01f || u1 > 1.01f || v1 > 1.01f) return out;
+    out.u0 = std::clamp(u0, 0.0f, 1.0f);
+    out.v0 = std::clamp(v0, 0.0f, 1.0f);
+    out.u1 = std::clamp(u1, out.u0, 1.0f);
+    out.v1 = std::clamp(v1, out.v0, 1.0f);
+    if ((out.u1 - out.u0) < 0.20f || (out.v1 - out.v0) < 0.20f) return out;
+    out.eye_tex_w = eye_tex_w;
+    out.eye_tex_h = eye_tex_h;
+    out.rect_w = static_cast<std::uint32_t>(rect_w);
+    out.rect_h = static_cast<std::uint32_t>(rect_h);
+    out.valid = true;
+    return out;
+}
+
+// Returns true when an eye-sized DLSS output buffer (eye_buf_w x eye_buf_h)
+// represents the full uncropped eye swapchain texture (requiring subImage crop
+// remapping) rather than an already-cropped imageRect buffer.
+[[nodiscard]] inline bool buffer_uses_sub_image_crop(
+    std::uint32_t eye_buf_w, std::uint32_t eye_buf_h,
+    const EyeSubImageRect& sub) noexcept {
+    if (!sub.is_cropped()) return false;
+    if (sub.eye_tex_w == 0u || sub.eye_tex_h == 0u || sub.rect_w == 0u || sub.rect_h == 0u) return true;
+    const auto abs_diff = [](std::uint32_t a, std::uint32_t b) noexcept -> std::uint32_t {
+        return a >= b ? (a - b) : (b - a);
+    };
+    const bool matches_rect = abs_diff(eye_buf_w, sub.rect_w) <= 16u && abs_diff(eye_buf_h, sub.rect_h) <= 16u;
+    const bool matches_full = abs_diff(eye_buf_w, sub.eye_tex_w) <= 16u && abs_diff(eye_buf_h, sub.eye_tex_h) <= 16u;
+    if (matches_rect && !matches_full) return false;
+    return true;
+}
+
+[[nodiscard]] inline EyeOpticalCenter map_fov_uv_to_eye_buffer(
+    const EyeOpticalCenter& fov_uv,
+    const EyeSubImageRect& sub) noexcept {
+    if (!fov_uv.valid || !sub.is_cropped()) return fov_uv;
+    EyeOpticalCenter out{};
+    out.u = std::clamp(sub.u0 + fov_uv.u * (sub.u1 - sub.u0), 0.05f, 0.95f);
+    out.v = std::clamp(sub.v0 + fov_uv.v * (sub.v1 - sub.v0), 0.05f, 0.95f);
+    out.valid = true;
+    return out;
+}
+
+inline void map_fov_bounds_to_eye_buffer(
+    float bounds[4],
+    float feather_uv[2],
+    const EyeSubImageRect& sub) noexcept {
+    if (!sub.is_cropped()) return;
+    const float su = sub.u1 - sub.u0;
+    const float sv = sub.v1 - sub.v0;
+    bounds[0] = std::clamp(sub.u0 + bounds[0] * su, 0.0f, 1.0f);
+    bounds[1] = std::clamp(sub.v0 + bounds[1] * sv, 0.0f, 1.0f);
+    bounds[2] = std::clamp(sub.u0 + bounds[2] * su, bounds[0], 1.0f);
+    bounds[3] = std::clamp(sub.v0 + bounds[3] * sv, bounds[1], 1.0f);
+    feather_uv[0] *= su;
+    feather_uv[1] *= sv;
+}
+
 // Compute the exact DLSS-buffer optical center (straight-ahead ray tan=0) from
 // a row-vector perspective projection matrix (m[0]=focal_x, m[5]=focal_y,
 // m[8]=center_x, m[9]=center_y, m[3]/m[7]=perspective, m[11]=forward_w).

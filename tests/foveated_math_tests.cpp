@@ -453,6 +453,52 @@ void test_dynamic_eye_tracking_math() {
     }
 }
 
+void test_subimage_crop_mapping() {
+    using namespace xrfg::foveated;
+
+    // 1. Uncropped SBS (Ready or Not 8248x3304: full 4124x3304 per half) -> identity.
+    const auto ron_l = make_eye_sub_image_rect(0, 0, 4124, 3304, 4124, 3304, 0, 0);
+    const auto ron_r = make_eye_sub_image_rect(4124, 0, 4124, 3304, 4124, 3304, 4124, 0);
+    expect(ron_l.valid && !ron_l.is_cropped(), "uncropped left SBS half is not cropped");
+    expect(ron_r.valid && !ron_r.is_cropped(), "uncropped right SBS half is not cropped");
+    expect(!buffer_uses_sub_image_crop(4124, 3304, ron_l), "uncropped half needs no buffer remap");
+
+    // 2. Cropped UEVR swapchain (Dead Island 2: 4124x3304 eye texture, imageRect 3525x2877
+    //    at x=0 for Left eye and x=598 (or 4722 in SBS) for Right eye, y=171).
+    const auto di2_l = make_eye_sub_image_rect(0, 171, 3525, 2877, 4124, 3304, 0, 0);
+    const auto di2_r_osr = make_eye_sub_image_rect(598, 171, 3526, 2877, 4124, 3304, 0, 0);
+    const auto di2_r_sbs = make_eye_sub_image_rect(4722, 171, 3526, 2877, 4124, 3304, 4124, 0);
+    expect(di2_l.valid && di2_l.is_cropped(), "DI2 left subImage is cropped");
+    expect(di2_r_osr.valid && di2_r_osr.is_cropped(), "DI2 right OSR subImage is cropped");
+    expect(di2_r_sbs.valid && di2_r_sbs.is_cropped(), "DI2 right SBS subImage is cropped");
+    expect(near(di2_r_osr.u0, di2_r_sbs.u0, 1e-4f) && near(di2_r_osr.u1, di2_r_sbs.u1, 1e-4f),
+        "DI2 OSR and SBS right subImage map to identical normalized eye bounds");
+    expect(buffer_uses_sub_image_crop(4124, 3304, di2_l),
+        "full 4124x3304 DLSS buffer requires subImage remap");
+    expect(!buffer_uses_sub_image_crop(3525, 2877, di2_l),
+        "already-cropped 3525x2877 DLSS buffer does not double-remap");
+
+    // Asymmetric OpenXR optical centers (Left u=0.588, Right u=0.417) must land back near
+    // pixel 2070 (u ~ 0.502) in the symmetric 4124px buffer so both eyes fuse dead-center.
+    const EyeOpticalCenter opt_l = map_fov_uv_to_eye_buffer({0.588f, 0.50f, true}, di2_l);
+    const EyeOpticalCenter opt_r = map_fov_uv_to_eye_buffer({0.417f, 0.50f, true}, di2_r_sbs);
+    expect(near(opt_l.u, 0.5026f, 2e-3f), "DI2 left optical center maps to symmetric buffer center");
+    expect(near(opt_r.u, 0.5015f, 2e-3f), "DI2 right optical center maps to symmetric buffer center");
+
+    float b_l[4]{0.588f - 0.16f, 0.34f, 0.588f + 0.16f, 0.66f};
+    float f_l[2]{0.032f, 0.032f};
+    map_fov_bounds_to_eye_buffer(b_l, f_l, di2_l);
+    float b_r[4]{0.417f - 0.16f, 0.34f, 0.417f + 0.16f, 0.66f};
+    float f_r[2]{0.032f, 0.032f};
+    map_fov_bounds_to_eye_buffer(b_r, f_r, di2_r_sbs);
+    const float center_px_l = 0.5f * (b_l[0] + b_l[2]) * 4124.0f;
+    const float center_px_r = 0.5f * (b_r[0] + b_r[2]) * 4124.0f;
+    expect(std::fabs(center_px_l - center_px_r) < 10.0f,
+        "mapped left/right foveated boxes align to symmetric buffer center");
+    expect(near((b_l[2] - b_l[0]) * 4124.0f, 0.32f * 3525.0f, 2.0f),
+        "mapped box width is 32% of displayed imageRect width");
+}
+
 void test_optiscaler_typed_passthrough() {
     using namespace xrfg;
     // Outside OptiScaler: passthrough guard must not activate.
@@ -543,6 +589,7 @@ int main() {
     test_settings_roundtrip_and_manifests();
     test_gains_and_overlays();
     test_dynamic_eye_tracking_math();
+    test_subimage_crop_mapping();
     test_optiscaler_typed_passthrough();
     test_companion_dll_unload_reload();
     if (failures > 0) {

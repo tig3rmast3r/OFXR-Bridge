@@ -35,6 +35,8 @@ struct InstanceDispatch {
     PFN_xrGetSystemProperties get_system_properties{};
     PFN_xrCreateSession create_session{};
     PFN_xrDestroySession destroy_session{};
+    PFN_xrCreateSwapchain create_swapchain{};
+    PFN_xrDestroySwapchain destroy_swapchain{};
     PFN_xrLocateViews locate_views{};
     PFN_xrEndFrame end_frame{};
 
@@ -82,9 +84,11 @@ struct LayerGlobals {
     std::mutex mutex;
     std::unordered_map<XrInstance, std::shared_ptr<InstanceDispatch>> instances;
     std::unordered_map<XrSession, std::shared_ptr<SessionRecord>> sessions;
+    std::unordered_map<XrSwapchain, std::array<std::uint32_t, 2>> swapchain_dims;
     XrEyeGeometry geometry{};
     bool projection_fov_seen{};
     bool projection_views_parallel{};
+    bool app_sub_image_pushed{};
     RuntimeConfig config{};
     std::array<GazeFilterState, 2> region_gaze_filter{};
     std::atomic_bool layer_negotiated{false};
@@ -188,6 +192,39 @@ void update_projection_parallel_hint(const XrQuaternionf& q0, const XrQuaternion
         globals().projection_views_parallel = parallel;
         recompute_optical_centers_locked();
     }
+}
+
+void update_sub_images_from_projection(
+    const XrSwapchainSubImage& sub0,
+    const XrSwapchainSubImage& sub1) noexcept {
+    std::scoped_lock lock(globals().mutex);
+    if (globals().app_sub_image_pushed) return;
+    const auto it0 = globals().swapchain_dims.find(sub0.swapchain);
+    const auto it1 = globals().swapchain_dims.find(sub1.swapchain);
+    if (it0 == globals().swapchain_dims.end() || it1 == globals().swapchain_dims.end()) return;
+    const std::uint32_t sw0 = it0->second[0];
+    const std::uint32_t sh0 = it0->second[1];
+    const std::uint32_t sw1 = it1->second[0];
+    const std::uint32_t sh1 = it1->second[1];
+    const bool same_sc = (sub0.swapchain == sub1.swapchain) && (sub0.imageArrayIndex == sub1.imageArrayIndex);
+    const std::uint32_t half_w = sw0 / 2u;
+    const bool sbs = same_sc && sw0 >= sh0 * 2u && (sw0 % 2u) == 0u &&
+        sub0.imageRect.offset.x >= 0 &&
+        (sub0.imageRect.offset.x + sub0.imageRect.extent.width) <= static_cast<std::int32_t>(half_w) &&
+        sub1.imageRect.offset.x >= static_cast<std::int32_t>(half_w);
+    const std::uint32_t eye0_w = sbs ? half_w : sw0;
+    const std::uint32_t eye1_w = sbs ? half_w : sw1;
+    const std::uint32_t eye1_ox = sbs ? half_w : 0u;
+    const EyeSubImageRect r0 = make_eye_sub_image_rect(
+        sub0.imageRect.offset.x, sub0.imageRect.offset.y,
+        sub0.imageRect.extent.width, sub0.imageRect.extent.height,
+        eye0_w, sh0, 0u, 0u);
+    const EyeSubImageRect r1 = make_eye_sub_image_rect(
+        sub1.imageRect.offset.x, sub1.imageRect.offset.y,
+        sub1.imageRect.extent.width, sub1.imageRect.extent.height,
+        eye1_w, sh1, eye1_ox, 0u);
+    if (r0.valid) globals().geometry.sub_image[0] = r0;
+    if (r1.valid) globals().geometry.sub_image[1] = r1;
 }
 
 std::shared_ptr<InstanceDispatch> find_instance(XrInstance instance) noexcept {
@@ -520,12 +557,55 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_session(XrSession session) {
             if (globals().sessions.empty()) {
                 globals().projection_fov_seen = false;
                 globals().projection_views_parallel = false;
+                globals().app_sub_image_pushed = false;
+                globals().geometry.sub_image = {};
+                globals().swapchain_dims.clear();
                 globals().fov_captured_mask.store(0, std::memory_order_release);
             }
         }
         if (rec) cleanup_session_gaze(*rec);
         if (!rec || !rec->dispatch || !rec->dispatch->destroy_session) return XR_ERROR_HANDLE_INVALID;
         return rec->dispatch->destroy_session(session);
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_create_swapchain(
+    XrSession session,
+    const XrSwapchainCreateInfo* create_info,
+    XrSwapchain* swapchain) {
+    try {
+        const auto rec = find_session(session);
+        if (!rec || !rec->dispatch || !rec->dispatch->create_swapchain) return XR_ERROR_HANDLE_INVALID;
+        const XrResult result = rec->dispatch->create_swapchain(session, create_info, swapchain);
+        if (XR_SUCCEEDED(result) && create_info && swapchain && *swapchain != XR_NULL_HANDLE &&
+            create_info->width > 0 && create_info->height > 0) {
+            std::scoped_lock lock(globals().mutex);
+            globals().swapchain_dims[*swapchain] = {create_info->width, create_info->height};
+        }
+        return result;
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_destroy_swapchain(XrSwapchain swapchain) {
+    try {
+        PFN_xrDestroySwapchain next_destroy = nullptr;
+        {
+            std::scoped_lock lock(globals().mutex);
+            globals().swapchain_dims.erase(swapchain);
+            for (const auto& [inst, disp] : globals().instances) {
+                (void)inst;
+                if (disp && disp->destroy_swapchain) {
+                    next_destroy = disp->destroy_swapchain;
+                    break;
+                }
+            }
+        }
+        if (!next_destroy) return XR_ERROR_HANDLE_INVALID;
+        return next_destroy(swapchain);
     } catch (...) {
         return XR_ERROR_RUNTIME_FAILURE;
     }
@@ -705,6 +785,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_end_frame(
                     update_projection_parallel_hint(proj->views[0].pose.orientation, proj->views[1].pose.orientation);
                     update_eye_fov(0, proj->views[0].fov, true);
                     update_eye_fov(1, proj->views[1].fov, true);
+                    update_sub_images_from_projection(proj->views[0].subImage, proj->views[1].subImage);
                     break;
                 }
             }
@@ -875,6 +956,14 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_get_instance_proc_addr(
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_destroy_session);
             return XR_SUCCESS;
         }
+        if (std::strcmp(name, "xrCreateSwapchain") == 0 && dispatch->create_swapchain) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_create_swapchain);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrDestroySwapchain") == 0 && dispatch->destroy_swapchain) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_destroy_swapchain);
+            return XR_SUCCESS;
+        }
         if (std::strcmp(name, "xrSuggestInteractionProfileBindings") == 0 && dispatch->suggest_bindings) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_suggest_bindings);
             return XR_SUCCESS;
@@ -996,6 +1085,8 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrGetSystemProperties", dispatch->get_system_properties));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateSession", dispatch->create_session));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySession", dispatch->destroy_session));
+        static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateSwapchain", dispatch->create_swapchain));
+        static_cast<void>(load_xr_fn(next_get_proc, created, "xrDestroySwapchain", dispatch->destroy_swapchain));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrLocateViews", dispatch->locate_views));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrEndFrame", dispatch->end_frame));
         static_cast<void>(load_xr_fn(next_get_proc, created, "xrCreateReferenceSpace", dispatch->create_reference_space));
@@ -1180,8 +1271,25 @@ bool api_query_eye_region(
     out_disp_bounds[3] = y1;
     out_feather_uv[0] = std::clamp(trans * (x1 - x0), 0.002f, 0.45f * (x1 - x0));
     out_feather_uv[1] = std::clamp(trans * (y1 - y0), 0.002f, 0.45f * (y1 - y0));
+    map_fov_bounds_to_eye_buffer(
+        out_disp_bounds, out_feather_uv, geom.sub_image[static_cast<std::size_t>(eye)]);
     if (out_elliptical) *out_elliptical = cfg.elliptical_mask;
     return true;
+}
+
+void api_update_projection_subimage(
+    int eye_index,
+    std::int32_t rect_x, std::int32_t rect_y,
+    std::int32_t rect_w, std::int32_t rect_h,
+    std::uint32_t eye_tex_w, std::uint32_t eye_tex_h,
+    std::uint32_t eye_origin_x, std::uint32_t eye_origin_y) noexcept {
+    if (eye_index != 0 && eye_index != 1) return;
+    const EyeSubImageRect rect = make_eye_sub_image_rect(
+        rect_x, rect_y, rect_w, rect_h, eye_tex_w, eye_tex_h, eye_origin_x, eye_origin_y);
+    if (!rect.valid) return;
+    std::scoped_lock lock(globals().mutex);
+    globals().app_sub_image_pushed = true;
+    globals().geometry.sub_image[static_cast<std::size_t>(eye_index)] = rect;
 }
 
 const ApiV1 kExportedApi{
@@ -1206,6 +1314,7 @@ const ApiV1 kExportedApi{
     &vulkan_end_baseline_timing,
     &api_shutdown,
     &api_query_eye_region,
+    &api_update_projection_subimage,
 };
 
 } // namespace

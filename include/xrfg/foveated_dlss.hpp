@@ -211,6 +211,16 @@ struct ApiV1 {
         float out_disp_bounds[4],
         float out_feather_uv[2],
         bool* out_elliptical) noexcept;
+
+    // Push the application's authoritative OpenXR projection subImage.imageRect
+    // relative to its eye texture (handles cropped swapchains like UEVR even
+    // when OFXR-Bridge sits above XR_APILAYER_OFXR_foveated or uses private_runtime).
+    void (*update_projection_subimage)(
+        int eye_index,
+        std::int32_t rect_x, std::int32_t rect_y,
+        std::int32_t rect_w, std::int32_t rect_h,
+        std::uint32_t eye_tex_w, std::uint32_t eye_tex_h,
+        std::uint32_t eye_origin_x, std::uint32_t eye_origin_y) noexcept;
 };
 
 using PFN_OFXR_GetFoveatedApiV1 = const ApiV1* (*)() noexcept;

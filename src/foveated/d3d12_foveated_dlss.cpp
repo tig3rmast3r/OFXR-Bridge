@@ -1567,6 +1567,26 @@ bool d3d12_evaluate(
                 s.gaze_v = fb_v;
             }
 
+            // When OpenXR submits a cropped subImage.imageRect inside a full-eye
+            // swapchain texture (e.g. UEVR symmetric oversized render targets),
+            // map FOV/gaze UV and box extent from imageRect space into eye-buffer space.
+            const auto& eye_sub = xr_geom.sub_image[static_cast<std::size_t>(eye_idx)];
+            const std::uint32_t eye_out_w = is_sbs ? (out_w / 2u) : out_w;
+            if (!meta.luke_detected && !meta.dlss_optical_valid &&
+                buffer_uses_sub_image_crop(eye_out_w, out_h, eye_sub)) {
+                if (!dynamic_mode) {
+                    eye_optical = {fb_u, fb_v, true};
+                }
+                eye_optical = map_fov_uv_to_eye_buffer(eye_optical, eye_sub);
+                const float su = eye_sub.u1 - eye_sub.u0;
+                const float sv = eye_sub.v1 - eye_sub.v0;
+                bp.center_width *= su;
+                bp.center_height *= sv;
+                bp.offset_x *= su;
+                bp.offset_y *= sv;
+                bp.use_optical_center = true;
+            }
+
             const EyeFoveatedLayout layout = compute_eye_layout(
                 c_sub_x, c_sub_y, render_w, render_h,
                 o_sub_x, o_sub_y, out_w, out_h,

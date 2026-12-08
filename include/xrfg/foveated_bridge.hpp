@@ -161,6 +161,19 @@ inline void reapply_config_if_loaded() noexcept {
     return false;
 }
 
+inline void update_projection_subimage(
+    int eye_index,
+    std::int32_t rect_x, std::int32_t rect_y,
+    std::int32_t rect_w, std::int32_t rect_h,
+    std::uint32_t eye_tex_w, std::uint32_t eye_tex_h,
+    std::uint32_t eye_origin_x = 0u, std::uint32_t eye_origin_y = 0u) noexcept {
+    if (const auto api = resolve_api(); api && api->update_projection_subimage) {
+        api->update_projection_subimage(
+            eye_index, rect_x, rect_y, rect_w, rect_h,
+            eye_tex_w, eye_tex_h, eye_origin_x, eye_origin_y);
+    }
+}
+
 // Process-local DLSS stream -> physical eye (0 = Left, 1 = Right) registry shared
 // between OpenXR eye/guide resolution (openxr_layer / uevr_afr_osr) and the NGX
 // SR evaluation boundary (ngx_guide_capture) so asymmetric XrFovf optical centers

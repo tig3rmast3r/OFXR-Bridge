@@ -13886,6 +13886,67 @@ void note_projection_eyes_direct(const XrFrameEndInfo* end_info) noexcept {
     }
 }
 
+// Push the application's authoritative OpenXR projection subImage.imageRect and
+// eye-texture dimensions to XR_APILAYER_OFXR_foveated whenever they change so
+// cropped swapchains (e.g. UEVR symmetric oversized render targets) map FOV/gaze
+// UVs accurately regardless of API layer order or SteamVR private_runtime.
+void push_foveated_projection_subimages(const XrFrameEndInfo* end_info) noexcept {
+    if (!end_info || !end_info->layers) return;
+    for (std::uint32_t i = 0; i < end_info->layerCount; ++i) {
+        const auto* base = end_info->layers[i];
+        if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* proj = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+        if (proj->viewCount < 2 || !proj->views) continue;
+        const auto& sub0 = proj->views[0].subImage;
+        const auto& sub1 = proj->views[1].subImage;
+        const auto sc0 = find_swapchain(sub0.swapchain);
+        const auto sc1 = find_swapchain(sub1.swapchain);
+        if (!sc0 || !sc1) break;
+        const std::uint32_t sw0 = sc0->create_info.width;
+        const std::uint32_t sh0 = sc0->create_info.height;
+        const std::uint32_t sw1 = sc1->create_info.width;
+        const std::uint32_t sh1 = sc1->create_info.height;
+        if (sw0 < 64u || sh0 < 64u || sw1 < 64u || sh1 < 64u) break;
+        const bool same_sc = (sub0.swapchain == sub1.swapchain) && (sub0.imageArrayIndex == sub1.imageArrayIndex);
+        const std::uint32_t half_w = sw0 / 2u;
+        const bool sbs = same_sc && sw0 >= sh0 * 2u && (sw0 % 2u) == 0u &&
+            sub0.imageRect.offset.x >= 0 &&
+            (sub0.imageRect.offset.x + sub0.imageRect.extent.width) <= static_cast<std::int32_t>(half_w) &&
+            sub1.imageRect.offset.x >= static_cast<std::int32_t>(half_w);
+        const std::uint32_t eye0_w = sbs ? half_w : sw0;
+        const std::uint32_t eye1_w = sbs ? half_w : sw1;
+        const std::uint32_t eye1_ox = sbs ? half_w : 0u;
+        const std::array<std::int64_t, 16> key{
+            static_cast<std::int64_t>(handle_value(sub0.swapchain)),
+            static_cast<std::int64_t>(handle_value(sub1.swapchain)),
+            sub0.imageRect.offset.x, sub0.imageRect.offset.y,
+            sub0.imageRect.extent.width, sub0.imageRect.extent.height,
+            static_cast<std::int64_t>(eye0_w), static_cast<std::int64_t>(sh0), 0,
+            sub1.imageRect.offset.x, sub1.imageRect.offset.y,
+            sub1.imageRect.extent.width, sub1.imageRect.extent.height,
+            static_cast<std::int64_t>(eye1_w), static_cast<std::int64_t>(sh1),
+            static_cast<std::int64_t>(eye1_ox)};
+        static std::mutex cache_mutex;
+        static std::array<std::int64_t, 16> last_key{};
+        static bool has_last{};
+        {
+            std::scoped_lock lock(cache_mutex);
+            if (has_last && last_key == key) break;
+            last_key = key;
+            has_last = true;
+        }
+        xrfg::foveated::update_projection_subimage(
+            0, sub0.imageRect.offset.x, sub0.imageRect.offset.y,
+            sub0.imageRect.extent.width, sub0.imageRect.extent.height,
+            eye0_w, sh0, 0u, 0u);
+        xrfg::foveated::update_projection_subimage(
+            1, sub1.imageRect.offset.x, sub1.imageRect.offset.y,
+            sub1.imageRect.extent.width, sub1.imageRect.extent.height,
+            eye1_w, sh1, eye1_ox, 0u);
+        break;
+    }
+}
+
 // Records, for each swapchain that holds one eye of a two-view projection
 // alone, which eye it is (SwapchainState::projection_eye).
 void note_projection_eyes(
@@ -22106,6 +22167,9 @@ XrResult layer_end_frame_impl(
                 generation_cooling_down = true;
             }
         }
+    }
+    if (!state->luke_afw_enabled) {
+        push_foveated_projection_subimages(end_info);
     }
     if (manually_disarmed || state->generation_budget_exhausted.load(std::memory_order_acquire) ||
         ((generation_cooling_down || !state->menu_enabled) &&
