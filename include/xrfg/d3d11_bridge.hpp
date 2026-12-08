@@ -97,10 +97,12 @@ public:
 
     // The application released image `index`: on the copy and resolve paths
     // the application's texture is moved into the shared one first; then its
-    // context signals, the layer's queue waits and copies the shared texture
-    // into the runtime's image. What the layer queues after this on the same
-    // queue - the history capture - reads the shared texture in order.
-    [[nodiscard]] HRESULT release(std::uint32_t index) noexcept;
+    // context signals, the layer's queue waits and, when `copy_to_runtime` is
+    // true, copies the shared texture into the runtime's image. When false,
+    // `shared_images()[index]` is updated and synchronized on `d3d12_queue`
+    // without copying into the runtime image. What the layer queues after this
+    // on the same queue - the history capture - reads the shared texture in order.
+    [[nodiscard]] HRESULT release(std::uint32_t index, bool copy_to_runtime = true) noexcept;
 
     // Copies the shared texture into the runtime image again after in-place
     // layer edits (e.g. Post-tonemap Neural Rendering) so the runtime presents

@@ -479,7 +479,7 @@ struct D3D11BridgeSwapchain::Impl {
         }
     }
 
-    [[nodiscard]] HRESULT release(std::uint32_t index) noexcept {
+    [[nodiscard]] HRESULT release(std::uint32_t index, bool copy_to_runtime = true) noexcept {
         if (!enabled || index >= runtime_images.size()) {
             return E_INVALIDARG;
         }
@@ -495,11 +495,14 @@ struct D3D11BridgeSwapchain::Impl {
             enabled = false;
             return result;
         }
-        d3d11_context4->Flush1(D3D11_CONTEXT_TYPE_ALL, nullptr);
+        d3d11_context4->Flush();
         result = d3d12_queue->Wait(d3d12_fence.Get(), rendered);
         if (FAILED(result)) {
             enabled = false;
             return result;
+        }
+        if (!copy_to_runtime) {
+            return S_OK;
         }
         return copy_shared_to_runtime(index);
     }
@@ -685,10 +688,10 @@ HRESULT D3D11BridgeSwapchain::before_write(std::uint32_t index) noexcept {
     }
 }
 
-HRESULT D3D11BridgeSwapchain::release(std::uint32_t index) noexcept {
+HRESULT D3D11BridgeSwapchain::release(std::uint32_t index, bool copy_to_runtime) noexcept {
     try {
         std::scoped_lock lock(impl_->mutex);
-        return impl_->release(index);
+        return impl_->release(index, copy_to_runtime);
     } catch (...) {
         return E_FAIL;
     }

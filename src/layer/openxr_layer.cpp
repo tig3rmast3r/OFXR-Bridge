@@ -10250,26 +10250,50 @@ XrResult release_swapchain_image_locked(
     std::shared_ptr<xrfg::D3D11BridgeSwapchain> bridge;
     std::shared_ptr<xrfg::VulkanBridgeSwapchain> vulkan_bridge;
     std::shared_ptr<xrfg::D3D11D3D12SwapchainInterop> d3d11_interop;
+    bool has_frame_generation = false;
+    bool is_panel_source = false;
+    unsigned layer_roles = 0;
     {
         std::scoped_lock lock(state->mutex);
         bridge = state->bridge;
         vulkan_bridge = state->vulkan_bridge;
+        is_panel_source = state->panel_source.load(std::memory_order_acquire);
+        layer_roles = state->diagnostic_layer_roles;
         if (state->ownership_tracking_valid && state->waited_count > 0 &&
             !state->acquired_indices.empty()) {
             candidate_index = state->acquired_indices.front();
             history = state->d3d12_history;
             if (state->frame_generation) {
+                has_frame_generation = true;
                 d3d11_interop = state->frame_generation->d3d11_interop;
             }
         }
     }
+
+    const bool skip_bridge_runtime_copy =
+        bridge != nullptr &&
+        history != nullptr &&
+        has_frame_generation &&
+        state->session->private_runtime != nullptr &&
+        state->session->menu_enabled.load(std::memory_order_acquire) &&
+        continuous_presenter_active(state->session) &&
+        temporal_generation_requested() &&
+        !state->session->manual_control.stop_requested() &&
+        !state->session->pressure_resources_active.load(std::memory_order_acquire) &&
+        state->projection_history_needed.load(std::memory_order_acquire) &&
+        !state->session->luke_afw_enabled &&
+        !state->session->afw_only &&
+        !is_panel_source &&
+        (layer_roles & 3U) != 2U &&
+        (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0;
 
     // Bridged: the application's rendering goes to the runtime's image now,
     // whatever generation does with it afterwards. A failed copy is logged
     // and the release still goes down, so the runtime shows its last content
     // rather than the session failing.
     if (bridge && candidate_index) {
-        const HRESULT copy_result = bridge->release(*candidate_index);
+        const HRESULT copy_result = bridge->release(*candidate_index, !skip_bridge_runtime_copy);
         if (SUCCEEDED(copy_result) && state->session->luke_afw_enabled &&
             (state->create_info.usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
             !(state->create_info.usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
@@ -10663,7 +10687,7 @@ XrResult release_swapchain_image_locked(
                             }
                             req.preserve_top_rows = state->session->luke_afw_enabled ? 16u : 0u;
                             post_tonemap_applied = xrfg::neural_rendering::post_tonemap(req);
-                            if (post_tonemap_applied && bridge) {
+                            if (post_tonemap_applied && bridge && !skip_bridge_runtime_copy) {
                                 static_cast<void>(bridge->copy_to_runtime(*candidate_index));
                             }
                         }
@@ -15900,7 +15924,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                                               !xrfg::embedded::snapshot().desired.independent_aer_double,
                                           worker_submission && state->session->independent_pacing &&
                                               state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
-                                              !state->session->d3d11_bridge && !state->session->vulkan_bridge &&
+                                              !state->session->vulkan_bridge &&
                                               !state->session->luke_afw_enabled &&
                                               !xrfg::embedded::snapshot().desired.independent_aer_double,
                                           worker_submission && independent_stereo_recovery(*state->session) &&
