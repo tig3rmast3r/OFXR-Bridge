@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 127801;
+constexpr std::uint32_t kAbi = 127901;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -155,43 +155,162 @@ Settings load(const std::filesystem::path& path) {
     }
     return parse_settings(text);
 }
+std::string ascii_lower(std::string_view value) {
+    std::string out(value);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+std::string strip_cr(std::string line) {
+    while (!line.empty() && line.back() == '\r') line.pop_back();
+    return line;
+}
 std::string merge_sections(std::string_view old, std::string_view replacement) {
     std::vector<std::string> replaced;
+    std::vector<std::string> fresh_lines;
     std::istringstream fresh{std::string(replacement)}; std::string line;
     while (std::getline(fresh,line)) {
-        const auto clean=trim(line);
-        if (clean.starts_with('[') && clean.ends_with(']')) replaced.push_back(clean);
-    }
-    std::istringstream input{std::string(old)}; std::string result; bool keep=true;
-    while (std::getline(input,line)) {
+        line = strip_cr(std::move(line));
         const auto clean=trim(line);
         if (clean.starts_with('[') && clean.ends_with(']'))
-            keep=std::find(replaced.begin(),replaced.end(),clean)==replaced.end();
-        if (keep) result+=line+'\n';
+            replaced.push_back(ascii_lower(clean));
+        if (clean.empty()) {
+            if (!fresh_lines.empty() && !fresh_lines.back().empty()) fresh_lines.emplace_back();
+        } else {
+            fresh_lines.push_back(std::move(line));
+        }
     }
-    result+='\n'; result+=replacement;
+    while (!fresh_lines.empty() && fresh_lines.back().empty()) fresh_lines.pop_back();
 
+    std::vector<std::string> kept_lines;
+    std::istringstream input{std::string(old)}; bool keep=true;
+    while (std::getline(input,line)) {
+        line = strip_cr(std::move(line));
+        const auto clean=trim(line);
+        if (clean.starts_with('[') && clean.ends_with(']')) {
+            const auto key = ascii_lower(clean);
+            keep=std::find(replaced.begin(),replaced.end(),key)==replaced.end();
+            if (keep) {
+                while (!kept_lines.empty() && kept_lines.back().empty()) kept_lines.pop_back();
+                if (!kept_lines.empty()) kept_lines.emplace_back();
+                kept_lines.push_back(std::move(line));
+            }
+            continue;
+        }
+        if (!keep) continue;
+        if (clean.empty()) {
+            if (!kept_lines.empty() && !kept_lines.back().empty()) kept_lines.emplace_back();
+        } else {
+            kept_lines.push_back(std::move(line));
+        }
+    }
+    while (!kept_lines.empty() && kept_lines.back().empty()) kept_lines.pop_back();
+
+    std::string result;
+    result.reserve(old.size() + replacement.size() + 8);
+    for (const auto& entry : kept_lines) {
+        result += entry;
+        result += '\n';
+    }
+    if (!kept_lines.empty() && !fresh_lines.empty()) result += '\n';
+    for (const auto& entry : fresh_lines) {
+        result += entry;
+        result += '\n';
+    }
     return result;
 }
-bool save_sections(const std::filesystem::path& path, std::string_view sections) {
-    const auto text=merge_sections(configuration_text(path),sections);
+std::string update_section_key(std::string_view old, std::string_view section,
+    std::string_view key, std::string_view value) {
+    const std::string target_header = "[" + ascii_lower(trim(section)) + "]";
+    const std::string target_key = ascii_lower(trim(key));
+    const std::string entry = std::string(trim(key)) + "=" + std::string(value);
+    std::vector<std::string> lines;
+    std::istringstream input{std::string(old)};
+    std::string line;
+    bool in_target = false;
+    bool section_found = false;
+    bool key_updated = false;
+    while (std::getline(input, line)) {
+        line = strip_cr(std::move(line));
+        const auto clean = trim(line);
+        if (clean.starts_with('[') && clean.ends_with(']')) {
+            if (in_target && !key_updated) {
+                while (!lines.empty() && lines.back().empty()) lines.pop_back();
+                lines.push_back(entry);
+                key_updated = true;
+            }
+            in_target = ascii_lower(clean) == target_header;
+            if (in_target) section_found = true;
+            while (!lines.empty() && lines.back().empty()) lines.pop_back();
+            if (!lines.empty()) lines.emplace_back();
+            lines.push_back(std::move(line));
+            continue;
+        }
+        if (clean.empty()) {
+            if (!lines.empty() && !lines.back().empty()) lines.emplace_back();
+            continue;
+        }
+        if (in_target && clean[0] != ';' && clean[0] != '#') {
+            const auto eq = clean.find('=');
+            if (eq != std::string::npos && ascii_lower(trim(std::string_view(clean).substr(0, eq))) == target_key) {
+                if (!key_updated) {
+                    lines.push_back(entry);
+                    key_updated = true;
+                }
+                continue;
+            }
+        }
+        lines.push_back(std::move(line));
+    }
+    while (!lines.empty() && lines.back().empty()) lines.pop_back();
+    if (!key_updated) {
+        if (!section_found) {
+            if (!lines.empty()) lines.emplace_back();
+            lines.push_back("[" + std::string(trim(section)) + "]");
+        }
+        lines.push_back(entry);
+    }
+    std::string result;
+    result.reserve(old.size() + entry.size() + 32);
+    for (const auto& out : lines) {
+        result += out;
+        result += '\n';
+    }
+    return result;
+}
+bool write_text_atomic(const std::filesystem::path& path, std::string_view text) {
     std::filesystem::create_directories(path.parent_path());
     auto temporary = path;
+    static std::atomic_uint64_t temp_sequence{};
+    const auto sequence = temp_sequence.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
-    temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId());
+    temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(sequence);
 #else
-    temporary += ".tmp";
+    temporary += ".tmp-" + std::to_string(sequence);
 #endif
     {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) return false;
-        output << text;
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
         output.close();
         if (!output) return false;
     }
 #ifdef _WIN32
-    const bool success = MoveFileExW(temporary.c_str(), path.c_str(),
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    bool success = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(temporary.c_str(), path.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+            success = true;
+            break;
+        }
+        const DWORD error = GetLastError();
+        if ((error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED &&
+             error != ERROR_LOCK_VIOLATION) || attempt == 4) {
+            break;
+        }
+        Sleep(15);
+    }
     if (!success) DeleteFileW(temporary.c_str());
     return success;
 #else
@@ -199,6 +318,9 @@ bool save_sections(const std::filesystem::path& path, std::string_view sections)
     std::filesystem::rename(temporary, path, error);
     return !error;
 #endif
+}
+bool save_sections(const std::filesystem::path& path, std::string_view sections) {
+    return write_text_atomic(path, merge_sections(configuration_text(path), sections));
 }
 bool save(const Shared& shared, const Settings& value) {
     const std::filesystem::path file(shared.configuration_file);
@@ -870,8 +992,18 @@ bool reset_to_defaults() noexcept {
 }
 
 bool write_configuration_sections(const std::filesystem::path& path, std::string_view sections) noexcept {
-    try { auto& c=channel();Lock lock(c,2000);return lock.acquired && save_sections(path,sections); }
+    try { auto& c=profile_channel(path);Lock lock(c,2000);return lock.acquired && save_sections(path,sections); }
     catch (...) { return false; }
+}
+bool set_configuration_key(const std::filesystem::path& path, std::string_view section,
+    std::string_view key, std::string_view value) noexcept {
+    try {
+        if (trim(section).empty() || trim(key).empty()) return false;
+        auto& c = profile_channel(path);
+        Lock lock(c, 2000);
+        if (!lock.acquired) return false;
+        return write_text_atomic(path, update_section_key(configuration_text(path), section, key, value));
+    } catch (...) { return false; }
 }
 bool initialize_user_configuration() noexcept {
     try {

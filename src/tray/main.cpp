@@ -214,9 +214,22 @@ void load_settings(AppState& state) {
     state.settings = xrfg::standalone::parse_settings(text.str());
 }
 
-void save_settings(const AppState& state) {
-    static_cast<void>(xrfg::autonomous::write_configuration_sections(
-        state.settings_path, xrfg::standalone::serialize_settings(state.settings)));
+bool write_tray_settings(AppState& state, const xrfg::standalone::LauncherSettings& candidate) {
+    auto persisted = candidate;
+    persisted.desktop_font_scale = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"tray", L"desktop_font_scale",
+            persisted.desktop_font_scale, state.settings_path.c_str())),
+        85, 150);
+    if (!xrfg::autonomous::write_configuration_sections(
+            state.settings_path, xrfg::standalone::serialize_settings(persisted))) {
+        return false;
+    }
+    state.settings.desktop_font_scale = persisted.desktop_font_scale;
+    return true;
+}
+
+void save_settings(AppState& state) {
+    static_cast<void>(write_tray_settings(state, state.settings));
 }
 
 void show_error(HWND owner, const std::wstring& error) {
@@ -982,9 +995,10 @@ bool apply_keybinds(AppState& state,const std::array<std::string,xrfg::kKeybindC
     auto updated=state.settings;const auto fields=xrfg::standalone::keybind_settings(updated);
     for(unsigned i=0;i<xrfg::kKeybindCount;++i)*fields[i]=bindings[i];
     if(!xrfg::autonomous::publish_keybinds(xrfg::standalone::runtime_keybinds(updated)))return false;
-    if(!xrfg::autonomous::write_configuration_sections(state.settings_path,xrfg::standalone::serialize_settings(updated))) {
+    if(!write_tray_settings(state, updated)) {
         xrfg::autonomous::publish_keybinds(xrfg::standalone::runtime_keybinds(state.settings));return false;
     }
+    updated.desktop_font_scale = state.settings.desktop_font_scale;
     state.settings=std::move(updated);log_lifecycle(state.local_directory,L"keybinds-changed");return true;
 }
 void change_keybinds(AppState& state) {
@@ -1229,7 +1243,7 @@ void show_context_menu(AppState& state) {
 
 [[nodiscard]] bool set_pacing_preference(AppState& state,xrfg::standalone::RuntimePacing pacing,std::wstring* error) {
     const auto previous=state.settings.pacing;state.settings.pacing=pacing;
-    if(!xrfg::autonomous::write_configuration_sections(state.settings_path,xrfg::standalone::serialize_settings(state.settings))) {
+    if(!write_tray_settings(state, state.settings)) {
         state.settings.pacing=previous;if(error)*error=L"Could not save Pacing in ofxr-bridge.ini.";return false;
     }
     if(state.armed) {
@@ -1245,7 +1259,7 @@ void show_context_menu(AppState& state) {
 [[nodiscard]] bool set_steamvr_queue_preference(AppState& state, bool separate, std::wstring* error) {
     const bool previous = state.settings.steamvr_separate_queue;
     state.settings.steamvr_separate_queue = separate;
-    if (!xrfg::autonomous::write_configuration_sections(state.settings_path, xrfg::standalone::serialize_settings(state.settings))) {
+    if (!write_tray_settings(state, state.settings)) {
         if (error) *error=L"Could not save ofxr-bridge.ini.";
         state.settings.steamvr_separate_queue = previous;
         return false;
@@ -1456,8 +1470,7 @@ void handle_command(AppState& state, UINT command) {
     case toggle_crash_debug: {
         const bool previous=state.settings.crash_debug;
         state.settings.crash_debug=!state.settings.crash_debug;
-        if(!xrfg::autonomous::write_configuration_sections(state.settings_path,
-            xrfg::standalone::serialize_settings(state.settings))) {
+        if(!write_tray_settings(state, state.settings)) {
             state.settings.crash_debug=previous;
             state.crash_debug_status=L"Could not save Crash debug preference";
             log_lifecycle(state.local_directory,L"crash-debug",state.crash_debug_status);

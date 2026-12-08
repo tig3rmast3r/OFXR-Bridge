@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 
@@ -265,6 +266,11 @@ LauncherSettings parse_settings(std::string_view text) {
                     settings.overlay_position = parse_overlay_position(lower_ascii(value));
                 } else if (key == "overlay_enabled") {
                     settings.overlay_enabled = value == "1" || lower_ascii(value) == "true";
+                } else if (key == "desktop_font_scale") {
+                    char* end = nullptr;
+                    const long percent = std::strtol(value.c_str(), &end, 10);
+                    if (end && end != value.c_str() && *end == '\0')
+                        settings.desktop_font_scale = std::clamp(static_cast<int>(percent), 85, 150);
                 } else if (key == "crash_debug") {
                     settings.crash_debug = value == "1" || lower_ascii(value) == "true";
                 } else if (key == "diagnostics") {
@@ -327,6 +333,7 @@ std::string serialize_settings(const LauncherSettings& settings) {
            "\r\ndiagnostics=" + (settings.diagnostics ? "1" : "0") +
            "\r\noverlay_position=" + overlay_position_name(settings.overlay_position) +
            "\r\noverlay_enabled=" + (settings.overlay_enabled ? "1" : "0") +
+           "\r\ndesktop_font_scale=" + std::to_string(std::clamp(settings.desktop_font_scale, 85, 150)) +
            "\r\npause_hotkey=" + settings.pause_hotkey +
            "\r\nframegen_hotkey=" + settings.pause_hotkey +
            "\r\ninterface_hotkey=" + settings.interface_hotkey +

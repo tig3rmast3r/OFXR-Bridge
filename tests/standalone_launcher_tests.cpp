@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1278;
+        idle.build = 1279;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1278") ||
+            !contains(without, "\"build\": 1279") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -246,6 +246,16 @@ int main(int argc,char** argv) {
     if(runtime_keybinds(release_defaults)[xrfg::KeybindAction::fps_counter]!=xrfg::KeybindChord{0,0x75})return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
     hidden_counter.fps_counter_hotkey="ctrl+f6";
     if(parse_settings(serialize_settings(hidden_counter)).fps_counter_hotkey!="ctrl+f6")return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    if (release_defaults.desktop_font_scale != 100) return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    {
+        auto scaled = release_defaults;
+        scaled.desktop_font_scale = 125;
+        if (parse_settings(serialize_settings(scaled)).desktop_font_scale != 125 ||
+            parse_settings("[tray]\ndesktop_font_scale=50\n").desktop_font_scale != 85 ||
+            parse_settings("[tray]\ndesktop_font_scale=300\n").desktop_font_scale != 150 ||
+            parse_settings("[tray]\ndesktop_font_scale=bad\n").desktop_font_scale != 100)
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    }
     if (release_defaults.backend != FlowBackend::nvidia ||
         release_defaults.nvidia_preset != NvidiaPerformancePreset::medium ||
         release_defaults.nvidia_input_scale != NvidiaInputScale::half ||

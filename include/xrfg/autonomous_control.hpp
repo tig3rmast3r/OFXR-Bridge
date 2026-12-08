@@ -434,6 +434,8 @@ bool reset_to_defaults() noexcept;
 // One user configuration, with fresh defaults and no legacy file import.
 bool initialize_user_configuration() noexcept;
 bool write_configuration_sections(const std::filesystem::path& path, std::string_view sections) noexcept;
+bool set_configuration_key(const std::filesystem::path& path, std::string_view section,
+    std::string_view key, std::string_view value) noexcept;
 bool benchmark_enabled() noexcept; // controller/UI only; never called by frame sampling
 BenchmarkResultsSnapshot benchmark_results() noexcept;
 bool apply_benchmark_result(std::size_t index) noexcept;

@@ -102,6 +102,7 @@ struct LauncherSettings {
     bool diagnostics{};
     bool overlay_enabled{true};
     FpsOverlayPosition overlay_position{FpsOverlayPosition::elliott_bottom};
+    int desktop_font_scale{100};
     // Global Configure keybinds preferences, in parse_hotkey's form. Framegen
     // retains the armed tray pause/resume registration; the other actions are
     // read live by the runtime. Empty, "off" or invalid values disable a key.
