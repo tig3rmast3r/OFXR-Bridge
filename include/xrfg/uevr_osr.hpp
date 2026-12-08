@@ -113,6 +113,9 @@ public:
         D3D12_RESOURCE_STATES same_state = D3D12_RESOURCE_STATE_RENDER_TARGET) noexcept;
 
     void reset_history() noexcept;
+    // Waits for submitted OSR GPU work and releases all D3D12 textures/buffers
+    // so disabling OSR (or switching directly to AER) immediately frees VRAM.
+    void release_resources() noexcept;
 
     // For F8 captures, after render(): the captured source eye and the
     // reconstruction, both in COMMON.
@@ -125,5 +128,6 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t next_source_serial_{};
 };
 }  // namespace xrfg

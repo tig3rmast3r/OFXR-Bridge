@@ -536,8 +536,16 @@ bool uevr_reports_aer() noexcept {
 // Marks this layer's own frame and swapchain calls for the hooks above.
 struct UevrInsideScope {
     bool& inside;
-    explicit UevrInsideScope(bool& flag) noexcept : inside(flag) { inside = true; }
-    ~UevrInsideScope() { inside = false; }
+    std::atomic_bool& atomic_inside;
+    UevrInsideScope(bool& flag, std::atomic_bool& atomic_flag) noexcept
+        : inside(flag), atomic_inside(atomic_flag) {
+        inside = true;
+        atomic_inside.store(true, std::memory_order_release);
+    }
+    ~UevrInsideScope() {
+        atomic_inside.store(false, std::memory_order_release);
+        inside = false;
+    }
 };
 
 struct UevrCachedLayer {
@@ -585,6 +593,7 @@ struct UevrAfrOsrState {
     unsigned eye_releases{};
     bool pair_reconstructed{};
     bool inside{}; // our own frame calls and swapchain cycles
+    std::atomic_bool inside_flag{};
     bool active{};
     bool aer_yaw_active{};
     std::uint64_t last_publication{};
@@ -596,6 +605,13 @@ struct UevrAfrOsrState {
     // OSR's guide for the real eye of the frame being released, bound once
     // UEVR's own release has bound the game's.
     std::shared_ptr<const xrfg::DlssMotionVectorSet> source_guide;
+    // Eye-aligned OSR guide handed to Post-Tonemap NR during the destination
+    // and source swapchain releases so NR never consumes the opposite eye's
+    // raw unwarped DLSS depth/motion vectors.
+    mutable std::mutex nr_guide_mutex;
+    XrSwapchain nr_guide_swapchain{XR_NULL_HANDLE};
+    bool nr_guide_forbid_raw_fallback{};
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame> nr_guide;
     unsigned last_physical{2}; // physical eye of the last reconstructed source
     unsigned reconstructed_eye{2}; // the eye whose frame was built before its release
     // UEVR's engine yaw per pair (held for the pair's second frame) and its
@@ -691,6 +707,27 @@ std::shared_ptr<UevrAfrOsrState> make_uevr_afr_osr_state() noexcept {
 }
 
 UevrAfrOsrState* uevr_afr_state(SessionState& session) { return session.uevr_afr.get(); }
+
+bool uevr_afr_inside(const SessionState& session) noexcept {
+    const auto* afr = session.uevr_afr.get();
+    return afr && afr->inside_flag.load(std::memory_order_acquire);
+}
+
+bool uevr_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept {
+    const auto* afr = session.uevr_afr.get();
+    if (!afr || swapchain == XR_NULL_HANDLE) return false;
+    std::scoped_lock lock(afr->nr_guide_mutex);
+    if (afr->nr_guide_swapchain != swapchain) return false;
+    forbid_raw_fallback = afr->nr_guide_forbid_raw_fallback;
+    if (afr->nr_guide && afr->nr_guide->depth && afr->nr_guide->motion_vectors) {
+        out_guide = afr->nr_guide;
+    } else {
+        out_guide.reset();
+    }
+    return true;
+}
 
 bool uevr_afr_osr_overlay_active(const SessionState& session) noexcept {
     const auto* afr = session.uevr_afr.get();
@@ -879,6 +916,29 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         uevr_afr_reset_sources(*afr);
         afr->captured_eye.reset();
         {std::scoped_lock pose_lock(afr->pose_mutex); afr->located = false;}
+        if (!wanted) {
+            afr->source_guide.reset();
+            {
+                std::scoped_lock nr_lock(afr->nr_guide_mutex);
+                afr->nr_guide_swapchain = XR_NULL_HANDLE;
+                afr->nr_guide_forbid_raw_fallback = false;
+                afr->nr_guide.reset();
+            }
+            for (const auto sc : afr->eye_swapchain) {
+                if (const auto chain = find_swapchain(sc)) {
+                    std::scoped_lock chain_lock(chain->mutex);
+                    if (chain->last_released_motion_vectors &&
+                        chain->last_released_motion_vectors->eye_count >= 1 &&
+                        chain->last_released_motion_vectors->eyes[0] &&
+                        (chain->last_released_motion_vectors->eyes[0]->stream >> 32) == 0x55455652ULL) {
+                        chain->last_released_motion_vectors.reset();
+                    }
+                }
+            }
+            afr->used_source_serial = {};
+            std::scoped_lock gpu_lock(session.gpu_mutex);
+            afr->renderer.release_resources();
+        }
         session.uevr_osr_active.store(wanted, std::memory_order_release);
         xrfg::autonomous::uevr_osr_attached.store(wanted, std::memory_order_release);
     }
@@ -1520,7 +1580,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
     // calls so its history and bookkeeping see it like any release.
     XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     std::uint32_t index{};
-    std::optional<UevrInsideScope> inside(std::in_place, afr.inside);
+    std::optional<UevrInsideScope> inside(std::in_place, afr.inside, afr.inside_flag);
     XrResult xr = layer_acquire_swapchain_image_impl(destination->handle, &acquire, &index);
     if (XR_FAILED(xr)) return refuse(5, static_cast<std::uint64_t>(xr));
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -1568,8 +1628,29 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const Uev
             }
         }
     }
+    {
+        std::scoped_lock nr_lock(afr.nr_guide_mutex);
+        afr.nr_guide_swapchain = destination->handle;
+        afr.nr_guide_forbid_raw_fallback = true;
+        afr.nr_guide = (result.guides[destination_eye] && result.guides[destination_eye]->eye_count >= 1)
+            ? result.guides[destination_eye]->eyes[0] : nullptr;
+    }
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     const XrResult released = XR_SUCCEEDED(xr) ? layer_release_swapchain_image_impl(destination->handle, &release) : xr;
+    {
+        std::scoped_lock nr_lock(afr.nr_guide_mutex);
+        if (XR_SUCCEEDED(released) && SUCCEEDED(result.result) &&
+            result.guides[source_eye] && result.guides[source_eye]->eye_count >= 1 &&
+            result.guides[source_eye]->eyes[0]) {
+            afr.nr_guide_swapchain = captured.swapchain;
+            afr.nr_guide_forbid_raw_fallback = false;
+            afr.nr_guide = result.guides[source_eye]->eyes[0];
+        } else {
+            afr.nr_guide_swapchain = XR_NULL_HANDLE;
+            afr.nr_guide_forbid_raw_fallback = false;
+            afr.nr_guide.reset();
+        }
+    }
     // The release bound the newest DLSS evaluation to the reconstructed eye:
     // this frame's, the real eye's own; frame generation then saw one
     // evaluation for both eyes and DLSS-G refused every frame (generation
@@ -1676,7 +1757,7 @@ void uevr_afr_insert_frame(SessionState& session, UevrAfrOsrState& afr) {
     bool presenter_was_active{};
     {std::scoped_lock presenter_lock(session.presenter_mutex);
      presenter_was_active = session.presenter_active && !session.presenter_stop_requested;}
-    std::optional<UevrInsideScope> inside(std::in_place, afr.inside);
+    std::optional<UevrInsideScope> inside(std::in_place, afr.inside, afr.inside_flag);
     // In OSR-only direct submission the runtime reprojects from the relocated
     // pose; skip when frame generation's presenter submits asynchronously.
     if (afr.frame_time && uevr_afr_uses_direct_content_time(session))
@@ -1734,6 +1815,14 @@ void uevr_afr_after_release(const std::shared_ptr<SwapchainState>& chain, XrResu
     const bool reconstructed = afr->reconstructed_eye == eye;
     afr->reconstructed_eye = 2;
     afr->captured_eye.reset();
+    {
+        std::scoped_lock nr_lock(afr->nr_guide_mutex);
+        if (afr->nr_guide_swapchain == chain->handle) {
+            afr->nr_guide_swapchain = XR_NULL_HANDLE;
+            afr->nr_guide_forbid_raw_fallback = false;
+            afr->nr_guide.reset();
+        }
+    }
     if (reconstructed && afr->source_guide && XR_SUCCEEDED(release_result)) {
         std::scoped_lock chain_lock(chain->mutex);
         chain->last_released_motion_vectors = afr->source_guide;

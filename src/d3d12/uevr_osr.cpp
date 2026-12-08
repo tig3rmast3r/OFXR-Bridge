@@ -481,6 +481,21 @@ void UevrOsrRenderer::reset_history() noexcept {
     ++impl_->guide_epoch;
 }
 
+void UevrOsrRenderer::release_resources() noexcept {
+    if (!impl_) return;
+    if (impl_->fence && impl_->fence_value) {
+        HRESULT drained = impl_->wait_for(impl_->fence_value);
+        if (drained == DXGI_ERROR_WAS_STILL_DRAWING) {
+            drained = impl_->wait_for(impl_->fence_value);
+        }
+        if (FAILED(drained) && impl_->device && SUCCEEDED(impl_->device->GetDeviceRemovedReason())) {
+            reset_history();
+            return;
+        }
+    }
+    impl_.reset();
+}
+
 HRESULT UevrOsrRenderer::capture_source(ID3D12Device* device, ID3D12CommandQueue* queue,
     ID3D12Resource* image, D3D12_RESOURCE_STATES state, unsigned eye, UevrOsrSource* captured) noexcept {
     if (captured) *captured = {};
@@ -520,7 +535,7 @@ HRESULT UevrOsrRenderer::capture_source(ID3D12Device* device, ID3D12CommandQueue
         hr = s.submit();
         if (SUCCEEDED(hr)) {
             s.source_valid[eye] = true;
-            s.source_serial[eye] = ++s.next_source_serial;
+            s.source_serial[eye] = ++next_source_serial_;
             if (captured) *captured = {s.source_color[eye], s.source_serial[eye], eye};
         }
         return hr;

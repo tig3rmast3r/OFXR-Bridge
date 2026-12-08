@@ -3986,6 +3986,10 @@ void observe_projection_depth_bindings(
     return depth_res;
 }
 
+bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+
 [[nodiscard]] bool run_post_tonemap_for_swapchain(
     const std::shared_ptr<SwapchainState>& state,
     ID3D12Resource* nr_target,
@@ -4056,18 +4060,23 @@ void observe_projection_depth_bindings(
 
     if (!split_sbs) {
         std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
-        if (guide_set && guide_set->eye_count >= 1 &&
-            guide_set->eyes[0] && guide_set->eyes[0]->depth &&
-            guide_set->eyes[0]->motion_vectors) {
-            guide = guide_set->eyes[0];
-        }
-        if (!guide) {
-            // Tolerates an unsubmitted in-flight latest NGX publication
-            // (before ExecuteCommandLists stamps producer_fence) and
-            // multi-stream games so Post-Tonemap NR never flashes off.
-            guide = xrfg::resolve_latest_submitted_dlss_guide(
-                state->session->d3d12_queue.Get(),
-                state->session->d3d12_device.Get());
+        bool forbid_raw_guide_fallback = false;
+        static_cast<void>(session_osr_nr_guide(
+            *state->session, state->handle, guide, forbid_raw_guide_fallback));
+        if (!guide && !forbid_raw_guide_fallback) {
+            if (guide_set && guide_set->eye_count >= 1 &&
+                guide_set->eyes[0] && guide_set->eyes[0]->depth &&
+                guide_set->eyes[0]->motion_vectors) {
+                guide = guide_set->eyes[0];
+            }
+            if (!guide) {
+                // Tolerates an unsubmitted in-flight latest NGX publication
+                // (before ExecuteCommandLists stamps producer_fence) and
+                // multi-stream games so Post-Tonemap NR never flashes off.
+                guide = xrfg::resolve_latest_submitted_dlss_guide(
+                    state->session->d3d12_queue.Get(),
+                    state->session->d3d12_device.Get());
+            }
         }
         xrfg::neural_rendering::PostTonemapRequest req{};
         req.view_id = 0xF0000000u | (phys_eye >= 0
@@ -6267,6 +6276,18 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_set_presentation_transform_ofxr(
 void uevr_afr_observe_locate(SessionState& session, const XrViewLocateInfo& info,
     const XrViewState& view_state, std::uint32_t count, const XrView* views);
 bool uevr_afr_osr_overlay_active(const SessionState& session) noexcept;
+bool uevr_afr_inside(const SessionState& session) noexcept;
+bool uevr_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+
+bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept {
+    if (session.uevr_afr && uevr_afr_nr_guide(session, swapchain, out_guide, forbid_raw_fallback))
+        return true;
+    return false;
+}
 
 XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
     XrSession session, const XrViewLocateInfo* info, XrViewState* view_state,
@@ -10911,6 +10932,8 @@ XrResult release_swapchain_image_locked(
         state->composition_capture->valid = XR_SUCCEEDED(result) && composition_result == S_OK;
     if (XR_SUCCEEDED(result)) {
         bool commit_capture = false;
+        int foveated_released_eye = -1;
+        const bool internal_osr_release = uevr_afr_inside(*state->session);
         {
             std::scoped_lock lock(state->mutex);
             if (state->ownership_tracking_valid && state->waited_count > 0 &&
@@ -10926,8 +10949,8 @@ XrResult release_swapchain_image_locked(
                 if (state->session->luke_fresh_only) state->luke_captured_source = luke_identity;
                 state->luke_released_duplicate = false;
                 const int released_eye_hint = state->projection_eye.load(std::memory_order_relaxed);
-                if (released_eye_hint == 0 || released_eye_hint == 1) {
-                    xrfg::foveated::note_swapchain_eye_release(released_eye_hint);
+                if (!internal_osr_release && (released_eye_hint == 0 || released_eye_hint == 1)) {
+                    foveated_released_eye = released_eye_hint;
                 }
                 commit_capture = pending_capture &&
                                  pending_capture->source_index == released_index;
@@ -10942,6 +10965,9 @@ XrResult release_swapchain_image_locked(
                 state->luke_released_identity.reset();
                 state->luke_released_duplicate = false;
             }
+        }
+        if (foveated_released_eye == 0 || foveated_released_eye == 1) {
+            xrfg::foveated::note_swapchain_eye_release(foveated_released_eye);
         }
 
         if (pending_capture && history) {
