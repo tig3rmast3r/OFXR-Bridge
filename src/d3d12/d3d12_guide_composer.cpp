@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "guide_composer_compose_shader.hpp"
 #include "guide_composer_decide_shader.hpp"
@@ -16,6 +17,7 @@ using Microsoft::WRL::ComPtr;
 constexpr D3D12_RESOURCE_STATES kReadState =
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 constexpr UINT kDescriptorsPerEye = 6;
+constexpr UINT64 kConstantStride = 512;
 
 // guide_composer.hlsl's Params.
 struct Params {
@@ -37,8 +39,13 @@ struct Params {
     UINT depth_flags{},reject_occlusions{},depth_slice_b{},depth_slice_r{};
     std::array<float,16> depth_to_source{};
     float middle_jitter[2]{};
+    UINT camera_fallback{};
+    UINT reserved{};
+    std::array<float,16> camera_to_opposite{};
+    std::array<float,16> camera_to_same{};
 };
-static_assert(sizeof(Params) == 62 * 4);
+static_assert(sizeof(Params) == 96 * 4);
+static_assert(sizeof(Params) <= kConstantStride);
 
 DXGI_FORMAT depth_format(DXGI_FORMAT format) noexcept {
     switch(format) {
@@ -82,6 +89,117 @@ std::array<float, 4> tangents(const D3D12FieldOfView& fov) noexcept {
             std::tan(fov.angle_up)};
 }
 
+struct CameraBasis {
+    std::array<float, 3> right{};
+    std::array<float, 3> up{};
+    std::array<float, 3> forward{};
+    std::array<float, 3> position{};
+    std::array<float, 4> fov_tangents{}; // left, right, down, up
+    float near_z{};
+    float far_z{};
+    bool depth_inverted{};
+    bool depth_infinite{};
+};
+
+bool camera_basis_valid(const CameraBasis& cam) noexcept {
+    const auto finite3 = [](const std::array<float, 3>& v) {
+        return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+    };
+    const auto dot3 = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        return double(a[0]) * b[0] + double(a[1]) * b[1] + double(a[2]) * b[2];
+    };
+    if (!finite3(cam.right) || !finite3(cam.up) || !finite3(cam.forward) || !finite3(cam.position))
+        return false;
+    if (!std::isfinite(cam.fov_tangents[0]) || !std::isfinite(cam.fov_tangents[1]) ||
+        !std::isfinite(cam.fov_tangents[2]) || !std::isfinite(cam.fov_tangents[3]) ||
+        cam.fov_tangents[1] <= cam.fov_tangents[0] + 1e-4F ||
+        cam.fov_tangents[3] <= cam.fov_tangents[2] + 1e-4F)
+        return false;
+    if (!std::isfinite(cam.near_z) || cam.near_z <= 0.0F) return false;
+    if (!cam.depth_infinite && (!std::isfinite(cam.far_z) || cam.far_z <= cam.near_z)) return false;
+    if (std::abs(dot3(cam.right, cam.right) - 1.0) > 0.05 ||
+        std::abs(dot3(cam.up, cam.up) - 1.0) > 0.05 ||
+        std::abs(dot3(cam.forward, cam.forward) - 1.0) > 0.05 ||
+        std::abs(dot3(cam.right, cam.up)) > 0.05 ||
+        std::abs(dot3(cam.up, cam.forward)) > 0.05 ||
+        std::abs(dot3(cam.forward, cam.right)) > 0.05) {
+        return false;
+    }
+    return true;
+}
+
+bool build_camera_clip_transform(const CameraBasis& src, const CameraBasis& dst,
+                                 std::array<float, 16>& out) noexcept {
+    if (!camera_basis_valid(src) || !camera_basis_valid(dst)) return false;
+    const auto proj_params = [](const CameraBasis& c, double& ax, double& cx, double& ay,
+                                double& cy, double& pz, double& pw) {
+        const double l = c.fov_tangents[0], r = c.fov_tangents[1];
+        const double d = c.fov_tangents[2], u = c.fov_tangents[3];
+        ax = 2.0 / (r - l);
+        cx = (r + l) / (r - l);
+        ay = 2.0 / (u - d);
+        cy = (u + d) / (u - d);
+        const double n = c.near_z;
+        if (c.depth_infinite) {
+            pz = c.depth_inverted ? 0.0 : -1.0;
+            pw = c.depth_inverted ? n : -n;
+        } else {
+            const double f = c.far_z;
+            const double span = f - n;
+            pz = c.depth_inverted ? (n / span) : (-f / span);
+            pw = c.depth_inverted ? ((n * f) / span) : (-(n * f) / span);
+        }
+    };
+    double sax{}, scx{}, say{}, scy{}, spz{}, spw{};
+    double dax{}, dcx{}, day{}, dcy{}, dpz{}, dpw{};
+    proj_params(src, sax, scx, say, scy, spz, spw);
+    proj_params(dst, dax, dcx, day, dcy, dpz, dpw);
+    if (std::abs(spw) < 1e-12) return false;
+
+    // Exact analytical clip->view inverse for src (w_clip = -z_view, +forward = -z_view).
+    native_motion_detail::Matrix p_src_inv{};
+    p_src_inv[0][0] = 1.0 / sax;
+    p_src_inv[0][3] = scx / sax;
+    p_src_inv[1][1] = 1.0 / say;
+    p_src_inv[1][3] = scy / say;
+    p_src_inv[2][3] = -1.0;
+    p_src_inv[3][2] = 1.0 / spw;
+    p_src_inv[3][3] = spz / spw;
+
+    native_motion_detail::Matrix p_dst{};
+    p_dst[0][0] = dax;
+    p_dst[0][2] = dcx;
+    p_dst[1][1] = day;
+    p_dst[1][2] = dcy;
+    p_dst[2][2] = dpz;
+    p_dst[2][3] = dpw;
+    p_dst[3][2] = -1.0;
+
+    native_motion_detail::Matrix v_src{}, v_dst{}, v_dst_inv{};
+    v_src[3][3] = 1.0;
+    v_dst[3][3] = 1.0;
+    for (unsigned r = 0; r < 3; ++r) {
+        v_src[r][0] = src.right[r];
+        v_src[r][1] = src.up[r];
+        v_src[r][2] = -double(src.forward[r]);
+        v_src[r][3] = double(src.position[r]) - double(dst.position[r]);
+        v_dst[r][0] = dst.right[r];
+        v_dst[r][1] = dst.up[r];
+        v_dst[r][2] = -double(dst.forward[r]);
+    }
+    if (!native_motion_detail::inverse(v_dst, v_dst_inv)) return false;
+    const auto m = native_motion_detail::multiply(
+        native_motion_detail::multiply(p_dst, native_motion_detail::multiply(v_dst_inv, v_src)),
+        p_src_inv);
+    for (unsigned r = 0; r < 4; ++r) {
+        for (unsigned c = 0; c < 4; ++c) {
+            out[c * 4 + r] = static_cast<float>(m[r][c]);
+            if (!std::isfinite(out[c * 4 + r])) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 HRESULT D3D12GuideComposer::initialize(ID3D12Device* device) noexcept {
@@ -96,8 +214,8 @@ HRESULT D3D12GuideComposer::initialize(ID3D12Device* device) noexcept {
             parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             parameters[i].DescriptorTable = {1, &ranges[i]};
         }
-        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[2].Constants = {0, 0, sizeof(Params) / 4};
+        parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        parameters[2].Descriptor = {0, 0};
         D3D12_ROOT_SIGNATURE_DESC description{};
         description.NumParameters = 3;
         description.pParameters = parameters;
@@ -125,6 +243,29 @@ HRESULT D3D12GuideComposer::initialize(ID3D12Device* device) noexcept {
             if (FAILED(result)) return result;
         }
         increment_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (constants_ && constants_mapped_) {
+            constants_->Unmap(0, nullptr);
+            constants_mapped_ = nullptr;
+        }
+        constants_.Reset();
+        D3D12_HEAP_PROPERTIES upload_heap{};
+        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC cb_desc{};
+        cb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        cb_desc.Width = kSlots * kDlssMotionVectorEyeCount * kConstantStride;
+        cb_desc.Height = 1;
+        cb_desc.DepthOrArraySize = 1;
+        cb_desc.MipLevels = 1;
+        cb_desc.SampleDesc.Count = 1;
+        cb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        result = device->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &cb_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&constants_));
+        if (FAILED(result)) return result;
+        const D3D12_RANGE no_read{0, 0};
+        void* mapped{};
+        result = constants_->Map(0, &no_read, &mapped);
+        if (FAILED(result)) return result;
+        constants_mapped_ = static_cast<std::uint8_t*>(mapped);
         return S_OK;
     } catch (...) {
         return E_FAIL;
@@ -136,7 +277,7 @@ std::shared_ptr<const DlssMotionVectorSet> D3D12GuideComposer::compose(
     const std::shared_ptr<const DlssMotionVectorSet>& set,
     std::span<const D3D12ReprojectionView> views,bool reject_occlusions) noexcept {
     try {
-        if (!set || !list || !root_ || slot >= kSlots || views.empty()) return set;
+        if (!set || !list || !root_ || !constants_ || !constants_mapped_ || slot >= kSlots || views.empty()) return set;
         bool any = false;
         for (UINT eye = 0; eye < std::min(set->eye_count, kDlssMotionVectorEyeCount); ++eye) {
             const auto& frame = set->eyes[eye];
@@ -249,9 +390,12 @@ std::shared_ptr<const DlssMotionVectorSet> D3D12GuideComposer::compose(
             p.scale_r[1] = r.scale_y * float(r.output_height) / float(r.motion_height);
             p.output[0] = float(b->output_width);
             p.output[1] = float(b->output_height);
-            // The other eye's field of view, taken as this one's mirror image.
+            // The other eye's field of view: exact peer view when supplied, else mirror.
+            const auto t_r = (views.size() >= 2 && eye < 2)
+                ? tangents(views[1 - eye].fov)
+                : std::array<float, 4>{-t[1], -t[0], t[2], t[3]};
             p.tangents_b[0] = t[0]; p.tangents_b[1] = t[1]; p.tangents_b[2] = t[2]; p.tangents_b[3] = t[3];
-            p.tangents_r[0] = -t[1]; p.tangents_r[1] = -t[0]; p.tangents_r[2] = t[2]; p.tangents_r[3] = t[3];
+            p.tangents_r[0] = t_r[0]; p.tangents_r[1] = t_r[1]; p.tangents_r[2] = t_r[2]; p.tangents_r[3] = t_r[3];
             p.minimum_offset = 16.0F;
             p.force_compose = b->raw_motion_native_span_confirmed && b->raw_motion_native_span==1;
             if(p.force_compose && b->raw_motion_color_aligned && r.raw_motion_color_aligned &&
@@ -279,24 +423,38 @@ std::shared_ptr<const DlssMotionVectorSet> D3D12GuideComposer::compose(
                 p.depth_flags=(b->depth_inverted?1u:0u)|(r.depth_inverted?2u:0u)|(b->depth_infinite?4u:0u)|(r.depth_infinite?8u:0u);
                 p.depth_slice_b=b->depth->GetDesc().DepthOrArraySize==1?0:b->output_slice;
                 p.depth_slice_r=r.depth->GetDesc().DepthOrArraySize==1?0:r.output_slice;
+                if (b->camera_data_valid && r.camera_data_valid &&
+                    b->previous_same_native_camera && b->previous_same_native_camera->valid &&
+                    !b->reset && !r.reset && !b->previous_same_native_camera->reset &&
+                    b->previous_same_native_camera->stream == b->stream &&
+                    b->previous_same_native_camera->epoch == b->epoch &&
+                    b->previous_same_native_camera->serial + 2 == b->serial) {
+                    const auto& a = *b->previous_same_native_camera;
+                    const CameraBasis cam_b{b->camera_right, b->camera_up, b->camera_forward,
+                        b->camera_position, t, b->camera_near, b->camera_far,
+                        b->depth_inverted, b->depth_infinite};
+                    const CameraBasis cam_r{r.camera_right, r.camera_up, r.camera_forward,
+                        r.camera_position, t_r, r.camera_near, r.camera_far,
+                        r.depth_inverted, r.depth_infinite};
+                    const CameraBasis cam_a{a.right, a.up, a.forward,
+                        a.position, t, b->camera_near, b->camera_far,
+                        b->depth_inverted, b->depth_infinite};
+                    if (build_camera_clip_transform(cam_b, cam_r, p.camera_to_opposite) &&
+                        build_camera_clip_transform(cam_b, cam_a, p.camera_to_same)) {
+                        p.camera_fallback = 1;
+                    }
+                }
             }
             if (p.scale_b[0] == 0.0F || p.scale_b[1] == 0.0F) continue;
+
+            const UINT64 cb_offset = (UINT64(slot) * kDlssMotionVectorEyeCount + eye) * kConstantStride;
+            std::memcpy(constants_mapped_ + cb_offset, &p, sizeof(p));
 
             auto gpu = heaps_[slot]->GetGPUDescriptorHandleForHeapStart();
             gpu.ptr += UINT64(eye) * kDescriptorsPerEye * increment_;
             const auto barrier = transition(resources.texture.Get(), kReadState,
                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->ResourceBarrier(1, &barrier);
-            list->SetComputeRootDescriptorTable(0, gpu);
-            auto uavs = gpu;
-            uavs.ptr += 4ULL * increment_;
-            list->SetComputeRootDescriptorTable(1, uavs);
-            list->SetComputeRoot32BitConstants(2, sizeof(Params) / 4, &p, 0);
-            list->SetPipelineState(decide_.Get());
-            list->Dispatch(1, 1, 1);
-            const auto decided = uav_barrier(resources.decision.Get());
-            list->ResourceBarrier(1, &decided);
-            list->SetPipelineState(compose_.Get());
             std::array<D3D12_RESOURCE_BARRIER,2> depth_barriers{};UINT depth_count=0;
             if(depth_check)for(const auto* frame:{b.get(),&r}) {
                 if(frame->depth_resource_state==kReadState ||
@@ -304,6 +462,16 @@ std::shared_ptr<const DlssMotionVectorSet> D3D12GuideComposer::compose(
                 depth_barriers[depth_count++]=transition(frame->depth.Get(),frame->depth_resource_state,kReadState);
             }
             if(depth_count)list->ResourceBarrier(depth_count,depth_barriers.data());
+            list->SetComputeRootDescriptorTable(0, gpu);
+            auto uavs = gpu;
+            uavs.ptr += 4ULL * increment_;
+            list->SetComputeRootDescriptorTable(1, uavs);
+            list->SetComputeRootConstantBufferView(2, constants_->GetGPUVirtualAddress() + cb_offset);
+            list->SetPipelineState(decide_.Get());
+            list->Dispatch(1, 1, 1);
+            const auto decided = uav_barrier(resources.decision.Get());
+            list->ResourceBarrier(1, &decided);
+            list->SetPipelineState(compose_.Get());
             list->Dispatch((b->motion_width + 7) / 8, (b->motion_height + 7) / 8, 1);
             for(UINT n=0;n<depth_count;++n)std::swap(depth_barriers[n].Transition.StateBefore,depth_barriers[n].Transition.StateAfter);
             if(depth_count)list->ResourceBarrier(depth_count,depth_barriers.data());

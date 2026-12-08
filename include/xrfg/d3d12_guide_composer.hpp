@@ -21,6 +21,16 @@ class D3D12GuideComposer {
 public:
     static constexpr UINT kSlots = 8;
 
+    D3D12GuideComposer() = default;
+    ~D3D12GuideComposer() noexcept {
+        if (constants_ && constants_mapped_) {
+            constants_->Unmap(0, nullptr);
+            constants_mapped_ = nullptr;
+        }
+    }
+    D3D12GuideComposer(const D3D12GuideComposer&) = delete;
+    D3D12GuideComposer& operator=(const D3D12GuideComposer&) = delete;
+
     [[nodiscard]] HRESULT initialize(ID3D12Device* device) noexcept;
 
     // Records into `list` and returns `set` with each eye that has a bridge
@@ -49,6 +59,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> decide_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> compose_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> constants_;
+    std::uint8_t* constants_mapped_{};
     std::array<Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>, kSlots> heaps_;
     std::array<std::array<EyeResources, kDlssMotionVectorEyeCount>, kSlots> eyes_;
     UINT increment_{};
