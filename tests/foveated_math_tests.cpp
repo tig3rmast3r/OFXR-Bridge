@@ -8,6 +8,7 @@
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/fps_overlay_model.hpp"
 #include "xrfg/implicit_layer.hpp"
+#include "xrfg/optiscaler_module.hpp"
 #include "xrfg/standalone_launcher.hpp"
 
 #include <cmath>
@@ -452,6 +453,38 @@ void test_dynamic_eye_tracking_math() {
     }
 }
 
+void test_optiscaler_typed_passthrough() {
+    using namespace xrfg;
+    // Outside OptiScaler: passthrough guard must not activate.
+    {
+        OptiscalerTypedPassthroughGuard outside(true);
+        expect(!outside.active(), "passthrough guard inactive outside OptiScaler scope");
+    }
+    // Inside OptiScaler (slot 5) -> nested typed DLSS (slot 0) -> nested C-alias (slot 0):
+    {
+        OptiscalerEvaluationScope outer(true);
+        outer.set_outer_stream(0x12345678ULL);
+        expect(outer.outermost() && outer.active(), "outer OptiScaler scope active");
+        expect(OptiscalerEvaluationScope::active_outer_stream() == 0x12345678ULL,
+            "active_outer_stream exposes outer OptiScaler handle");
+
+        OptiscalerEvaluationScope inner_dlss(false);
+        expect(!inner_dlss.outermost() && inner_dlss.active(), "nested DLSS sees active OptiScaler");
+        OptiscalerTypedPassthroughGuard first_typed(true);
+        expect(first_typed.active(), "outermost nested typed DLSS claims passthrough");
+        expect(OptiscalerEvaluationScope::active_outer_stream() == 0x12345678ULL,
+            "nested typed DLSS inherits outer OptiScaler stream for eye hint lookup");
+
+        {
+            OptiscalerEvaluationScope c_alias(false);
+            OptiscalerTypedPassthroughGuard duplicate_alias(true);
+            expect(!duplicate_alias.active(), "nested C-alias does not double-claim passthrough");
+        }
+    }
+    expect(OptiscalerEvaluationScope::active_outer_stream() == 0ULL,
+        "outer stream clears cleanly on scope exit");
+}
+
 void test_companion_dll_unload_reload() {
     using namespace xrfg::foveated;
     expect(!resolve_api(), "resolve_api returns empty when companion DLL is not loaded");
@@ -510,6 +543,7 @@ int main() {
     test_settings_roundtrip_and_manifests();
     test_gains_and_overlays();
     test_dynamic_eye_tracking_math();
+    test_optiscaler_typed_passthrough();
     test_companion_dll_unload_reload();
     if (failures > 0) {
         std::fprintf(stderr, "foveated_math_tests: %d failure(s)\n", failures);
