@@ -243,6 +243,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     }
     out.luke_detected = ingress.luke != 0;
     out.uevr_osr = uevr_osr_attached.load(std::memory_order_acquire);
+    out.reframework_osr = reframework_osr_attached.load(std::memory_order_acquire);
     out.vulkan_detected = vulkan_detected || (ingress.luke && native_vulkan::luke_vulkan_process());
     out.provider_error = control.desired.frame_generation == 2 ? provider_error : 0;
     if (ingress.luke && ingress.camera_rejected && !ingress.camera_accepted)

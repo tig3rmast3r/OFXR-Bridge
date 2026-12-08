@@ -14,6 +14,8 @@ namespace xrfg {
 namespace autonomous {
 // UEVR AFR is currently supplying real eyes and native guides to OSR.
 inline std::atomic_bool uevr_osr_attached{};
+// Stock praydog/REFramework AFR is currently supplying real eyes and native guides to OSR.
+inline std::atomic_bool reframework_osr_attached{};
 }
 // Identifies one completed capture, not merely the reusable per-eye texture.
 struct UevrOsrSource {

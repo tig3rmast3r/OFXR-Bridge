@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 128801;
+constexpr std::uint32_t kAbi = 128901;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1537,6 +1537,7 @@ void csv_open(Shared& shared,SuiteRecorder& rec,BenchmarkStatus& b,unsigned pres
     rec.aer_source=rec.options.mode==BenchmarkMode::stereo ? "Stereo"
         : runtime.luke_detected ? "LukeRoss"
         : runtime.uevr_osr ? "UEVR_AFR"
+        : runtime.reframework_osr ? "REFramework_AFR"
         : "Manual_AER";
     rec.dlssg_preset=preset;
     rec.rife_quality=rife_quality;
@@ -2176,7 +2177,7 @@ std::string_view interface_reconstruction_text(const Snapshot& s,std::uint64_t n
     const bool active=r.heartbeat_ms && now_ms>=r.heartbeat_ms && now_ms-r.heartbeat_ms<2000 &&
         r.afw_running && !r.afw_flat_scene;
     if(!active)return osr?"OSR: Off":"AFW: Off";
-    if(osr)return r.luke_detected?"OSR: Luke Ross":r.uevr_osr?"OSR: UEVR":"OSR: Unsupported source";
+    if(osr)return r.luke_detected?"OSR: Luke Ross":r.uevr_osr?"OSR: UEVR":r.reframework_osr?"OSR: REFramework":"OSR: Unsupported source";
     return r.luke_detected?"AFW: Luke Ross":"AFW: Unsupported source";
 }
 std::string uevr_blocker_warning(std::uint32_t mask) {
@@ -2276,6 +2277,7 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
     if (r.uevr_blocker_mask) add(uevr_blocker_summary(r.uevr_blocker_mask));
     if (r.luke_detected) add("Luke Ross detected");
     if (r.uevr_osr) add("UEVR Alternating detected");
+    if (r.reframework_osr) add("REFramework AFR detected");
     if (r.vulkan_detected) add("Vulkan detected");
     if (r.vulkan_capture_suspended) add((r.generation_mode == 0 || r.generation_mode == 3)
         ? "Vulkan game-vector capture suspended: OFXR uses optical flow"

@@ -1352,7 +1352,8 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     }
     if(!scoped_camera)exact_camera=native_ingress::apply_camera(g,cmd.Get());
     // OSR may consume this DLSS submission on a different D3D12 queue.
-    if (uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire))
+    if ((uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire)) ||
+        (!luke && autonomous::reframework_osr_attached.load(std::memory_order_acquire)))
         g.direct_output_receipt = true;
     g.native_production_sequence=production_sequence;
     if(exact_camera)g.depth=depth.Get();

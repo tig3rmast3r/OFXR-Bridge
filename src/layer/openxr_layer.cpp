@@ -82,6 +82,7 @@
 #include "xrfg/third_party/uevr_api.h"
 #include "xrfg/osr_full_warp.hpp"
 #include "xrfg/uevr_afr_osr.hpp"
+#include "xrfg/reframework_afr_osr.hpp"
 #include "xrfg/uevr_aer_guide_geometry.hpp"
 #include "xrfg/uevr_osr.hpp"
 
@@ -799,6 +800,9 @@ struct CompositionImageSlot;
 struct UevrAfrOsrState;
 std::shared_ptr<UevrAfrOsrState> make_uevr_afr_osr_state() noexcept;
 bool uevr_stock_bootstrap_ready() noexcept;
+struct ReFrameworkAfrOsrState;
+bool reframework_runtime_present() noexcept;
+std::shared_ptr<ReFrameworkAfrOsrState> make_ref_afr_osr_state() noexcept;
 struct AerNativeGuideCache;
 
 struct IndependentSynthesisWork;
@@ -828,6 +832,10 @@ struct SessionState {
     // session creation when UEVR is loaded, never replaced.
     std::shared_ptr<UevrAfrOsrState> uevr_afr;
     std::atomic_bool uevr_osr_active{};
+    // OSR for stock praydog/REFramework's Use AFR (reframework_afr_osr.inc);
+    // set at session creation when REFramework is present and UEVR/Luke are not.
+    std::shared_ptr<ReFrameworkAfrOsrState> ref_afr;
+    std::atomic_bool ref_osr_active{};
     bool steamvr_separate_queue{true}; // immutable session preference, tray-only
     bool afw_only{}; // immutable session transport; does not disable Neural Rendering
 #if defined(_WIN64)
@@ -1435,10 +1443,15 @@ void IndependentSourceCredit::begun() const noexcept {
 
 // R20/R21 promise fixes, gated by the owner's existing live camera checkbox.
 // OFF has no history work; each toggle/configuration epoch discards stale feedback.
+bool session_afr_osr_active(const SessionState& state) noexcept {
+    return state.uevr_osr_active.load(std::memory_order_acquire) ||
+           state.ref_osr_active.load(std::memory_order_acquire);
+}
+
 bool all_image_effects_off(const SessionState& state) {
     const bool afw_active = state.luke_afw_enabled &&
         xrfg::embedded::afw_snapshot().desired.mode!=0;
-    const bool uevr_osr = state.uevr_osr_active.load(std::memory_order_acquire);
+    const bool uevr_osr = session_afr_osr_active(state);
     return !xrfg::embedded::snapshot().desired.enabled &&
         !afw_active &&
         !uevr_osr &&
@@ -1450,7 +1463,7 @@ bool private_clean_presentation(const SessionState& state) {
     // recovery changes only the generator's internal transport, never controls.
     const bool afw_active = state.luke_afw_enabled &&
         xrfg::embedded::afw_snapshot().desired.mode!=0;
-    const bool uevr_osr = state.uevr_osr_active.load(std::memory_order_acquire);
+    const bool uevr_osr = session_afr_osr_active(state);
     const bool recovery=!state.independent_pacing && state.pressure_resources_active.load(std::memory_order_acquire) &&
         !afw_active &&
         !uevr_osr &&
@@ -1948,7 +1961,7 @@ private:
     }
     if(requested.ofr) requested.rife_multiplier=2;
     if(!state.independent_pacing || state.afw_only || state.luke_afw_enabled ||
-        state.uevr_osr_active.load(std::memory_order_acquire) || requested.ofr || requested.rife_model>=0) {
+        session_afr_osr_active(state) || requested.ofr || requested.rife_model>=0) {
         requested.auto_multiplier=false;
     } else if(requested.auto_multiplier) {
         requested.auto_max_multiplier = requested.frame_generation == 1 ? 2 : std::clamp(requested.auto_max_multiplier, 2, 4);
@@ -2347,7 +2360,7 @@ unsigned native_frame_multiplier(const SessionState& state) noexcept {
 [[nodiscard]] bool auto_multiplier_session_eligible(const SessionState& state) noexcept {
     return state.independent_pacing && state.private_runtime && state.menu_enabled &&
         !state.afw_only && !state.luke_afw_enabled &&
-        !state.uevr_osr_active.load(std::memory_order_acquire) &&
+        !session_afr_osr_active(state) &&
         !state.nvidia_options.ofr && state.nvidia_options.rife_model < 0 &&
         !state.djules_route && state.auto_multiplier_requested;
 }
@@ -3732,7 +3745,7 @@ bool early_source_capture(const SwapchainState& chain) noexcept {
 }
 
 bool session_has_independent_guide_consumer(const SessionState& state) noexcept {
-    return xrfg::neural_rendering::status().enabled || state.uevr_osr_active.load(std::memory_order_acquire);
+    return xrfg::neural_rendering::status().enabled || session_afr_osr_active(state);
 }
 
 void configure_session_guide_capture(const SessionState& state) {
@@ -6277,7 +6290,16 @@ void uevr_afr_observe_locate(SessionState& session, const XrViewLocateInfo& info
     const XrViewState& view_state, std::uint32_t count, const XrView* views);
 bool uevr_afr_osr_overlay_active(const SessionState& session) noexcept;
 bool uevr_afr_inside(const SessionState& session) noexcept;
+bool uevr_reports_aer() noexcept;
 bool uevr_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept;
+void ref_afr_observe_locate(SessionState& session, const XrViewLocateInfo& info,
+    const XrViewState& view_state, std::uint32_t count, const XrView* views);
+bool ref_afr_osr_overlay_active(const SessionState& session) noexcept;
+bool ref_afr_inside(const SessionState& session) noexcept;
+bool ref_reports_aer() noexcept;
+bool ref_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
     std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
     bool& forbid_raw_fallback) noexcept;
 
@@ -6285,6 +6307,8 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
     std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
     bool& forbid_raw_fallback) noexcept {
     if (session.uevr_afr && uevr_afr_nr_guide(session, swapchain, out_guide, forbid_raw_fallback))
+        return true;
+    if (session.ref_afr && ref_afr_nr_guide(session, swapchain, out_guide, forbid_raw_fallback))
         return true;
     return false;
 }
@@ -6302,6 +6326,8 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
             blackbar_record_locate(*state,*info,views[0].pose);
         if (XR_SUCCEEDED(result) && info && view_state && count && state->uevr_afr)
             uevr_afr_observe_locate(*state, *info, *view_state, *count, views);
+        if (XR_SUCCEEDED(result) && info && view_state && count && state->ref_afr)
+            ref_afr_observe_locate(*state, *info, *view_state, *count, views);
 #if defined(_WIN64)
         if (state->realvr_resolution && XR_SUCCEEDED(result) && info &&
             info->viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
@@ -8290,8 +8316,9 @@ XrResult layer_create_session_impl(
         if(xrfg::bridge_flight_logger().enabled())xrfg::bridge_flight_logger().flush();
         return XR_ERROR_INITIALIZATION_FAILED;
     }
-    // Before any frame call can reach the UEVR AFR hooks from another thread.
+    // Before any frame call can reach the UEVR/REFramework AFR hooks from another thread.
     if (GetModuleHandleW(L"UEVRBackend.dll")) state->uevr_afr = make_uevr_afr_osr_state();
+    else if (!state->luke_afw_enabled && reframework_runtime_present()) state->ref_afr = make_ref_afr_osr_state();
     log_video_memory(*state, VideoMemoryStage::session, 0);
     inspect_view_configuration(*state, *dispatch, instance, create_info ? create_info->systemId : XR_NULL_SYSTEM_ID);
 
@@ -10608,7 +10635,7 @@ XrResult release_swapchain_image_locked(
                               std::memory_order_relaxed) : 0,
                     released_eye_identity(*state->session, *state),
                     revisited_at_end && release_bound_guides && (eye == 0 || eye == 1) &&
-                        !state->session->uevr_osr_active.load(std::memory_order_acquire));
+                        !session_afr_osr_active(*state->session));
             };
             if ((d3d11_interop || bridge) && xrfg::d3d11_guides_claimed(application_d3d11_device)) {
                 // Resolve this actual eye texture. The returned one-eye set is
@@ -10933,7 +10960,8 @@ XrResult release_swapchain_image_locked(
     if (XR_SUCCEEDED(result)) {
         bool commit_capture = false;
         int foveated_released_eye = -1;
-        const bool internal_osr_release = uevr_afr_inside(*state->session);
+        const bool internal_osr_release =
+            uevr_afr_inside(*state->session) || ref_afr_inside(*state->session);
         {
             std::scoped_lock lock(state->mutex);
             if (state->ownership_tracking_valid && state->waited_count > 0 &&
@@ -14143,7 +14171,7 @@ void refresh_release_bound_projection_guides(
     // (uevr_afr_osr.inc): the game's evaluations cover only the real eye, and
     // re-resolved from them here the reconstructed eye's guide broke DLSS-G's
     // per-eye history (skip detail 5, r49).
-    if (session.uevr_osr_active.load(std::memory_order_acquire)) return;
+    if (session_afr_osr_active(session)) return;
     std::array<std::shared_ptr<SwapchainState>, 2> chains{};
     const auto reject = [&]() noexcept {
         for (const auto& chain : chains) {
@@ -21456,7 +21484,7 @@ void update_aer_input(SessionState& state,const XrFrameEndInfo* info,
         state.aer_input_warning=false;
         return;
     }
-    const bool known=state.uevr_afr && uevr_reports_aer();
+    const bool known=(state.uevr_afr && uevr_reports_aer()) || (state.ref_afr && ref_reports_aer());
     struct RenderIdentity { std::uint32_t producer{}; std::uint64_t stream{}, id{}; };
     std::array<xrfg::ofr::Source,2> releases{};
     std::array<RenderIdentity,2> renders{};
@@ -22042,8 +22070,9 @@ XrResult layer_end_frame_impl(
                 blackbar_inline_submission(*state,end_info,physical_slot);
             // OSR fills the other eye of a source frame. Its delivery is the
             // reference for this cycle, including the first-eye inserted End.
-            if (state->uevr_afr && state->fps_overlay)
-                state->fps_overlay->set_afw_active(uevr_afr_osr_overlay_active(*state));
+            if ((state->uevr_afr || state->ref_afr) && state->fps_overlay)
+                state->fps_overlay->set_afw_active(
+                    uevr_afr_osr_overlay_active(*state) || ref_afr_osr_overlay_active(*state));
             const XrResult end_result = use_continuous_presenter
                 ? submit_borrowed_to_presenter()
                 : with_runtime_entry(state, [&] {
@@ -22869,7 +22898,8 @@ XrResult layer_end_frame_impl(
         ? xrfg::autonomous::GenerationState::ready : prepared.kind == PreparedGenerationKind::prime
         ? xrfg::autonomous::GenerationState::recovering : xrfg::autonomous::GenerationState::waiting;
     if (state->fps_overlay) {
-        state->fps_overlay->set_afw_active(uevr_afr_osr_overlay_active(*state) ||
+        state->fps_overlay->set_afw_active(
+            uevr_afr_osr_overlay_active(*state) || ref_afr_osr_overlay_active(*state) ||
             (afw_selected && prepared.kind != PreparedGenerationKind::none));
     }
 
@@ -23670,6 +23700,7 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_end_session(XrSession session) {
 }
 
 #include "uevr_afr_osr.inc"
+#include "reframework_afr_osr.inc"
 
 XRAPI_ATTR XrResult XRAPI_CALL layer_wait_frame(
     XrSession session,
@@ -23683,8 +23714,10 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_wait_frame(
     const XrResult result = guard_c_api_boundary([&] {
         const XrResult waited = layer_wait_frame_impl(session, wait_info, frame_state, &interface_call);
         if (XR_SUCCEEDED(waited))
-            if (const auto state = find_session(session); state && state->uevr_afr)
-                uevr_afr_observe_wait(*state, frame_state);
+            if (const auto state = find_session(session)) {
+                if (state->uevr_afr) uevr_afr_observe_wait(*state, frame_state);
+                else if (state->ref_afr) ref_afr_observe_wait(*state, frame_state);
+            }
         return waited;
     });
     xrfg::bridge_flight_logger().end(
@@ -23889,12 +23922,15 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_release_swapchain_image(
         xrfg::BridgeFlightOperation::application_swapchain_release,
         handle_value(swapchain));
     const XrResult result = guard_c_api_boundary([&] {
-        // UEVR Alternating/AFR: OSR around the release of an eye image.
+        // UEVR / REFramework Alternating/AFR: OSR around the release of an eye image.
         const auto chain = find_swapchain(swapchain);
         const bool uevr = chain && chain->session && chain->session->uevr_afr;
+        const bool reframework = !uevr && chain && chain->session && chain->session->ref_afr;
         if (uevr) uevr_afr_before_release(chain);
+        else if (reframework) ref_afr_before_release(chain);
         const XrResult released = layer_release_swapchain_image_impl(swapchain, release_info, &interface_call);
         if (uevr) uevr_afr_after_release(chain, released);
+        else if (reframework) ref_afr_after_release(chain, released);
         return released;
     });
     xrfg::bridge_flight_logger().end(
@@ -23920,8 +23956,13 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_end_frame(
         // this one carries the display time of the frame begun for it.
         UevrEndFrameRewrite rewritten;
         const XrFrameEndInfo* info = end_info;
-        if (const auto state = find_session(session); state && state->uevr_afr)
-            if (uevr_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+        if (const auto state = find_session(session)) {
+            if (state->uevr_afr) {
+                if (uevr_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+            } else if (state->ref_afr) {
+                if (ref_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
+            }
+        }
         return layer_end_frame_impl(session, info, &interface_call, rewritten.discard);
     });
     xrfg::bridge_flight_logger().end(

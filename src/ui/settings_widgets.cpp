@@ -1065,7 +1065,8 @@ bool framewarp(Panel& p) {
     const bool osr=draft.luke_osr==2;
     const bool aer=draft.ofr_enabled && draft.enabled;
     const char* source=!state.connected ? "No active game" : r.luke_detected ? "Luke Ross detected" :
-        r.uevr_osr ? "UEVR Alternating/AFR detected" : "No compatible Luke Ross or UEVR AFR game detected";
+        r.uevr_osr ? "UEVR Alternating/AFR detected" :
+        r.reframework_osr ? "REFramework AFR detected" : "No compatible Luke Ross, UEVR AFR, or REFramework AFR game detected";
     const bool active=!aer && state.connected && fresh && draft.afw_mode!=0 && r.afw_running && !r.afw_flat_scene;
     const char* activity=aer ? "Off (AER Frame Gen)" : draft.afw_mode==0 ? "Off" : active ? "Active" :
         state.connected&&fresh&&r.afw_flat_scene ? "2D scene (no stereo source)" : reconstruction_source(r)?"Waiting":"N/A";
@@ -2077,6 +2078,7 @@ bool tests(Panel& p) {
     if(state.connected) {
         const char* source_text=state.runtime.luke_detected ? "Detected: Luke Ross (OSR + AER available)"
             : state.runtime.uevr_osr ? "Detected: UEVR Alternating/AFR (OSR + AER available)"
+            : state.runtime.reframework_osr ? "Detected: REFramework AFR (OSR + AER available)"
             : aer_mode ? "Mode: Generic AER (e.g. Mutar mods — AER Stereo 1X FPS / 2X FPS)"
             : "Mode: Standard Stereo";
         reason(p,source_text);

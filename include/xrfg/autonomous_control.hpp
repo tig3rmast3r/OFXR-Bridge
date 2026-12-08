@@ -294,6 +294,7 @@ struct RuntimeStatus {
     char foveated_message[128]{};
     unsigned app_thread_model{}; // 0 unknown, 1 single-threaded, 2 multi-threaded
     bool auto_multiplier_active{}; // true while Independent auto FG multiplier is governing this session
+    bool reframework_osr{}; // stock REFramework AFR attached as OSR's eye source
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
@@ -305,9 +306,10 @@ std::string uevr_blocker_summary(std::uint32_t mask);
 inline bool pacing_comparison_runtime(const RuntimeStatus& r) noexcept {
     return !r.vdxr_legacy;
 }
-// A source of eyes for AFW/OSR to reconstruct: Luke Ross, or UEVR's Alternating/AFR.
+// A source of eyes for AFW/OSR to reconstruct: Luke Ross, UEVR's Alternating/AFR,
+// or stock REFramework's Use AFR.
 inline bool reconstruction_source(const RuntimeStatus& r) noexcept {
-    return r.luke_detected || r.uevr_osr;
+    return r.luke_detected || r.uevr_osr || r.reframework_osr;
 }
 
 enum class BenchmarkMode : std::uint32_t { stereo = 0, aer = 1 };
