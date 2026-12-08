@@ -2762,8 +2762,10 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             }
             if (shared_stream) {
                 frame->previous_serial = frame->serial > 2 ? frame->serial - 2 : 0;
-                // Strict FSR retains its existing guides and queue waits.
-                if (!identity.strict) for (const auto& candidate : candidates) {
+                // Strict FSR (strict && !learn_from_order) retains its existing guides
+                // and queue waits; Hybrid (strict && learn_from_order) still needs the
+                // opposite-eye bridge so D3D12GuideComposer composes N->N-1->N-2.
+                if (!identity.strict || identity.learn_from_order) for (const auto& candidate : candidates) {
                     for (const auto& bridge : {candidate.frame, candidate.previous, candidate.older}) {
                         if (bridge && bridge->stream == chosen->stream &&
                             bridge->epoch == chosen->epoch && bridge->serial + 1 == chosen->serial &&

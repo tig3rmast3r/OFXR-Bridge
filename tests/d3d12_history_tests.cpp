@@ -4730,6 +4730,14 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
             strict_left->eyes[0]->motion_vectors.Get() == left->eyes[0]->motion_vectors.Get() &&
             strict_left->eyes[0]->previous_serial == left->eyes[0]->previous_serial,
         "R22 changed strict FSR guide identity, previous serial or motion snapshot");
+    xrfg::DlssReleasedEyeIdentity hybrid_identity{true, 733, left->eyes[0]->epoch};
+    hybrid_identity.learn_from_order = true;
+    const auto hybrid_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, left_release, right_release, hybrid_identity);
+    require(hybrid_left && hybrid_left->eyes[0] &&
+            hybrid_left->eyes[0]->bridge && hybrid_left->eyes[0]->bridge->serial == 5 &&
+            hybrid_left->eyes[0]->previous_serial == 4,
+        "Hybrid strict-identity shared stream did not retain opposite-eye bridge for guide composition");
     // The default resolver remains the V455 odd/even behavior, including its
     // refusal of this half-updated pair; this is what the FSR route still uses.
     require(!xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0),
