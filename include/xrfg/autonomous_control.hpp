@@ -421,6 +421,7 @@ std::string_view interface_eye_identity_text(const Snapshot&, std::uint64_t now_
 std::string_view interface_state_text(const Snapshot& value) noexcept;
 std::string_view interface_vectors_text(const Snapshot& value, std::uint64_t now_ms) noexcept;
 // Global settings are never redirected by the active game.
+std::uint32_t control_channel_abi() noexcept;
 std::filesystem::path global_configuration_path();
 std::filesystem::path common_folder();
 std::filesystem::path game_configuration_path(const std::filesystem::path& executable);

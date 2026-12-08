@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 127901;
+constexpr std::uint32_t kAbi = 128001;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -329,9 +329,16 @@ bool save(const Shared& shared, const Settings& value) {
 thread_local const std::filesystem::path* desktop_configuration{};
 std::filesystem::path process_profile;
 std::atomic_bool process_profile_bound{};
+std::wstring profile_key(const std::filesystem::path& file) {
+    auto value=file.lexically_normal().wstring();
+#ifdef _WIN32
+    for(auto& c:value)c=static_cast<wchar_t>(std::towlower(c));
+#endif
+    return value;
+}
 std::uint64_t path_identity(const std::filesystem::path& path) {
     std::uint64_t identity=14695981039346659037ULL;
-    for (const auto c:path.wstring()) {identity^=static_cast<std::uint64_t>(std::towlower(c));identity*=1099511628211ULL;}
+    for (const auto c:profile_key(path)) {identity^=static_cast<std::uint64_t>(c);identity*=1099511628211ULL;}
     return identity;
 }
 #ifdef _WIN32
@@ -389,46 +396,78 @@ class Channel {
 public:
     const bool global;
 #ifdef _WIN32
+    std::filesystem::path file_path;
+    std::wstring mapping_name;
     HANDLE mutex{};
     HANDLE mapping{};
     Shared* data{};
-    explicit Channel(const std::filesystem::path& file):global(same_profile_file(file,global_configuration_path())) {
-        // Profile identity is part of the mapping name, so fixture profiles
-        // and future concurrent candidates cannot modify the user's settings.
-        const auto identity=path_identity(file);
+    std::atomic<Shared*> published_data{};
+    bool connect_locked() {
+        if (data) return true;
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+            0, sizeof(Shared), mapping_name.c_str());
+        if (!mapping) return false;
+        auto* view = static_cast<Shared*>(MapViewOfFile(
+            mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
+        if (!view) {
+            CloseHandle(mapping);
+            mapping = nullptr;
+            return false;
+        }
+        if (view->magic != kMagic || view->abi != kAbi || view->bytes != sizeof(Shared)) {
+            // A same-name object with another ABI is never overwritten or kept pinned open.
+            if (view->magic != 0) {
+                UnmapViewOfFile(view);
+                CloseHandle(mapping);
+                mapping = nullptr;
+                return false;
+            }
+            auto initial = std::make_unique<Shared>();
+            initial->magic = kMagic;
+            initial->abi = kAbi;
+            initial->bytes = sizeof(Shared);
+            initial->snapshot.desired = load(file_path);
+            wcsncpy_s(initial->configuration_file, file_path.c_str(), _TRUNCATE);
+            *view = *initial;
+        }
+        data = view;
+        published_data.store(view, std::memory_order_release);
+        return true;
+    }
+    explicit Channel(const std::filesystem::path& file)
+        : global(same_profile_file(file, global_configuration_path())),
+          file_path(file) {
+        // Profile identity and ABI are part of the mapping name, so version switches
+        // never collide on an old-ABI section while the per-file mutex stays shared.
+        const auto identity = path_identity(file);
         const auto prefix = L"Local\\OFXRBridgeV667-" + std::to_wstring(identity);
+        mapping_name = prefix + L"-abi" + std::to_wstring(kAbi) + L"-control";
         mutex = CreateMutexW(nullptr, FALSE, (prefix + L"-mutex").c_str());
         if (!mutex) return;
         const DWORD waited = WaitForSingleObject(mutex, 2000);
         if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return;
-        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-            0, sizeof(Shared), (prefix + L"-control").c_str());
-        if (mapping) data = static_cast<Shared*>(MapViewOfFile(
-            mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
-        if (data && (data->magic != kMagic || data->abi != kAbi || data->bytes != sizeof(Shared))) {
-            // A same-name object with another ABI is never overwritten.
-            if (data->magic != 0) {
-                UnmapViewOfFile(data);
-                data = nullptr;
-            } else {
-                auto initial = std::make_unique<Shared>();
-                initial->magic = kMagic;
-                initial->abi = kAbi;
-                initial->bytes = sizeof(Shared);
-                initial->snapshot.desired = load(file);
-                wcsncpy_s(initial->configuration_file,file.c_str(),_TRUNCATE);
-                *data = *initial;
-            }
-        }
+        static_cast<void>(connect_locked());
         ReleaseMutex(mutex);
     }
     ~Channel() {
+        published_data.store(nullptr, std::memory_order_release);
         if (data) UnmapViewOfFile(data);
         if (mapping) CloseHandle(mapping);
         if (mutex) CloseHandle(mutex);
     }
+    Shared* view() const noexcept { return published_data.load(std::memory_order_acquire); }
     bool lock(unsigned milliseconds) {
-        if (!mutex || !data) return false;
+        if (!mutex) return false;
+        const DWORD waited = WaitForSingleObject(mutex, milliseconds);
+        if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) return false;
+        if (!data && !connect_locked()) {
+            ReleaseMutex(mutex);
+            return false;
+        }
+        return true;
+    }
+    bool lock_file(unsigned milliseconds) {
+        if (!mutex) return false;
         const DWORD waited = WaitForSingleObject(mutex, milliseconds);
         return waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
     }
@@ -438,7 +477,9 @@ public:
     Shared storage{};
     explicit Channel(const std::filesystem::path& file):global(same_profile_file(file,global_configuration_path())) { storage.magic=kMagic;storage.abi=kAbi;storage.bytes=sizeof(Shared);storage.snapshot.desired=load(file);std::wcsncpy(storage.configuration_file,file.wstring().c_str(),32767); }
     Shared* data{&storage};
+    Shared* view() const noexcept { return data; }
     bool lock(unsigned) { mutex.lock(); return true; }
+    bool lock_file(unsigned) { mutex.lock(); return true; }
     void unlock() { mutex.unlock(); }
 #endif
 };
@@ -451,9 +492,9 @@ Channel& profile_channel(const std::filesystem::path& file) {
     if(process_profile_bound.load(std::memory_order_acquire) && same_profile_file(file,process_profile))
         return runtime_channel();
     static auto* mutex=new std::mutex;
-    static auto* instances=new std::map<std::filesystem::path,std::unique_ptr<Channel>>;
+    static auto* instances=new std::map<std::wstring,std::unique_ptr<Channel>>;
     std::scoped_lock lock(*mutex);
-    auto& instance=(*instances)[file];if(!instance)instance=std::make_unique<Channel>(file);
+    auto& instance=(*instances)[profile_key(file)];if(!instance)instance=std::make_unique<Channel>(file);
     return *instance;
 }
 Channel& channel() {
@@ -465,6 +506,12 @@ struct Lock {
     bool acquired;
     explicit Lock(Channel& value, unsigned milliseconds = 0) : owner(value), acquired(value.lock(milliseconds)) {}
     ~Lock() { if (acquired) owner.unlock(); }
+};
+struct FileLock {
+    Channel& owner;
+    bool acquired;
+    explicit FileLock(Channel& value, unsigned milliseconds = 0) : owner(value), acquired(value.lock_file(milliseconds)) {}
+    ~FileLock() { if (acquired) owner.unlock(); }
 };
 Channel& keybind_channel() {static Channel value(global_configuration_path());return value;}
 std::optional<bool> global_advanced_mode(unsigned wait_ms=0) noexcept {
@@ -853,6 +900,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     return output.str();
 }
 
+std::uint32_t control_channel_abi() noexcept { return kAbi; }
 std::filesystem::path global_configuration_path() {
 #ifdef _WIN32
     std::vector<wchar_t> override_directory(32768);
@@ -894,15 +942,6 @@ ScopedConfigurationSelection::ScopedConfigurationSelection(const std::filesystem
     :previous_(desktop_configuration) {desktop_configuration=&file;}
 ScopedConfigurationSelection::~ScopedConfigurationSelection() {desktop_configuration=previous_;}
 void ScopedConfigurationSelection::select(const std::filesystem::path& file) noexcept {desktop_configuration=&file;}
-namespace {
-std::wstring profile_key(const std::filesystem::path& file) {
-    auto value=file.lexically_normal().wstring();
-#ifdef _WIN32
-    for(auto& c:value)c=static_cast<wchar_t>(std::towlower(c));
-#endif
-    return value;
-}
-}
 bool same_profile_file(const std::filesystem::path& a,const std::filesystem::path& b) {
     return profile_key(a)==profile_key(b);
 }
@@ -992,7 +1031,7 @@ bool reset_to_defaults() noexcept {
 }
 
 bool write_configuration_sections(const std::filesystem::path& path, std::string_view sections) noexcept {
-    try { auto& c=profile_channel(path);Lock lock(c,2000);return lock.acquired && save_sections(path,sections); }
+    try { auto& c=profile_channel(path);FileLock lock(c,2000);return lock.acquired && save_sections(path,sections); }
     catch (...) { return false; }
 }
 bool set_configuration_key(const std::filesystem::path& path, std::string_view section,
@@ -1000,7 +1039,7 @@ bool set_configuration_key(const std::filesystem::path& path, std::string_view s
     try {
         if (trim(section).empty() || trim(key).empty()) return false;
         auto& c = profile_channel(path);
-        Lock lock(c, 2000);
+        FileLock lock(c, 2000);
         if (!lock.acquired) return false;
         return write_text_atomic(path, update_section_key(configuration_text(path), section, key, value));
     } catch (...) { return false; }
@@ -1058,7 +1097,11 @@ Snapshot snapshot() noexcept {
         thread_local Snapshot last_good{};
         thread_local Channel* last_channel{};
         thread_local std::uint64_t checked_revision{};
-        if(last_channel!=&connection) {last_good={load(connection.data ? std::filesystem::path(connection.data->configuration_file) : global_configuration_path()),1,{},false};last_channel=&connection;checked_revision=0;}
+        if(last_channel!=&connection) {
+            auto* view=connection.view();
+            last_good={load(view ? std::filesystem::path(view->configuration_file) : global_configuration_path()),1,{},false};
+            last_channel=&connection;checked_revision=0;
+        }
         Lock lock(connection);
         if (lock.acquired) {
             auto& shared=connection.data->snapshot;
@@ -1097,7 +1140,6 @@ Snapshot snapshot() noexcept {
 bool request(Settings desired) noexcept {
     try {
         auto& connection = channel();
-        if(!connection.data)return false;
         if(!connection.global) {const auto advanced=global_advanced_mode(2000);if(!advanced)return false;desired.advanced_mode=*advanced;}
         desired = sanitize(desired);
         Lock lock(connection, 2000);
@@ -1169,7 +1211,6 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
 
 static bool request_changes(Channel& connection, const Settings& base, const Settings& desired) noexcept {
     try {
-        if(!connection.data)return false;
         const bool global=connection.global;
         const auto advanced=global?std::optional<bool>{}:global_advanced_mode(2000);
         if(!global && !advanced)return false;
@@ -1843,7 +1884,8 @@ void tick_benchmark(std::uint64_t now) noexcept {
 std::uint64_t take_benchmark_memory_request() noexcept {
     try {
         auto& c=channel();
-        if(!c.data || !std::atomic_ref<std::uint64_t>(c.data->benchmark_memory_request).load(std::memory_order_acquire))return 0;
+        auto* view=c.view();
+        if(!view || !std::atomic_ref<std::uint64_t>(view->benchmark_memory_request).load(std::memory_order_acquire))return 0;
         Lock lock(c);if(!lock.acquired)return 0;
         const auto& b=c.data->snapshot.benchmark;
         if(!benchmark_active(b) || b.game_pid!=GetCurrentProcessId())return 0;
@@ -1947,19 +1989,19 @@ void report_overlay_limit(OverlaySwapchain surface, bool refused) noexcept {
 }
 void set_interface_visible(InterfaceSurface surface, bool visible) noexcept {
     try {
-        auto& c = channel(); if (!c.data) return;
+        auto& c = channel(); auto* view = c.view(); if (!view) return;
         const auto index = static_cast<unsigned>(surface); if (index > 3) return;
-        std::atomic_ref<std::uint64_t>(c.data->visible_until_ms[index]).store(
+        std::atomic_ref<std::uint64_t>(view->visible_until_ms[index]).store(
             visible ? GetTickCount64() + 1000 : 0, std::memory_order_release);
     } catch (...) {}
 }
 bool interface_telemetry_requested() noexcept {
     try {
-        auto& c = channel(); if (!c.data) return false;
+        auto& c = channel(); auto* view = c.view(); if (!view) return false;
         // CSV samples need the same metrics with F9 and both menus off.
         const auto now = GetTickCount64();
-        if(std::atomic_ref<std::uint64_t>(c.data->benchmark_metrics_until_ms).load(std::memory_order_acquire)>now)return true;
-        for (auto& deadline : c.data->visible_until_ms)
+        if(std::atomic_ref<std::uint64_t>(view->benchmark_metrics_until_ms).load(std::memory_order_acquire)>now)return true;
+        for (auto& deadline : view->visible_until_ms)
             if (std::atomic_ref<std::uint64_t>(deadline).load(std::memory_order_acquire) > now) return true;
     } catch (...) {}
     return false;

@@ -2,6 +2,7 @@
 #include "xrfg/desktop_profiles.hpp"
 #include "xrfg/benchmark_suite.hpp"
 #include <windows.h>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -34,6 +35,17 @@ int child(const std::filesystem::path& game,const std::wstring& mode,const std::
         HANDLE ready=OpenEventW(EVENT_MODIFY_STATE,FALSE,(event+L"-ready").c_str());
         HANDLE go=OpenEventW(SYNCHRONIZE,FALSE,(event+L"-go").c_str());SetEvent(ready);
         check(WaitForSingleObject(go,5000)==WAIT_OBJECT_0,"failure child rendezvous");CloseHandle(ready);CloseHandle(go);return 0;
+    }
+    if(mode==L"cross") {
+        check(a::initialize_game_configuration(game),"initialize game despite lingering legacy mapping");
+        check(a::configuration_path()==a::game_configuration_path(game),"cross-version child bound to own profile");
+        auto edit=a::snapshot().desired;edit.nr_intensity=.75F;
+        check(a::request(edit),"cross-version child can save to ABI-scoped channel");
+        HANDLE ready=OpenEventW(EVENT_MODIFY_STATE,FALSE,(event+L"-ready").c_str());
+        HANDLE go=OpenEventW(SYNCHRONIZE,FALSE,(event+L"-go").c_str());
+        check(ready && go,"open cross child rendezvous");SetEvent(ready);
+        check(WaitForSingleObject(go,5000)==WAIT_OBJECT_0,"continue cross child");
+        CloseHandle(ready);CloseHandle(go);return 0;
     }
     check(a::initialize_game_configuration(game),"initialize game before startup choices");
     const auto first=a::snapshot().desired;
@@ -184,6 +196,54 @@ int wmain(int argc,wchar_t** argv) {
         check(a::parse_settings("[ofxr]\nframe_generation=1\n").motion_vectors==1,"basic mode retains FSR native guides");
         check(a::parse_settings("[ofxr]\nframe_generation=3\n").motion_vectors==1,"basic mode retains Hybrid native guides");
         check(a::parse_settings("[ofxr]\nbenchmark_csv=0\n").benchmark_csv,"benchmark CSV cannot be disabled");
+        // Verify ABI-scoped channel isolation and non-leaking mismatch recovery:
+        // a lingering old-version mapping at the legacy unversioned name must not
+        // block a new version's game initialization, and a mismatched mapping on
+        // the current ABI name must not stay pinned open after its owner exits.
+        {
+            const auto hash_path=[](const std::filesystem::path& p){
+                auto norm=p.lexically_normal().wstring();
+                for(auto& ch:norm)ch=static_cast<wchar_t>(std::towlower(ch));
+                std::uint64_t id=14695981039346659037ULL;
+                for(const auto ch:norm){id^=static_cast<std::uint64_t>(ch);id*=1099511628211ULL;}
+                return id;
+            };
+            const auto foreign_game=a::game_configuration_path(L"CrossVersion.exe");
+            const auto legacy_name=L"Local\\OFXRBridgeV667-"+std::to_wstring(hash_path(foreign_game))+L"-control";
+            HANDLE legacy_map=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,4096,legacy_name.c_str());
+            check(legacy_map!=nullptr,"create simulated legacy-ABI mapping");
+            auto* legacy_words=static_cast<std::uint32_t*>(MapViewOfFile(legacy_map,FILE_MAP_ALL_ACCESS,0,0,4096));
+            check(legacy_words!=nullptr,"map simulated legacy-ABI view");
+            legacy_words[0]=0x41465952u; legacy_words[1]=99401u; legacy_words[2]=4096u;
+            {Child cross(executable,L"CrossVersion.exe",L"cross",suffix+L"-cross");cross.finish();}
+            UnmapViewOfFile(legacy_words);
+            CloseHandle(legacy_map);
+
+            const auto poison_file=a::game_configuration_path(L"Poisoned.exe");
+            {std::ofstream f(poison_file);f<<"[ofxr]\nbackend=2\n";}
+            const auto current_name=L"Local\\OFXRBridgeV667-"+std::to_wstring(hash_path(poison_file))+
+                L"-abi"+std::to_wstring(a::control_channel_abi())+L"-control";
+            HANDLE poison_map=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,4096,current_name.c_str());
+            check(poison_map!=nullptr,"create mismatched-header mapping");
+            auto* poison_words=static_cast<std::uint32_t*>(MapViewOfFile(poison_map,FILE_MAP_ALL_ACCESS,0,0,4096));
+            check(poison_words!=nullptr,"map mismatched-header view");
+            poison_words[0]=0x41465952u; poison_words[1]=1u; poison_words[2]=4096u;
+            {
+                a::ScopedConfigurationSelection selected(poison_file);
+                auto edit=a::Settings{}; edit.nr_intensity=0.8F;
+                check(!a::request(edit),"request rejects foreign-header mapping instead of overwriting it");
+            }
+            UnmapViewOfFile(poison_words);
+            CloseHandle(poison_map);
+            // If Channel leaked mapping open on mismatch, the poisoned kernel section
+            // would still be alive here and the next request would keep failing.
+            {
+                a::ScopedConfigurationSelection selected(poison_file);
+                auto edit=a::snapshot().desired; edit.nr_intensity=0.8F;
+                check(a::request(edit),"channel self-heals once foreign mapping owner closes");
+                check(a::snapshot().desired.nr_intensity==0.8F,"reconnected channel serves live settings");
+            }
+        }
         std::filesystem::remove_all(root);
         std::cout<<"Game inheritance, two-process isolation, discovery, factory reset, global independence and basic-mode checks passed\n";
         return 0;
