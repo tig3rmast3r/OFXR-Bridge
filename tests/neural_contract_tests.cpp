@@ -6,6 +6,7 @@
 #include "NrForwarderContract.h"
 #include "NrRetirementCadence.h"
 #include <cstdio>
+#include <vector>
 
 int main() {
     unsigned checks=0,failures=0;
@@ -86,8 +87,33 @@ int main() {
     check(DetectSbsAtlasSubrectEye(drsPooled)==-1&&ResolveNrFoveatedEye(drsPooled,1)==1,
         "single-eye DRS pooled texture preserves right explicit eye");
     // Fallback chain when SBS and explicit eye are absent
-    check(ResolveNrFoveatedEye({},-1,1)==1&&ResolveNrFoveatedEye({},-1,-1)==0,
-        "fallback mapped eye used before defaulting to eye 0");
+    check(ResolveNrFoveatedEye({},-1,1)==1&&ResolveNrFoveatedEye({},-1,-1)==0&&
+          ResolveNrFoveatedEye({},-1,-1,-1)==-1,
+        "fallback mapped eye used before defaulting to eye 0 or unresolved -1");
+    // Auto-eye slot pairing for dual-handle non-SBS Native Stereo (e.g. RE4 / UEVR FF7)
+    {
+        int nextAutoEye = 0;
+        std::vector<NrAutoEyeSlotEntry> live;
+        const int h8Eye = PickNrAutoEyeSlot(live, 8u, 1634u, 1759u, nextAutoEye);
+        live.push_back({8u, h8Eye, 1634u, 1759u});
+        const int h10Eye = PickNrAutoEyeSlot(live, 10u, 1634u, 1759u, nextAutoEye);
+        live.push_back({10u, h10Eye, 1634u, 1759u});
+        check(h8Eye == 0 && h10Eye == 1,
+            "dual-handle non-SBS NR auto-slot pairs first handle to Eye 0 and sibling to Eye 1");
+        // Replacing handle 8 while handle 10 remains on Eye 1 must reclaim Eye 0
+        live.erase(live.begin());
+        const int h16Eye = PickNrAutoEyeSlot(live, 16u, 1634u, 1759u, nextAutoEye);
+        check(h16Eye == 0,
+            "replacing left handle while right handle stays active reclaims Eye 0");
+        // Post-tonemap synthetic handles and different resolutions do not block Eye 0
+        std::vector<NrAutoEyeSlotEntry> otherStage{
+            {0xF0000001u, 0, 1634u, 1759u},
+            {10u, 0, 2451u, 2639u},
+        };
+        const int freshEye = PickNrAutoEyeSlot(otherStage, 12u, 1552u, 1671u, nextAutoEye);
+        check(freshEye == 0,
+            "post-tonemap handles and mismatched resolutions do not collide with auto-slot pairing");
+    }
     // Post-tonemap SBS split detection (DI2 Native Stereo 8248x3304 & RoN Pimax 9768x4820)
     check(ShouldSplitPostTonemapSbs(-1,8248,3304)&&ShouldSplitPostTonemapSbs(-1,9768,4820),
         "double-wide SBS swapchains split into independent per-eye post-tonemap passes");

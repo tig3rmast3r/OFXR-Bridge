@@ -278,6 +278,22 @@ void test_single_handle_foveated_eye_alternation() {
     xrfg::foveated::erase_stream_eye(kNativeStreamB);
     xrfg::foveated::erase_stream_eye(kDualLeft);
     xrfg::foveated::erase_stream_eye(kDualRight);
+
+    // Recreated dual-handle pair (e.g. RE4 handles 8/10 after 4/6 retired):
+    // frame 1 of the first new handle must NOT misfire 1-handle AFR before its
+    // own stream reaches 8 evaluations.
+    constexpr std::uint64_t kRecreatedLeft = 0x5245465700000030ULL;
+    constexpr std::uint64_t kRecreatedRight = 0x5245465700000031ULL;
+    xrfg::foveated::erase_stream_eye(kRecreatedLeft);
+    xrfg::foveated::erase_stream_eye(kRecreatedRight);
+    xrfg::foveated::note_dlss_stream_eval(kRecreatedLeft);
+    check(xrfg::foveated::lookup_stream_eye(kRecreatedLeft, true) == -1,
+        "newly created dual-handle left stream does not misfire 1-handle AFR on frame 1");
+    xrfg::foveated::note_dlss_stream_eval(kRecreatedRight);
+    check(xrfg::foveated::lookup_stream_eye(kRecreatedRight, true) == -1,
+        "recreated dual-handle right stream stays unresolved for auto-slot pairing");
+    xrfg::foveated::erase_stream_eye(kRecreatedLeft);
+    xrfg::foveated::erase_stream_eye(kRecreatedRight);
 }
 
 }  // namespace

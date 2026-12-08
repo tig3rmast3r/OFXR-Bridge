@@ -200,6 +200,7 @@ struct StreamEyeRegistry {
     // can predict the *next* eye (1 - last_released_eye) without ever touching
     // multi-handle Native Stereo titles (e.g. RE3, Stellar Blade / UEVR).
     std::unordered_map<std::uint64_t, std::uint64_t> recent_eval_ms;
+    std::unordered_map<std::uint64_t, std::uint64_t> stream_eval_counts;
     std::uint64_t eval_count{};
     std::uint64_t last_eval_stream{};
     int last_released_eye{-1};
@@ -220,11 +221,13 @@ inline void note_dlss_stream_eval(std::uint64_t stream) noexcept {
     const std::uint64_t now = GetTickCount64();
     std::scoped_lock lock(r.mutex);
     r.recent_eval_ms[stream] = now;
+    ++r.stream_eval_counts[stream];
     r.last_eval_stream = stream;
     ++r.eval_count;
     // Prune streams idle for > 2000 ms so a replaced stream doesn't linger.
     for (auto it = r.recent_eval_ms.begin(); it != r.recent_eval_ms.end();) {
         if (now >= it->second && (now - it->second) > 2000u) {
+            r.stream_eval_counts.erase(it->first);
             it = r.recent_eval_ms.erase(it);
         } else {
             ++it;
@@ -261,6 +264,7 @@ inline void erase_stream_eye(std::uint64_t stream) noexcept {
     std::scoped_lock lock(r.mutex);
     r.exact_stream_eye_mask.erase(stream);
     r.recent_eval_ms.erase(stream);
+    r.stream_eval_counts.erase(stream);
     if (r.last_eval_stream == stream) r.last_eval_stream = 0u;
 }
 
@@ -275,15 +279,20 @@ inline void erase_stream_eye(std::uint64_t stream) noexcept {
         shared_exact = (it->second == 3u);
     }
     // Single-handle stereo fallback (e.g. REFramework / RE9 alternating eyes on one handle):
-    // only engages when exactly 1 active DLSS stream exists (or this stream was explicitly
-    // observed on both eyes) AND OpenXR has released both eye 0 and eye 1.
+    // only engages when exactly 1 active DLSS stream exists (and this specific stream
+    // has been evaluated >= 8 times, preventing a newly recreated dual-handle pair from
+    // firing on its first handle before the sibling handle runs) or when this stream
+    // was explicitly observed on both eyes, AND OpenXR has released both eye 0 and eye 1.
     // After eye E finishes releasing, the *next* evaluation is (1 - E) (un-inverted).
     // If two evaluations occur before the next release, flip from the previous predicted eye.
+    const auto stream_eval_it = r.stream_eval_counts.find(stream);
+    const std::uint64_t this_stream_evals =
+        (stream_eval_it != r.stream_eval_counts.end()) ? stream_eval_it->second : 0u;
     if (allow_single_stream_afr && r.released_eye_mask == 3u &&
         (r.last_released_eye == 0 || r.last_released_eye == 1) &&
         (shared_exact || (r.recent_eval_ms.size() == 1u &&
                           r.recent_eval_ms.find(stream) != r.recent_eval_ms.end() &&
-                          r.eval_count >= 8u))) {
+                          this_stream_evals >= 8u))) {
         int next_eye = 1 - r.last_released_eye;
         if (r.release_seq == r.last_predicted_release_seq &&
             (r.last_predicted_eye == 0 || r.last_predicted_eye == 1)) {

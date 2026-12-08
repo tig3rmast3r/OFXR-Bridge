@@ -1482,13 +1482,32 @@ template<UINT slot> int foveated_ngx_evaluate(ID3D12GraphicsCommandList* list,
 template<UINT slot> int foveated_ngx_release(NVSDK_NGX_Handle* handle) {
     return static_cast<int>(state().modules[slot].release(handle));
 }
+// Resolves the DLSS stream eye hint once per evaluation so before_sr,
+// Foveated DLSS, and after_sr all share the same physical eye without calling
+// stateful single-stream AFR prediction multiple times on the same frame.
+int resolve_eval_stream_eye(
+    std::uint64_t primary_stream,
+    std::uint64_t fallback_stream = 0u,
+    std::uint64_t note_stream = 0u) noexcept {
+    const std::uint64_t effective_note = note_stream ? note_stream : (primary_stream ? primary_stream : fallback_stream);
+    if (effective_note) {
+        foveated::note_dlss_stream_eval(effective_note);
+    }
+    const bool allow_afr = !native_ingress::luke_detected();
+    int eye = primary_stream ? foveated::lookup_stream_eye(primary_stream, allow_afr) : -1;
+    if (eye < 0 && fallback_stream && fallback_stream != primary_stream) {
+        eye = foveated::lookup_stream_eye(fallback_stream, allow_afr);
+    }
+    return eye;
+}
 template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* h, const Feature& meta, const NVSDK_NGX_Parameter* p,
-    NVSDK_NGX_Result& out_result, std::uint64_t fallback_eye_stream = 0u) noexcept {
+    NVSDK_NGX_Result& out_result, std::uint64_t fallback_eye_stream = 0u,
+    int pre_resolved_eye = -2) noexcept {
     const bool foveated_eligible =
         meta.type == NVSDK_NGX_Feature_SuperSampling || meta.type == NVSDK_NGX_Feature_RayReconstruction;
     const std::uint64_t eye_stream = fallback_eye_stream ? fallback_eye_stream : reinterpret_cast<std::uint64_t>(h);
-    if (foveated_eligible && eye_stream) {
+    if (pre_resolved_eye == -2 && foveated_eligible && eye_stream) {
         foveated::note_dlss_stream_eval(eye_stream);
     }
     if (!foveated::is_enabled()) return false;
@@ -1509,9 +1528,12 @@ template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
     info.out_height = meta.out_height;
     info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
     info.luke_detected = native_ingress::luke_detected();
-    int eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h), !info.luke_detected) : -1;
-    if (eye_hint < 0 && fallback_eye_stream) {
-        eye_hint = foveated::lookup_stream_eye(fallback_eye_stream, !info.luke_detected);
+    int eye_hint = pre_resolved_eye;
+    if (eye_hint == -2) {
+        eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h), !info.luke_detected) : -1;
+        if (eye_hint < 0 && fallback_eye_stream) {
+            eye_hint = foveated::lookup_stream_eye(fallback_eye_stream, !info.luke_detected);
+        }
     }
     info.eye_hint = eye_hint;
     if (info.luke_detected) {
@@ -1958,19 +1980,22 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         if((sr && witness && scope.public_guide_parent()) || passthrough.active()) {
             const std::uint64_t fallback_stream = passthrough.active()
                 ? OptiscalerEvaluationScope::active_outer_stream() : 0u;
-            int nr_eye=foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
-            if(nr_eye<0 && fallback_stream)
-                nr_eye=foveated::lookup_stream_eye(fallback_stream);
             const bool run_native_effects = !replacement.active() || passthrough.active();
-            try {if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),nr_eye);}
+            const int eval_eye = run_native_effects
+                ? resolve_eval_stream_eye(
+                      reinterpret_cast<std::uintptr_t>(h),
+                      fallback_stream,
+                      fallback_stream ? fallback_stream : reinterpret_cast<std::uintptr_t>(h))
+                : -1;
+            try {if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_pre_sr_exception");}
             NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
-            if(!(run_native_effects && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,fallback_stream))) {
+            if(!(run_native_effects && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,fallback_stream,eval_eye))) {
                 FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,run_native_effects);
                 result=forward_public();
             } else {invocation_camera.finish_public(result);result=gta_final.complete(result);}
             report_replacement(result);
-            if(NVSDK_NGX_SUCCEED(result))try {if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),nr_eye);}
+            if(NVSDK_NGX_SUCCEED(result))try {if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_completion_exception");}
             if(gta_enhanced_process())GtaFinalColorScope::native_complete(evaluation_metadata,
                 native_list_identity.Get(),native_device_identity.Get(),list,p,
@@ -2043,6 +2068,13 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Depth) != nullptr);
     std::shared_ptr<const DlssMotionVectorFrame> frame;
     bool public_transaction{};
+    const bool run_native_effects = sr && !delegate_nr && !replacement.active();
+    const int eval_eye = run_native_effects
+        ? resolve_eval_stream_eye(
+              guide_stream,
+              reinterpret_cast<std::uintptr_t>(h),
+              guide_stream ? guide_stream : reinterpret_cast<std::uintptr_t>(h))
+        : -1;
     if(sr)try {
         if(kcd_production)public_transaction=invocation_camera.consume_public_frame(production_sequence,
             native_list_identity.Get(),native_device_identity.Get(),public_production,frame,list,h,p,evaluation_metadata);
@@ -2051,24 +2083,20 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         if(!public_transaction&&(!logical_production || production_sequence))frame=capture(list,h,p,production_sequence,guide_stream,
             kcd_production?&invocation_camera:nullptr,public_production,nullptr,nullptr,nullptr,
             (original_public||replacement.outermost())?1U:0U);
-        const int nr_eye_stream=foveated::lookup_stream_eye(guide_stream);
-        const int nr_eye=(nr_eye_stream==0||nr_eye_stream==1)?nr_eye_stream:foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
-        if(!delegate_nr&&!replacement.active())neural_rendering::before_sr(identity,list,p,queue.Get(),nr_eye);
+        if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);
     }catch(...){log("native_pre_sr_exception");}
     if(original_public&&gta_enhanced_process())
         GtaFinalColorScope::record(evaluation_metadata,native_list_identity.Get(),native_device_identity.Get(),frame,hdr,
             NVSDK_NGX_Result_Success,scope.can_complete());
     NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
-    const bool foveated_slot = sr && !replacement.active() && !delegate_nr && (witness || !native_available);
-    if(!(foveated_slot && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result))) {
+    const bool foveated_slot = run_native_effects && (witness || !native_available);
+    if(!(foveated_slot && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,0u,eval_eye))) {
         FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,foveated_slot);
         result=forward();
     } else result=outlaws_invocation.complete(result);
     report_replacement(result);
     if(sr&&NVSDK_NGX_SUCCEED(result))try {
-        const int nr_eye_stream=foveated::lookup_stream_eye(guide_stream);
-        const int nr_eye=(nr_eye_stream==0||nr_eye_stream==1)?nr_eye_stream:foveated::lookup_stream_eye(reinterpret_cast<std::uintptr_t>(h));
-        if(!delegate_nr&&!replacement.active())neural_rendering::after_sr(identity,list,p,queue.Get(),nr_eye);
+        if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);
         // GTA's enclosing final-caller scope marks after wrapper composition.
         if(scope.can_complete()&&replacement.completed()&&!public_transaction&&!outlaws_family&&
             !(original_public&&gta_enhanced_process())) {

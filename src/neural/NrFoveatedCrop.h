@@ -55,16 +55,18 @@ struct NrFoveatedSubrectEyeInputs {
 // 1) Double-wide SBS atlas subrect offset (authoritative even when a game swaps
 //    NGX handles between eyes mid-session).
 // 2) Explicit caller eye hint (from Post-Tonemap OpenXR eye or NGX stream_eye registry).
-// 3) Fallback stream-eye lookup, defaulting to Left (0).
+// 3) Fallback stream-eye lookup, defaulting to unresolvedFallback (0 by default,
+//    or -1 when the caller follows up with PickNrAutoEyeSlot).
 [[nodiscard]] inline int ResolveNrFoveatedEye(
     const NrFoveatedSubrectEyeInputs& subrects,
     int explicitEye,
-    int fallbackMappedEye = -1) noexcept {
+    int fallbackMappedEye = -1,
+    int unresolvedFallback = 0) noexcept {
     const int sbsEye = DetectSbsAtlasSubrectEye(subrects);
     if (sbsEye == 0 || sbsEye == 1) return sbsEye;
     if (explicitEye == 0 || explicitEye == 1) return explicitEye;
     if (fallbackMappedEye == 0 || fallbackMappedEye == 1) return fallbackMappedEye;
-    return 0;
+    return (unresolvedFallback == 0 || unresolvedFallback == 1) ? unresolvedFallback : -1;
 }
 
 // Returns true when an OpenXR swapchain with unknown single-eye identity is a
@@ -84,6 +86,49 @@ inline constexpr unsigned int kPostTonemapHandleBase = 0xF0000000u;
 
 [[nodiscard]] inline bool IsPostTonemapHandleId(unsigned int handleId) noexcept {
     return handleId >= kPostTonemapHandleBase;
+}
+
+struct NrAutoEyeSlotEntry {
+    unsigned int handleId{};
+    int eye{-1};
+    unsigned int fullW{};
+    unsigned int fullH{};
+};
+
+// Chooses an eye slot (0 = Left, 1 = Right) for a newly observed non-SBS NR
+// handle when neither SBS subrect offsets nor OpenXR exact stream-eye matching
+// supplied an eye (e.g. dual-handle Native Stereo games such as RE4 / UEVR FF7
+// rendering separate per-eye intermediate textures at subrect (0, 0)).
+// Mirrors xrfg::foveated::common::pick_auto_eye_slot so Foveated NR and
+// Foveated DLSS always pair sibling handles onto opposite eyes.
+template <typename Entries>
+[[nodiscard]] inline int PickNrAutoEyeSlot(
+    const Entries& entries,
+    unsigned int handleId,
+    unsigned int fullW,
+    unsigned int fullH,
+    int& nextAutoEye) noexcept {
+    bool eye0Used = false;
+    bool eye1Used = false;
+    for (const auto& entry : entries) {
+        if (entry.handleId == handleId) continue;
+        if (IsPostTonemapHandleId(entry.handleId)) continue;
+        if (entry.fullW != fullW || entry.fullH != fullH) continue;
+        if (entry.eye == 0) eye0Used = true;
+        else if (entry.eye == 1) eye1Used = true;
+    }
+    int chosen = 0;
+    if (!eye0Used && eye1Used) {
+        chosen = 0;
+    } else if (eye0Used && !eye1Used) {
+        chosen = 1;
+    } else if (!eye0Used && !eye1Used) {
+        chosen = 0;
+    } else {
+        chosen = nextAutoEye & 1;
+    }
+    nextAutoEye = (chosen + 1) & 1;
+    return chosen;
 }
 
 // Compute shader CompareSplit for VR Side-by-side (mode 1) or Wipe (mode 2),

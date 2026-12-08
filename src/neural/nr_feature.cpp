@@ -208,10 +208,13 @@ struct NrPerHandle : NrModelFeature
     // Pre-SR Color is not necessarily UAV-capable. Resolve there and copy back only the active rect.
     ID3D12Resource* resolveCopy = nullptr;
     ID3D12Resource* foveaFeatherCopy = nullptr;
-    unsigned int foveaLockedX = 0;
-    unsigned int foveaLockedY = 0;
-    bool foveaLockedValid = false;
+    std::array<unsigned int, 2> foveaLockedX{};
+    std::array<unsigned int, 2> foveaLockedY{};
+    std::array<bool, 2> foveaLockedValid{};
     int foveaLastEye = -1;
+    int foveaAutoEye = -1;
+    unsigned int foveaAutoW = 0;
+    unsigned int foveaAutoH = 0;
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
@@ -280,6 +283,7 @@ struct NrPerHandle : NrModelFeature
 NrRuntime g_runtime;
 int g_capabilityFloatSlot = -1;
 std::unordered_map<unsigned int, NrPerHandle> g_nrByHandle;
+int g_nrNextAutoEye = 0;
 std::uint64_t g_successfulEvaluations = 0;
 std::atomic_bool g_postTonemapActive{false};
 std::atomic_bool g_nrEnabledFlag{false};
@@ -1078,6 +1082,41 @@ struct NrFoveatedCropPlan {
     bool elliptical{true};
 };
 
+int ResolveNrHandleEye(
+    NrPerHandle& nr,
+    unsigned int sourceHandleId,
+    unsigned int fullW,
+    unsigned int fullH,
+    const DlssNr::NrFoveatedSubrectEyeInputs& eyeInputs,
+    int explicitEye) noexcept {
+    const int directEye = DlssNr::ResolveNrFoveatedEye(
+        eyeInputs, explicitEye, xrfg::foveated::lookup_stream_eye(sourceHandleId), -1);
+    if (directEye == 0 || directEye == 1) {
+        nr.foveaAutoEye = directEye;
+        nr.foveaAutoW = fullW;
+        nr.foveaAutoH = fullH;
+        return directEye;
+    }
+    if ((nr.foveaAutoEye == 0 || nr.foveaAutoEye == 1) &&
+        nr.foveaAutoW == fullW && nr.foveaAutoH == fullH) {
+        return nr.foveaAutoEye;
+    }
+    std::vector<DlssNr::NrAutoEyeSlotEntry> entries;
+    entries.reserve(g_nrByHandle.size());
+    for (const auto& [otherId, otherNr] : g_nrByHandle) {
+        if (otherId == sourceHandleId || DlssNr::IsPostTonemapHandleId(otherId)) continue;
+        const int otherEye = (otherNr.foveaLastEye == 0 || otherNr.foveaLastEye == 1)
+            ? otherNr.foveaLastEye : otherNr.foveaAutoEye;
+        if (otherEye != 0 && otherEye != 1) continue;
+        entries.push_back({otherId, otherEye, otherNr.foveaAutoW, otherNr.foveaAutoH});
+    }
+    const int chosen = DlssNr::PickNrAutoEyeSlot(entries, sourceHandleId, fullW, fullH, g_nrNextAutoEye);
+    nr.foveaAutoEye = chosen;
+    nr.foveaAutoW = fullW;
+    nr.foveaAutoH = fullH;
+    return chosen;
+}
+
 NrFoveatedCropPlan ComputeNrFoveatedCrop(
     NrPerHandle& nr,
     const NrConfiguration& cfg,
@@ -1088,7 +1127,7 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     NrFoveatedCropPlan plan{};
     if (!cfg.DlssNrFoveated.value_or_default() ||
         fullW < 512u || fullH < 512u || fullW >= fullH * 2u) {
-        nr.foveaLockedValid = false;
+        nr.foveaLockedValid = {false, false};
         nr.foveaLastEye = -1;
         return plan;
     }
@@ -1099,7 +1138,6 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
         eye = (mapped == 1) ? 1 : 0;
     }
     if (nr.foveaLastEye != eye) {
-        nr.foveaLockedValid = false;
         if (nr.foveaLastEye != -1) nr.reset = true;
         nr.foveaLastEye = eye;
     }
@@ -1131,7 +1169,7 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     cw = std::clamp((cw + 8u) & ~15u, 256u, fullW);
     ch = std::clamp((ch + 8u) & ~15u, 256u, fullH);
     if (cw >= (fullW * 9u) / 10u && ch >= (fullH * 9u) / 10u) {
-        nr.foveaLockedValid = false;
+        nr.foveaLockedValid = {false, false};
         nr.foveaLastEye = -1;
         return plan;
     }
@@ -1143,23 +1181,25 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
     if (cx + cw > fullW) cx = fullW - cw;
     if (cy + ch > fullH) cy = fullH - ch;
 
-    // 64 px hysteresis deadzone preserves NR temporal history during eye-tracker micro-jitter
-    // while following genuine gaze saccades.
-    if (nr.foveaLockedValid &&
-        nr.foveaLockedX + cw <= fullW && nr.foveaLockedY + ch <= fullH) {
-        const unsigned int dx = (cx > nr.foveaLockedX) ? (cx - nr.foveaLockedX) : (nr.foveaLockedX - cx);
-        const unsigned int dy = (cy > nr.foveaLockedY) ? (cy - nr.foveaLockedY) : (nr.foveaLockedY - cy);
+    // 64 px hysteresis deadzone (tracked per physical eye so single-handle AFR
+    // keeps independent Left/Right locks) preserves NR temporal history during
+    // eye-tracker micro-jitter while following genuine gaze saccades.
+    const std::size_t eyeSlot = static_cast<std::size_t>(eye & 1);
+    if (nr.foveaLockedValid[eyeSlot] &&
+        nr.foveaLockedX[eyeSlot] + cw <= fullW && nr.foveaLockedY[eyeSlot] + ch <= fullH) {
+        const unsigned int dx = (cx > nr.foveaLockedX[eyeSlot]) ? (cx - nr.foveaLockedX[eyeSlot]) : (nr.foveaLockedX[eyeSlot] - cx);
+        const unsigned int dy = (cy > nr.foveaLockedY[eyeSlot]) ? (cy - nr.foveaLockedY[eyeSlot]) : (nr.foveaLockedY[eyeSlot] - cy);
         if (dx < 64u && dy < 64u) {
-            cx = nr.foveaLockedX;
-            cy = nr.foveaLockedY;
+            cx = nr.foveaLockedX[eyeSlot];
+            cy = nr.foveaLockedY[eyeSlot];
         } else {
-            nr.foveaLockedX = cx;
-            nr.foveaLockedY = cy;
+            nr.foveaLockedX[eyeSlot] = cx;
+            nr.foveaLockedY[eyeSlot] = cy;
         }
     } else {
-        nr.foveaLockedX = cx;
-        nr.foveaLockedY = cy;
-        nr.foveaLockedValid = true;
+        nr.foveaLockedX[eyeSlot] = cx;
+        nr.foveaLockedY[eyeSlot] = cy;
+        nr.foveaLockedValid[eyeSlot] = true;
     }
 
     plan.active = true;
@@ -1994,8 +2034,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     eyeInputs.motionWidth = motionWidth;
     eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
     eyeInputs.motionTextureHeight = motionDesc.Height;
-    const int resolvedEye = DlssNr::ResolveNrFoveatedEye(
-        eyeInputs, explicitEye, xrfg::foveated::lookup_stream_eye(sourceHandleId));
+    const int resolvedEye = ResolveNrHandleEye(
+        nr, sourceHandleId, fullPreWidth, fullPreHeight, eyeInputs, explicitEye);
     const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullPreWidth, fullPreHeight, sourceHandleId, resolvedEye);
     DlssNr::GuideRegion foveaDepth{}, foveaMotion{};
     if (fovea.active) {
@@ -2583,8 +2623,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,colorX,colorY,width,height);
         ++nr.resolvedFrames;
         if(NrFlightTrace::Enabled() && (nr.resolvedFrames<=4 || nr.resolvedFrames%128==0))
-            LOG_INFO("NR_VIEW resolved handle={} count={} color={}x{} origin={},{} depth_origin={},{} motion_origin={},{} work={}x{} guides={}x{} second={} depth_array={} depth_slice=0",
-                sourceHandleId,nr.resolvedFrames,width,height,colorX,colorY,depthX,depthY,motionX,motionY,
+            LOG_INFO("NR_VIEW resolved handle={} eye={} count={} color={}x{} origin={},{} depth_origin={},{} motion_origin={},{} work={}x{} guides={}x{} second={} depth_array={} depth_slice=0",
+                sourceHandleId,resolvedEye,nr.resolvedFrames,width,height,colorX,colorY,depthX,depthY,motionX,motionY,
                 workWidth,workHeight,modelGuideWidth,modelGuideHeight,cfg.DlssNrSecondPass.value_or_default(),depthDesc.DepthOrArraySize);
         // Matched capture readbacks are mapped only after their native submissions retire.
         if (g_capture.isActive())
@@ -2797,8 +2837,8 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     eyeInputs.motionWidth = lowMotion ? guideWidth : fullOutWidth;
     eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
     eyeInputs.motionTextureHeight = motionDesc.Height;
-    const int resolvedEye = DlssNr::ResolveNrFoveatedEye(
-        eyeInputs, explicitEye, xrfg::foveated::lookup_stream_eye(sourceHandleId));
+    const int resolvedEye = ResolveNrHandleEye(
+        nr, sourceHandleId, fullOutWidth, fullOutHeight, eyeInputs, explicitEye);
     const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullOutWidth, fullOutHeight, sourceHandleId, resolvedEye);
     const unsigned int foveaX = fovea.active ? fovea.x : 0u;
     const unsigned int foveaY = fovea.active ? fovea.y : 0u;
@@ -4292,6 +4332,7 @@ void Shutdown()
     }
 
     g_nrByHandle.clear();
+    g_nrNextAutoEye = 0;
 
     {
         std::lock_guard<std::mutex> flightLock(g_nrFlightMutex);
