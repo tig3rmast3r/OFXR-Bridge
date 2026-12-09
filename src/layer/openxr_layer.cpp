@@ -14279,6 +14279,15 @@ void refresh_release_bound_projection_guides(
                 session.d3d12_queue.Get(), static_cast<int>(eye), releases[eye], releases[1 - eye],
                 released_eye_identity(session, *chains[eye]), tentative) : nullptr;
         };
+        if (chains[0] && chains[1] && chains[0] != chains[1] &&
+            strict_release_eye_identity(session)) {
+            std::scoped_lock lock(chains[0]->mutex, chains[1]->mutex);
+            if (chains[0]->fsr_eye_identity.stream != 0 &&
+                chains[0]->fsr_eye_identity.stream == chains[1]->fsr_eye_identity.stream) {
+                chains[0]->fsr_eye_identity = {};
+                chains[1]->fsr_eye_identity = {};
+            }
+        }
         for (std::size_t eye = 0; eye < chains.size(); ++eye) {
             session.eye_release_publication[eye].store(releases[eye], std::memory_order_relaxed);
             if (!chains[eye]) continue;
@@ -14343,6 +14352,15 @@ void refresh_release_bound_projection_guides(
         const bool log_placement = by_view &&
             (session.view_placements < 16 || session.view_placements % 512 == 0);
         if (by_view) ++session.view_placements;
+        const bool two_eye_chains = chains[0] && chains[1] && chains[0] != chains[1];
+        const std::uint64_t left_stream =
+            resolved[0] && resolved[0]->eyes[0] ? resolved[0]->eyes[0]->stream : 0;
+        const std::uint64_t right_stream =
+            resolved[1] && resolved[1]->eyes[0] ? resolved[1]->eyes[0]->stream : 0;
+        const bool distinct_eye_streams = !two_eye_chains ||
+            (left_stream != 0 && right_stream != 0 && left_stream != right_stream);
+        const bool duplicate_eye_stream = two_eye_chains &&
+            left_stream != 0 && left_stream == right_stream;
         for (std::size_t eye = 0; eye < chains.size(); ++eye) {
             if (!chains[eye]) continue;
             std::scoped_lock lock(chains[eye]->mutex);
@@ -14360,14 +14378,21 @@ void refresh_release_bound_projection_guides(
                         (eighths(frame.placed_motion_rect[3]) << 48U),
                     frame.publication);
             }
-            if (strict_release_eye_identity(session) && releases[0] && releases[1] &&
-                    guides && guides->eyes[0]) {
-                const auto& guide = *guides->eyes[0];
-                chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
-                // 752: logical eye, verified stream, reset epoch. Guide
-                // publication remains result751; no additional GPU telemetry.
-                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                    752, eye, guide.stream, guide.epoch);
+            if (strict_release_eye_identity(session) && releases[0] && releases[1]) {
+                if (duplicate_eye_stream) {
+                    // Never pin two separate eye swapchains to the same DLSS stream:
+                    // a transient single-stream collision (e.g. after a DLSS reset)
+                    // would otherwise force one eye onto the other eye's 1-frame-old
+                    // guides permanently.
+                    chains[eye]->fsr_eye_identity = {};
+                } else if (distinct_eye_streams && guides && guides->eyes[0]) {
+                    const auto& guide = *guides->eyes[0];
+                    chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
+                    // 752: logical eye, verified stream, reset epoch. Guide
+                    // publication remains result751; no additional GPU telemetry.
+                    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                        752, eye, guide.stream, guide.epoch);
+                }
             }
             // 751: eye, release watermark, selected guide publication. Only
             // normal live logging; no GPU timestamps or additional worker.
