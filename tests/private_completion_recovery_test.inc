@@ -8,13 +8,21 @@ static int private_completion_recovery_test(std::string_view mode) {
     state->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
     state->nvidia_options.rife_multiplier=2;state->nvidia_options.rife_model=mode=="worker-rife"?3:-1;
     state->optical_flow_backend=mode=="worker-fidelity"?xrfg::D3D12OpticalFlowBackend::fidelity_fx:xrfg::D3D12OpticalFlowBackend::nvidia;
+    const bool independent_mode=mode.starts_with("independent-");
+    if(independent_mode) {
+        state->independent_pacing=true;
+        state->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
+        state->nvidia_options.hybrid=true;
+        state->nvidia_options.rife_multiplier=4;
+        state->optical_flow_backend=xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+    }
     ComPtr<ID3D12Fence> gate,completion;
     ok(f.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)),"late completion gate");
     ok(f.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&completion)),"late completion fence");
     // Real GPU queue fence, not a fake success or a signaled completion fence.
     ok(f.queue->Wait(gate.Get(),1),"hold exact GPU completion");
     ok(f.queue->Signal(completion.Get(),1),"enqueue completion behind fault");
-    if(mode=="cancel") {
+    if(mode=="cancel" || mode=="independent-cancel") {
         bool delayed{};auto waiting=std::async(std::launch::async,[&]{return wait_recoverable_private_fence(state,completion.Get(),1,delayed);});
         const bool retained=waiting.wait_for(1150ms)==std::future_status::timeout;
         {std::scoped_lock lock(state->presenter_mutex);state->presenter_stop_requested=true;}
@@ -23,12 +31,13 @@ static int private_completion_recovery_test(std::string_view mode) {
         ok(gate->Signal(1),"release cancelled GPU work safely");if(!cancelled)waiting.get();
         ok(wait_composition_fence(completion.Get(),1,1000),"cancelled work really retires");
         check(retained && cancelled && result==E_ABORT && protected_work && XR_SUCCEEDED(state->presenter_failure),"late wait stop failed or falsely completed GPU work");
-        std::puts("Late 2X stop wakes recovery without forging completion or latching failure PASS");return 0;
+        std::puts("Late stop wakes recovery without forging completion or latching failure PASS");return 0;
     }
-    if(mode.starts_with("worker-")) {
+    if(mode.starts_with("worker-") || mode=="independent-worker") {
         PreparedProjectionFrame prepared;prepared.kind=PreparedGenerationKind::pair;
         PreparedGeneration g;g.kind=PreparedGenerationKind::pair;
         g.worker_generation=std::make_shared<FrameGenerationSwapchainState>();g.worker_fence=completion;g.worker_fence_value=1;
+        if(independent_mode){g.worker_generation->current_runtime_images.resize(1);g.worker_generation->synthetic_runtime_images.resize(1);}
         prepared.resources.push_back({reinterpret_cast<XrSwapchain>(7),std::move(g),false});
         bool delayed{};
         auto worker=std::async(std::launch::async,[&]{return finish_worker_outputs(state,prepared,1,&delayed);});
@@ -37,8 +46,27 @@ static int private_completion_recovery_test(std::string_view mode) {
         ok(gate->Signal(1),"allow exact GPU completion");
         const bool recovered=worker.get();
         std::printf("LATE_WORKER %.*s retained=%u pending=%u recovered=%u delayed=%u failure=%d\n",int(mode.size()),mode.data(),retained,pending,recovered,delayed,int(state->presenter_failure));
-        check(retained && pending,"one-second timeout prematurely abandoned the 2X transaction");
+        check(retained && pending,"one-second timeout prematurely abandoned the transaction");
         check(recovered && delayed && XR_SUCCEEDED(state->presenter_failure),"late completion latched worker failure");
+        if(independent_mode) {
+            check(!state->resource_recovery.requested && !state->resource_recovery.active,
+                "Independent late fence recovery armed legacy resource recovery");
+            // Also verify overlapping prep-worker handoff (initial_wait_elapsed=true)
+            // recovers across non-SteamVR runtimes (e.g. VDXR/Pimax) without latching failure.
+            dispatch->steamvr_runtime=false;
+            ok(f.queue->Wait(gate.Get(),2),"hold second GPU completion");
+            ok(f.queue->Signal(completion.Get(),2),"enqueue second completion");
+            bool handoff_delayed{};
+            auto handoff=std::async(std::launch::async,[&]{
+                return wait_recoverable_private_fence(state,completion.Get(),2,handoff_delayed,true);
+            });
+            const bool handoff_held=handoff.wait_for(120ms)==std::future_status::timeout;
+            ok(gate->Signal(2),"allow second GPU completion");
+            const HRESULT handoff_result=handoff.get();
+            check(handoff_held && SUCCEEDED(handoff_result) && handoff_delayed && XR_SUCCEEDED(state->presenter_failure),
+                "Independent prep-worker handoff wait failed to recover");
+            return 0;
+        }
         // A drained provider transition must not inherit failure. Switch model
         // and multiplier only after the protected transaction has completed.
         state->nvidia_options.rife_model=state->nvidia_options.rife_model<0?3:-1;

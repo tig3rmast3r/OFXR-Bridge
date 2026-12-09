@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1293.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1294.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1095,7 +1095,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             add_test(NAME xrfg_private_late_shipping_${late_provider}_gpu COMMAND xrfg_private_runtime_layer_tests late-shipping-${late_provider})
             set_tests_properties(xrfg_private_late_shipping_${late_provider}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
         endforeach()
-        foreach(late_case IN ITEMS worker-fidelity worker-reference worker-rife presenter cancel presenter-stop)
+        foreach(late_case IN ITEMS worker-fidelity worker-reference worker-rife presenter cancel presenter-stop independent-worker independent-cancel)
             add_test(NAME xrfg_private_late2x_${late_case}_gpu COMMAND xrfg_private_runtime_layer_tests late-2x-${late_case})
             set_tests_properties(xrfg_private_late2x_${late_case}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
         endforeach()

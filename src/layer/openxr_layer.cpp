@@ -2307,6 +2307,15 @@ unsigned rife_frames(const SessionState& state) noexcept {
         !state.d3d11_bridge && !state.vulkan_bridge && !state.luke_afw_enabled;
 }
 
+// Healthy GPU stalls (>1s game/UE5 streaming or shader hitches) must wait out
+// the exact pending fence instead of permanently failing the session, without
+// arming legacy resource_recovery on Independent pacing.
+[[nodiscard]] bool late_fence_wait_recovery_enabled(const SessionState& state) noexcept {
+    return state.d3d12_device != nullptr &&
+        (private_completion_recovery_enabled(state) ||
+         (state.independent_pacing && state.private_runtime != nullptr));
+}
+
 void observe_private_completion(SessionState& state,std::uint64_t us,bool paired) noexcept {
     if(!private_completion_recovery_enabled(state))return;
     const auto physical=state.history_capture_wait_period.load(std::memory_order_relaxed);
@@ -12829,7 +12838,7 @@ void continuous_presenter_main(
 // and never emits empty frames just to keep a counter moving.
 [[nodiscard]] HRESULT wait_recoverable_private_fence(
     const std::shared_ptr<SessionState>& state,ID3D12Fence* fence,std::uint64_t value,
-    bool& delayed) noexcept;
+    bool& delayed,bool initial_wait_elapsed=false) noexcept;
 
 void three_slot_director_main(const std::shared_ptr<SessionState>& state) noexcept {
     try {
@@ -15587,8 +15596,18 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         // Neither the session GPU mutex nor a swapchain call lock is held.
         const bool relock=call_lock && call_lock->owns_lock();
         if(relock)call_lock->unlock();
-        const auto ready=synthesizer->wait_for_previous_submission(
+        HRESULT ready=synthesizer->wait_for_previous_submission(
             kFrameStartSynthesisWaitMilliseconds);
+        if(ready==HRESULT_FROM_WIN32(ERROR_BUSY) && worker &&
+            late_fence_wait_recovery_enabled(*session)) {
+            std::uint64_t pending_value{};
+            const auto pending_fence=synthesizer->pending_submission_fence(&pending_value);
+            if(pending_fence && pending_value) {
+                bool delayed{};
+                ready=wait_recoverable_private_fence(session,pending_fence.Get(),
+                    pending_value,delayed,true);
+            }
+        }
         if(relock)call_lock->lock();
         if(FAILED(ready))return ready;
         std::scoped_lock lock(session->gpu_mutex);result=submit();
@@ -16508,14 +16527,17 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     }
 }
 
-// A healthy device can finish late under residency pressure. Retain the exact
-// in-flight transaction while polling; never recycle its outputs at timeout.
+// A healthy device can finish late under residency pressure or >1s game
+// streaming/shader hitches. Retain the exact in-flight transaction while
+// polling stop/failure/device-removal; never recycle outputs at timeout.
 [[nodiscard]] HRESULT wait_recoverable_private_fence(
     const std::shared_ptr<SessionState>& state,ID3D12Fence* fence,std::uint64_t value,
-    bool& delayed) noexcept {
-    HRESULT result=fence && value ? wait_composition_fence(fence,value,
-        kFrameStartSynthesisWaitMilliseconds) : E_INVALIDARG;
-    if(result!=HRESULT_FROM_WIN32(ERROR_BUSY) || !private_completion_recovery_enabled(*state))return result;
+    bool& delayed,bool initial_wait_elapsed) noexcept {
+    HRESULT result=initial_wait_elapsed
+        ? (fence && value ? HRESULT_FROM_WIN32(ERROR_BUSY) : E_INVALIDARG)
+        : (fence && value ? wait_composition_fence(fence,value,
+            kFrameStartSynthesisWaitMilliseconds) : E_INVALIDARG);
+    if(result!=HRESULT_FROM_WIN32(ERROR_BUSY) || !late_fence_wait_recovery_enabled(*state))return result;
     if(!state->d3d12_device)return E_INVALIDARG;
     delayed=true;
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
@@ -16531,6 +16553,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
          if(state->presenter_stop_requested || XR_FAILED(state->presenter_failure)){result=E_ABORT;break;}}
         const auto removed=state->d3d12_device->GetDeviceRemovedReason();
         if(FAILED(removed)){result=removed;break;}
+        if(state->d3d11_device) {
+            const auto removed11=state->d3d11_device->GetDeviceRemovedReason();
+            if(FAILED(removed11)){result=removed11;break;}
+        }
         const auto waited=WaitForSingleObject(event,20);
         result=waited==WAIT_OBJECT_0 ? S_OK : waited==WAIT_TIMEOUT ? HRESULT_FROM_WIN32(ERROR_BUSY) : E_FAIL;
     } while(result==HRESULT_FROM_WIN32(ERROR_BUSY));
@@ -16538,8 +16564,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     if(SUCCEEDED(result) && fence->GetCompletedValue()==UINT64_MAX)
         result=DXGI_ERROR_DEVICE_REMOVED;
     if(SUCCEEDED(result)) {
-        {std::scoped_lock lock(state->optical_pressure_mutex);
-         state->optical_pressure.delayed(GetTickCount64());}
+        if(optical_pressure_recovery_enabled(*state)) {
+            std::scoped_lock lock(state->optical_pressure_mutex);
+            state->optical_pressure.delayed(GetTickCount64());
+        }
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             98472,value,fence->GetCompletedValue());
     }
@@ -16646,8 +16674,10 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 auto& synthetic = g.worker_generation->synthetic[g.synthetic_slot];
                 const bool acquired = acquire_and_wait_private_image(state.get(), state->dispatch, current) &&
                     (g.kind != PreparedGenerationKind::pair || acquire_and_wait_private_image(state.get(), state->dispatch, synthetic));
-                const HRESULT ready = acquired && g.worker_fence ? wait_composition_fence(g.worker_fence.Get(),
-                    g.worker_fence_value, kFrameStartSynthesisWaitMilliseconds) : E_FAIL;
+                bool late_delayed{};
+                const HRESULT ready = acquired && g.worker_fence ? wait_recoverable_private_fence(
+                    state, g.worker_fence.Get(), g.worker_fence_value, late_delayed) : E_FAIL;
+                if (late_delayed && delayed_completion) *delayed_completion = true;
                 if (FAILED(ready)) return false; // teardown retains/drains any acquired images
                 targets = xrfg::D3D11PublicationTargets{
                     static_cast<std::uint32_t>(g.current_slot * g.worker_generation->current_images_per_slot + current.acquired_index),
@@ -17014,11 +17044,13 @@ HRESULT publish_independent_aer_first(const std::shared_ptr<SessionState>& state
     auto& v=first.projections[*scene].views[eye];
     v.pose=job->aer_previous->layers[*scene].views[eye].pose;v.fov=job->aer_previous->layers[*scene].views[eye].fov;
     first.synthetic=true;first.interface_stamp.mark_aer_mixed();
+    bool aer_delayed{};
     for(auto& r:prepared.resources) {
         auto& g=r.generation;
-        const auto ready=wait_composition_fence(g.worker_fence.Get(),g.worker_synthetic_fence_value,kFrameStartSynthesisWaitMilliseconds);
+        const auto ready=wait_recoverable_private_fence(state,g.worker_fence.Get(),g.worker_synthetic_fence_value,aer_delayed);
         if(FAILED(ready))return ready;
     }
+    if(aer_delayed)return S_FALSE;
     for(auto& r:prepared.resources) {
         auto& g=r.generation;auto& image=g.worker_generation->synthetic[g.synthetic_slot];
         const auto index=g.synthetic_slot*g.worker_generation->synthetic_runtime_images_per_ring+image.acquired_index;
@@ -17582,7 +17614,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
             if (!success) {
                 {std::scoped_lock lock(state->presenter_mutex);
                  if(state->presenter_stop_requested) {
-                     state->synthesis_busy=false;
+                     if(completion)state->independent_completion_busy=false;else state->synthesis_busy=false;
                      state->presenter_condition.notify_all();
                      break;
                  }}
@@ -17770,8 +17802,9 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                         const auto completion=xrfg::bridge_flight_logger().begin(
                             xrfg::BridgeFlightOperation::timing_synthesis_complete,
                             job->current->source_sequence,handle_value(resource.application_swapchain));
-                        const auto ready=wait_composition_fence(g.worker_fence.Get(),g.worker_fence_value,
-                            kFrameStartSynthesisWaitMilliseconds);
+                        bool deferred_delayed{};
+                        const auto ready=wait_recoverable_private_fence(state,g.worker_fence.Get(),
+                            g.worker_fence_value,deferred_delayed);
                         xrfg::bridge_flight_logger().end(completion,xrfg::BridgeFlightOperation::timing_synthesis_complete,
                             ready,job->current->source_sequence,handle_value(resource.application_swapchain));
                         completed=SUCCEEDED(ready)&&completed;

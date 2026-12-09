@@ -9588,6 +9588,20 @@ Microsoft::WRL::ComPtr<ID3D12Fence> D3D12FrameSynthesizer::submission_fence(
     } catch(...) { return {}; }
 }
 
+Microsoft::WRL::ComPtr<ID3D12Fence> D3D12FrameSynthesizer::pending_submission_fence(
+    std::uint64_t* value) const noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        if (value) *value = 0;
+        if (!impl_ || !impl_->fence || !impl_->last_submitted_fence_value) return {};
+        if (value) *value = impl_->last_submitted_fence_value;
+        return impl_->fence;
+    } catch (...) {
+        if (value) *value = 0;
+        return {};
+    }
+}
+
 HRESULT D3D12FrameSynthesizer::previous_submission_available() noexcept {
     try {
         std::scoped_lock lock(mutex_);

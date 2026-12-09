@@ -404,6 +404,9 @@ public:
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> submission_fence(
         const D3D12FrameSynthesisTicket& ticket) noexcept;
 
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> pending_submission_fence(
+        std::uint64_t* value) const noexcept;
+
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept;
     // Register an additional output without replacing the temporal history.
