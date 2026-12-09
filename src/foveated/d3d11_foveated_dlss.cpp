@@ -686,7 +686,7 @@ void d3d11_configure(const RuntimeConfig* config) noexcept {
         auto& s = engine();
         std::scoped_lock lock(s.mutex);
         const bool was_enabled = s.config.enabled;
-        const bool mode_changed = (s.config.mode != config->mode);
+        const bool mode_changed = (s.config.mode != config->mode) || (s.config.swap_eyes != config->swap_eyes);
         const bool diag_changed = (s.config.diagnostics != config->diagnostics);
         s.config = *config;
         s.diag.enabled = config->diagnostics;

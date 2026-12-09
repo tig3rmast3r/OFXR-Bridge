@@ -1122,25 +1122,32 @@ void api_configure(const RuntimeConfig* config) noexcept {
     bool region_only = false;
     bool dlss_enabled = false;
     int mode = 0;
+    RuntimeConfig copy{};
+    bool has_copy = false;
     if (config && config->size >= offsetof(RuntimeConfig, elliptical_mask) + sizeof(config->elliptical_mask)) {
-        RuntimeConfig copy{};
         const std::size_t copy_bytes = std::min<std::size_t>(config->size, sizeof(RuntimeConfig));
         std::memcpy(&copy, config, copy_bytes);
         copy.size = sizeof(RuntimeConfig);
         region_only = config->size >= offsetof(RuntimeConfig, region_tracking_only) + sizeof(config->region_tracking_only) &&
             copy.region_tracking_only;
         copy.region_tracking_only = region_only;
+        const bool swap_eyes = config->size >= offsetof(RuntimeConfig, swap_eyes) + sizeof(config->swap_eyes) &&
+            copy.swap_eyes;
+        copy.swap_eyes = swap_eyes;
         dlss_enabled = copy.enabled;
         mode = copy.mode;
+        has_copy = true;
         std::scoped_lock lock(globals().mutex);
+        const bool swap_changed = globals().config.swap_eyes != copy.swap_eyes;
         globals().config = copy;
-        if ((!dlss_enabled && !region_only) || mode != 1) {
+        if ((!dlss_enabled && !region_only) || mode != 1 || swap_changed) {
             globals().region_gaze_filter = {};
         }
     }
-    d3d12_configure(config);
-    d3d11_configure(config);
-    vulkan_configure(config);
+    const RuntimeConfig* forward_cfg = has_copy ? &copy : config;
+    d3d12_configure(forward_cfg);
+    d3d11_configure(forward_cfg);
+    vulkan_configure(forward_cfg);
     const bool any_foveated = dlss_enabled || region_only;
     globals().foveated_active.store(any_foveated, std::memory_order_release);
     set_eye_tracking_requested(any_foveated && mode == 1);
@@ -1209,13 +1216,14 @@ bool api_query_eye_region(
     if (!out_disp_bounds || !out_feather_uv) return false;
     RuntimeConfig cfg{};
     XrEyeGeometry geom{};
-    const int eye = (eye_index == 1) ? 1 : 0;
+    const int base_eye = (eye_index == 1) ? 1 : 0;
     {
         std::scoped_lock lock(globals().mutex);
         cfg = globals().config;
         geom = globals().geometry;
     }
     if (!cfg.enabled && !cfg.region_tracking_only) return false;
+    const int eye = cfg.swap_eyes ? (base_eye ^ 1) : base_eye;
     const float bw = std::clamp(cfg.center_width, 0.20f, 0.90f);
     const float bh = std::clamp(cfg.center_height, 0.20f, 0.90f);
     const float trans = std::clamp(cfg.transition, 0.02f, 0.25f);
@@ -1298,7 +1306,8 @@ bool api_query_eye_optical_center(int eye_index, float out_uv[2]) noexcept {
     EyeSubImageRect sub{};
     {
         std::scoped_lock lock(globals().mutex);
-        const auto idx = static_cast<std::size_t>(eye_index);
+        const int eye = globals().config.swap_eyes ? (eye_index ^ 1) : eye_index;
+        const auto idx = static_cast<std::size_t>(eye);
         opt = globals().geometry.optical[idx];
         sub = globals().geometry.sub_image[idx];
     }

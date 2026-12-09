@@ -35,6 +35,7 @@ struct RuntimeConfig {
     float gaze_smoothing{0.35f};   // 0.00 .. 0.90 (Dynamic mode fixation smoothing; saccades stay instant)
     bool elliptical_mask{};        // true = elliptical feathered lens mask, false = rectangular box mask
     bool region_tracking_only{};   // keep OpenXR gaze/optical-center region queries active (e.g. Foveated NR) even when Foveated DLSS is off
+    bool swap_eyes{};              // swap left/right eye optical center, gaze, and offset mapping
 };
 
 // Plain-data telemetry snapshot returned by the foveated layer DLL.

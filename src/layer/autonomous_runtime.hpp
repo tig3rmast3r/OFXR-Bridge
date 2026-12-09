@@ -126,6 +126,7 @@ inline void apply_runtime_settings() {
     n.foveated_transition = s.foveated_transition;
     n.foveated_elliptical = s.foveated_elliptical_mask;
     n.foveated_debug_box = s.foveated_debug_box;
+    n.foveated_swap_eyes = s.foveated_swap_eyes;
     neural_rendering::configure(n);
     foveated::RuntimeConfig fv{};
     fv.enabled = s.foveated_enabled;
@@ -148,6 +149,7 @@ inline void apply_runtime_settings() {
         ((s.enabled && s.frame_generation == 3) || (s.afw_mode != 0 && s.luke_osr == 2));
     fv.region_tracking_only = !s.foveated_enabled &&
         ((s.nr_enabled && n.foveated_enabled) || synthesis_foveated);
+    fv.swap_eyes = s.foveated_swap_eyes;
     foveated::configure_if_loaded(fv);
     foveated::set_synthesis_enabled(s.foveated_synthesis);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);

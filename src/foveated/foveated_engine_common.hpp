@@ -797,11 +797,12 @@ struct ResolvedEyePlan {
         lane.change_pending = false;
     }
 
+    const int geom_eye = cfg.swap_eyes ? (eye_idx ^ 1) : eye_idx;
     const bool dynamic_mode = (cfg.mode == 1);
     BoxParams bp{};
     bp.center_width = lane.committed_width;
     bp.center_height = lane.committed_height;
-    bp.offset_x = dynamic_mode ? 0.0f : cfg.offset_x;
+    bp.offset_x = dynamic_mode ? 0.0f : (cfg.swap_eyes ? -cfg.offset_x : cfg.offset_x);
     bp.offset_y = dynamic_mode ? 0.0f : cfg.offset_y;
     bp.transition = cfg.transition;
     bp.history_guard = lane.committed_guard;
@@ -814,7 +815,7 @@ struct ResolvedEyePlan {
     } else if (meta.luke_detected) {
         fixed_optical = {0.5f, 0.5f, true};
     } else {
-        fixed_optical = xr_geom.optical[static_cast<std::size_t>(eye_idx)];
+        fixed_optical = xr_geom.optical[static_cast<std::size_t>(geom_eye)];
     }
     const float fb_u = (cfg.use_optical_center && fixed_optical.valid) ? fixed_optical.u : 0.5f;
     const float fb_v = (cfg.use_optical_center && fixed_optical.valid) ? fixed_optical.v : 0.5f;
@@ -837,8 +838,8 @@ struct ResolvedEyePlan {
         if (fresh_tracked) {
             raw_gaze = project_gaze_to_eye_uv(
                 xr_geom.gaze,
-                xr_geom.fov[static_cast<std::size_t>(eye_idx)],
-                xr_geom.eye_orient_view[static_cast<std::size_t>(eye_idx)],
+                xr_geom.fov[static_cast<std::size_t>(geom_eye)],
+                xr_geom.eye_orient_view[static_cast<std::size_t>(geom_eye)],
                 xr_geom.eye_orient_valid,
                 meta.luke_detected,
                 dlss_proj);
@@ -867,7 +868,7 @@ struct ResolvedEyePlan {
         plan.gaze_v = fb_v;
     }
 
-    const auto& eye_sub = xr_geom.sub_image[static_cast<std::size_t>(eye_idx)];
+    const auto& eye_sub = xr_geom.sub_image[static_cast<std::size_t>(geom_eye)];
     const std::uint32_t eye_out_w = (eye_count == 2) ? (out_w / 2u) : out_w;
     if (!meta.luke_detected && !meta.dlss_optical_valid &&
         buffer_uses_sub_image_crop(eye_out_w, out_h, eye_sub)) {

@@ -179,6 +179,7 @@ void test_settings_roundtrip_and_manifests() {
     s.foveated_mode = 1;
     s.foveated_debug_box = true;
     s.foveated_use_optical_center = false;
+    s.foveated_swap_eyes = true;
     s.foveated_gaze_smoothing = 0.42f;
     s.foveated_elliptical_mask = true;
     s.foveated_nr = true;
@@ -201,6 +202,7 @@ void test_settings_roundtrip_and_manifests() {
     expect(parse_settings(serialize_settings(s, false)).foveated_periphery_scale == 25, "INI roundtrip periph_scale 25");
     expect(parsed.foveated_debug_box == true, "INI roundtrip debug_box");
     expect(parsed.foveated_use_optical_center == false, "INI roundtrip optical_center");
+    expect(parsed.foveated_swap_eyes == true, "INI roundtrip swap_eyes");
     expect(near(parsed.foveated_gaze_smoothing, 0.42f), "INI roundtrip gaze_smoothing");
     expect(parsed.foveated_elliptical_mask == true, "INI roundtrip elliptical_mask");
     expect(parsed.foveated_nr == true, "INI roundtrip foveated_nr");
@@ -570,6 +572,32 @@ void test_companion_dll_unload_reload() {
         expect(static_cast<bool>(api) && api->query_status != nullptr, "resolve_api succeeds on first load");
     }
     RuntimeConfig cfg{};
+    cfg.enabled = false;
+    cfg.region_tracking_only = true;
+    cfg.center_width = 0.40f;
+    cfg.center_height = 0.40f;
+    cfg.offset_x = 0.10f;
+    cfg.swap_eyes = false;
+    configure_if_loaded(cfg);
+    {
+        float d0[4]{}, d1[4]{}, f0[2]{}, f1[2]{};
+        bool ell{};
+        expect(query_eye_region_if_loaded(0, d0, f0, &ell) && query_eye_region_if_loaded(1, d1, f1, &ell),
+            "companion DLL reports regions for eye 0 and eye 1");
+        const float c0 = 0.5f * (d0[0] + d0[2]);
+        const float c1 = 0.5f * (d1[0] + d1[2]);
+        expect(c0 > 0.55f && c1 < 0.45f, "unswapped positive offset_x shifts eye 0 right and eye 1 left");
+
+        cfg.swap_eyes = true;
+        configure_if_loaded(cfg);
+        float s0[4]{}, s1[4]{};
+        expect(query_eye_region_if_loaded(0, s0, f0, &ell) && query_eye_region_if_loaded(1, s1, f1, &ell),
+            "companion DLL reports swapped regions for eye 0 and eye 1");
+        expect(near(s0[0], d1[0], 1e-4f) && near(s0[2], d1[2], 1e-4f) &&
+               near(s1[0], d0[0], 1e-4f) && near(s1[2], d0[2], 1e-4f),
+            "swap_eyes exchanges left and right foveated eye regions exactly");
+    }
+    cfg = RuntimeConfig{};
     cfg.enabled = false;
     configure_if_loaded(cfg);
     static_cast<void>(query_status_if_loaded());

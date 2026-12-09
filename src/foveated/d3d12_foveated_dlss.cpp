@@ -1106,7 +1106,16 @@ void d3d12_configure(const RuntimeConfig* config) noexcept {
     auto& s = engine();
     std::scoped_lock lock(s.mutex);
     const bool was_enabled = s.config.enabled;
+    const bool swap_changed = s.config.swap_eyes != config->swap_eyes;
     s.config = *config;
+    if (swap_changed) {
+        for (auto& [k, lane] : s.lanes) {
+            lane.gaze_filter = {};
+            lane.has_prev_crop = false;
+            lane.center.needs_reset = true;
+            lane.periph.needs_reset = true;
+        }
+    }
     set_eye_tracking_requested(s.config.mode == 1);
     if (s.config.enabled && !s.driver_override_checked) {
         s.driver_override_checked = true;
@@ -1511,11 +1520,12 @@ bool d3d12_evaluate(
                 lane.change_pending = false;
             }
 
+            const int geom_eye = s.config.swap_eyes ? (eye_idx ^ 1) : eye_idx;
             const bool dynamic_mode = (s.config.mode == 1);
             BoxParams bp{};
             bp.center_width = lane.committed_width;
             bp.center_height = lane.committed_height;
-            bp.offset_x = dynamic_mode ? 0.0f : s.config.offset_x;
+            bp.offset_x = dynamic_mode ? 0.0f : (s.config.swap_eyes ? -s.config.offset_x : s.config.offset_x);
             bp.offset_y = dynamic_mode ? 0.0f : s.config.offset_y;
             bp.transition = s.config.transition;
             bp.history_guard = lane.committed_guard;
@@ -1534,7 +1544,7 @@ bool d3d12_evaluate(
             } else if (meta.luke_detected) {
                 fixed_optical = {0.5f, 0.5f, true};
             } else {
-                fixed_optical = xr_geom.optical[static_cast<std::size_t>(eye_idx)];
+                fixed_optical = xr_geom.optical[static_cast<std::size_t>(geom_eye)];
             }
             const float fb_u = (s.config.use_optical_center && fixed_optical.valid) ? fixed_optical.u : 0.5f;
             const float fb_v = (s.config.use_optical_center && fixed_optical.valid) ? fixed_optical.v : 0.5f;
@@ -1557,14 +1567,14 @@ bool d3d12_evaluate(
                 if (fresh_tracked) {
                     raw_gaze = project_gaze_to_eye_uv(
                         xr_geom.gaze,
-                        xr_geom.fov[static_cast<std::size_t>(eye_idx)],
-                        xr_geom.eye_orient_view[static_cast<std::size_t>(eye_idx)],
+                        xr_geom.fov[static_cast<std::size_t>(geom_eye)],
+                        xr_geom.eye_orient_view[static_cast<std::size_t>(geom_eye)],
                         xr_geom.eye_orient_valid,
                         meta.luke_detected,
                         dlss_proj);
                 }
                 const EyeOpticalCenter filtered = filter_gaze_uv(
-                    lane.gaze_filter[static_cast<std::size_t>(eye_idx & 1)],
+                    lane.gaze_filter[static_cast<std::size_t>(geom_eye & 1)],
                     raw_gaze.u, raw_gaze.v,
                     fresh_tracked && raw_gaze.valid,
                     fb_u, fb_v,
@@ -1593,7 +1603,7 @@ bool d3d12_evaluate(
             // When OpenXR submits a cropped subImage.imageRect inside a full-eye
             // swapchain texture (e.g. UEVR symmetric oversized render targets),
             // map FOV/gaze UV and box extent from imageRect space into eye-buffer space.
-            const auto& eye_sub = xr_geom.sub_image[static_cast<std::size_t>(eye_idx)];
+            const auto& eye_sub = xr_geom.sub_image[static_cast<std::size_t>(geom_eye)];
             const std::uint32_t eye_out_w = is_sbs ? (out_w / 2u) : out_w;
             if (!meta.luke_detected && !meta.dlss_optical_valid &&
                 buffer_uses_sub_image_crop(eye_out_w, out_h, eye_sub)) {

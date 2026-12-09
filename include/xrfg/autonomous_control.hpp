@@ -156,6 +156,7 @@ struct Settings {
     int foveated_periphery_scale{50}; // 25, 33, 50, 67, 75, or 100
     bool foveated_debug_box{}; // draw center-box outline in headset for tuning
     bool foveated_use_optical_center{true}; // anchor box to OpenXR asymmetric FOV optical center
+    bool foveated_swap_eyes{}; // swap left/right eye mapping for Foveated DLSS, NR, and Synthesis
     float foveated_gaze_smoothing{0.35F}; // 0.00..0.90 Dynamic mode fixation smoothing (saccades stay instant)
     bool foveated_elliptical_mask{}; // elliptical feathered lens mask instead of sharp rectangular corners
     bool foveated_nr{false}; // crop Neural Rendering (DLSS NR) to the foveal region (works even when Foveated DLSS is off)

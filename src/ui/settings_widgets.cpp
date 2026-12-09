@@ -1503,6 +1503,11 @@ bool foveated_section(Panel& p) {
     }
     ui.scale_editing|=ImGui::IsItemActive();
 
+    changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
+        {"Use OpenXR optical center","Centers the foveal box on each eye's asymmetric OpenXR FOV projection center instead of geometric 50%/50%."});
+    changed|=toggle_row(p,"Swap eyes","Swap eyes",draft.foveated_swap_eyes,
+        {"Swap left/right eyes","Flips left and right eye optical center, gaze, and offset mapping for Foveated DLSS, Foveated NR, and Foveated Synthesis in games that render right eye first or invert AFR phase."});
+
     group_title(p,"DLSS Super Resolution");
     // Standout Live Gain Card (real GPU timestamp timing when active; instant workload estimate while tuning).
     {
@@ -1625,8 +1630,6 @@ bool foveated_section(Panel& p) {
     }
 
     if(draft.advanced_mode && disclosure(p,"Advanced",draft.foveated_history_guard>0.001F ? "Guard on" : "Guard off")) {
-        changed|=toggle_row(p,"Use OpenXR optical center","Use optical center",draft.foveated_use_optical_center,
-            {"Use OpenXR optical center","Centers the foveal box on each eye's asymmetric OpenXR FOV projection center instead of geometric 50%/50%."});
         int guard_pct=static_cast<int>(std::lround(draft.foveated_history_guard*100.F));
         if(slider_int(p,"History guard","History guard",guard_pct,0,15,"%d%%",
             {"History guard margin","Evaluates the center DLSS crop slightly larger than the displayed box to absorb leading-edge temporal disocclusion during head turns."})) {

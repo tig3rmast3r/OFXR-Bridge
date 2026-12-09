@@ -212,6 +212,7 @@ struct NrPerHandle : NrModelFeature
     std::array<unsigned int, 2> foveaLockedY{};
     std::array<bool, 2> foveaLockedValid{};
     int foveaLastEye = -1;
+    bool foveaLastSwap = false;
     int foveaAutoEye = -1;
     unsigned int foveaAutoW = 0;
     unsigned int foveaAutoH = 0;
@@ -1137,9 +1138,12 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
         const int mapped = xrfg::foveated::lookup_stream_eye(sourceHandleId);
         eye = (mapped == 1) ? 1 : 0;
     }
-    if (nr.foveaLastEye != eye) {
+    const bool swapEyes = cfg.DlssNrFoveatedSwapEyes.value_or_default();
+    if (nr.foveaLastEye != eye || nr.foveaLastSwap != swapEyes) {
         if (nr.foveaLastEye != -1) nr.reset = true;
+        if (nr.foveaLastSwap != swapEyes) nr.foveaLockedValid = {false, false};
         nr.foveaLastEye = eye;
+        nr.foveaLastSwap = swapEyes;
     }
 
     float disp[4]{};
@@ -1149,7 +1153,8 @@ NrFoveatedCropPlan ComputeNrFoveatedCrop(
         const float bw = std::clamp(cfg.DlssNrFoveatedWidth.value_or_default(), 0.20f, 0.90f);
         const float bh = std::clamp(cfg.DlssNrFoveatedHeight.value_or_default(), 0.20f, 0.90f);
         const float rawOx = std::clamp(cfg.DlssNrFoveatedOffsetX.value_or_default(), -0.25f, 0.25f);
-        const float ox = (eye == 1) ? -rawOx : rawOx;
+        const int fallbackEye = swapEyes ? (eye ^ 1) : eye;
+        const float ox = (fallbackEye == 1) ? -rawOx : rawOx;
         const float oy = std::clamp(cfg.DlssNrFoveatedOffsetY.value_or_default(), -0.25f, 0.25f);
         const float cu = std::clamp(0.5f + ox, bw * 0.5f, 1.0f - bw * 0.5f);
         const float cv = std::clamp(0.5f + oy, bh * 0.5f, 1.0f - bh * 0.5f);
@@ -4434,6 +4439,7 @@ void configure(const Settings& settings) {
     c.DlssNrFoveatedTransition=std::clamp(settings.foveated_transition,.02f,.25f);
     c.DlssNrFoveatedElliptical=settings.foveated_elliptical;
     c.DlssNrFoveatedDebugBox=settings.foveated_debug_box;
+    c.DlssNrFoveatedSwapEyes=settings.foveated_swap_eyes;
     c.LogToFile=settings.diagnostic_logging;
     NrFlightTrace::SetEnabled(settings.diagnostic_logging);
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);
