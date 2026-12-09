@@ -34,6 +34,8 @@ public:
     OverlayMenuInputFrame poll(unsigned framebuffer_width=1024,unsigned framebuffer_height=768);
     bool set_open(bool open);
     void close() noexcept;
+    void set_confine_cursor(bool enabled) noexcept;
+    void set_session_focused(bool focused) noexcept;
     // Countershift a consumed menu drag in the same framebuffer coordinates.
     // Only the current open owner may move its virtual cursor. Queued virtual
     // positions are rebased; native desktop state and raw/client origins stay

@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 129501;
+constexpr std::uint32_t kAbi = 129601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -824,7 +824,7 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(foveated_periphery_scale) READ_FIELD(foveated_debug_box)
         READ_FIELD(foveated_use_optical_center) READ_FIELD(foveated_gaze_smoothing)
         READ_FIELD(foveated_elliptical_mask) READ_FIELD(foveated_nr) READ_FIELD(foveated_synthesis)
-        READ_FIELD(diagnostics) READ_FIELD(status_json) READ_FIELD(benchmark_csv) READ_FIELD(benchmark_auto_pick) READ_FIELD(overlay_enabled) READ_FIELD(overlay_position)
+        READ_FIELD(diagnostics) READ_FIELD(status_json) READ_FIELD(benchmark_csv) READ_FIELD(benchmark_auto_pick) READ_FIELD(overlay_enabled) READ_FIELD(overlay_position) READ_FIELD(confine_cursor)
         READ_FIELD(menu_scale) READ_FIELD(menu_offset_x) READ_FIELD(menu_offset_y)
         READ_FIELD(luke_shared_swapchains)
 #undef READ_FIELD
@@ -889,7 +889,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(foveated_periphery_scale) WRITE_FIELD(foveated_debug_box)
     WRITE_FIELD(foveated_use_optical_center) WRITE_FIELD(foveated_gaze_smoothing)
     WRITE_FIELD(foveated_elliptical_mask) WRITE_FIELD(foveated_nr) WRITE_FIELD(foveated_synthesis)
-    WRITE_FIELD(diagnostics) WRITE_FIELD(status_json) WRITE_FIELD(benchmark_csv) WRITE_FIELD(benchmark_auto_pick) WRITE_FIELD(overlay_enabled) WRITE_FIELD(overlay_position)
+    WRITE_FIELD(diagnostics) WRITE_FIELD(status_json) WRITE_FIELD(benchmark_csv) WRITE_FIELD(benchmark_auto_pick) WRITE_FIELD(overlay_enabled) WRITE_FIELD(overlay_position) WRITE_FIELD(confine_cursor)
     WRITE_FIELD(menu_scale) WRITE_FIELD(menu_offset_x) WRITE_FIELD(menu_offset_y)
     WRITE_FIELD(luke_shared_swapchains)
 #undef WRITE_FIELD
@@ -1208,7 +1208,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
     MERGE_FIELD(foveated_periphery_scale) MERGE_FIELD(foveated_debug_box)
     MERGE_FIELD(foveated_use_optical_center) MERGE_FIELD(foveated_gaze_smoothing)
     MERGE_FIELD(foveated_elliptical_mask) MERGE_FIELD(foveated_nr) MERGE_FIELD(foveated_synthesis)
-    MERGE_FIELD(diagnostics) MERGE_FIELD(status_json) MERGE_FIELD(benchmark_csv) MERGE_FIELD(benchmark_auto_pick) MERGE_FIELD(overlay_enabled) MERGE_FIELD(overlay_position)
+    MERGE_FIELD(diagnostics) MERGE_FIELD(status_json) MERGE_FIELD(benchmark_csv) MERGE_FIELD(benchmark_auto_pick) MERGE_FIELD(overlay_enabled) MERGE_FIELD(overlay_position) MERGE_FIELD(confine_cursor)
     MERGE_FIELD(menu_scale) MERGE_FIELD(menu_offset_x) MERGE_FIELD(menu_offset_y)
     MERGE_FIELD(luke_shared_swapchains)
 #undef MERGE_FIELD

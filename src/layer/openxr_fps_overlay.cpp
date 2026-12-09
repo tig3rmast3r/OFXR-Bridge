@@ -1117,6 +1117,7 @@ struct OpenXrFpsOverlay::Impl {
         }
         if (disabled || !info->layerCount || !info->layers) { close_menu();release_unused_surfaces();return; }
         if (menu_enabled && menu_focused) {
+            if (menu_input) menu_input->set_confine_cursor(autonomous::snapshot().desired.confine_cursor);
             auto input = menu_input_source ? menu_input_source(menu_input_user) : menu_input->poll(menu_width, menu_height);
             menu_input_diag_flags = input.diagnostic_flags;
             menu_input_diag_detail = input.diagnostic_detail;
@@ -1373,6 +1374,7 @@ void OpenXrFpsOverlay::suspend() noexcept {
     impl_->native_content_counter=impl_->unique_content_only;
     impl_->pending_native_counts.clear();
     impl_->close_menu();
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(false);
 }
 
 void OpenXrFpsOverlay::close_menu() noexcept {
@@ -1383,6 +1385,7 @@ void OpenXrFpsOverlay::close_menu() noexcept {
 void OpenXrFpsOverlay::set_session_focused(bool focused) noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->menu_focused = focused;
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(focused);
     if (!focused) {impl_->close_menu();impl_->gesture.reset();autonomous::set_interface_visible(autonomous::InterfaceSurface::meter,false);}
 }
 

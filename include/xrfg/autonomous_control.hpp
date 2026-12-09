@@ -126,6 +126,7 @@ struct Settings {
     bool benchmark_auto_pick{true}; // per-profile, apply a measured winner only on completion
     bool overlay_enabled{true};
     int overlay_position{6}; // selected type 1..6; legacy 0 migrates to disabled/bottom
+    bool confine_cursor{}; // confine mouse pointer to foreground game window during play
     float menu_scale{kDefaultMenuScale}; // physical headset interface multiplier, 0.5 to 1.25
     float menu_offset_x{}; // common-FOV centre offset, normalized -1 to 1
     float menu_offset_y{};

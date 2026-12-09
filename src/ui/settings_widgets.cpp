@@ -498,6 +498,7 @@ constexpr Help kHelpSecondPass{"2x NR","Runs Neural Rendering twice with the sam
 constexpr Help kHelpBeforeSr{"Before SR","Runs the model before super resolution."};
 constexpr Help kHelpFps{"On-screen FPS counter","Shows the counter in the headset."};
 constexpr Help kHelpCounter{"Counter type","Fixed corners, or Elliottate's meter on the controller or stuck to the bottom of your view."};
+constexpr Help kHelpConfineCursor{"Confine mouse to game window","Keeps the desktop mouse pointer inside the game window while it has focus (both during play and in menus), preventing accidental clicks outside the window. Releases automatically on Alt+Tab, focus loss, or when the VR dashboard opens."};
 constexpr Help kHelpJson{"Export status.json","Provides live status to other apps or mods that need it, such as autoFPS for MSFS 2024. Keeps FPS and latency readings active when all panels are closed."};
 constexpr Help kHelpLogging{"Diagnostic logging","Writes flight logs. Can be switched during the current game session."};
 constexpr Help kHelpAuto{"Auto pick best one","On completion, keeps the best valid result instead of restoring your settings."};
@@ -1695,6 +1696,8 @@ bool overlay(Panel& p) {
         hover_help(p,kHelpCounter);
     }
     ImGui::PopID();
+    group_title(p,"Mouse");
+    changed|=toggle_row(p,"Confine mouse to game window","Confine mouse to game window",draft.confine_cursor,kHelpConfineCursor);
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
         changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
         disclosure_end();

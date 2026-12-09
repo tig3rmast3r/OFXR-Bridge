@@ -24,6 +24,7 @@ using overlay_input_detail::ButtonMask;
 using overlay_input_detail::VirtualCursor;
 constexpr UINT control_message=WM_APP+0x4B3;
 constexpr WPARAM control_cookie=0x4F465852;
+constexpr WPARAM confine_cookie=0x4F465853;
 constexpr std::uint64_t kDiagSetCursorPatchedC3=1ULL<<13;
 constexpr std::uint64_t kDiagForegroundOwned=1ULL<<14;
 constexpr std::uint64_t kDiagWndProcAttached=1ULL<<15;
@@ -103,6 +104,14 @@ struct State {
     CapturePhase phase{CapturePhase::idle};
     std::uint64_t revision{},phase_tick{},reattach_window_tick{},last_reattach_tick{};
     unsigned phase_retries{},reattach_burst{};
+    bool confine_cursor{},session_focused{true},confine_applied{};
+    HWND confine_window{};
+    RECT confine_client_rect{};
+    bool pre_confine_clip_saved{},pre_confine_clip_active{};
+    RECT pre_confine_clip{};
+    bool game_clip_known{},game_clip_null{};
+    RECT game_clip{};
+    std::uint64_t last_confine_check_tick{};
     wchar_t high_surrogate{};
     SafetyHookInline raw_data,raw_buffer,register_raw,set_pos,get_pos,set_physical,get_physical,
         clip,set_capture,release_capture,async_key,key_state,keyboard_state;
@@ -138,7 +147,32 @@ SHORT physical_key(int key) {
 }
 int raw_slot(const RAWINPUTDEVICE& r){return r.usUsagePage==1&&r.usUsage==2?0:r.usUsagePage==1&&r.usUsage==6?1:-1;}
 bool same_rect(const RECT& a,const RECT& b){return a.left==b.left&&a.top==b.top&&a.right==b.right&&a.bottom==b.bottom;}
+bool rect_contained_in(const RECT& inner,const RECT& outer) noexcept {
+    return inner.right>inner.left&&inner.bottom>inner.top&&
+        inner.left>=outer.left&&inner.top>=outer.top&&inner.right<=outer.right&&inner.bottom<=outer.bottom;
+}
+bool window_client_screen_rect(HWND window,RECT& out) noexcept {
+    RECT client{};
+    if(!window||!IsWindow(window)||IsIconic(window)||!GetClientRect(window,&client))return false;
+    if(client.right<=client.left||client.bottom<=client.top)return false;
+    POINT tl{client.left,client.top},br{client.right,client.bottom};
+    if(!ClientToScreen(window,&tl)||!ClientToScreen(window,&br))return false;
+    if(tl.x>br.x)std::swap(tl.x,br.x);
+    if(tl.y>br.y)std::swap(tl.y,br.y);
+    if(br.x<=tl.x||br.y<=tl.y)return false;
+    out={tl.x,tl.y,br.x,br.y};
+    return true;
+}
+RECT clamp_clip_to_window(const RECT* requested,const RECT& client) noexcept {
+    if(!requested)return client;
+    RECT clamped{};
+    if(IntersectRect(&clamped,requested,&client)&&clamped.right>clamped.left&&clamped.bottom>clamped.top)return clamped;
+    return client;
+}
 void service_capture(HWND window,std::uint64_t revision);
+void service_confinement(HWND window);
+void dispatch_confinement(HWND window);
+void release_game_confinement_now() noexcept;
 void detach_windows_if_idle();
 LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp);
 
@@ -249,11 +283,28 @@ void service_capture(HWND window,std::uint64_t revision) {
         {std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagCaptureServiced;}
         if(window!=foreground_owned()){request_close();return;}
         Bypass bypass;
-        capture.window=window;capture.ready=true;GetClipCursor(&capture.saved_clip);
-        RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
-        desktop.right=desktop.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        desktop.bottom=desktop.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        capture.saved_clip_active=!same_rect(capture.saved_clip,desktop);
+        capture.window=window;capture.ready=true;
+        bool was_game_confined{};
+        bool saved_known{},saved_null{},pre_saved{},pre_active{};
+        RECT saved_game{},pre_rect{};
+        {std::scoped_lock lock(s.mutex);
+            was_game_confined=s.confine_applied;
+            saved_known=s.game_clip_known;saved_null=s.game_clip_null;saved_game=s.game_clip;
+            pre_saved=s.pre_confine_clip_saved;pre_active=s.pre_confine_clip_active;pre_rect=s.pre_confine_clip;
+            s.confine_applied=false;s.confine_window=nullptr;
+        }
+        if(was_game_confined) {
+            // Preserve the game's own clip intent rather than OFXR's gameplay confinement rect.
+            if(saved_known){capture.saved_clip_active=!saved_null;capture.saved_clip=saved_game;}
+            else if(pre_saved){capture.saved_clip_active=pre_active;capture.saved_clip=pre_rect;}
+            else capture.saved_clip_active=false;
+        } else {
+            GetClipCursor(&capture.saved_clip);
+            RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+            desktop.right=desktop.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            desktop.bottom=desktop.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            capture.saved_clip_active=!same_rect(capture.saved_clip,desktop);
+        }
         GUITHREADINFO gui{sizeof(gui)};GetGUIThreadInfo(GetWindowThreadProcessId(window,nullptr),&gui);
         capture.saved_capture=gui.hwndCapture;
         UINT count{};GetRegisteredRawInputDevices(nullptr,&count,sizeof(RAWINPUTDEVICE));
@@ -287,12 +338,22 @@ void service_capture(HWND window,std::uint64_t revision) {
         } else {
             std::scoped_lock lock(s.mutex);s.capture.raw_registered=true;
         }
-        // The headset cursor is independent of the desktop pointer. Keep
-        // button messages owned by this foreground HWND even when the desktop
-        // pointer leaves its client rectangle, without confining that pointer.
+        // Confine the desktop pointer to the game window's client rectangle
+        // while the headset menu is open so clicks cannot escape to another
+        // desktop window and steal focus. Closing restores the saved/deferred
+        // game clip (or transitions into gameplay confinement); focus loss
+        // always releases confinement.
         bool wanted{};{std::scoped_lock lock(s.mutex);wanted=s.open&&revision==s.revision;}
         if(wanted) {
-            ClipCursor(nullptr);SetCapture(window);
+            RECT client{};
+            if(window_client_screen_rect(window,client)) {
+                ClipCursor(&client);
+                std::scoped_lock lock(s.mutex);
+                s.confine_client_rect=client;
+            } else {
+                ClipCursor(nullptr);
+            }
+            SetCapture(window);
             const bool captured=GetCapture()==window;
             std::scoped_lock lock(s.mutex);
             s.capture.owns_capture=captured;
@@ -317,15 +378,126 @@ void service_capture(HWND window,std::uint64_t revision) {
         }
         // A focus loss releases confinement instead of trapping the cursor in
         // a background game's saved rectangle.
-        if(window!=foreground_owned())ClipCursor(nullptr);
-        else if(capture.deferred_clip)ClipCursor(capture.deferred_clip_null?nullptr:&capture.requested_clip);
-        else ClipCursor(capture.saved_clip_active?&capture.saved_clip:nullptr);
+        bool want_game_confine{};
+        {std::scoped_lock lock(s.mutex);
+            if(capture.deferred_clip){s.game_clip_known=true;s.game_clip_null=capture.deferred_clip_null;s.game_clip=capture.requested_clip;}
+            want_game_confine=s.confine_cursor&&s.session_focused;
+        }
+        const bool is_foreground=window==foreground_owned();
+        if(!is_foreground) {
+            ClipCursor(nullptr);
+            std::scoped_lock lock(s.mutex);
+            s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+            s.pre_confine_clip_saved=false;s.pre_confine_clip_active=false;
+        } else if(want_game_confine) {
+            const RECT* desired=capture.deferred_clip?(capture.deferred_clip_null?nullptr:&capture.requested_clip)
+                :(capture.saved_clip_active?&capture.saved_clip:nullptr);
+            RECT client{};
+            if(window_client_screen_rect(window,client)) {
+                const RECT target=clamp_clip_to_window(desired,client);
+                ClipCursor(&target);
+                std::scoped_lock lock(s.mutex);
+                s.confine_applied=true;s.confine_window=window;s.confine_client_rect=client;
+            } else {
+                ClipCursor(desired);
+                std::scoped_lock lock(s.mutex);
+                s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+            }
+        } else {
+            if(capture.deferred_clip)ClipCursor(capture.deferred_clip_null?nullptr:&capture.requested_clip);
+            else ClipCursor(capture.saved_clip_active?&capture.saved_clip:nullptr);
+            std::scoped_lock lock(s.mutex);
+            s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+            s.pre_confine_clip_saved=false;s.pre_confine_clip_active=false;
+        }
         HWND restore=capture.deferred_capture?capture.requested_capture:capture.saved_capture;
-        if(restore&&IsWindow(restore)&&window==foreground_owned()&&
+        if(restore&&IsWindow(restore)&&is_foreground&&
             GetWindowThreadProcessId(restore,nullptr)==GetCurrentThreadId())SetCapture(restore);
         else if(GetCapture()==window)ReleaseCapture();
         {std::scoped_lock lock(s.mutex);s.capture={};s.phase=CapturePhase::idle;s.phase_retries=0;}
         detach_windows_if_idle();
+    }
+}
+void release_game_confinement_now() noexcept {
+    auto& s=state();
+    bool release{};
+    {std::scoped_lock lock(s.mutex);
+        if(s.confine_applied&&!s.open&&s.phase==CapturePhase::idle) {
+            release=true;
+            s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+            s.pre_confine_clip_saved=false;s.pre_confine_clip_active=false;
+        }
+    }
+    if(release){Bypass bypass;ClipCursor(nullptr);}
+}
+void dispatch_confinement(HWND window) {
+    if(!window||!IsWindow(window))return;
+    if(GetWindowThreadProcessId(window,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth&&!capture_transition_depth)
+        service_confinement(window);
+    else PostMessageW(window,control_message,confine_cookie,0);
+}
+void service_confinement(HWND window) {
+    if(!window||GetWindowThreadProcessId(window,nullptr)!=GetCurrentThreadId()||capture_transition_depth)return;
+    auto& s=state();
+    bool open_active{},want_game_confine{},was_applied{};
+    bool game_known{},game_null{},pre_saved{},pre_active{};
+    RECT game_rect{},pre_rect{},prev_client{};
+    {std::scoped_lock lock(s.mutex);
+        open_active=s.open&&s.phase==CapturePhase::active&&s.target==window;
+        want_game_confine=!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused;
+        was_applied=s.confine_applied;
+        game_known=s.game_clip_known;game_null=s.game_clip_null;game_rect=s.game_clip;
+        pre_saved=s.pre_confine_clip_saved;pre_active=s.pre_confine_clip_active;pre_rect=s.pre_confine_clip;
+        prev_client=s.confine_client_rect;
+    }
+    Bypass bypass;
+    const bool is_fg=window==foreground_owned();
+    if(open_active) {
+        if(!is_fg)return;
+        RECT client{};
+        if(window_client_screen_rect(window,client)) {
+            RECT current{};
+            if(!GetClipCursor(&current)||!rect_contained_in(current,client)||!same_rect(client,prev_client))
+                ClipCursor(&client);
+            std::scoped_lock lock(s.mutex);
+            if(s.open&&s.target==window)s.confine_client_rect=client;
+        }
+        return;
+    }
+    if(want_game_confine&&is_fg) {
+        RECT client{};
+        if(!window_client_screen_rect(window,client))return;
+        if(!was_applied&&!pre_saved&&!game_known) {
+            RECT current{};
+            if(GetClipCursor(&current)) {
+                RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+                desktop.right=desktop.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                desktop.bottom=desktop.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                pre_saved=true;pre_rect=current;
+                pre_active=(current.right-current.left)<(desktop.right-desktop.left)||
+                           (current.bottom-current.top)<(desktop.bottom-desktop.top);
+                std::scoped_lock lock(s.mutex);
+                s.pre_confine_clip_saved=true;s.pre_confine_clip_active=pre_active;s.pre_confine_clip=pre_rect;
+            }
+        }
+        const RECT* requested=game_known?(game_null?nullptr:&game_rect)
+            :(pre_saved&&pre_active?&pre_rect:nullptr);
+        const RECT target=clamp_clip_to_window(requested,client);
+        RECT current{};
+        if(!GetClipCursor(&current)||!rect_contained_in(current,target)||!same_rect(client,prev_client))
+            ClipCursor(&target);
+        std::scoped_lock lock(s.mutex);
+        if(!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused) {
+            s.confine_applied=true;s.confine_window=window;s.confine_client_rect=client;
+        }
+    } else if(was_applied) {
+        if(!is_fg)ClipCursor(nullptr);
+        else if(game_known)ClipCursor(game_null?nullptr:&game_rect);
+        else if(pre_saved&&pre_active)ClipCursor(&pre_rect);
+        else ClipCursor(nullptr);
+        std::scoped_lock lock(s.mutex);
+        s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+        s.pre_confine_clip_saved=false;s.pre_confine_clip_active=false;
     }
 }
 
@@ -447,7 +619,37 @@ BOOL WINAPI hooked_set_pos(int x,int y){auto& s=state();if(bypass_depth)return s
 BOOL WINAPI hooked_get_pos(POINT* point){auto& s=state();if(bypass_depth)return s.get_pos.stdcall<BOOL>(point);{std::scoped_lock lock(s.mutex);if(point&&blocking_locked(s)){*point=s.stable_cursor;return TRUE;}}return s.get_pos.stdcall<BOOL>(point);}
 BOOL WINAPI hooked_set_physical(int x,int y){auto& s=state();if(bypass_depth)return s.set_physical.stdcall<BOOL>(x,y);{std::scoped_lock lock(s.mutex);if(blocking_locked(s))return TRUE;}return s.set_physical.stdcall<BOOL>(x,y);}
 BOOL WINAPI hooked_get_physical(POINT* point){auto& s=state();if(bypass_depth)return s.get_physical.stdcall<BOOL>(point);{std::scoped_lock lock(s.mutex);if(point&&blocking_locked(s)){*point=s.stable_physical_cursor;return TRUE;}}return s.get_physical.stdcall<BOOL>(point);}
-BOOL WINAPI hooked_clip(const RECT* rect){auto& s=state();if(bypass_depth)return s.clip.stdcall<BOOL>(rect);{std::scoped_lock lock(s.mutex);if(blocking_locked(s)&&s.capture.ready){s.capture.deferred_clip=true;s.capture.deferred_clip_null=!rect;if(rect)s.capture.requested_clip=*rect;return TRUE;}}return s.clip.stdcall<BOOL>(rect);}
+BOOL WINAPI hooked_clip(const RECT* rect){
+    auto& s=state();
+    if(bypass_depth)return s.clip.stdcall<BOOL>(rect);
+    bool confine_now{};HWND confine_hwnd{};
+    {std::scoped_lock lock(s.mutex);
+        if(blocking_locked(s)&&s.capture.ready){
+            s.capture.deferred_clip=true;s.capture.deferred_clip_null=!rect;
+            if(rect)s.capture.requested_clip=*rect;return TRUE;
+        }
+        s.game_clip_known=true;s.game_clip_null=!rect;if(rect)s.game_clip=*rect;
+        if(!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused){
+            confine_hwnd=foreground_owned();
+            confine_now=confine_hwnd!=nullptr;
+        }
+    }
+    if(confine_now) {
+        RECT client{};
+        if(window_client_screen_rect(confine_hwnd,client)) {
+            const RECT clamped=clamp_clip_to_window(rect,client);
+            const BOOL ok=s.clip.stdcall<BOOL>(&clamped);
+            if(ok) {
+                std::scoped_lock lock(s.mutex);
+                if(!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused) {
+                    s.confine_applied=true;s.confine_window=confine_hwnd;s.confine_client_rect=client;
+                }
+            }
+            return ok;
+        }
+    }
+    return s.clip.stdcall<BOOL>(rect);
+}
 HWND WINAPI hooked_set_capture(HWND window){auto& s=state();if(bypass_depth)return s.set_capture.stdcall<HWND>(window);{std::scoped_lock lock(s.mutex);if(blocking_locked(s)&&s.capture.ready){HWND previous=s.capture.deferred_capture?s.capture.requested_capture:s.capture.saved_capture;s.capture.deferred_capture=true;s.capture.requested_capture=window;return previous;}}return s.set_capture.stdcall<HWND>(window);}
 BOOL WINAPI hooked_release_capture(){auto& s=state();if(bypass_depth)return s.release_capture.stdcall<BOOL>();{std::scoped_lock lock(s.mutex);if(blocking_locked(s)&&s.capture.ready){s.capture.deferred_capture=true;s.capture.requested_capture=nullptr;return TRUE;}}return s.release_capture.stdcall<BOOL>();}
 SHORT WINAPI hooked_async_key(int key){auto& s=state();if(bypass_depth)return s.async_key.stdcall<SHORT>(key);{std::scoped_lock lock(s.mutex);if(blocking_locked(s))return 0;}return s.async_key.stdcall<SHORT>(key);}
@@ -643,6 +845,7 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         return CallWindowProcW(entry.current,window,message,wp,lp);
     };
     if(message==control_message&&wp==control_cookie){service_capture(window,std::uint64_t(lp));return 0;}
+    if(message==control_message&&wp==confine_cookie){service_confinement(window);return 0;}
     if(!has_owners){
         if(message==WM_NCDESTROY){std::scoped_lock lock(s.mutex);s.procedures.erase(window);}
         WNDPROC passthrough=entry.base?entry.base:entry.current;
@@ -651,9 +854,21 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
     if(message==WM_KILLFOCUS||(message==WM_ACTIVATEAPP&&!wp)||message==WM_CANCELMODE||message==WM_NCDESTROY) {
         if(open){std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagClosedFocusLoss;}
         request_close();
+        release_game_confinement_now();
     } else if(message==WM_CAPTURECHANGED&&reinterpret_cast<HWND>(lp)!=window&&owns_capture) {
         if(open){std::scoped_lock lock(s.mutex);s.diag_flags|=kDiagClosedCaptureChanged;}
         request_close();
+    } else if(message==WM_SETFOCUS||(message==WM_ACTIVATEAPP&&wp)) {
+        bool should_confine{};
+        {std::scoped_lock lock(s.mutex);should_confine=!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused;}
+        if(should_confine)PostMessageW(window,control_message,confine_cookie,0);
+    } else if(message==WM_MOVE||message==WM_SIZE||message==WM_WINDOWPOSCHANGED) {
+        bool refresh{};
+        {std::scoped_lock lock(s.mutex);
+            refresh=(s.open&&s.phase==CapturePhase::active&&s.target==window)||
+                    (s.confine_applied&&s.confine_window==window);
+        }
+        if(refresh)PostMessageW(window,control_message,confine_cookie,0);
     }
     if(message==WM_INPUT) {
         struct RawMessageScope {
@@ -777,12 +992,28 @@ void overlay_input_detail::reduce_raw_buffer(void* data,std::size_t byte_capacit
 OverlayMenuInput::OverlayMenuInput(){install_hooks();discover_direct_input();auto& s=state();std::scoped_lock lock(s.mutex);owner_=s.next_owner++;s.owners.insert(owner_);}
 OverlayMenuInput::~OverlayMenuInput(){
     close();auto& s=state();HWND window{};bool last{};std::uint64_t revision{};
-    {std::scoped_lock lock(s.mutex);s.owners.erase(owner_);last=s.owners.empty();window=s.capture.window?s.capture.window:s.target;revision=s.revision;}
+    HWND confine_win{};bool was_confined{};
+    {std::scoped_lock lock(s.mutex);
+        s.owners.erase(owner_);last=s.owners.empty();
+        window=s.capture.window?s.capture.window:s.target;revision=s.revision;
+        confine_win=s.confine_window;was_confined=s.confine_applied;
+        if(last){s.confine_cursor=false;s.session_focused=true;}
+    }
     if(!last)return;
     if(window&&IsWindow(window)&&GetWindowThreadProcessId(window,nullptr)!=GetCurrentThreadId()) {
         DWORD_PTR ignored{};SendMessageTimeoutW(window,control_message,control_cookie,LPARAM(revision),SMTO_ABORTIFHUNG|SMTO_BLOCK,50,&ignored);
     }
     if(window&&GetWindowThreadProcessId(window,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth)service_capture(window,revision);
+    if(was_confined) {
+        if(confine_win&&IsWindow(confine_win)&&GetWindowThreadProcessId(confine_win,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth)
+            service_confinement(confine_win);
+        else release_game_confinement_now();
+    }
+    {std::scoped_lock lock(s.mutex);
+        s.confine_applied=false;s.confine_window=nullptr;s.confine_client_rect={};
+        s.pre_confine_clip_saved=false;s.pre_confine_clip_active=false;s.pre_confine_clip={};
+        s.game_clip_known=false;s.game_clip_null=false;s.game_clip={};
+    }
     detach_windows_if_idle();
 }
 namespace {
@@ -801,6 +1032,43 @@ void detach_windows_if_idle() {
 }
 bool OverlayMenuInput::set_open(bool open){if(!open){close();return true;}return request_open(owner_);}
 void OverlayMenuInput::close() noexcept {auto& s=state();bool owned{};{std::scoped_lock lock(s.mutex);owned=s.active_owner==owner_||(!s.open&&s.phase!=CapturePhase::idle);}if(owned)request_close();}
+void OverlayMenuInput::set_confine_cursor(bool enabled) noexcept {
+    auto& s=state();
+    bool changed{},was_applied{},in_menu{},focused{};
+    HWND prev_win{};
+    {std::scoped_lock lock(s.mutex);
+        changed=s.confine_cursor!=enabled;
+        s.confine_cursor=enabled;
+        was_applied=s.confine_applied;prev_win=s.confine_window;
+        in_menu=s.open||s.phase!=CapturePhase::idle;
+        focused=s.session_focused;
+    }
+    if(!changed||in_menu)return;
+    HWND fg=foreground_owned();
+    if(enabled&&focused&&fg) {
+        attach(fg);
+        dispatch_confinement(fg);
+    } else if(!enabled&&was_applied) {
+        if(prev_win&&IsWindow(prev_win)&&prev_win==fg)dispatch_confinement(prev_win);
+        else release_game_confinement_now();
+    }
+}
+void OverlayMenuInput::set_session_focused(bool focused) noexcept {
+    auto& s=state();
+    bool changed{},want_confine{},was_applied{},in_menu{};
+    {std::scoped_lock lock(s.mutex);
+        changed=s.session_focused!=focused;
+        s.session_focused=focused;
+        want_confine=s.confine_cursor;was_applied=s.confine_applied;
+        in_menu=s.open||s.phase!=CapturePhase::idle;
+    }
+    if(!changed)return;
+    if(!focused) {
+        if(was_applied)release_game_confinement_now();
+    } else if(want_confine&&!in_menu) {
+        if(HWND fg=foreground_owned()){attach(fg);dispatch_confinement(fg);}
+    }
+}
 void OverlayMenuInput::offset_pointer(float delta_x,float delta_y) noexcept {
     auto& s=state();std::scoped_lock lock(s.mutex);
     if(!s.open||s.phase!=CapturePhase::active||s.active_owner!=owner_)return;
@@ -824,6 +1092,35 @@ OverlayMenuInputFrame OverlayMenuInput::poll(unsigned width,unsigned height) {
     {std::scoped_lock lock(s.mutex);control_window=s.capture.window;revision=s.revision;phase=s.phase;phase_tick=s.phase_tick;phase_retries=s.phase_retries;open_state=s.open;}
     if(control_window&&GetWindowThreadProcessId(control_window,nullptr)==GetCurrentThreadId()&&!window_dispatch_depth)service_capture(control_window,revision);
     if(foreground)attach(foreground);
+    {
+        bool want_game{},applied{},open_active{},session_focus{};
+        HWND confined_win{};RECT expected_client{};std::uint64_t last_check{};
+        {std::scoped_lock lock(s.mutex);
+            open_active=s.open&&s.phase==CapturePhase::active&&s.target==foreground;
+            session_focus=s.session_focused;
+            want_game=!s.open&&s.phase==CapturePhase::idle&&s.confine_cursor&&s.session_focused;
+            applied=s.confine_applied;confined_win=s.confine_window;
+            expected_client=s.confine_client_rect;last_check=s.last_confine_check_tick;
+        }
+        if(applied&&(!foreground||!session_focus)) {
+            release_game_confinement_now();
+        } else if(applied&&(!want_game||confined_win!=foreground)) {
+            if(confined_win&&IsWindow(confined_win)&&confined_win==foreground)dispatch_confinement(confined_win);
+            else release_game_confinement_now();
+            if(want_game&&foreground)dispatch_confinement(foreground);
+        } else if(foreground&&(want_game||open_active)) {
+            const auto now=GetTickCount64();
+            bool need_refresh=(want_game&&!applied);
+            if(!need_refresh&&now-last_check>=100) {
+                {std::scoped_lock lock(s.mutex);s.last_confine_check_tick=now;}
+                RECT actual{};
+                Bypass bypass;
+                if(!GetClipCursor(&actual)||expected_client.right<=expected_client.left||!rect_contained_in(actual,expected_client))
+                    need_refresh=true;
+            }
+            if(need_refresh)dispatch_confinement(foreground);
+        }
+    }
     const bool pending_close=phase==CapturePhase::restoring||(!open_state&&phase==CapturePhase::active);
     if((phase==CapturePhase::acquiring||pending_close)&&GetTickCount64()-phase_tick>=250) {
         if(!control_window||!IsWindow(control_window)) {
