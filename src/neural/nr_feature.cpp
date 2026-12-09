@@ -2020,18 +2020,22 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     DlssNr::NrFoveatedSubrectEyeInputs eyeInputs{};
     eyeInputs.colorX = colorX;
     eyeInputs.colorWidth = fullPreWidth;
+    eyeInputs.colorHeight = fullPreHeight;
     eyeInputs.colorTextureWidth = static_cast<unsigned int>(desc.Width);
     eyeInputs.colorTextureHeight = desc.Height;
     eyeInputs.depthX = depthX;
     eyeInputs.depthWidth = fullPreWidth;
+    eyeInputs.depthHeight = fullPreHeight;
     eyeInputs.depthTextureWidth = static_cast<unsigned int>(depthDesc.Width);
     eyeInputs.depthTextureHeight = depthDesc.Height;
     eyeInputs.outputX = outputX;
     eyeInputs.outputWidth = display.width;
+    eyeInputs.outputHeight = display.height;
     eyeInputs.outputTextureWidth = static_cast<unsigned int>(outputDesc.Width);
     eyeInputs.outputTextureHeight = outputDesc.Height;
     eyeInputs.motionX = motionX;
     eyeInputs.motionWidth = motionWidth;
+    eyeInputs.motionHeight = motionHeight;
     eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
     eyeInputs.motionTextureHeight = motionDesc.Height;
     const int resolvedEye = ResolveNrHandleEye(
@@ -2820,10 +2824,12 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     DlssNr::NrFoveatedSubrectEyeInputs eyeInputs{};
     eyeInputs.outputX = outputX;
     eyeInputs.outputWidth = fullOutWidth;
+    eyeInputs.outputHeight = fullOutHeight;
     eyeInputs.outputTextureWidth = static_cast<unsigned int>(desc.Width);
     eyeInputs.outputTextureHeight = desc.Height;
     eyeInputs.colorX = originU(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
     eyeInputs.colorWidth = guideWidth;
+    eyeInputs.colorHeight = guideHeight;
     if (ID3D12Resource* preColor = GetResource(params, NVSDK_NGX_Parameter_Color, "DLSSD.Color")) {
         const auto cDesc = preColor->GetDesc();
         eyeInputs.colorTextureWidth = static_cast<unsigned int>(cDesc.Width);
@@ -2831,10 +2837,12 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     }
     eyeInputs.depthX = originU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
     eyeInputs.depthWidth = guideWidth;
+    eyeInputs.depthHeight = guideHeight;
     eyeInputs.depthTextureWidth = static_cast<unsigned int>(depthDesc.Width);
     eyeInputs.depthTextureHeight = depthDesc.Height;
     eyeInputs.motionX = originU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
     eyeInputs.motionWidth = lowMotion ? guideWidth : fullOutWidth;
+    eyeInputs.motionHeight = lowMotion ? guideHeight : fullOutHeight;
     eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
     eyeInputs.motionTextureHeight = motionDesc.Height;
     const int resolvedEye = ResolveNrHandleEye(

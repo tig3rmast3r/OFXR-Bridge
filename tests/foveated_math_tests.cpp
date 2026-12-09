@@ -497,6 +497,22 @@ void test_subimage_crop_mapping() {
         "mapped left/right foveated boxes align to symmetric buffer center");
     expect(near((b_l[2] - b_l[0]) * 4124.0f, 0.32f * 3525.0f, 2.0f),
         "mapped box width is 32% of displayed imageRect width");
+
+    // 3. Portrait-eye SBS swapchain (UEVR Stellar Blade / FF7R / Lies of P: 2496x2688 per eye,
+    //    4992x2688 SBS where swapchain width < 2 * height). Must still detect SBS so each eye's
+    //    subImage is uncropped [0, 1] rather than fake [0, 0.5] / [0.5, 1] crops.
+    expect(is_sbs_projection_subimages(true, 4992u, 0, 2496, 2496, 2496),
+        "portrait-eye 4992x2688 SBS swapchain is detected as side-by-side");
+    expect(is_sbs_projection_subimages(true, 4992u, 100, 2296, 2596, 2296),
+        "cropped portrait-eye 4992x2688 SBS swapchain is detected as side-by-side");
+    expect(!is_sbs_projection_subimages(false, 4992u, 0, 2496, 2496, 2496),
+        "separate per-eye swapchains are not classified as SBS");
+    expect(!is_sbs_projection_subimages(true, 2496u, 0, 2496, 0, 2496),
+        "overlapping single-eye views are not classified as SBS");
+    const auto sb_l = make_eye_sub_image_rect(0, 0, 2496, 2688, 2496, 2688, 0, 0);
+    const auto sb_r = make_eye_sub_image_rect(2496, 0, 2496, 2688, 2496, 2688, 2496, 0);
+    expect(sb_l.valid && !sb_l.is_cropped() && sb_r.valid && !sb_r.is_cropped(),
+        "portrait-eye SBS halves produce uncropped [0, 1] eye subImages");
 }
 
 void test_optiscaler_typed_passthrough() {

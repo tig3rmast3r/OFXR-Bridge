@@ -86,6 +86,19 @@ int main() {
     drsPooled.colorX=0;drsPooled.colorWidth=1400;drsPooled.colorTextureWidth=3072;drsPooled.colorTextureHeight=2560;
     check(DetectSbsAtlasSubrectEye(drsPooled)==-1&&ResolveNrFoveatedEye(drsPooled,1)==1,
         "single-eye DRS pooled texture preserves right explicit eye");
+    // 16:9 DRS pooled texture with height supplied (both W and H halved) must NOT be treated as SBS left
+    NrFoveatedSubrectEyeInputs drsFlat16x9{};
+    drsFlat16x9.colorX=0;drsFlat16x9.colorWidth=1920;drsFlat16x9.colorHeight=1080;
+    drsFlat16x9.colorTextureWidth=3840;drsFlat16x9.colorTextureHeight=2160;
+    check(DetectSbsAtlasSubrectEye(drsFlat16x9)==-1&&ResolveNrFoveatedEye(drsFlat16x9,1)==1,
+        "16:9 single-eye DRS pooled texture preserves right explicit eye");
+    // Portrait-eye SBS atlas (4992x2688 = 2x 2496x2688, where texW < 2*texH) resolves left/right
+    NrFoveatedSubrectEyeInputs portraitSbsL{};
+    portraitSbsL.colorX=0;portraitSbsL.colorWidth=2496;portraitSbsL.colorHeight=2688;
+    portraitSbsL.colorTextureWidth=4992;portraitSbsL.colorTextureHeight=2688;
+    NrFoveatedSubrectEyeInputs portraitSbsR=portraitSbsL;portraitSbsR.colorX=2496;
+    check(DetectSbsAtlasSubrectEye(portraitSbsL)==0&&DetectSbsAtlasSubrectEye(portraitSbsR)==1,
+        "portrait-eye 4992x2688 SBS atlas resolves left and right eyes");
     // Fallback chain when SBS and explicit eye are absent
     check(ResolveNrFoveatedEye({},-1,1)==1&&ResolveNrFoveatedEye({},-1,-1)==0&&
           ResolveNrFoveatedEye({},-1,-1,-1)==-1,
@@ -114,9 +127,10 @@ int main() {
         check(freshEye == 0,
             "post-tonemap handles and mismatched resolutions do not collide with auto-slot pairing");
     }
-    // Post-tonemap SBS split detection (DI2 Native Stereo 8248x3304 & RoN Pimax 9768x4820)
-    check(ShouldSplitPostTonemapSbs(-1,8248,3304)&&ShouldSplitPostTonemapSbs(-1,9768,4820),
-        "double-wide SBS swapchains split into independent per-eye post-tonemap passes");
+    // Post-tonemap SBS split detection (DI2 Native Stereo 8248x3304, RoN Pimax 9768x4820, and portrait SBS 4992x2688)
+    check(ShouldSplitPostTonemapSbs(-1,8248,3304)&&ShouldSplitPostTonemapSbs(-1,9768,4820)&&
+          ShouldSplitPostTonemapSbs(-1,4992,2688,true)&&!ShouldSplitPostTonemapSbs(-1,4992,2688,false),
+        "double-wide and OpenXR-verified portrait SBS swapchains split into independent per-eye post-tonemap passes");
     check(!ShouldSplitPostTonemapSbs(0,4124,3304)&&!ShouldSplitPostTonemapSbs(1,4124,3304),
         "single-eye swapchains do not split");
     check(!ShouldSplitPostTonemapSbs(-1,4001,2000)&&!ShouldSplitPostTonemapSbs(-1,1920,1080)&&

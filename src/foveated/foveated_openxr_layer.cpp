@@ -208,10 +208,10 @@ void update_sub_images_from_projection(
     const std::uint32_t sh1 = it1->second[1];
     const bool same_sc = (sub0.swapchain == sub1.swapchain) && (sub0.imageArrayIndex == sub1.imageArrayIndex);
     const std::uint32_t half_w = sw0 / 2u;
-    const bool sbs = same_sc && sw0 >= sh0 * 2u && (sw0 % 2u) == 0u &&
-        sub0.imageRect.offset.x >= 0 &&
-        (sub0.imageRect.offset.x + sub0.imageRect.extent.width) <= static_cast<std::int32_t>(half_w) &&
-        sub1.imageRect.offset.x >= static_cast<std::int32_t>(half_w);
+    const bool sbs = is_sbs_projection_subimages(
+        same_sc, sw0,
+        sub0.imageRect.offset.x, sub0.imageRect.extent.width,
+        sub1.imageRect.offset.x, sub1.imageRect.extent.width);
     const std::uint32_t eye0_w = sbs ? half_w : sw0;
     const std::uint32_t eye1_w = sbs ? half_w : sw1;
     const std::uint32_t eye1_ox = sbs ? half_w : 0u;

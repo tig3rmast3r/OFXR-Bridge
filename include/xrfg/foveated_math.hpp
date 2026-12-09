@@ -303,6 +303,21 @@ struct EyeSubImageRect {
     }
 };
 
+[[nodiscard]] inline bool is_sbs_projection_subimages(
+    bool same_swapchain_and_slice,
+    std::uint32_t swapchain_w,
+    std::int32_t rect0_x, std::int32_t rect0_w,
+    std::int32_t rect1_x, std::int32_t rect1_w) noexcept {
+    if (!same_swapchain_and_slice || swapchain_w < 128u || (swapchain_w % 2u) != 0u) {
+        return false;
+    }
+    const std::int32_t half_w = static_cast<std::int32_t>(swapchain_w / 2u);
+    const std::int32_t full_w = static_cast<std::int32_t>(swapchain_w);
+    return rect0_w > 0 && rect1_w > 0 &&
+        rect0_x >= 0 && (rect0_x + rect0_w) <= half_w &&
+        rect1_x >= half_w && (rect1_x + rect1_w) <= full_w;
+}
+
 [[nodiscard]] inline EyeSubImageRect make_eye_sub_image_rect(
     std::int32_t rect_x, std::int32_t rect_y,
     std::int32_t rect_w, std::int32_t rect_h,

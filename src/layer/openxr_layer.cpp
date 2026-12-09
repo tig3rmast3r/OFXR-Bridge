@@ -55,6 +55,7 @@
 #include "xrfg/luke_origin_continuity.hpp"
 #include "xrfg/luke_native_motion.hpp"
 #include "xrfg/luke_world_scale.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/ngx_guide_capture.hpp"
 #include "xrfg/native_ingress.hpp"
@@ -3341,6 +3342,10 @@ struct SwapchainState {
     // Which horizontal half of the image that eye's view is, 0 or 1; -1 when
     // it is not one (DlssReleasedEyeIdentity::both_eyes).
     std::atomic<int> projection_half_view{-1};
+    // True when a two-view projection submits Left in [0, width/2) and Right in
+    // [width/2, width) on this swapchain (including portrait-eye SBS such as
+    // 4992x2688 where width < 2 * height).
+    std::atomic<bool> projection_sbs{false};
     xrfg::DlssReleasedEyeIdentity fsr_eye_identity{}; // protected by swapchain mutex
     // Watermark captured on entry to the release of this exact color ticket.
     // R15 and ordinary D3D12 FSR exact joins write/read this watermark.
@@ -4035,8 +4040,10 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
 
     const unsigned int swapW = state->create_info.width;
     const unsigned int swapH = state->create_info.height;
+    const bool projection_sbs = state->projection_sbs.load(std::memory_order_relaxed);
     const bool split_sbs = (phys_eye < 0) &&
-        swapH >= 256U && swapW >= swapH * 2U && (swapW % 2U) == 0U;
+        swapH >= 256U && (swapW % 2U) == 0U &&
+        (projection_sbs || swapW >= swapH * 2U);
 
     std::shared_ptr<const xrfg::DlssMotionVectorSet> guide_set = pending_motion_vectors;
     if ((!guide_set || guide_set->eye_count == 0) && !state->session->luke_afw_enabled) {
@@ -4167,7 +4174,7 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
                 const auto dDesc = req.depth->GetDesc();
                 const unsigned int dw = req.depth_width ? req.depth_width : static_cast<unsigned int>(dDesc.Width);
                 const unsigned int dh = req.depth_height ? req.depth_height : dDesc.Height;
-                if (dw >= dh * 2U && (dw % 2U) == 0U) {
+                if ((dw % 2U) == 0U && ((projection_sbs && dw == swapW) || dw >= dh * 2U)) {
                     const unsigned int dHalf = dw / 2U;
                     req.depth_x += static_cast<unsigned int>(eye) * dHalf;
                     req.depth_width = dHalf;
@@ -13980,10 +13987,10 @@ void push_foveated_projection_subimages(const XrFrameEndInfo* end_info) noexcept
         if (sw0 < 64u || sh0 < 64u || sw1 < 64u || sh1 < 64u) break;
         const bool same_sc = (sub0.swapchain == sub1.swapchain) && (sub0.imageArrayIndex == sub1.imageArrayIndex);
         const std::uint32_t half_w = sw0 / 2u;
-        const bool sbs = same_sc && sw0 >= sh0 * 2u && (sw0 % 2u) == 0u &&
-            sub0.imageRect.offset.x >= 0 &&
-            (sub0.imageRect.offset.x + sub0.imageRect.extent.width) <= static_cast<std::int32_t>(half_w) &&
-            sub1.imageRect.offset.x >= static_cast<std::int32_t>(half_w);
+        const bool sbs = xrfg::foveated::is_sbs_projection_subimages(
+            same_sc, sw0,
+            sub0.imageRect.offset.x, sub0.imageRect.extent.width,
+            sub1.imageRect.offset.x, sub1.imageRect.extent.width);
         const std::uint32_t eye0_w = sbs ? half_w : sw0;
         const std::uint32_t eye1_w = sbs ? half_w : sw1;
         const std::uint32_t eye1_ox = sbs ? half_w : 0u;
@@ -14034,6 +14041,7 @@ void note_projection_eyes(
             }
             int eye = -1;
             int half_view = -1;
+            bool is_sbs = false;
             if (mapping.views.size() == 1 && swapchain->create_info.arraySize == 1) {
                 const ProjectionViewReference& view = mapping.views.front();
                 if (view.projection_index < snapshot.layers.size() &&
@@ -14049,7 +14057,24 @@ void note_projection_eyes(
                         (rect.offset.x == 0 || rect.offset.x == rect.extent.width))
                         half_view = rect.offset.x == 0 ? 0 : 1;
                 }
+            } else if (mapping.views.size() == 2 && swapchain->create_info.arraySize == 1) {
+                const ProjectionViewReference& v0 = mapping.views[0];
+                const ProjectionViewReference& v1 = mapping.views[1];
+                if (v0.projection_index == v1.projection_index &&
+                    v0.projection_index < snapshot.layers.size() &&
+                    snapshot.layers[v0.projection_index].views.size() == 2 &&
+                    v0.view_index < 2 && v1.view_index < 2 && v0.view_index != v1.view_index) {
+                    const auto& views = snapshot.layers[v0.projection_index].views;
+                    const auto& sub0 = views[0].subImage;
+                    const auto& sub1 = views[1].subImage;
+                    is_sbs = xrfg::foveated::is_sbs_projection_subimages(
+                        sub0.swapchain == sub1.swapchain && sub0.imageArrayIndex == sub1.imageArrayIndex,
+                        swapchain->create_info.width,
+                        sub0.imageRect.offset.x, sub0.imageRect.extent.width,
+                        sub1.imageRect.offset.x, sub1.imageRect.extent.width);
+                }
             }
+            swapchain->projection_sbs.store(is_sbs, std::memory_order_relaxed);
             swapchain->projection_half_view.store(half_view, std::memory_order_relaxed);
             const int previous =
                 swapchain->projection_eye.exchange(eye, std::memory_order_relaxed);

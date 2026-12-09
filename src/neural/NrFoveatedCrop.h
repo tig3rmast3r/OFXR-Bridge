@@ -21,6 +21,10 @@ struct NrFoveatedSubrectEyeInputs {
     unsigned int motionWidth{};
     unsigned int motionTextureWidth{};
     unsigned int motionTextureHeight{};
+    unsigned int colorHeight{};
+    unsigned int depthHeight{};
+    unsigned int outputHeight{};
+    unsigned int motionHeight{};
 };
 
 // Detects whether a single-eye DLSS subrect lies in the left (0) or right (1)
@@ -37,14 +41,23 @@ struct NrFoveatedSubrectEyeInputs {
         return 1;
     }
     // Otherwise only claim left eye (0) when the backing texture itself is a
-    // double-wide SBS surface (width >= 2 * viewWidth AND width >= 2 * height).
-    const auto is_sbs_left = [](unsigned int x, unsigned int w, unsigned int texW, unsigned int texH) noexcept -> bool {
-        return w > 0u && texH > 0u && texW >= w * 2u && texW >= texH * 2u && x < w;
+    // double-wide SBS surface: width >= 2 * viewWidth, without matching height
+    // doubling (which distinguishes SBS atlases — including portrait-eye SBS
+    // such as 4992x2688 — from dynamic-resolution pooled single-eye targets).
+    const auto is_sbs_left = [](unsigned int x, unsigned int w, unsigned int h,
+                                unsigned int texW, unsigned int texH) noexcept -> bool {
+        if (w == 0u || texH == 0u || texW < w * 2u || x >= w) return false;
+        if (h > 0u) {
+            return static_cast<unsigned long long>(texW) * h * 10ull >=
+                   static_cast<unsigned long long>(texH) * w * 18ull;
+        }
+        return static_cast<unsigned long long>(texW) * 2ull >=
+               static_cast<unsigned long long>(texH) * 3ull;
     };
-    if (is_sbs_left(in.colorX, in.colorWidth, in.colorTextureWidth, in.colorTextureHeight) ||
-        is_sbs_left(in.outputX, in.outputWidth, in.outputTextureWidth, in.outputTextureHeight) ||
-        is_sbs_left(in.depthX, in.depthWidth, in.depthTextureWidth, in.depthTextureHeight) ||
-        is_sbs_left(in.motionX, in.motionWidth, in.motionTextureWidth, in.motionTextureHeight)) {
+    if (is_sbs_left(in.colorX, in.colorWidth, in.colorHeight, in.colorTextureWidth, in.colorTextureHeight) ||
+        is_sbs_left(in.outputX, in.outputWidth, in.outputHeight, in.outputTextureWidth, in.outputTextureHeight) ||
+        is_sbs_left(in.depthX, in.depthWidth, in.depthHeight, in.depthTextureWidth, in.depthTextureHeight) ||
+        is_sbs_left(in.motionX, in.motionWidth, in.motionHeight, in.motionTextureWidth, in.motionTextureHeight)) {
         return 0;
     }
     return -1;
@@ -75,11 +88,12 @@ struct NrFoveatedSubrectEyeInputs {
 [[nodiscard]] inline bool ShouldSplitPostTonemapSbs(
     int physicalEye,
     unsigned int swapchainWidth,
-    unsigned int swapchainHeight) noexcept {
+    unsigned int swapchainHeight,
+    bool knownProjectionSbs = false) noexcept {
     return physicalEye < 0 &&
            swapchainHeight >= 256u &&
-           swapchainWidth >= swapchainHeight * 2u &&
-           (swapchainWidth % 2u) == 0u;
+           (swapchainWidth % 2u) == 0u &&
+           (knownProjectionSbs || swapchainWidth >= swapchainHeight * 2u);
 }
 
 inline constexpr unsigned int kPostTonemapHandleBase = 0xF0000000u;
