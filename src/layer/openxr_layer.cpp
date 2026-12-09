@@ -8434,8 +8434,9 @@ XrResult layer_create_session_impl(
     // A queue of the layer's own for synthesis, so the GPU-side wait on the
     // optical flow fence does not sit in the middle of the application's
     // queue. Only for a native D3D12 application: a D3D11 one already runs
-    // synthesis on the bridge queue created just above.
-    if ((state->graphics_binding == SessionGraphicsBinding::d3d12 || state->independent_pacing) &&
+    // synthesis on the bridge queue created just above (or luke_synthesis_queue),
+    // and bit 8ULL on D3D11 sessions is reserved for native Luke D3D12 provenance.
+    if (state->graphics_binding == SessionGraphicsBinding::d3d12 &&
         state->d3d12_device && state->d3d12_queue) {
         D3D12_COMMAND_QUEUE_DESC synthesis_queue_description{};
         synthesis_queue_description.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1294.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1295.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
