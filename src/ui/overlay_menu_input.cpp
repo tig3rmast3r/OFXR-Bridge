@@ -287,12 +287,17 @@ void service_capture(HWND window,std::uint64_t revision) {
         } else {
             std::scoped_lock lock(s.mutex);s.capture.raw_registered=true;
         }
-        // The headset cursor is independent of the desktop pointer. Keep
-        // button messages owned by this foreground HWND even when the desktop
-        // pointer leaves its client rectangle, without confining that pointer.
+        // Keep headset-menu clicks inside the game window so the invisible
+        // desktop pointer cannot activate another application. Closing restores
+        // the saved/deferred game clip; losing focus releases confinement.
         bool wanted{};{std::scoped_lock lock(s.mutex);wanted=s.open&&revision==s.revision;}
         if(wanted) {
-            ClipCursor(nullptr);SetCapture(window);
+            RECT client{};POINT origin{};
+            if(GetClientRect(window,&client)&&ClientToScreen(window,&origin)&&client.right>0&&client.bottom>0){
+                RECT confine{origin.x,origin.y,origin.x+client.right,origin.y+client.bottom};
+                ClipCursor(&confine);
+            }else ClipCursor(nullptr);
+            SetCapture(window);
             const bool captured=GetCapture()==window;
             std::scoped_lock lock(s.mutex);
             s.capture.owns_capture=captured;
