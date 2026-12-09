@@ -4386,6 +4386,32 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     const auto inset_only = publish(906, right_inset, false);
     const auto none = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only, inset_only});
     require(!none[0] && !none[1], "an inset that covers no eye was placed");
+    // Hybrid fovea-only fallback: with a valid previous frame for gaze-shift
+    // compensation, allow_inset_only=true places both eyes' insets while FSR
+    // still refuses them and allow_inset_only=false still returns none.
+    publish(905, left_inset_f2, false);
+    const auto inset_only_f2 = publish(906, right_inset_f2, false);
+    const auto none_f2 = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only_f2, inset_only_f2});
+    require(!none_f2[0] && !none_f2[1], "fovea-only insets were placed when allow_inset_only=false");
+    const auto inset_only_placed = xrfg::resolve_view_placed_dlss_guides(
+        fixture.queue(), eyes, {inset_only_f2, inset_only_f2}, true);
+    require(inset_only_placed[0] && inset_only_placed[1] &&
+            inset_only_placed[0]->eyes[0] && inset_only_placed[1]->eyes[0],
+        "fovea-only Hybrid insets were not resolved");
+    const auto& io_left = *inset_only_placed[0]->eyes[0];
+    const auto& io_right = *inset_only_placed[1]->eyes[0];
+    require(io_left.foveated_inset_only && io_right.foveated_inset_only &&
+            io_left.placed && io_right.placed &&
+            io_left.foveated_inset && io_left.foveated_inset->stream == 905 && io_left.foveated_inset->serial == 2 &&
+            io_right.foveated_inset && io_right.foveated_inset->stream == 906 && io_right.foveated_inset->serial == 2,
+        "fovea-only inset frames did not bind per-eye streams and foveated_inset_only flag");
+    require(std::fabs(io_left.foveated_inset_output_rect[0] - expected_l_x2) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_output_rect[2] - expected_l_w) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_origin[0] - expected_l_x1) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_extent[0] - expected_l_w) < 1e-2F,
+        "fovea-only inset current/previous projected rects did not match gaze shift");
+    require(!xrfg::fsr_guide_regions(io_left) && !xrfg::fsr_guide_regions(io_right),
+        "FSR must refuse fovea-only inset guides");
     xrfg::retire_dlss_motion_vector_stream(905);
     xrfg::retire_dlss_motion_vector_stream(906);
     // A symmetric field both peripheries cover alike: the camera further

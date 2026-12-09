@@ -14,6 +14,7 @@ struct FsrGuideRegions {
 // and must be refused, rather than silently rounded into a different field.
 [[nodiscard]] inline std::optional<FsrGuideRegions> fsr_guide_regions(
     const DlssMotionVectorFrame& frame) noexcept {
+    if (frame.foveated_inset_only) return {};
     const auto region = [](const std::array<float, 4>& rect,
         std::uint32_t x, std::uint32_t y, std::uint32_t width,
         std::uint32_t height) -> std::optional<std::array<std::uint32_t, 4>> {

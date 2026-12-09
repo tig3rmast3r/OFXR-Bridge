@@ -897,6 +897,7 @@ float4 inset_depth_rect() { return asfloat(GameDepthRegion.Load4(48)); }
 float4 inset_scale_offset() { return asfloat(GameDepthRegion.Load4(64)); }
 float4 inset_extra() { return asfloat(GameDepthRegion.Load4(80)); }
 uint inset_flags() { return GameDepthRegion.Load(88); }
+bool foveated_inset_only() { return foveated_inset_available() && (inset_flags() & 8u) != 0u; }
 
 bool pixel_in_rect(float2 pixel, float4 rect, out float2 uv) {
     uv = (pixel - rect.xy + 0.5) / max(rect.zw, float2(1.0, 1.0));
@@ -936,7 +937,7 @@ float2 game_motion_for_pixel(float2 pixel, uint slice, uint view_index) {
             handled = true;
         }
     }
-    if (!handled) {
+    if (!handled && !foveated_inset_only()) {
         float4 output_rect = game_motion_output_rect();
         float2 uv = (pixel - output_rect.xy + 0.5) /
             max(output_rect.zw, float2(1.0, 1.0));
@@ -1003,24 +1004,28 @@ float2 game_motion_for_pixel_checked(float2 pixel, uint slice, uint view_index, 
         }
     }
     if (!handled) {
-        float4 output_rect = game_motion_output_rect();
-        float2 uv = (pixel - output_rect.xy + 0.5) /
-            max(output_rect.zw, float2(1.0, 1.0));
-        float2 coordinate = GameMotionRect.xy + uv * GameMotionRect.zw - 0.5;
-        float2 minimum = GameMotionRect.xy;
-        float2 maximum = GameMotionRect.xy + GameMotionRect.zw - 1.0;
-        float2 bounded = clamp(coordinate, minimum, maximum);
-        int2 top_left = int2(floor(bounded));
-        int2 bottom_right = min(top_left + int2(1, 1), int2(maximum));
-        float2 fraction = bounded - float2(top_left);
-        int2 nearest = int2(fraction.x < 0.5 ? top_left.x : bottom_right.x,
-                            fraction.y < 0.5 ? top_left.y : bottom_right.y);
-        float2 raw = GameMotionVectors.Load(int4(nearest, 0, 0));
-        valid = all(isfinite(raw));
-        raw = valid ? raw : float2(0.0, 0.0);
-        result = raw * GameMotionScale + GameMotionJitterDelta;
-        float magnitude = length(result);
-        result = magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
+        if (foveated_inset_only()) {
+            valid = false;
+        } else {
+            float4 output_rect = game_motion_output_rect();
+            float2 uv = (pixel - output_rect.xy + 0.5) /
+                max(output_rect.zw, float2(1.0, 1.0));
+            float2 coordinate = GameMotionRect.xy + uv * GameMotionRect.zw - 0.5;
+            float2 minimum = GameMotionRect.xy;
+            float2 maximum = GameMotionRect.xy + GameMotionRect.zw - 1.0;
+            float2 bounded = clamp(coordinate, minimum, maximum);
+            int2 top_left = int2(floor(bounded));
+            int2 bottom_right = min(top_left + int2(1, 1), int2(maximum));
+            float2 fraction = bounded - float2(top_left);
+            int2 nearest = int2(fraction.x < 0.5 ? top_left.x : bottom_right.x,
+                                fraction.y < 0.5 ? top_left.y : bottom_right.y);
+            float2 raw = GameMotionVectors.Load(int4(nearest, 0, 0));
+            valid = all(isfinite(raw));
+            raw = valid ? raw : float2(0.0, 0.0);
+            result = raw * GameMotionScale + GameMotionJitterDelta;
+            float magnitude = length(result);
+            result = magnitude > 2048.0 ? result * (2048.0 / magnitude) : result;
+        }
     }
     return result;
 }
@@ -1045,7 +1050,7 @@ float2 game_motion_texel(float2 pixel) {
             handled = true;
         }
     }
-    if (!handled) {
+    if (!handled && !foveated_inset_only()) {
         float4 output_rect = game_motion_output_rect();
         float2 uv = (pixel - output_rect.xy + 0.5) /
             max(output_rect.zw, float2(1.0, 1.0));
@@ -1072,11 +1077,15 @@ bool hybrid_motion_invalid_at(float2 pixel) {
         }
     }
     if (!handled) {
-        float4 rect=game_motion_output_rect();
-        float2 uv=(pixel-rect.xy+.5)/max(rect.zw,float2(1,1));
-        int2 at=int2(clamp(GameMotionRect.xy+uv*GameMotionRect.zw,GameMotionRect.xy,
-            GameMotionRect.xy+GameMotionRect.zw-1));
-        invalid = !all(isfinite(GameMotionVectors.Load(int4(at,0,0))));
+        if (foveated_inset_only()) {
+            invalid = true;
+        } else {
+            float4 rect=game_motion_output_rect();
+            float2 uv=(pixel-rect.xy+.5)/max(rect.zw,float2(1,1));
+            int2 at=int2(clamp(GameMotionRect.xy+uv*GameMotionRect.zw,GameMotionRect.xy,
+                GameMotionRect.xy+GameMotionRect.zw-1));
+            invalid = !all(isfinite(GameMotionVectors.Load(int4(at,0,0))));
+        }
     }
     return invalid;
 }
@@ -1160,7 +1169,7 @@ float game_nearness(float2 pixel) {
             handled = true;
         }
     }
-    if (!handled) {
+    if (!handled && !foveated_inset_only()) {
         float depth = GameDepth.Load(int4(game_depth_texel(pixel), 0, 0));
         result = (GameMotionPadding & 0x80000000u) != 0u ? depth : 1.0 - depth;
     }
@@ -1828,7 +1837,7 @@ uint load_depth_splat_word(float2 coordinate, uint slice_index, bool frame_a_sli
             word = DepthSplat.Load(int4(texel, int(inset_slice), 0));
         }
     }
-    if (word == 0u) {
+    if (word == 0u && !foveated_inset_only()) {
         uint base_slice = frame_a_slice ? (base_slices - 1u) : slice_index;
         word = DepthSplat.Load(int4(coverage_mask_texel(coordinate), int(base_slice), 0));
     }
@@ -1900,7 +1909,7 @@ bool b_frame_silhouette_graze_mask(float2 coord) {
             handled = true;
         }
     }
-    if (!handled) {
+    if (!handled && !foveated_inset_only()) {
         float4 output_rect = game_motion_output_rect();
         float2 uv = (coord - output_rect.xy + 0.5) / max(output_rect.zw, float2(1.0, 1.0));
         float2 ext = depth_splat_extent();
@@ -3193,7 +3202,10 @@ float4 synthesize_midpoint(
                     // the depth-splat rescue below does not find a valid nearer
                     // surface.
                     last_disagreement = 2.0;
-                    if (game_depth_available() && depth_splat_available() &&
+                    float2 splat_iuv;
+                    const bool allow_splat = !foveated_inset_only() ||
+                        pixel_in_rect(pixel, inset_output_rect(), splat_iuv);
+                    if (allow_splat && game_depth_available() && depth_splat_available() &&
                         repeated_capture_flag() == 0 && !pixel_outside_fovea(pixel)) {
                         run_splat_query = true;
                         splat_ref_near = game_nearness(pixel);

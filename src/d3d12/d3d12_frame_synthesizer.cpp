@@ -3717,7 +3717,8 @@ struct D3D12FrameSynthesizer::Impl {
                 meta[20] = prev_ow - r[2];
                 meta[21] = prev_oh - r[3];
                 const std::uint32_t inset_flags = 1U | (has_inset_depth ? 2U : 0U) |
-                    (has_inset_depth && inset.depth_inverted ? 4U : 0U);
+                    (has_inset_depth && inset.depth_inverted ? 4U : 0U) |
+                    (frame->foveated_inset_only ? 8U : 0U);
                 std::memcpy(&meta[22], &inset_flags, sizeof(inset_flags));
                 meta[23] = 0.0F;
             }
@@ -4130,6 +4131,7 @@ struct D3D12FrameSynthesizer::Impl {
             UINT columns{}, rows{}, first_slice{}, slices{};
             UINT graze_first_slice{}, graze_slices{};
             bool has_inset{};
+            bool inset_only{};
             UINT inset_columns{}, inset_rows{};
         };
         std::array<EyeSplat, kMaxReprojectionViews> eyes{};
@@ -4179,12 +4181,14 @@ struct D3D12FrameSynthesizer::Impl {
                 const float ih = std::min(idr[3], imr[3]);
                 if (iw >= 1.0F && ih >= 1.0F && iw <= 16384.0F && ih <= 16384.0F) {
                     splat.has_inset = true;
+                    splat.inset_only = guide.foveated_inset_only;
                     splat.inset_columns = static_cast<UINT>(std::ceil(iw)) + 1U;
                     splat.inset_rows = static_cast<UINT>(std::ceil(ih)) + 1U;
                     splat.slices = slices_per_eye * 2U;
                     splat.graze_slices = 2U;
                 }
             }
+            if (guide.foveated_inset_only && !splat.has_inset) continue;
             slice_count += splat.slices;
             graze_slice_count += splat.graze_slices;
             width = std::max(width, std::max(splat.columns, splat.inset_columns));
@@ -4336,8 +4340,10 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetPipelineState(depth_splat_clear_pipeline.Get());
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
-            bind(eye, 0U, false, true);
-            list->Dispatch((eyes[eye].columns + 7U) / 8U, (eyes[eye].rows + 7U) / 8U, 1);
+            if (!eyes[eye].inset_only) {
+                bind(eye, 0U, false, true);
+                list->Dispatch((eyes[eye].columns + 7U) / 8U, (eyes[eye].rows + 7U) / 8U, 1);
+            }
             if (eyes[eye].has_inset) {
                 bind(eye, 0U, true, true);
                 list->Dispatch((eyes[eye].inset_columns + 7U) / 8U, (eyes[eye].inset_rows + 7U) / 8U, 1);
@@ -4351,16 +4357,20 @@ struct D3D12FrameSynthesizer::Impl {
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
             if (fused_build) {
-                bind(eye, 0U, false, true);
-                list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                if (!eyes[eye].inset_only) {
+                    bind(eye, 0U, false, true);
+                    list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                }
                 if (eyes[eye].has_inset) {
                     bind(eye, 0U, true, true);
                     list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
                 }
             } else {
-                for (UINT output = 0; output < slices_per_eye; ++output) {
-                    bind(eye, output, false, false);
-                    list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                if (!eyes[eye].inset_only) {
+                    for (UINT output = 0; output < slices_per_eye; ++output) {
+                        bind(eye, output, false, false);
+                        list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                    }
                 }
                 if (eyes[eye].has_inset) {
                     for (UINT output = 0; output < slices_per_eye; ++output) {
@@ -4857,6 +4867,9 @@ struct D3D12FrameSynthesizer::Impl {
             if (!compatible_game_motion_resource(
                     *b, b->motion_vectors.Get()))
                 return 20 + 100 * eye;
+            if (b->foveated_inset_only &&
+                (!nvidia_options.hybrid || !usable_foveated_inset(*b)))
+                return 21 + 100 * eye;
         }
         return 0;
     }
@@ -4928,13 +4941,13 @@ struct D3D12FrameSynthesizer::Impl {
         // must consume the guide receipts directly; the earlier colour fence
         // alone does not cover those later waits. No CPU wait or queue-tail
         // fence is introduced. Composer bridge vectors own their receipts too.
-        std::array<std::pair<ID3D12Fence*,std::uint64_t>,12> waits{};
+        std::array<std::pair<ID3D12Fence*,std::uint64_t>,18> waits{};
         UINT count=0;
         for(const auto* set:{first.motion_vectors.get(),second.motion_vectors.get(),composer}) {
             if(!set)continue;
             for(UINT eye=0;eye<std::min(set->eye_count,kDlssMotionVectorEyeCount);++eye) {
                 const auto& frame=set->eyes[eye];if(!frame)continue;
-                for(const auto* input:{frame.get(),frame->bridge.get()}) {
+                for(const auto* input:{frame.get(),frame->bridge.get(),frame->foveated_inset.get()}) {
                     if(!input || input->producer_queue.Get()==queue.Get())continue;
                     if(!input->producer_fence || !input->producer_fence_value)return DXGI_ERROR_WAS_STILL_DRAWING;
                     auto found=std::find_if(waits.begin(),waits.begin()+count,[&](const auto& entry) {
@@ -6526,13 +6539,14 @@ struct D3D12FrameSynthesizer::Impl {
         static_cast<void>(eye_order);
         const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
             [](UINT f) { return f != 0U; });
+        ID3D12PipelineState* const nvidia_optical_only_pipeline = nvidia_options.bidirectional
+            ? nvidia_bidirectional_graphics_pipeline.Get()
+            : nvidia_graphics_pipeline.Get();
         ID3D12PipelineState* const nvidia_periph_nods_pipeline = guides
             ? (nvidia_options.bidirectional
                    ? hybrid_nvidia_bidirectional_graphics_pipeline.Get()
                    : hybrid_nvidia_graphics_pipeline.Get())
-            : (nvidia_options.bidirectional
-                   ? nvidia_bidirectional_graphics_pipeline.Get()
-                   : nvidia_graphics_pipeline.Get());
+            : nvidia_optical_only_pipeline;
         ID3D12PipelineState* const nvidia_periph_depth_pipeline = guides
             ? (nvidia_options.bidirectional
                    ? hybrid_nvidia_bidirectional_depth_graphics_pipeline.Get()
@@ -6615,7 +6629,13 @@ struct D3D12FrameSynthesizer::Impl {
                         static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
                     const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
                         descriptor_block < kMaxReprojectionViews && slot.fovea_uv_valid[descriptor_block];
-                    if (ofxr_foveated_depth_split) {
+                    if (view_guide->foveated_inset_only && has_inset) {
+                        // Fovea-only DLSS guides (no peripheral DLSS stream):
+                        // outer 4 strips run pure NVIDIA Optical Flow; center
+                        // scissor rect runs Hybrid with inset guides + depth splat.
+                        view_periph_pso = nvidia_optical_only_pipeline;
+                        view_center_pso = nvidia_fov_pipeline;
+                    } else if (ofxr_foveated_depth_split) {
                         view_periph_pso = nvidia_periph_nods_pipeline;
                         view_center_pso = nvidia_periph_depth_pipeline;
                         view_fovea_uv = &slot.fovea_uv_bounds[descriptor_block];
@@ -7217,9 +7237,10 @@ struct D3D12FrameSynthesizer::Impl {
         static_cast<void>(eye_order);
         const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
             [](UINT f) { return f != 0U; });
+        ID3D12PipelineState* const ffx_optical_only_pipeline = graphics_pipeline.Get();
         ID3D12PipelineState* const ffx_periph_nods_pipeline = guides
             ? hybrid_graphics_pipeline.Get()
-            : graphics_pipeline.Get();
+            : ffx_optical_only_pipeline;
         ID3D12PipelineState* const ffx_periph_depth_pipeline = guides
             ? hybrid_depth_graphics_pipeline.Get()
             : graphics_pipeline.Get();
@@ -7306,7 +7327,13 @@ struct D3D12FrameSynthesizer::Impl {
                         static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
                     const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
                         eye < kMaxReprojectionViews && slot.fovea_uv_valid[eye];
-                    if (ofxr_foveated_depth_split) {
+                    if (guide->foveated_inset_only && has_inset) {
+                        // Fovea-only DLSS guides (no peripheral DLSS stream):
+                        // outer 4 strips run pure FidelityFX Optical Flow; center
+                        // scissor rect runs Hybrid with inset guides + depth splat.
+                        view_periph_pso = ffx_optical_only_pipeline;
+                        view_center_pso = ffx_fov_pipeline;
+                    } else if (ofxr_foveated_depth_split) {
                         view_periph_pso = ffx_periph_nods_pipeline;
                         view_center_pso = ffx_periph_depth_pipeline;
                         view_fovea_uv = &slot.fovea_uv_bounds[eye];

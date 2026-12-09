@@ -1674,7 +1674,8 @@ std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount
 resolve_view_placed_dlss_guides(
     ID3D12CommandQueue* consumer_queue,
     const std::array<DlssEyeView, kDlssMotionVectorEyeCount>& eyes,
-    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at) noexcept {
+    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at,
+    bool allow_inset_only) noexcept {
     std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount> none{};
     try {
         if (!g_tracking_enabled.load(std::memory_order_acquire) || consumer_queue == nullptr) {
@@ -1776,9 +1777,199 @@ resolve_view_placed_dlss_guides(
         if (!by_release) {
             search([](std::size_t, std::size_t) { return true; });
         }
+        const auto project_rect = [](const DlssViewGeometry& g, const DlssEyeView& view,
+                                     std::array<float, 4>& out) noexcept -> bool {
+            const double eye_width = static_cast<double>(view.tan_right) - view.tan_left;
+            const double eye_height = static_cast<double>(view.tan_up) - view.tan_down;
+            if (!g.known || view.x < 0 || view.y < 0 || view.width == 0 || view.height == 0 ||
+                !(eye_width > 0.0) || !(eye_height > 0.0)) return false;
+            const double left = view.x + (g.tan_left - view.tan_left) / eye_width * view.width;
+            const double right = view.x + (g.tan_right - view.tan_left) / eye_width * view.width;
+            const double top = view.y + (view.tan_up - g.tan_up) / eye_height * view.height;
+            const double bottom = view.y + (view.tan_up - g.tan_down) / eye_height * view.height;
+            const double w = right - left, h = bottom - top;
+            if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(w) || !std::isfinite(h) ||
+                !(w >= 8.0) || !(h >= 8.0)) return false;
+            out = {static_cast<float>(left), static_cast<float>(top),
+                   static_cast<float>(w), static_cast<float>(h)};
+            return true;
+        };
         if (best >= kNoFit) {
-            state.statistics.status = DlssMotionVectorStatus::output_not_direct;
-            return none;
+            if (!allow_inset_only || candidates.size() < 2) {
+                state.statistics.status = DlssMotionVectorStatus::output_not_direct;
+                return none;
+            }
+            // Fovea-only fallback for Hybrid (e.g. Quad-View DFR where DLSS runs
+            // only on the fovea pass, with no peripheral DLSS stream). Match two
+            // distinct inset streams strictly inside each eye's view, with valid
+            // previous frames for gaze-shift motion compensation.
+            struct InsetChoice {
+                bool valid{};
+                std::shared_ptr<const DlssMotionVectorFrame> cur, prv;
+                std::array<float, 4> cur_rect{}, prv_rect{};
+                double score{};
+            };
+            std::vector<std::array<InsetChoice, kDlssMotionVectorEyeCount>> inset_fit(candidates.size());
+            for (std::size_t idx = 0; idx < candidates.size(); ++idx) {
+                const Candidate& cand = candidates[idx];
+                for (std::uint32_t eye = 0; eye < kDlssMotionVectorEyeCount; ++eye) {
+                    std::shared_ptr<const DlssMotionVectorFrame> cur = cand.frame;
+                    std::shared_ptr<const DlssMotionVectorFrame> prv = cand.previous;
+                    if (released_at[eye] != 0 && cur->publication > released_at[eye]) {
+                        cur = cand.previous && cand.previous->epoch == cand.frame->epoch &&
+                                cand.previous->publication <= released_at[eye]
+                            ? cand.previous : nullptr;
+                        prv = cand.older;
+                    }
+                    if (!cur || !prv || cur->reset || !cur->motion_vectors ||
+                        cur->motion_width == 0 || cur->motion_height == 0 ||
+                        prv->epoch != cur->epoch ||
+                        (prv->serial != cur->previous_serial && prv->serial + 1 != cur->serial)) continue;
+                    const DlssViewGeometry g_cur = dlss_view_geometry(*cur);
+                    const DlssViewGeometry g_prv = dlss_view_geometry(*prv);
+                    std::array<float, 4> cur_rect{}, prv_rect{};
+                    if (!project_rect(g_cur, eyes[eye], cur_rect) ||
+                        !project_rect(g_prv, eyes[eye], prv_rect)) continue;
+                    if (cur_rect[2] >= static_cast<float>(eyes[eye].width) * 0.95F ||
+                        cur_rect[3] >= static_cast<float>(eyes[eye].height) * 0.95F) continue;
+                    const float cx = cur_rect[0] + 0.5F * cur_rect[2];
+                    const float cy = cur_rect[1] + 0.5F * cur_rect[3];
+                    if (cx < static_cast<float>(eyes[eye].x) ||
+                        cx > static_cast<float>(eyes[eye].x) + static_cast<float>(eyes[eye].width) ||
+                        cy < static_cast<float>(eyes[eye].y) ||
+                        cy > static_cast<float>(eyes[eye].y) + static_cast<float>(eyes[eye].height)) continue;
+                    // Reject severely clipped projections (>25% outside the eye image).
+                    const float ix0 = std::max(cur_rect[0], static_cast<float>(eyes[eye].x));
+                    const float iy0 = std::max(cur_rect[1], static_cast<float>(eyes[eye].y));
+                    const float ix1 = std::min(cur_rect[0] + cur_rect[2],
+                        static_cast<float>(eyes[eye].x) + static_cast<float>(eyes[eye].width));
+                    const float iy1 = std::min(cur_rect[1] + cur_rect[3],
+                        static_cast<float>(eyes[eye].y) + static_cast<float>(eyes[eye].height));
+                    if (ix1 <= ix0 || iy1 <= iy0 ||
+                        (ix1 - ix0) * (iy1 - iy0) < 0.75F * cur_rect[2] * cur_rect[3]) continue;
+                    const double dens_x = static_cast<double>(cur->motion_width) / cur_rect[2];
+                    const double dens_y = static_cast<double>(cur->motion_height) / cur_rect[3];
+                    inset_fit[idx][eye] = {true, std::move(cur), std::move(prv),
+                        cur_rect, prv_rect, dens_x * dens_y};
+                }
+            }
+            std::size_t inset_left = candidates.size(), inset_right = candidates.size();
+            const auto search_inset = [&](auto&& allowed) {
+                inset_left = candidates.size();
+                inset_right = candidates.size();
+                double best_score = -1.0;
+                std::uint64_t best_recency = 0;
+                for (std::size_t left = 0; left < candidates.size(); ++left) {
+                    if (!inset_fit[left][0].valid) continue;
+                    for (std::size_t right = 0; right < candidates.size(); ++right) {
+                        if (left == right || !inset_fit[right][1].valid || !allowed(left, right)) continue;
+                        const double score = inset_fit[left][0].score + inset_fit[right][1].score;
+                        const std::uint64_t recency =
+                            inset_fit[left][0].cur->publication + inset_fit[right][1].cur->publication;
+                        if (inset_left == candidates.size() || score > best_score * 1.01 ||
+                            (std::fabs(score - best_score) <= best_score * 0.01 && recency > best_recency)) {
+                            best_score = score;
+                            best_recency = recency;
+                            inset_left = left;
+                            inset_right = right;
+                        }
+                    }
+                }
+                return inset_left < candidates.size() && inset_right < candidates.size();
+            };
+            bool inset_by_release = false;
+            if (first_eye < kDlssMotionVectorEyeCount) {
+                inset_by_release = search_inset([&](std::size_t left, std::size_t right) {
+                    return group[left] == 0 && group[right] == 1;
+                });
+            }
+            if (!inset_by_release && !search_inset([](std::size_t, std::size_t) { return true; })) {
+                state.statistics.status = DlssMotionVectorStatus::output_not_direct;
+                return none;
+            }
+            if (!inset_by_release && inset_fit[inset_right][0].valid && inset_fit[inset_left][1].valid) {
+                const auto& a = cameras[inset_left];
+                const auto& b = cameras[inset_right];
+                const std::array<float, 3> right{
+                    a.right[0] + b.right[0], a.right[1] + b.right[1], a.right[2] + b.right[2]};
+                const double side_a = camera_side(a, right), side_b = camera_side(b, right);
+                if (std::fabs(side_a - side_b) > 1e-6) {
+                    if (side_a > side_b) std::swap(inset_left, inset_right);
+                } else {
+                    const auto order = first_guide_is_left(
+                        *inset_fit[inset_left][0].cur, *inset_fit[inset_right][1].cur);
+                    if (!order) {
+                        ++state.statistics.resolve_stale_pairs;
+                        state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
+                        return none;
+                    }
+                    if (!*order) std::swap(inset_left, inset_right);
+                }
+            }
+            std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount> result{};
+            const std::array<std::size_t, kDlssMotionVectorEyeCount> chosen_insets{inset_left, inset_right};
+            for (std::uint32_t eye = 0; eye < kDlssMotionVectorEyeCount; ++eye) {
+                const auto& choice = inset_fit[chosen_insets[eye]][eye];
+                const auto& cur = choice.cur;
+                if (!same_identity(cur->producer_queue.Get(), consumer_queue) &&
+                    !(cur->producer_fence && cur->producer_fence_value != 0 &&
+                      same_device(cur->producer_fence.Get(), consumer_queue) &&
+                      SUCCEEDED(consumer_queue->Wait(cur->producer_fence.Get(),
+                          cur->producer_fence_value)))) {
+                    ++state.statistics.resolve_queue_mismatches;
+                    state.statistics.status = DlssMotionVectorStatus::queue_mismatch; log_queue_mismatch(1);
+                    return none;
+                }
+                auto placed = std::make_shared<DlssMotionVectorFrame>(*cur);
+                placed->output_x = static_cast<std::uint32_t>(eyes[eye].x);
+                placed->output_y = static_cast<std::uint32_t>(eyes[eye].y);
+                placed->output_width = eyes[eye].width;
+                placed->output_height = eyes[eye].height;
+                placed->placed = true;
+                placed->placed_motion_rect = {
+                    static_cast<float>(cur->motion_x), static_cast<float>(cur->motion_y),
+                    static_cast<float>(cur->motion_width), static_cast<float>(cur->motion_height)};
+                auto inset_copy = std::make_shared<DlssMotionVectorFrame>(*cur);
+                inset_copy->foveated_inset.reset();
+                placed->foveated_inset = std::move(inset_copy);
+                placed->foveated_inset_output_rect = choice.cur_rect;
+                placed->foveated_inset_previous_origin = {choice.prv_rect[0], choice.prv_rect[1]};
+                placed->foveated_inset_previous_extent = {choice.prv_rect[2], choice.prv_rect[3]};
+                placed->foveated_inset_only = true;
+                auto set = std::make_shared<DlssMotionVectorSet>();
+                set->eye_count = 1;
+                set->eyes[0] = std::move(placed);
+                result[eye] = std::move(set);
+            }
+            state.statistics.matched += kDlssMotionVectorEyeCount;
+            // 872 with bit 2 (4) set: fovea-only inset streams attached without periphery.
+            {
+                static std::uint64_t last_inset_only_key = ~0ULL;
+                const std::uint64_t inset_key = 4ULL | 1ULL | 2ULL |
+                    ((result[0]->eyes[0]->stream & 0xFFFFFFULL) << 8U) |
+                    ((result[1]->eyes[0]->stream & 0xFFFFFFULL) << 32U);
+                if (inset_key != last_inset_only_key) {
+                    bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 872,
+                        inset_key,
+                        static_cast<std::uint64_t>(std::lround(result[0]->eyes[0]->foveated_inset_output_rect[2])),
+                        static_cast<std::uint64_t>(std::lround(result[0]->eyes[0]->foveated_inset_output_rect[3])));
+                    last_inset_only_key = inset_key;
+                }
+            }
+            {
+                static std::uint64_t joins = 0;
+                static std::uint64_t last_key = ~0ULL;
+                const std::uint64_t key = (inset_by_release ? 1ULL : 2ULL) | 4ULL |
+                    ((result[0]->eyes[0]->stream & 0xFFFFFFULL) << 8U) |
+                    ((result[1]->eyes[0]->stream & 0xFFFFFFULL) << 32U);
+                const std::uint64_t join = joins++;
+                if (join < 16 || join % 512 == 0 || key != last_key) {
+                    bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 870,
+                        key, first_eye, candidates.size());
+                }
+                last_key = key;
+            }
+            return result;
         }
         // Two cameras that fit both eyes alike (a symmetric field): the
         // camera further left is the left eye, where the releases said nothing.
@@ -1833,23 +2024,6 @@ resolve_view_placed_dlss_guides(
         // 2024 eye-tracked Quad Views) when a narrower stream sits inside the
         // eye's view with strictly finer motion-vector density and a valid
         // previous frame for gaze-shift compensation.
-        const auto project_rect = [](const DlssViewGeometry& g, const DlssEyeView& view,
-                                     std::array<float, 4>& out) noexcept -> bool {
-            const double eye_width = static_cast<double>(view.tan_right) - view.tan_left;
-            const double eye_height = static_cast<double>(view.tan_up) - view.tan_down;
-            if (!g.known || view.x < 0 || view.y < 0 || view.width == 0 || view.height == 0 ||
-                !(eye_width > 0.0) || !(eye_height > 0.0)) return false;
-            const double left = view.x + (g.tan_left - view.tan_left) / eye_width * view.width;
-            const double right = view.x + (g.tan_right - view.tan_left) / eye_width * view.width;
-            const double top = view.y + (view.tan_up - g.tan_up) / eye_height * view.height;
-            const double bottom = view.y + (view.tan_up - g.tan_down) / eye_height * view.height;
-            const double w = right - left, h = bottom - top;
-            if (!std::isfinite(left) || !std::isfinite(top) || !std::isfinite(w) || !std::isfinite(h) ||
-                !(w >= 8.0) || !(h >= 8.0)) return false;
-            out = {static_cast<float>(left), static_cast<float>(top),
-                   static_cast<float>(w), static_cast<float>(h)};
-            return true;
-        };
         const auto pos_dist2 = [](const std::array<float, 3>& a, const std::array<float, 3>& b) noexcept {
             const double dx = static_cast<double>(a[0]) - b[0];
             const double dy = static_cast<double>(a[1]) - b[1];

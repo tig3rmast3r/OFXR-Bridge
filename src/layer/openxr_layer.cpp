@@ -1888,6 +1888,11 @@ private:
          state.hybrid_requested && state.graphics_binding == SessionGraphicsBinding::d3d12 &&
          state.dlss_motion_vectors && !state.luke_afw_enabled);
 }
+[[nodiscard]] bool hybrid_foveated_inset_only_allowed(const SessionState& state) noexcept {
+    return state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
+        state.hybrid_requested && !strict_fsr_release_guides(state) &&
+        !state.luke_afw_enabled && state.graphics_binding == SessionGraphicsBinding::d3d12;
+}
 [[nodiscard]] bool release_bound_projection_guides(const SessionState& state) noexcept {
     return strict_fsr_release_guides(state) || xrfg::use_release_bound_game_guides(
         state.frame_generation_mode, state.dlss_motion_vectors, state.luke_afw_enabled);
@@ -14154,7 +14159,8 @@ void refresh_side_by_side_projection_guides(
     // FSR admits camera-proven whole-texel placements only.
     if (!by_size && release != 0) {
         auto placed = xrfg::resolve_view_placed_dlss_guides(
-            session.d3d12_queue.Get(), views, {release, release});
+            session.d3d12_queue.Get(), views, {release, release},
+            hybrid_foveated_inset_only_allowed(session));
         outcome = 1;
         if ((!placed[0] || !placed[1]) && !strict_fsr_release_guides(session)) {
             placed = xrfg::resolve_enlarged_dlss_guides(session.d3d12_queue.Get(), views, release);
@@ -14317,7 +14323,8 @@ void refresh_release_bound_projection_guides(
                     static_cast<std::uint32_t>(rects[eye].extent.height)};
             }
             auto placed = xrfg::resolve_view_placed_dlss_guides(
-                session.d3d12_queue.Get(), views, {releases[0], releases[1]});
+                session.d3d12_queue.Get(), views, {releases[0], releases[1]},
+                hybrid_foveated_inset_only_allowed(session));
             if (placed[0] && placed[1] &&
                 (!strict_fsr_release_guides(session) ||
                     (placed[0]->eyes[0] && placed[1]->eyes[0] &&

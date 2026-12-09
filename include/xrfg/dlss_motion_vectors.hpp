@@ -285,6 +285,10 @@ struct DlssMotionVectorFrame {
     std::array<float, 4> foveated_inset_output_rect{};
     std::array<float, 2> foveated_inset_previous_origin{};
     std::array<float, 2> foveated_inset_previous_extent{};
+    // True when no full-eye periphery DLSS stream exists (e.g. Quad-View DFR
+    // that runs DLSS only on the fovea pass): Hybrid uses foveated_inset inside
+    // foveated_inset_output_rect and pure optical flow outside it.
+    bool foveated_inset_only{};
 };
 
 // The vector and depth rectangles a consumer maps the guide's output onto:
@@ -549,7 +553,8 @@ std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount
 resolve_view_placed_dlss_guides(
     ID3D12CommandQueue* consumer_queue,
     const std::array<DlssEyeView, kDlssMotionVectorEyeCount>& eyes,
-    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at) noexcept;
+    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at,
+    bool allow_inset_only = false) noexcept;
 // Both eyes' guides from two recent streams whose outputs are each eye's
 // view enlarged: smaller than the view, of its shape to within 1%, at most
 // three times smaller (0.2's V537). Cheeky Foveated DLSS's foveated
