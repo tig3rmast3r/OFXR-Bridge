@@ -35,6 +35,8 @@ LRESULT CALLBACK fixture_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 }
 RECT desktop_rect(){RECT r{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};r.right=r.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);r.bottom=r.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);return r;}
 bool equal_rect(const RECT& a,const RECT& b){return EqualRect(&a,&b)!=FALSE;}
+RECT menu_confinement(HWND w){RECT c{};POINT o{};GetClientRect(w,&c);ClientToScreen(w,&o);RECT r{o.x,o.y,o.x+c.right,o.y+c.bottom},out{};
+    RECT d=desktop_rect();IntersectRect(&out,&r,&d);return out;}
 std::vector<RAWINPUTDEVICE> registrations() {
     UINT count{};GetRegisteredRawInputDevices(nullptr,&count,sizeof(RAWINPUTDEVICE));
     std::vector<RAWINPUTDEVICE> devices(count);
@@ -135,6 +137,9 @@ void cursor_and_mask() {
     require(!buffered.offsets.contains(0x300000),"PEEK cannot create ownership in real device state");
 }
 void controller_and_imgui() {
+    // Windows virtualizes these coordinates under desktop DPI scaling. Capture
+    // the actual unrestricted clip rather than comparing against screen metrics.
+    ClipCursor(nullptr);RECT unrestricted{};GetClipCursor(&unrestricted);
     Window window;
     DirectDevices direct(window.hwnd);
     auto original=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
@@ -188,10 +193,10 @@ void controller_and_imgui() {
         require(ordered_buttons>=2,"ordered event queue preserves press and release between XR frames");
         POINT stable{},after{};GetCursorPos(&stable);require(SetCursorPos(stable.x+35,stable.y+30)!=FALSE,"game recenter reports success");GetCursorPos(&after);
         require(stable.x==after.x&&stable.y==after.y,"game recenter cannot move menu pointer or stable game cursor");
-        RECT desktop=desktop_rect(),actual{};GetClipCursor(&actual);require(equal_rect(actual,desktop),"menu releases cursor confinement");
+        RECT desktop=desktop_rect(),actual{};GetClipCursor(&actual);require(equal_rect(actual,menu_confinement(window.hwnd)),"menu confines the desktop pointer to its window");
         RECT requested{std::max(desktop.left,stable.x-100),std::max(desktop.top,stable.y-100),
             std::min(desktop.right,stable.x+100),std::min(desktop.bottom,stable.y+100)};ClipCursor(&requested);GetClipCursor(&actual);
-        require(equal_rect(actual,desktop),"game clip request deferred while menu open");
+        require(equal_rect(actual,menu_confinement(window.hwnd)),"game clip request deferred while menu open");
         SetCapture(window.hwnd);require(GetCapture()==window.hwnd,"game capture request cannot replace temporary menu capture");
         RAWINPUTDEVICE remove{1,2,RIDEV_REMOVE,nullptr};require(RegisterRawInputDevices(&remove,1,sizeof(remove))!=FALSE,"game raw removal accepted while menu open");
         require(registered_usage(2,window.hwnd),"deferred raw removal keeps menu delivery alive");
@@ -240,7 +245,7 @@ void controller_and_imgui() {
         {
             Window other_window;
             require(!input.poll().open,"actual foreground switch closes menu");GetClipCursor(&actual);
-            require(equal_rect(actual,desktop),"actual focus loss releases saved game clip instead of trapping cursor in other window");
+            require(equal_rect(actual,unrestricted),"actual focus loss releases saved game clip instead of trapping cursor in other window");
         }
     }
     require(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC))==original,"last controller restores the surviving game WndProc");
