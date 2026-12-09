@@ -2592,7 +2592,7 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
     {
         FaceScope scope(face_sans,p.m.label);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("0.4.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
+        ImGui::TextDisabled("0.5.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+10.F*p.scale,rail_width+kPad));

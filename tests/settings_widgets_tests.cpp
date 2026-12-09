@@ -1218,7 +1218,7 @@ void release_040_widgets() {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
         view.widgets.section=7;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
-        require(view.rendered_text.find("0.4.0")!=std::string::npos &&
+        require(view.rendered_text.find("0.5.0")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
             "new product and generator labels appear on both surfaces");
         require(view.rendered_text.find("Without vectors")==std::string::npos,"Basic never renders test controls");

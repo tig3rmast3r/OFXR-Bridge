@@ -236,7 +236,7 @@ bool show_settings_window(HWND owner) noexcept {
             cls.lpszClassName = kClassName;
             if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
             auto candidate = std::make_unique<Window>();
-            const auto title=L"OFXR-BRIDGE 0.4.0 (v"+std::to_wstring(XRFG_IMPLEMENTATION_VERSION)+L") - Settings";
+            const auto title=L"OFXR-BRIDGE 0.5.0 (v"+std::to_wstring(XRFG_IMPLEMENTATION_VERSION)+L") - Settings";
             RECT frame{0, 0, 1160, 840};
             AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW);
             const HWND handle = CreateWindowExW(WS_EX_APPWINDOW, kClassName,

@@ -4,11 +4,11 @@
 
 OFXR-BRIDGE adds extra frames between the ones your game draws, helping VR feel
 smoother when your game runs below the headset refresh rate. Frame delivery
-adjusts automatically. Version 0.4.0 supports SteamVR, VDXR and Pimax OpenXR.
+adjusts automatically. Version 0.5.0 supports SteamVR, VDXR and Pimax OpenXR.
 
 OFXR Stereo Reconstruction (OSR) fills in the eye the game skips each frame in
 compatible Luke Ross R.E.A.L. VR and UEVR games. See the setup for [Luke Ross
-mods](#luke-ross-usage) or [UEVR](#uevr).
+mods](docs/GAMES_AND_MODS.md#luke-ross-usage) or [UEVR](docs/GAMES_AND_MODS.md#uevr).
 
 It runs from a tray icon: turn it on before you start the game and it works
 quietly in the background, without changing any game files. It works with
@@ -19,6 +19,30 @@ Download it from [GitHub Releases](https://github.com/tig3rmast3r/OFXR-Bridge/re
 A complete list of changes is available in the [changelog](CHANGELOG.md).
 
 Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
+
+## Quick start
+
+1. **Download and extract** the ZIP from [GitHub Releases](https://github.com/tig3rmast3r/OFXR-Bridge/releases) (use the **signed** ZIP for Easy Anti-Cheat games).
+2. **Double-click `OFXRBridgeTray.exe`** — OFXR enables automatically in the system tray.
+3. **Launch your VR game in OpenXR** with the default settings (**Hybrid** is selected by default; turn off your VR software's own Motion Smoothing / ASW / SSW).
+4. **Press F10 in the headset** (or open **Settings...** from the tray) to adjust settings live.
+
+**Next steps:**
+- Adjust your **Multiplier** (**Auto**, **2X**, **3X**, or **4X**) in the **Frame generation** tab.
+- Enable [**Foveated rendering**](docs/FOVEATED.md) for extra GPU headroom (works with or without eye tracking).
+- Try [**Neural Rendering (DLSS 5)**](docs/NEURAL_RENDERING.md) for sharper detail and lighting (place `nvngx_dlssnr.dll` in `ofxr\` first).
+- Playing with **Luke Ross**, **UEVR**, **REFramework**, **MSFS 2024**, or **Star Citizen**? See the [**Game and mod guides**](docs/GAMES_AND_MODS.md).
+
+## Quick links
+
+- [Features](#features)
+- [Installation](#installation) ([AMD Radeon with OptiScaler](#amd-radeon-with-optiscaler) · [RIFE](#rife-installation) · [Neural Rendering](#neural-rendering-installation))
+- [Usage](#usage)
+- [**Foveated rendering**](docs/FOVEATED.md) (Fixed & eye-tracked DLSS, Neural Rendering, Hybrid & OSR)
+- [**Neural Rendering (DLSS 5)**](docs/NEURAL_RENDERING.md) (works with and without DLSS)
+- [**Game and mod guides**](docs/GAMES_AND_MODS.md) (Luke Ross, UEVR, REFramework, MUTAR, MSFS 2024, Star Citizen, Assetto Corsa)
+- [Troubleshooting](docs/TROUBLESHOOTING.md) · [Known issues](#known-issues) · [Reporting problems](#reporting-problems)
+- [Changelog](CHANGELOG.md)
 
 > [!WARNING]
 > This is a beta release. It may not work with your game, VR mod, GPU or OpenXR
@@ -35,10 +59,10 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 > **What needs what:**
 > - **OpticalFlow** works with the **FidelityFX** engine on AMD and NVIDIA cards.
 >   The **NVIDIA** engine uses the optical flow hardware on RTX cards and the GTX 1660.
-> - **Hybrid and FSR 3.1 Frame Generation** use compatible motion and depth
->   data from the game's **DLSS Super Resolution or Ray Reconstruction**.
->   Radeon can use these generators in compatible games through OptiScaler.
->   See [AMD Radeon with OptiScaler](#amd-radeon-with-optiscaler).
+> - **Hybrid** is the recommended default: it uses the game's DLSS motion and
+>   depth data when available, and falls back to OpticalFlow automatically if
+>   DLSS is unavailable. **FSR 3.1 Frame Generation** requires DLSS (or
+>   OptiScaler on Radeon). See [AMD Radeon with OptiScaler](#amd-radeon-with-optiscaler).
 > - **DLSS-G** requires a supported NVIDIA RTX 40 or 50-series card and DLSS
 >   in the game. Available multipliers depend on the GPU.
 > - **RIFE** works from the game image on NVIDIA and, experimentally, on AMD
@@ -48,59 +72,85 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 >   mod's additional AER reconstruction or interpolation fixes. In UEVR this
 >   rendering method is called **Alternating / AFR**. Use ordinary frame
 >   generation for native stereo.
-> - **OSR** works with compatible [Luke Ross mods](#luke-ross-usage) and
->   [UEVR](#uevr) games with DLSS enabled. **AFW** is an alternative for
->   compatible Luke Ross games.
-> - **DLSS 5 Neural Rendering:** requires an **NVIDIA GPU**. Its model DLL is
->   not included and must be added manually; see [Neural Rendering installation](#neural-rendering-installation).
+> - **OSR** works with compatible [Luke Ross mods](docs/GAMES_AND_MODS.md#luke-ross-usage),
+>   [UEVR](docs/GAMES_AND_MODS.md#uevr), and stock
+>   [REFramework](docs/GAMES_AND_MODS.md#reframework-and-mutar) AFR games with
+>   DLSS enabled. **AFW** is an alternative for compatible Luke Ross games.
+> - **Foveated rendering:** built-in Fixed and eye-tracked **Foveated DLSS**,
+>   **Foveated Neural Rendering**, and **Foveated Hybrid / OSR**; see
+>   [Foveated rendering](docs/FOVEATED.md). Disable external foveated DLSS mods
+>   when using OFXR's built-in Foveated DLSS.
+> - **DLSS 5 Neural Rendering:** requires an **NVIDIA GPU** and works on both
+>   DLSS and non-DLSS OpenXR games (via Post-tonemap by default). Its model DLL
+>   is not included and must be added manually; see
+>   [Neural Rendering installation](#neural-rendering-installation) and the
+>   [Neural Rendering guide](docs/NEURAL_RENDERING.md).
 > - The [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 
 ## Features
 
 **Frame generation**
 
-- Automatic frame pacing for steadier delivery and lower latency in supported
-  configurations.
-- **OpticalFlow** with **NVIDIA** or **FidelityFX**.
+- Automatic frame pacing for steadier delivery and lower latency, with
+  **Pacing Priority** (**Low Latency** or **Smooth CPU** for CPU-heavy games
+  such as MSFS 2024).
+- **Hybrid** *(recommended default)* combines optical flow with the game's
+  motion data for cleaner moving objects and automatic OpticalFlow fallback.
+- **OpticalFlow** with **NVIDIA** or **FidelityFX** (defaulting to FidelityFX
+  at 25% flow resolution).
 - **RIFE** frame generation on NVIDIA and experimental support on Radeon.
-- **Hybrid** combines optical flow with the game's motion data. It produces
-  less ghosting in fast motion and uses less GPU time at 3X and 4X.
 - **FSR 3.1** and **DLSS-G** frame generation in compatible games.
-- **3X and 4X** frame generation on supported setups, with lower video memory
-  use at higher multipliers.
-- **AER Frame Gen** fills in the missing eye in alternate-eye games. Select
-  **2X** to reconstruct the other eye or **4X** to also add a stereo frame
-  between reconstructed pairs on supported setups.
+- **Auto**, **2X**, **3X**, and **4X** multipliers on supported setups, with
+  lower video memory use at higher multipliers.
+- **HUD fix** (with adjustable strength and edge margin) to keep cockpit and
+  on-screen HUDs steady at 3X and 4X.
+- **AER Frame Gen** fills in the missing eye in alternate-eye games. Choose
+  **Stereo only (1X FPS)** to fill in the missing eye at native FPS, or
+  **Stereo + 2X FPS** to also add an extra stereo frame between pairs on
+  supported setups.
+
+**Foveated rendering**
+
+- Built-in **Fixed** and eye-tracked **Dynamic** [Foveated rendering](docs/FOVEATED.md),
+  usable even when frame generation is off.
+- **Foveated DLSS** (including Ray Reconstruction) across DirectX 12,
+  DirectX 11, Vulkan, and OptiScaler, with live GPU/FPS savings telemetry.
+- **Foveated Neural Rendering** (cuts DLSS 5 GPU cost by roughly 65–75%) and
+  **Foveated Hybrid / OSR** edge optimization.
 
 **Stereo reconstruction**
 
-- **OSR** for compatible Luke Ross games, including **Days Gone**, and UEVR
-  games using **Alternating / AFR**.
+- **OSR** for compatible Luke Ross games (including **Days Gone**), UEVR games
+  using **Alternating / AFR**, and stock **REFramework** AFR.
 - **AFW** as an alternative for compatible Luke Ross games.
 - **Frame Reconstruction only** for setups that only need stereo reconstruction.
 - Experimental headset-matched resolution for selected Luke Ross games on
-  SteamVR. See [Headset-matched resolution](#headset-matched-resolution).
+  SteamVR. See [Headset-matched resolution](docs/GAMES_AND_MODS.md#headset-matched-resolution).
 
 **Games and platforms**
 
 - SteamVR, VDXR and Pimax OpenXR runtime support.
-- Compatible DirectX 11, DirectX 12 and Vulkan games.
+- Compatible DirectX 11, DirectX 12 and Vulkan games (64-bit and 32-bit).
 - UEVR, REFramework, MUTAR and Luke Ross mods, plus OpenComposite.
-- **Cheeky Foveated DLSS:** partial support.
+- Built-in **Foveated DLSS** (disable external foveated DLSS mods such as
+  Cheeky Foveated DLSS when using it).
 - **Star Citizen:** use the **signed** build for Easy Anti-Cheat. Other games
-  using Easy Anti-Cheat may also work; see [Star Citizen](#star-citizen-easy-anti-cheat).
+  using Easy Anti-Cheat may also work; see [Star Citizen](docs/GAMES_AND_MODS.md#star-citizen-easy-anti-cheat).
 - **OpenKneeboard** and other OpenXR panels are interpolated with the game.
 
 **Tray and overlay**
 
 - Per-game settings, changed in the headset (**F10**) or through the desktop
   profile drop-down.
-- Adjustable **Font size** in desktop Settings.
-- An in-headset FPS counter and an information overlay that can sit at the
-  bottom of your view or follow a controller.
+- Adjustable **Font size** in desktop Settings and **Confine mouse to game window**
+  under **Overlay**.
+- An in-headset FPS counter and information overlay showing the active
+  multiplier and per-eye resolution, placed in a corner, at the bottom of your
+  view, or on a controller.
 - Reconfigurable keyboard shortcuts through **Configure keybinds...** in the tray.
-- Optional DLSS 5 Neural Rendering (model DLL supplied separately).
-- A `status.json` export for tools such as MSFS AutoFPS.
+- Optional [DLSS 5 Neural Rendering](docs/NEURAL_RENDERING.md) for both DLSS and
+  non-DLSS OpenXR games (model DLL supplied separately).
+- A `status.json` export enabled by default for tools such as MSFS AutoFPS.
 
 ## Installation
 
@@ -174,6 +224,9 @@ you want to use it.
 The model is not included in the ZIP. It is different from the included
 **`nvngx.dll_dlssnr.dll`** forwarder; keep that file in place.
 
+See the [Neural Rendering guide](docs/NEURAL_RENDERING.md) for usage,
+non-DLSS game support, and [Foveated NR](docs/FOVEATED.md) performance tips.
+
 ## Usage
 
 ### Global usage
@@ -184,25 +237,33 @@ headset refresh rate before increasing image quality.
 
 Turn off your VR software's own frame interpolation, such as SteamVR Motion
 Smoothing, Meta ASW, Virtual Desktop SSW, Pimax Smart Smoothing or Pico Frame
-Interpolation, while using OFXR. Choose a refresh rate your game and generator
-can sustain: ordinary 2X needs roughly half the headset frame rate from the game,
-3X roughly a third and 4X roughly a quarter. AER framegen has a different role;
-see the mod-specific sections below.
+Interpolation, while using OFXR. Pick **Auto** under **Multiplier** to let OFXR
+adjust between 1X and 4X automatically, or choose a fixed multiplier your game
+and generator can sustain: ordinary 2X needs roughly half the headset frame rate
+from the game, 3X roughly a third and 4X roughly a quarter. AER framegen has a
+different role; see the [Game and mod guides](docs/GAMES_AND_MODS.md).
+
+If a multi-threaded game (such as MSFS 2024) has CPU stutters, try switching
+**Pacing Priority** to **Smooth CPU**. If you accidentally click outside the
+game window on the desktop, enable **Confine mouse to game window** under
+**Overlay**.
 
 #### Choosing a frame generator
 
 | Generator | What to expect |
 | --- | --- |
-| **OpticalFlow** | A lightweight option. Choose **FidelityFX** on AMD or **NVIDIA** on supported NVIDIA cards. It can show ghosting around moving characters. |
-| **RIFE** | Can reduce ghosting around moving characters, especially in third-person games. It usually costs more GPU time, and low **Quality** presets can shimmer. |
-| **Hybrid** | Uses the game's motion and depth data when available to keep moving objects clearer. needs DLSS|
-| **FSR 3.1** | Uses the game's motion and depth data for frame generation. needs DLSS|
+| **Hybrid** *(recommended default)* | Likely the best default for most people: combines DLSS game motion vectors and depth with optical flow to keep moving objects clearer. Falls back to OpticalFlow automatically if DLSS is unavailable, with only a slightly higher cost. |
+| **OpticalFlow** | A lightweight option with no game vectors needed. Choose **FidelityFX** on AMD or **NVIDIA** on supported NVIDIA cards. It can show ghosting around moving characters. |
 | **DLSS-G** | NVIDIA frame generation for supported graphics cards and games with DLSS enabled. |
+| **FSR 3.1** | Uses the game's motion and depth data for frame generation (needs DLSS). |
+| **RIFE** | Can reduce ghosting around moving characters, especially in third-person games. It usually costs more GPU time, and low **Quality** presets can shimmer. |
 
-Quality and artifacts vary by scene and configuration. Lower **Flow resolution**
+Quality and artifacts vary by scene and configuration. **OpticalFlow** defaults
+to **FidelityFX** at **25%** **Flow resolution**; lower **Flow resolution**
 under **Flow tuning** to reduce GPU load with OpticalFlow or Hybrid. Available
-multipliers depend on the generator, game, OpenXR runtime and GPU. **AER Frame Gen**
-offers **2X** and, on compatible setups, **4X**.
+multipliers depend on the generator, game, OpenXR runtime and GPU. **AER Frame
+Gen** offers **Stereo only (1X FPS)** and, on compatible setups, **Stereo + 2X
+FPS**.
 
 **DLSS-G preset (next launch)** lets you choose **A** for quality or **C** for a
 lighter model where supported. Restart the game after changing it.
@@ -216,6 +277,18 @@ closed. **Global default** supplies the starting settings for new game profiles.
 Changes made through the in-game menu are saved to that game's profile.
 Change **Font size** at the bottom of desktop Settings.
 
+#### Default shortcuts
+
+All shortcuts can be changed via **Configure keybinds...** in the tray.
+
+| Key | Action |
+| --- | --- |
+| **F10** | Open or close in-headset Settings |
+| **F7** | Pause or resume frame generation |
+| **F11** | Toggle DLSS 5 Neural Rendering |
+| **F6** | Show or hide the FPS counter / information overlay |
+| **F9** | Toggle diagnostic logging |
+
 #### Reading the meters
 
 Use OFXR's own FPS counter or information overlay when comparing settings.
@@ -224,7 +297,9 @@ Under **Overlay**, use **Counter type** to choose a corner counter, the bottom
 information overlay or the controller-following overlay.
 
 - **Green information-overlay numbers:** the selected generation and processing
-  stages are working. **Red:** a selected stage is not running; read the status.
+  stages are working, alongside the active multiplier and per-eye OpenXR
+  resolution. **Orange:** Hybrid fell back to OpticalFlow (no game vectors).
+  **Red:** a selected stage is not running; read the status.
 - A **green FPS counter** means frame generation is active; **blue** means
   OSR/AFW reconstruction is producing frames; **red** means neither is active.
 - With **AER framegen**, read its separate **ACTIVE / BYPASS / NO CONFIRMED OUTPUT**
@@ -235,193 +310,17 @@ information overlay or the controller-following overlay.
 **Generation**, **Delivery** and **Cycle minimum** describe processing and delivery
 through OFXR and the runtime. Cycle minimum is not complete input-to-photon latency.
 
-### Luke Ross usage
+### Game and mod guides
 
-Use a recent Luke Ross mod and choose between **OSR/AFW reconstruction with
-ordinary frame generation** and **AER framegen**. OSR/AFW and the native-guide
-AER methods require a game in the [compatible list](#compatible-luke-ross-games).
-
-**Set up the Luke Ross mod first:**
-
-1. Select **Legacy AER** in the REAL VR menu. Disable AER V2, AER 1/2 and other
-   built-in interpolation or AER correction modes.
-2. Lower the **Reduce shaking** slider.
-3. Turn off **Camera rotation compensation**, where offered. It can make
-   gamepad or vehicle turns look stepped when combined with OFXR reconstruction.
-4. For **OSR/AFW**, enable **DLSS Super Resolution or Ray Reconstruction** in the
-   game. DLSS is also required for Hybrid, FSR 3.1 or DLSS-G with AER framegen.
-
-#### OSR / AFW
-
-**OSR** is OFXR's own alternative to **AFW**, with less ghosting. It generally
-works best together with ordinary frame generation: OSR rebuilds the eye skipped
-by Legacy AER, then the frame generator adds frames between the reconstructed
-stereo pairs.
-
-Turn off **AER Frame Gen**, then open **Reconstruction** and set **Method**
-to **OSR** or **AFW**. For frame generation alongside reconstruction, choose
-**OpticalFlow**, **RIFE** or **Hybrid**.
-
-With either method, a game's HUD or overlay icons can double during movement,
-including strafing or turning with a gamepad. Check the observations below.
-
-**Frame Reconstruction only** disables the extra frame-generation stage while
-keeping OSR/AFW stereo reconstruction. It can improve performance when the game
-already reaches the required refresh rate. Restart the game after changing it.
-
-#### AER framegen
-
-Select your generator and enable **AER Frame Gen** under **Frame generation**.
-Leave **Frame Reconstruction only** off; restart the game if you changed it.
-AER Frame Gen uses the selected generator to reconstruct the other eye at the
-correct point in time. Start with **2X**. On compatible setups, **4X** adds a
-stereo frame between reconstructed pairs, latency is usually sub-optimal in **4X**.
-
-This can cost more performance than OSR with ordinary frame generation, but it
-keeps the HUD clean in the tested cases. Choose the method that gives you the
-best balance of HUD clarity, smoothness and performance.
-
-For the games below, compatible DLSS guides also make **Hybrid**, **FSR 3.1** and
-**DLSS-G** available with AER framegen. **Hybrid** is the recommended starting
-point. Use the AER state in the information overlay to check that reconstruction
-is active.
-
-#### Compatible Luke Ross games
-
-These games support the listed Luke Ross reconstruction paths. HUD observations
-below concern **OSR/AFW**; empty cells have no recorded observation yet. HUD or
-overlay icons may double while moving, strafing or rotating with a gamepad.
-For **Days Gone** OSR, install **DaysGoneDLSS** alongside the Luke Ross mod and
-enable DLSS in the game.
-
-| Game | HUD observations |
-| --- | --- |
-| Avatar: Frontiers of Pandora | HUD correct |
-| Crimson Desert | HUD correct; overlay icons double |
-| Cyberpunk 2077 | HUD correct |
-| Days Gone | |
-| Dead Space (2023) | HUD double; overlay icons correct |
-| DOOM: The Dark Ages | HUD double |
-| Ghost of Tsushima | HUD double |
-| Grand Theft Auto V Enhanced | HUD double |
-| Horizon Forbidden West | HUD double |
-| Indiana Jones and the Great Circle | HUD double |
-| Kingdom Come: Deliverance II | HUD correct |
-| Marvel's Spider-Man Remastered | HUD correct |
-| Marvel's Spider-Man: Miles Morales | HUD correct |
-| Red Dead Redemption 2 | HUD correct |
-| Star Wars Outlaws | HUD double |
-| The Last of Us Part I | HUD double |
-| Uncharted: Legacy of Thieves Collection | HUD double |
-
-#### Headset-matched resolution
-
-The experimental **LR resolution fix** matches the render size to the headset
-in selected games. It uses SteamVR and needs R.E.A.L. VR Early Access **2611.27.2**.
-Other Luke Ross builds will NOT work.
-
-1. Launch the game once in VR so OFXR can measure it.
-2. Open **LR resolution fix** in desktop or headset Settings and select the game.
-3. Where **Enable** is available, turn it on, restart the game and follow the
-   instructions shown for that game. In **Kingdom Come: Deliverance II**, choose
-   the new resolution in the game's video menu. For **Crimson Desert**, follow
-   the manual instructions shown in the tab.
-
-### UEVR
-
-Use a compatible UEVR build and select **OpenXR**. With **Native Stereo**,
-use ordinary frame generation with **AER Frame Gen** off.
-
-For **OSR** with **Alternating / AFR**:
-
-1. In UEVR, set **Rendering Method** to **Alternating / AFR** and
-   **Synchronization** to **Very Late**.
-2. Enable **Ghosting Fix** and leave the **SplitScreen / SceneView**
-   compatibility fixes off.
-3. Run the game in **DirectX 12** with **DLSS** enabled.
-4. In OFXR, turn off **AER Frame Gen** and choose **OSR** under
-   **Reconstruction → Method**.
-
-For **AER Frame Gen** with **Alternating / AFR**, keep **Very Late**
-synchronization. In OFXR, turn off **Frame Reconstruction only** and restart
-the game if you changed it. Select a generator and enable **AER Frame Gen**
-under **Frame generation** for aligned eye views during quick turns.
-
-### REFramework and MUTAR
-
-For REFramework games running in **stereo**, use ordinary OFXR frame generation.
-
-For MUTAR's **AER** modes, turn off the mod's interpolation, warp and other AER
-reconstruction fixes so that it supplies plain AER. Then enable **AER framegen**
-under **Frame generation** in OFXR and choose your generator. Aim to reach the headset's
-refresh rate for the best results. The difference can be subtle in a quiet scene;
-turning the camera makes the temporal alignment easier to judge.
-
-### Microsoft Flight Simulator 2024
-
-MSFS 2024 supports frame generation and Neural Rendering with compatible
-DLSS settings, including the simulator's foveated rendering. OFXR 0.4.0 also
-improves ReShade compatibility for the settings overlay and DLSS Frame Generation.
-
-#### OpenKneeboard
-
-Compatible OpenXR panels, including OpenKneeboard, can have their images and poses
-interpolated alongside the game. This includes panels with separate textures or
-shared texture atlases. HUD elements already drawn into a game's eye images are
-part of those images; SteamVR overlays use a separate path.
-
-#### status.json and AutoFPS
-
-**Export status.json** under **Settings / Logging** is enabled by default and
-writes OFXR's live state every 1.0 s, including whether it is enabled or paused,
-the multiplier, game and headset frame rates, and the latency.
-[MSFS AutoFPS](https://github.com/ResetXPDR/MSFS_AutoFPS) can read it to maintain the
-simulator's target frame rate. See the [status.json format](docs/STATUS_JSON.md).
-
-### Star Citizen (Easy Anti-Cheat)
-
-Use the **signed** ZIP attached to the release for Star Citizen. OFXR's tray,
-OpenXR and Vulkan layers, and NGX forwarders need to be signed for Easy Anti-Cheat
-to let them load. Enable the tray before starting the game.
-
-Optical flow, Hybrid and DLSS-G have been tested with SteamVR and VDXR. Other
-OpenXR games using Easy Anti-Cheat may also work, but have not been verified.
-An unsigned build, including one you compile yourself, is not suitable for this
-path unless it is signed.
-
-> [!CAUTION]
-> OFXR is an independent project, not endorsed by Cloud Imperium Games or Easy
-> Anti-Cheat. Using it with an anti-cheat protected game is at your own risk:
-> we accept no responsibility for any account action, ban or other
-> consequence. Check the game's terms of service before you play.
-
-### Assetto Corsa
-
-An optional modified OptiScaler add-on provides DLSS upscaling, OFXR and optional DLSS 5 Neural Rendering for Assetto Corsa in VR. It is distributed separately from the standalone bridge.
-
-1. Install an appropriate CSP version. Testing used **0.3.0-preview675**.
-2. Disable MSAA under **Assetto Corsa / Video / Quality**.
-3. Under **CSP / Extra FX**, enable **Allow in VR**.
-4. Under CSP's upscaling settings, select the **OptiScaler** method and use **DLSS** as the base upscaler to intercept. Choose the desired DLSS quality.
-5. Run the game once so CSP installs its OptiScaler integration, then close the game.
-6. Extract the add-on archive and run its **`Install-Assetto.ps1`** installer, pointing it at the game folder containing **`acs.exe`**. Follow the add-on README. The installer backs up affected files and installs the modified DLL in the active CSP OptiScaler cache.
-7. **Optional:** for DLSS 5 Neural Rendering, supply your own **`nvngx_dlssnr.dll`** beside `acs.exe`. Keep the OFXR tray enabled when launching the game.
-
-Keep CSP's method set to **OptiScaler**. The add-on includes the required DLSS SR/FG runtime files; the DLSS 5 Neural Rendering model is not included. Do not place the modified `version.dll` beside `acs.exe`: it belongs in the CSP OptiScaler cache selected by the installer.
-
-### Other games and mods
-
-Testing outside the configurations described above is partial. If a specific
-game or mod does not work, please open a [GitHub issue](https://github.com/tig3rmast3r/OFXR-Bridge/issues)
-with the game, mod, GPU, OpenXR runtime and OFXR settings, plus a diagnostic log
-when available. See [Reporting problems](#reporting-problems).
+For mod- and game-specific setup notes and compatibility tables, see the
+[**Game and mod guides**](docs/GAMES_AND_MODS.md).
 
 ## Known issues
 
 - OSR in Luke Ross mod relies on the game's DL(S)SS motion vectors, which are not perfect; artifacts
   can remain in the reconstructed eye. HUD observations are listed in the
-  [Luke Ross table](#compatible-luke-ross-games).
-- **Cheeky Foveated DLSS in Luke Ross games** needs a fix on the Cheeky Foveated DLSS side.
+  [Luke Ross table](docs/GAMES_AND_MODS.md#compatible-luke-ross-games).
+- **External foveated DLSS mods** (such as Cheeky Foveated DLSS) conflict with OFXR's built-in [Foveated DLSS](docs/FOVEATED.md) and do not work in Luke Ross games; disable them and use OFXR's built-in Foveated DLSS instead.
 - DLSS 5 Neural Rendering can cause instability or device-hung crashes in some games.
 - Extra OpenXR layers or overlays can exhaust the available swapchain budget.
 - Support for Vulkan games remains experimental.
@@ -461,18 +360,18 @@ Diagnostic logs are independent of game/mod logging. They record bridge activity
 
 ## Building from source
 
-See the [Windows build instructions](https://github.com/tig3rmast3r/OFXR-Bridge/blob/main/docs/BUILDING.md).
+See the [Windows build instructions](docs/BUILDING.md).
 
 For the RIFE runtime and complete release packaging, also see
 [Building and packaging RIFE](docs/BUILDING_RIFE.md).
 
 ## License
 
-The combined standalone distribution is licensed under [GPL-3.0](https://github.com/tig3rmast3r/OFXR-Bridge/blob/main/LICENSE). Original components and third-party libraries retain their respective notices and licenses; proprietary providers have their own terms. See [attribution and third-party notices](https://github.com/tig3rmast3r/OFXR-Bridge/blob/main/licenses/ATTRIBUTION.md).
+The combined standalone distribution is licensed under [GPL-3.0](LICENSE). Original components and third-party libraries retain their respective notices and licenses; proprietary providers have their own terms. See [attribution and third-party notices](licenses/ATTRIBUTION.md).
 
 ## Credits
 
-- **Djules:** improvements to the 0.2.x route, 3X frame generation, SteamVR behaviour, Vulkan support, expanded Luke Ross guide/camera handling and OSR (OFXR Stereo Reconstruction).
+- **Djules:** 3X frame generation, Auto multiplier, SteamVR behaviour, Vulkan support, expanded Luke Ross guide/camera handling, OSR (OFXR Stereo Reconstruction), Foveated DLSS, Foveated Neural Rendering and general contributions to stability and performance.
 - **Elliottate:** hybrid frame generation, DLSS-G integration and the on-screen information meter.
 - **PureDark:** AFW provider.
 - **OptiScaler and RenoDX contributors:** components used by the capture and integration paths.
