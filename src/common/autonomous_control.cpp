@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 129601;
+constexpr std::uint32_t kAbi = 129701;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -1980,6 +1980,13 @@ std::string interface_vram_text(const Snapshot& value) {
     if(!value.connected || !memory.updated_ms || !memory.budget_bytes || (memory.rife_active && !memory.rife_valid))return "VRAM N/A";
     char text[48]{};
     std::snprintf(text,sizeof(text),"VRAM %.0f%%",100.*double(memory.used_bytes)/double(memory.budget_bytes));
+    return text;
+}
+std::string interface_resolution_text(const Snapshot& value) {
+    const auto& r=value.runtime;
+    if(!value.connected || !r.eye_width || !r.eye_height)return {};
+    char text[48]{};
+    std::snprintf(text,sizeof(text),"%ux%u / eye",r.eye_width,r.eye_height);
     return text;
 }
 void report_overlay_limit(OverlaySwapchain surface, bool refused) noexcept {

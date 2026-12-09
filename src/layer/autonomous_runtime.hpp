@@ -158,7 +158,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
-    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false) {
+    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0) {
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
@@ -175,6 +175,8 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.buffer_capacity=buffer_capacity;
     out.pacing_expired=pacing_expired;out.pacing_allowance_ns=pacing_allowance_ns;
     out.eye_long_side=eye_long_side;
+    out.eye_width=eye_width;
+    out.eye_height=eye_height;
     out.shared_queue=shared_queue;
     out.luke_shared_swapchains=luke_shared;out.luke_shared_swapchains_forced=luke_shared_forced;
     out.dlssg_preset_request=xrfg::standalone::process_dlssg_preset();

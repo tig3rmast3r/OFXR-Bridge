@@ -407,6 +407,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const auto aer_rows=wrap(autonomous::interface_aer_text(state,now_ms),60);
     const auto aer_source=autonomous::interface_aer_source_text(state);
     const auto identity_source=autonomous::interface_eye_identity_text(state,now_ms);
+    const auto resolution=autonomous::interface_resolution_text(state);
     const auto benchmark=elliott_benchmark_text(state,now_ms);
     const bool show_foveated_gain = state.desired.foveated_enabled && fresh && r.foveated_active;
     std::string foveated_banner;
@@ -450,7 +451,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const int foveated_band_h = show_foveated_gain ? 40 : 0;
     const int rows_top=214+(benchmark.empty()?0:28)+foveated_band_h, line_height=22;
     const int count=std::min<int>(int(vector_rows.size()+status_rows.size()+1+aer_rows.size()+
-        !aer_source.empty()+!identity_source.empty()+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
+        !aer_source.empty()+!identity_source.empty()+!resolution.empty()+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
         (h-rows_top-8)/line_height);
     const int used=rows_top+count*line_height+8;
     if(used_height)*used_height=unsigned(used);
@@ -529,6 +530,11 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     }
     if(!identity_source.empty() && drawn<count) {
         c.text(margin,y,identity_source,body,PanelTone::normal);++drawn;y+=line_height;
+    }
+    if(!resolution.empty() && drawn<count) {
+        c.text(margin,y,"Render:",body,PanelTone::dim);
+        c.text(184,y,resolution,body,PanelTone::normal);
+        ++drawn;y+=line_height;
     }
     rows("Vectors:",vector_rows);rows("Status:",status_rows);
     return c.take();

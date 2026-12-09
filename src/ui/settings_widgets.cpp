@@ -2361,6 +2361,8 @@ void status_pane(Panel& p) {
         heading("Status");
         // Problems first, because a long list clips at the bottom of the pane.
         std::vector<std::pair<Tone,std::string>> lines;
+        if (const auto resolution = interface_resolution_text(state); !resolution.empty())
+            lines.push_back({Tone::ok, "Resolution: " + resolution});
         const auto vectors=interface_vectors_text(state,now);
         lines.push_back({vectors=="DLSS" ? Tone::ok : Tone::idle,"Vectors: "+std::string(vectors)});
         const auto reconstruction=interface_reconstruction_text(state,now);

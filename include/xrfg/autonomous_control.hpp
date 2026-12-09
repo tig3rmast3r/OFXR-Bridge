@@ -296,6 +296,8 @@ struct RuntimeStatus {
     unsigned app_thread_model{}; // 0 unknown, 1 single-threaded, 2 multi-threaded
     bool auto_multiplier_active{}; // true while Independent auto FG multiplier is governing this session
     bool reframework_osr{}; // stock REFramework AFR attached as OSR's eye source
+    std::uint32_t eye_width{}; // active OpenXR primary stereo per-eye width (pixels)
+    std::uint32_t eye_height{}; // active OpenXR primary stereo per-eye height (pixels)
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
@@ -405,6 +407,7 @@ void report_cpu_usage(CpuUsageStatus value) noexcept;
 std::string interface_cpu_text(const Snapshot& value,std::uint64_t now_ms);
 std::string interface_vram_text(const Snapshot& value);
 std::string interface_gpu_text(const Snapshot& value,std::uint64_t now_ms);
+std::string interface_resolution_text(const Snapshot& value);
 bool interface_generation_active(const Snapshot& value) noexcept;
 bool interface_afw_only_active(const Snapshot& value,std::uint64_t now_ms) noexcept;
 enum class OverlaySwapchain : unsigned { fps=1, meter=2, menu=4 };

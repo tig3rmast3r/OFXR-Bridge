@@ -303,6 +303,19 @@ int main(int argc,char** argv){try{
     }
     check(rasterize_elliott_meter(s,1000,false,true)!=pixels,"UNORM linear palette conversion");
     check(rasterize_elliott_meter(s,1000,true,false)!=pixels,"BGRA channels supported");
+    {
+        auto with_res=s;
+        check(autonomous::interface_resolution_text(with_res).empty(),"missing eye extent hides resolution line");
+        with_res.runtime.eye_width=3840;with_res.runtime.eye_height=3600;
+        check(autonomous::interface_resolution_text(with_res)=="3840x3600 / eye","per-eye resolution formatting");
+        unsigned res_rows{};
+        const auto res_pixels=rasterize_elliott_meter(with_res,1000,false,false,&res_rows);
+        check(res_rows==rows+22 && res_pixels!=pixels,"per-eye resolution adds one diagnostic row to the wide meter");
+        auto res_changed=with_res;res_changed.runtime.eye_width=2880;res_changed.runtime.eye_height=2700;
+        check(rasterize_elliott_meter(res_changed,1000,false,false)!=res_pixels,"changing per-eye resolution updates wide meter pixels");
+        with_res.connected=false;
+        check(autonomous::interface_resolution_text(with_res).empty(),"disconnected snapshot hides resolution line");
+    }
     if(argc>1){auto preview=rasterize_elliott_meter(gpu_sample,1000,false,false,&bench_rows);
         std::ofstream out(argv[1],std::ios::binary);out<<"P6\n1024 "<<bench_rows<<"\n255\n";
         for(unsigned i=0;i<1024*bench_rows;++i){char rgb[]{char(preview[i]),char(preview[i]>>8),char(preview[i]>>16)};out.write(rgb,3);}}

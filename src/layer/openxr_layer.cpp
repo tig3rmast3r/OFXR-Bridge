@@ -857,6 +857,8 @@ struct SessionState {
     std::uint64_t app_release_counter{};
     std::uint64_t reacquire_counter{};
     std::uint64_t app_end_frame_release_value{};
+    std::atomic<std::uint32_t> submitted_eye_width{};
+    std::atomic<std::uint32_t> submitted_eye_height{};
 
     struct VulkanBridge { xrfg::VulkanSessionBinding binding{}; };
     std::unique_ptr<VulkanBridge> vulkan_bridge;
@@ -8550,6 +8552,8 @@ XrResult layer_destroy_session_impl(XrSession session) {
         report.aer_input_warning=false;
         report.uevr_blocker_mask=0;
         report.app_thread_model=0;
+        report.eye_width=0;
+        report.eye_height=0;
         xrfg::autonomous::report_runtime(report);
         xrfg::autonomous::report_interface_telemetry({});
     }
@@ -21656,6 +21660,11 @@ XrResult layer_end_frame_impl(
             budget.fallback=state->luke_aux_budget_inline.load();
             const auto pacing=state->independent_pacing && state->private_runtime
                 ? state->private_runtime->independent_load() : xrfg::PrivateOpenXrRuntime::IndependentLoad{};
+            const auto eye_extent=xrfg::submitted_eye_extent(frame);
+            if (eye_extent.width && eye_extent.height) {
+                state->submitted_eye_width.store(eye_extent.width,std::memory_order_relaxed);
+                state->submitted_eye_height.store(eye_extent.height,std::memory_order_relaxed);
+            }
             xrfg::autonomous::publish_runtime_status(state->native_dlss_generated_frames,
             state->generation_status.load(std::memory_order_relaxed),
             state->generation_initialization_result.load(std::memory_order_relaxed),
@@ -21664,7 +21673,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire),state->auto_multiplier_active.load(std::memory_order_acquire)); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire),state->auto_multiplier_active.load(std::memory_order_acquire),state->submitted_eye_width.load(std::memory_order_relaxed),state->submitted_eye_height.load(std::memory_order_relaxed)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
