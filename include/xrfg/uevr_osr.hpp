@@ -3,6 +3,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -10,11 +11,24 @@
 #include "xrfg/uevr_afr_osr.hpp"
 
 namespace xrfg {
+namespace autonomous {
+// UEVR AFR is currently supplying real eyes and native guides to OSR.
+inline std::atomic_bool uevr_osr_attached{};
+// Stock praydog/REFramework AFR is currently supplying real eyes and native guides to OSR.
+inline std::atomic_bool reframework_osr_attached{};
+}
+// Identifies one completed capture, not merely the reusable per-eye texture.
+struct UevrOsrSource {
+    Microsoft::WRL::ComPtr<ID3D12Resource> image;
+    std::uint64_t serial{};
+    unsigned eye{};
+};
 // One reconstruction for UEVR's Alternating/AFR rendering: the eye UEVR just
 // rendered (source) is turned into the other eye (destination) with Full OSR,
 // from the DLSS depth and vectors of that frame and the destination eye's own
 // last frame. Cameras are world cameras relative to the caller's origin.
 struct UevrOsrFrame {
+    UevrOsrSource source;
     const DlssMotionVectorFrame* guide{};
     unsigned source_eye{};
     UevrMatrix source_view_to_clip{}, destination_view_to_clip{};
@@ -30,10 +44,12 @@ struct UevrOsrFrame {
     bool engine_valid{};
     bool cameras_valid{};  // world cameras known: the history can be reprojected
     bool history_motion{}; // the vectors point at this eye's previous frame (UEVR Ghosting Fix)
+    bool followed_vertical_step{}; // pawn and game camera moved together on this draw
     bool reset{};          // forget both eyes' history (origin moved, scene cut)
     int mode{3};           // AFW mode: 1 other eye only, 2/3 with the eye's own previous frame
     bool debug{};
     bool lower_quality{};  // OSR quality: lower (OsrFullWarp::Inputs::lower_quality)
+    bool publish_guides{true}; // false when FG is off/AFW-only: skip allocating 24-texture guide ring
     float display_period_ms{11.111F}; // carried by the guides as the frame time
     float units_per_metre{100.0F};
 };
@@ -42,6 +58,7 @@ struct UevrOsrResult {
     HRESULT result{E_FAIL};
     bool history_used{};
     bool history_motion_used{};
+    bool followed_motion_bound{};
     std::uint32_t reason{}; // nonzero: why the inputs were refused
     // Receipts in world units: the destination eye's offset from the source
     // eye along the source's right axis (negative when the left eye is
@@ -64,6 +81,13 @@ struct UevrOsrResult {
     std::array<std::uint32_t, 6> gpu_us{};
 };
 
+// The renderer owns this native history image. A diagnostic read must be queued
+// on the same command queue before the next reconstruction can overwrite it.
+struct UevrOsrNativeReference {
+    ID3D12Resource* image{};
+    std::uint64_t stream{}, publication{};
+};
+
 class UevrOsrRenderer {
 public:
     UevrOsrRenderer() noexcept;
@@ -76,7 +100,10 @@ public:
     // `state` is the image's state at release (render target for OpenXR D3D12
     // colour images); it is restored.
     HRESULT capture_source(ID3D12Device* device, ID3D12CommandQueue* queue,
-        ID3D12Resource* image, D3D12_RESOURCE_STATES state, unsigned eye) noexcept;
+        ID3D12Resource* image, D3D12_RESOURCE_STATES state, unsigned eye,
+        UevrOsrSource* captured = nullptr) noexcept;
+
+    [[nodiscard]] bool source_matches(const UevrOsrSource& source) const noexcept;
 
     // Reconstructs the destination eye from the last captured source eye and
     // writes it into `destination` (an acquired swapchain image in `state`).
@@ -88,15 +115,21 @@ public:
         D3D12_RESOURCE_STATES same_state = D3D12_RESOURCE_STATE_RENDER_TARGET) noexcept;
 
     void reset_history() noexcept;
+    // Waits for submitted OSR GPU work and releases all D3D12 textures/buffers
+    // so disabling OSR (or switching directly to AER) immediately frees VRAM.
+    void release_resources() noexcept;
 
     // For F8 captures, after render(): the captured source eye and the
     // reconstruction, both in COMMON.
     [[nodiscard]] ID3D12Resource* source_image(unsigned eye) const noexcept;
     [[nodiscard]] ID3D12Resource* output() const noexcept;
     [[nodiscard]] ID3D12Resource* same_output() const noexcept;
+    [[nodiscard]] UevrOsrNativeReference previous_native_peer(unsigned current_eye,
+        std::uint64_t current_publication) const noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::uint64_t next_source_serial_{};
 };
 }  // namespace xrfg

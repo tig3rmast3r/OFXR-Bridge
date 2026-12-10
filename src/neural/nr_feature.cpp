@@ -13,11 +13,14 @@
 #include "DeviceRemovalDred.h"
 #include "NrForwarderContract.h"
 #include "NrCommandListIdentity.h"
+#include "nr_command_list_state.hpp"
 #include "NrSecondPassChain.h"
+#include "NrFoveatedCrop.h"
 
 
 #include "nr_codec.hpp"
 #include "DlssNr_Capture.h"
+#include "xrfg/foveated_bridge.hpp"
 #include "xrfg/two_frame_capture.hpp"
 
 
@@ -156,8 +159,22 @@ struct NrModelFeature
     unsigned int builtStyle = 0;
     float builtLocalStructure = 0.0f;
     float builtLocalTone = 0.0f;
+    float builtGlobalTone = 1.0f;
     float builtSkinStructure = 0.0f;
     bool builtAutoMask = false;
+
+    // Debounce state for continuous tuning sliders so dragging Intensity /
+    // Local Structure / Local Tone doesn't rebuild the vendor feature every frame.
+    bool pendingTuningValid = false;
+    unsigned int pendingPreset = 0;
+    float pendingIntensity = 0.0f;
+    unsigned int pendingStyle = 0;
+    float pendingLocalStructure = 0.0f;
+    float pendingLocalTone = 0.0f;
+    float pendingGlobalTone = 1.0f;
+    float pendingSkinStructure = 0.0f;
+    bool pendingAutoMask = false;
+    unsigned long long pendingSinceFrame = 0;
 };
 
 struct NrPerHandle : NrModelFeature
@@ -190,11 +207,25 @@ struct NrPerHandle : NrModelFeature
 
     // Pre-SR Color is not necessarily UAV-capable. Resolve there and copy back only the active rect.
     ID3D12Resource* resolveCopy = nullptr;
+    ID3D12Resource* foveaFeatherCopy = nullptr;
+    std::array<unsigned int, 2> foveaLockedX{};
+    std::array<unsigned int, 2> foveaLockedY{};
+    std::array<bool, 2> foveaLockedValid{};
+    int foveaLastEye = -1;
+    bool foveaLastSwap = false;
+    int foveaAutoEye = -1;
+    unsigned int foveaAutoW = 0;
+    unsigned int foveaAutoH = 0;
 
     // The frame shrunk for the model, when it is working below full resolution.
     ID3D12Resource* colorSmall = nullptr;
     ID3D12Resource* depthSmall = nullptr;
     ID3D12Resource* motionSmall = nullptr;
+    // Self-contained optical-flow history for non-DLSS Post-tonemap NR.
+    ID3D12Resource* prevColor = nullptr;
+    ID3D12Resource* flowCoarse = nullptr;
+    bool prevColorValid = false;
+    bool usingSyntheticGuides = false;
 
     unsigned int workWidth = 0;
     unsigned int workHeight = 0;
@@ -223,12 +254,96 @@ struct NrPerHandle : NrModelFeature
     // The values the live feature was created with, and when a difference from them was first seen.
     unsigned long long settledAt = 0;
 
+    // Dedicated ring-buffered GPU submission state for Post-tonemap (OpenXR) NR evaluations.
+    // 3 command-allocator/list slots preserve CPU/GPU overlap instead of blocking on Frame N-1.
+    static constexpr std::size_t kPostTonemapSlots = 3;
+    struct PostTonemapSlot {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        std::uint64_t fenceValue = 0;
+    };
+    std::array<PostTonemapSlot, kPostTonemapSlots> postSlots{};
+    std::size_t postSlotCursor = 0;
+    Microsoft::WRL::ComPtr<ID3D12Fence> postFence;
+    HANDLE postFenceEvent = nullptr;
+    std::uint64_t postFenceValue = 0;
+
+    // Rolling CPU stage timings (microseconds) for Post-tonemap NR diagnostics.
+    struct PostCpuTiming {
+        std::uint64_t samples = 0;
+        std::uint64_t fenceUs = 0;
+        std::uint64_t prepUs = 0;
+        std::uint64_t preUs = 0;
+        std::uint64_t eval1Us = 0;
+        std::uint64_t eval2Us = 0;
+        std::uint64_t postUs = 0;
+        std::uint64_t submitUs = 0;
+    } postCpu{};
 };
 
 NrRuntime g_runtime;
 int g_capabilityFloatSlot = -1;
 std::unordered_map<unsigned int, NrPerHandle> g_nrByHandle;
+int g_nrNextAutoEye = 0;
 std::uint64_t g_successfulEvaluations = 0;
+std::atomic_bool g_postTonemapActive{false};
+std::atomic_bool g_nrEnabledFlag{false};
+std::atomic_bool g_postTonemapFallbackActive{false};
+std::atomic_uint64_t g_lastDlssSrCallMs{0};
+std::atomic_uint64_t g_nrFallbackWaitStartMs{0};
+
+void ResetPostTonemapQueue(NrPerHandle& nr) noexcept
+{
+    if (nr.postFence && nr.postFenceValue != 0) {
+        const std::uint64_t completed = nr.postFence->GetCompletedValue();
+        if (completed != UINT64_MAX && completed < nr.postFenceValue && nr.postFenceEvent) {
+            if (SUCCEEDED(nr.postFence->SetEventOnCompletion(nr.postFenceValue, nr.postFenceEvent))) {
+                WaitForSingleObject(nr.postFenceEvent, 250);
+            }
+        }
+    }
+    for (auto& slot : nr.postSlots) {
+        slot.list.Reset();
+        slot.allocator.Reset();
+        slot.fenceValue = 0;
+    }
+    nr.postSlotCursor = 0;
+    nr.postFence.Reset();
+    if (nr.postFenceEvent) {
+        CloseHandle(nr.postFenceEvent);
+        nr.postFenceEvent = nullptr;
+    }
+    nr.postFenceValue = 0;
+}
+
+DXGI_FORMAT ScratchFormatForTarget(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    default:
+        return format;
+    }
+}
+
+bool SameDeviceIdentity(ID3D12Device* expected, ID3D12Resource* resource) noexcept
+{
+    if (!expected || !resource) return false;
+    Microsoft::WRL::ComPtr<ID3D12Device> resDevice;
+    if (FAILED(resource->GetDevice(IID_PPV_ARGS(&resDevice))) || !resDevice) return false;
+    Microsoft::WRL::ComPtr<IUnknown> a, b;
+    if (FAILED(expected->QueryInterface(IID_PPV_ARGS(&a))) ||
+        FAILED(resDevice->QueryInterface(IID_PPV_ARGS(&b)))) return false;
+    return a.Get() == b.Get();
+}
 
 void CaptureSourceHistoryReset(NrPerHandle& nr, unsigned int sourceHandleId,
                                const NVSDK_NGX_Parameter* params)
@@ -819,9 +934,10 @@ void BindNrDevice(NrPerHandle& nr,ID3D12Device* device)
     // The caller already admitted exact prior-submission retirement. A native
     // D3D11/Vulkan handle can survive a recreated OpenXR D3D12 transport owner.
     ParkSecondPass(nr);
+    ResetPostTonemapQueue(nr);
     ParkNrFeature(nr.feature);ParkNrParams(nr.params);ParkNrEvaluateParams(nr);ParkNrCodec(nr.compose);
     for(ID3D12Resource** resource:{&nr.output,&nr.colorCopy,&nr.hdrCopy,&nr.colorSmall,
-        &nr.resolveCopy,&nr.depthClone,&nr.motionClone})ParkNrResource(*resource);
+        &nr.resolveCopy,&nr.depthClone,&nr.motionClone,&nr.colorRegion,&nr.foveaFeatherCopy,&nr.depthSmall,&nr.motionSmall,&nr.prevColor,&nr.flowCoarse,&nr.exposure})ParkNrResource(*resource);
     const bool source_reset=nr.sourceReset;nr={};nr.device=device;nr.sourceReset=source_reset;
     if(NrFlightTrace::RecordingEnabled())
         nr.removalMonitor=DeviceRemovalDred::Monitor::Observe(device,Util::DllPath().parent_path());
@@ -873,10 +989,11 @@ void ReleaseSurfacesIfFormatChanged(NrPerHandle& nr, DXGI_FORMAT needed)
     ParkSecondPass(nr);
 
     for (ID3D12Resource** r :
-         { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.resolveCopy })
+         { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.prevColor, &nr.flowCoarse, &nr.resolveCopy, &nr.foveaFeatherCopy })
         ParkNrResource(*r);
 
     nr.exposureInitialized=false;
+    nr.prevColorValid=false;
     nr.reset = true;
 }
 
@@ -955,25 +1072,214 @@ struct MatchedNrGuides {
   Barrier(list,motion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR small motion reusable");
  }}
 };
+struct NrFoveatedCropPlan {
+    bool active{};
+    unsigned int x{};
+    unsigned int y{};
+    unsigned int w{};
+    unsigned int h{};
+    float featherU{0.10f};
+    float featherV{0.10f};
+    bool elliptical{true};
+};
+
+int ResolveNrHandleEye(
+    NrPerHandle& nr,
+    unsigned int sourceHandleId,
+    unsigned int fullW,
+    unsigned int fullH,
+    const DlssNr::NrFoveatedSubrectEyeInputs& eyeInputs,
+    int explicitEye) noexcept {
+    const int directEye = DlssNr::ResolveNrFoveatedEye(
+        eyeInputs, explicitEye, xrfg::foveated::lookup_stream_eye(sourceHandleId), -1);
+    if (directEye == 0 || directEye == 1) {
+        nr.foveaAutoEye = directEye;
+        nr.foveaAutoW = fullW;
+        nr.foveaAutoH = fullH;
+        return directEye;
+    }
+    if ((nr.foveaAutoEye == 0 || nr.foveaAutoEye == 1) &&
+        nr.foveaAutoW == fullW && nr.foveaAutoH == fullH) {
+        return nr.foveaAutoEye;
+    }
+    std::vector<DlssNr::NrAutoEyeSlotEntry> entries;
+    entries.reserve(g_nrByHandle.size());
+    for (const auto& [otherId, otherNr] : g_nrByHandle) {
+        if (otherId == sourceHandleId || DlssNr::IsPostTonemapHandleId(otherId)) continue;
+        const int otherEye = (otherNr.foveaLastEye == 0 || otherNr.foveaLastEye == 1)
+            ? otherNr.foveaLastEye : otherNr.foveaAutoEye;
+        if (otherEye != 0 && otherEye != 1) continue;
+        entries.push_back({otherId, otherEye, otherNr.foveaAutoW, otherNr.foveaAutoH});
+    }
+    const int chosen = DlssNr::PickNrAutoEyeSlot(entries, sourceHandleId, fullW, fullH, g_nrNextAutoEye);
+    nr.foveaAutoEye = chosen;
+    nr.foveaAutoW = fullW;
+    nr.foveaAutoH = fullH;
+    return chosen;
+}
+
+NrFoveatedCropPlan ComputeNrFoveatedCrop(
+    NrPerHandle& nr,
+    const NrConfiguration& cfg,
+    unsigned int fullW,
+    unsigned int fullH,
+    unsigned int sourceHandleId,
+    int explicitEye = -1) noexcept {
+    NrFoveatedCropPlan plan{};
+    if (!cfg.DlssNrFoveated.value_or_default() ||
+        fullW < 512u || fullH < 512u || fullW >= fullH * 2u) {
+        nr.foveaLockedValid = {false, false};
+        nr.foveaLastEye = -1;
+        return plan;
+    }
+
+    int eye = explicitEye;
+    if (eye != 0 && eye != 1) {
+        const int mapped = xrfg::foveated::lookup_stream_eye(sourceHandleId);
+        eye = (mapped == 1) ? 1 : 0;
+    }
+    const bool swapEyes = cfg.DlssNrFoveatedSwapEyes.value_or_default();
+    if (nr.foveaLastEye != eye || nr.foveaLastSwap != swapEyes) {
+        if (nr.foveaLastEye != -1) nr.reset = true;
+        if (nr.foveaLastSwap != swapEyes) nr.foveaLockedValid = {false, false};
+        nr.foveaLastEye = eye;
+        nr.foveaLastSwap = swapEyes;
+    }
+
+    float disp[4]{};
+    float feather[2]{};
+    bool elliptical = cfg.DlssNrFoveatedElliptical.value_or_default();
+    if (!xrfg::foveated::query_eye_region_if_loaded(eye, disp, feather, &elliptical)) {
+        const float bw = std::clamp(cfg.DlssNrFoveatedWidth.value_or_default(), 0.20f, 0.90f);
+        const float bh = std::clamp(cfg.DlssNrFoveatedHeight.value_or_default(), 0.20f, 0.90f);
+        const float rawOx = std::clamp(cfg.DlssNrFoveatedOffsetX.value_or_default(), -0.25f, 0.25f);
+        const int fallbackEye = swapEyes ? (eye ^ 1) : eye;
+        const float ox = (fallbackEye == 1) ? -rawOx : rawOx;
+        const float oy = std::clamp(cfg.DlssNrFoveatedOffsetY.value_or_default(), -0.25f, 0.25f);
+        const float cu = std::clamp(0.5f + ox, bw * 0.5f, 1.0f - bw * 0.5f);
+        const float cv = std::clamp(0.5f + oy, bh * 0.5f, 1.0f - bh * 0.5f);
+        disp[0] = std::max(0.0f, cu - bw * 0.5f);
+        disp[1] = std::max(0.0f, cv - bh * 0.5f);
+        disp[2] = std::min(1.0f, cu + bw * 0.5f);
+        disp[3] = std::min(1.0f, cv + bh * 0.5f);
+        const float tr = std::clamp(cfg.DlssNrFoveatedTransition.value_or_default(), 0.02f, 0.25f);
+        feather[0] = tr * (disp[2] - disp[0]);
+        feather[1] = tr * (disp[3] - disp[1]);
+    }
+
+    const float spanU = std::clamp(disp[2] - disp[0], 0.20f, 1.0f);
+    const float spanV = std::clamp(disp[3] - disp[1], 0.20f, 1.0f);
+    unsigned int cw = static_cast<unsigned int>(std::lround(spanU * static_cast<float>(fullW)));
+    unsigned int ch = static_cast<unsigned int>(std::lround(spanV * static_cast<float>(fullH)));
+    cw = std::clamp((cw + 8u) & ~15u, 256u, fullW);
+    ch = std::clamp((ch + 8u) & ~15u, 256u, fullH);
+    if (cw >= (fullW * 9u) / 10u && ch >= (fullH * 9u) / 10u) {
+        nr.foveaLockedValid = {false, false};
+        nr.foveaLastEye = -1;
+        return plan;
+    }
+
+    unsigned int cx = static_cast<unsigned int>(std::lround(disp[0] * static_cast<float>(fullW)));
+    unsigned int cy = static_cast<unsigned int>(std::lround(disp[1] * static_cast<float>(fullH)));
+    cx = (cx + 8u) & ~15u;
+    cy = (cy + 8u) & ~15u;
+    if (cx + cw > fullW) cx = fullW - cw;
+    if (cy + ch > fullH) cy = fullH - ch;
+
+    // 64 px hysteresis deadzone (tracked per physical eye so single-handle AFR
+    // keeps independent Left/Right locks) preserves NR temporal history during
+    // eye-tracker micro-jitter while following genuine gaze saccades.
+    const std::size_t eyeSlot = static_cast<std::size_t>(eye & 1);
+    if (nr.foveaLockedValid[eyeSlot] &&
+        nr.foveaLockedX[eyeSlot] + cw <= fullW && nr.foveaLockedY[eyeSlot] + ch <= fullH) {
+        const unsigned int dx = (cx > nr.foveaLockedX[eyeSlot]) ? (cx - nr.foveaLockedX[eyeSlot]) : (nr.foveaLockedX[eyeSlot] - cx);
+        const unsigned int dy = (cy > nr.foveaLockedY[eyeSlot]) ? (cy - nr.foveaLockedY[eyeSlot]) : (nr.foveaLockedY[eyeSlot] - cy);
+        if (dx < 64u && dy < 64u) {
+            cx = nr.foveaLockedX[eyeSlot];
+            cy = nr.foveaLockedY[eyeSlot];
+        } else {
+            nr.foveaLockedX[eyeSlot] = cx;
+            nr.foveaLockedY[eyeSlot] = cy;
+        }
+    } else {
+        nr.foveaLockedX[eyeSlot] = cx;
+        nr.foveaLockedY[eyeSlot] = cy;
+        nr.foveaLockedValid[eyeSlot] = true;
+    }
+
+    plan.active = true;
+    plan.x = cx;
+    plan.y = cy;
+    plan.w = cw;
+    plan.h = ch;
+    plan.featherU = std::clamp(feather[0] / std::max(spanU, 0.05f), 0.04f, 0.40f);
+    plan.featherV = std::clamp(feather[1] / std::max(spanV, 0.05f), 0.04f, 0.40f);
+    plan.elliptical = elliptical;
+    return plan;
+}
+
+void ApplyNrCompareParams(
+    DlssNrConstants& resolveParams,
+    const NrConfiguration& cfg,
+    int eyeIndex,
+    const NrFoveatedCropPlan& fovea,
+    unsigned int fullW) noexcept {
+    const uint32_t cmpMode = cfg.DlssNrCompare.value_or_default();
+    if (cmpMode == 0u) {
+        resolveParams.CompareMode = 0u;
+        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
+    } else {
+        float optUv[2]{0.5f, 0.5f};
+        const bool hasOpt = (eyeIndex == 0 || eyeIndex == 1) &&
+            xrfg::foveated::query_eye_optical_center_if_loaded(eyeIndex, optUv);
+        resolveParams.CompareMode = 2u;
+        resolveParams.CompareSplit = DlssNr::ComputeNrCompareSplit(
+            cmpMode,
+            cfg.DlssNrCompareSplit.value_or_default(),
+            optUv[0],
+            hasOpt,
+            fovea.active,
+            fovea.x,
+            fovea.w,
+            fullW);
+    }
+    resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
+    resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+}
+
 bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCommandList* list,
  const NVSDK_NGX_Parameter* params,unsigned renderWidth,unsigned renderHeight,
  unsigned outputWidth,unsigned outputHeight,unsigned workWidth,unsigned workHeight,unsigned flags,
  bool reduced,ID3D12Resource*& depth,ID3D12Resource*& motion,unsigned& suppliedWidth,unsigned& suppliedHeight,
- float& scaleX,float& scaleY,MatchedNrGuides& restore) {
+ float& scaleX,float& scaleY,MatchedNrGuides& restore,
+ const DlssNr::GuideRegion* overrideDepth=nullptr,const DlssNr::GuideRegion* overrideMotion=nullptr) {
  const auto get=[&](const char* name){unsigned v{};params->Get(name,&v);return v;};
  const bool low=(flags&NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)!=0;
- const unsigned referenceW=low?renderWidth:outputWidth,referenceH=low?renderHeight:outputHeight;
- const DlssNr::GuideRegion d{get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y),renderWidth,renderHeight};
- const DlssNr::GuideRegion m{get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y),referenceW,referenceH};
+ const unsigned referenceW=overrideMotion ? overrideMotion->width : (low?renderWidth:outputWidth);
+ const unsigned referenceH=overrideMotion ? overrideMotion->height : (low?renderHeight:outputHeight);
+ const DlssNr::GuideRegion d=overrideDepth ? *overrideDepth
+     : DlssNr::GuideRegion{get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),get(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y),renderWidth,renderHeight};
+ const DlssNr::GuideRegion m=overrideMotion ? *overrideMotion
+     : DlssNr::GuideRegion{get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y),referenceW,referenceH};
  const auto dd=depth->GetDesc(),md=motion->GetDesc();
  if(!DlssNr::GuideFits(d,dd.Width,dd.Height)||!DlssNr::GuideFits(m,md.Width,md.Height))return false;
  suppliedWidth=m.width;suppliedHeight=m.height;
- if(reduced || d.x || d.y || m.x || m.y) {
-  for(auto resource:{&nr.depthSmall,&nr.motionSmall})if(*resource) {
-   const auto desc=(*resource)->GetDesc();if(desc.Width!=workWidth||desc.Height!=workHeight)ParkNrResource(*resource);
+ if(reduced || overrideDepth || overrideMotion || d.x || d.y || m.x || m.y) {
+  const DXGI_FORMAT motion_small_format =
+      (md.Format == DXGI_FORMAT_R16G16_FLOAT || md.Format == DXGI_FORMAT_R16G16_TYPELESS ||
+       md.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || md.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+          ? DXGI_FORMAT_R16G16_FLOAT
+          : DXGI_FORMAT_R32G32_FLOAT;
+  if(nr.depthSmall) {
+   const auto desc=nr.depthSmall->GetDesc();
+   if(desc.Width!=workWidth||desc.Height!=workHeight)ParkNrResource(nr.depthSmall);
+  }
+  if(nr.motionSmall) {
+   const auto desc=nr.motionSmall->GetDesc();
+   if(desc.Width!=workWidth||desc.Height!=workHeight||desc.Format!=motion_small_format)ParkNrResource(nr.motionSmall);
   }
   if(!nr.depthSmall)nr.depthSmall=CreateScratch(device,DXGI_FORMAT_R32_FLOAT,workWidth,workHeight);
-  if(!nr.motionSmall)nr.motionSmall=CreateScratch(device,DXGI_FORMAT_R32G32_FLOAT,workWidth,workHeight);
+  if(!nr.motionSmall)nr.motionSmall=CreateScratch(device,motion_small_format,workWidth,workHeight);
   if(!nr.depthSmall||!nr.motionSmall)return false;
   DlssNrConstants c{};c.Mode=DlssNrMode_ResizePrivateGuides;c.Width=workWidth;c.Height=workHeight;
   c.DepthX=d.x;c.DepthY=d.y;c.DepthWidth=d.width;c.DepthHeight=d.height;
@@ -1049,36 +1355,129 @@ constexpr unsigned long long kSettleFrames = 30;
 // Written before every create and evaluate, nulls included, so nothing stale ever sits in the block.
 void SetExtras(NVSDK_NGX_Parameter* params, const NrConfiguration& cfg, ID3D12Resource* ui,
                ID3D12Resource* backbuffer, unsigned int uiWidth, unsigned int uiHeight,
-               unsigned int bbWidth, unsigned int bbHeight)
+               unsigned int bbWidth, unsigned int bbHeight, float globalToneOverride = -1.0f)
 {
     if (g_runtime.setExtras == nullptr || params == nullptr)
         return;
 
-    // Global tone is written at the model's own default: the control that exposed it changed nothing
-    // that could be seen, and the block persists, so a value still has to be put there.
-    g_runtime.setExtras(params, 1.0f, ui, ui, backbuffer, uiWidth, uiHeight, bbWidth, bbHeight);
+    const float globalTone = globalToneOverride >= 0.0f
+        ? globalToneOverride
+        : cfg.DlssNrGlobalTone.value_or_default();
+    g_runtime.setExtras(params, globalTone, ui, ui, backbuffer, uiWidth, uiHeight, bbWidth, bbHeight);
 }
 
-bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg)
+struct NrPassTuning {
+    unsigned int preset = 0;
+    float intensity = 1.0f;
+    unsigned int style = 0;
+    float localStructure = 1.0f;
+    float localTone = 1.0f;
+    float globalTone = 1.0f;
+    float skinStructure = -1.0f;
+    bool autoMask = true;
+};
+
+NrPassTuning DesiredPassTuning(const NrConfiguration& cfg, bool isSecondPass)
 {
-    return nr.builtPreset == cfg.DlssNrPreset.value_or_default() &&
-           nr.builtIntensity == cfg.DlssNrIntensity.value_or_default() &&
-           nr.builtStyle == cfg.DlssNrStyle.value_or_default() &&
-           nr.builtLocalStructure == cfg.DlssNrLocalStructure.value_or_default() &&
-           nr.builtLocalTone == cfg.DlssNrLocalTone.value_or_default() &&
-           nr.builtSkinStructure == cfg.DlssNrSkinStructure.value_or_default() &&
-           nr.builtAutoMask == cfg.DlssNrAutoMask.value_or_default();
+    NrPassTuning t{};
+    if (isSecondPass && cfg.DlssNrSecondPassCustom.value_or_default()) {
+        t.preset = cfg.DlssNrPass2Preset.value_or_default();
+        t.intensity = cfg.DlssNrPass2Intensity.value_or_default();
+        t.style = cfg.DlssNrPass2Style.value_or_default();
+        t.localStructure = cfg.DlssNrPass2LocalStructure.value_or_default();
+        t.localTone = cfg.DlssNrPass2LocalTone.value_or_default();
+    } else {
+        t.preset = cfg.DlssNrPreset.value_or_default();
+        t.intensity = cfg.DlssNrIntensity.value_or_default();
+        t.style = cfg.DlssNrStyle.value_or_default();
+        t.localStructure = cfg.DlssNrLocalStructure.value_or_default();
+        t.localTone = cfg.DlssNrLocalTone.value_or_default();
+    }
+    t.globalTone = cfg.DlssNrGlobalTone.value_or_default();
+    t.skinStructure = cfg.DlssNrSkinStructure.value_or_default();
+    t.autoMask = cfg.DlssNrAutoMask.value_or_default();
+    return t;
 }
 
-void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg)
+bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
 {
-    nr.builtPreset = cfg.DlssNrPreset.value_or_default();
-    nr.builtIntensity = cfg.DlssNrIntensity.value_or_default();
-    nr.builtStyle = cfg.DlssNrStyle.value_or_default();
-    nr.builtLocalStructure = cfg.DlssNrLocalStructure.value_or_default();
-    nr.builtLocalTone = cfg.DlssNrLocalTone.value_or_default();
-    nr.builtSkinStructure = cfg.DlssNrSkinStructure.value_or_default();
-    nr.builtAutoMask = cfg.DlssNrAutoMask.value_or_default();
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    return nr.builtPreset == t.preset &&
+           nr.builtIntensity == t.intensity &&
+           nr.builtStyle == t.style &&
+           nr.builtLocalStructure == t.localStructure &&
+           nr.builtLocalTone == t.localTone &&
+           nr.builtGlobalTone == t.globalTone &&
+           nr.builtSkinStructure == t.skinStructure &&
+           nr.builtAutoMask == t.autoMask;
+}
+
+// Returns true when tuning differs from the built feature AND has settled
+// (or changed on a discrete button like Preset/Style/AutoMask, which rebuilds immediately).
+bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
+{
+    if (TuningMatchesFeature(nr, cfg, isSecondPass)) {
+        nr.pendingTuningValid = false;
+        return false;
+    }
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    const bool discreteChanged =
+        nr.builtPreset != t.preset ||
+        nr.builtStyle != t.style ||
+        nr.builtAutoMask != t.autoMask;
+    if (discreteChanged) {
+        nr.pendingTuningValid = false;
+        return true;
+    }
+    if (!nr.pendingTuningValid ||
+        nr.pendingPreset != t.preset ||
+        nr.pendingIntensity != t.intensity ||
+        nr.pendingStyle != t.style ||
+        nr.pendingLocalStructure != t.localStructure ||
+        nr.pendingLocalTone != t.localTone ||
+        nr.pendingGlobalTone != t.globalTone ||
+        nr.pendingSkinStructure != t.skinStructure ||
+        nr.pendingAutoMask != t.autoMask) {
+        nr.pendingTuningValid = true;
+        nr.pendingPreset = t.preset;
+        nr.pendingIntensity = t.intensity;
+        nr.pendingStyle = t.style;
+        nr.pendingLocalStructure = t.localStructure;
+        nr.pendingLocalTone = t.localTone;
+        nr.pendingGlobalTone = t.globalTone;
+        nr.pendingSkinStructure = t.skinStructure;
+        nr.pendingAutoMask = t.autoMask;
+        nr.pendingSinceFrame = g_frames;
+        return false;
+    }
+    if (g_frames >= nr.pendingSinceFrame && (g_frames - nr.pendingSinceFrame) >= kSettleFrames) {
+        nr.pendingTuningValid = false;
+        return true;
+    }
+    return false;
+}
+
+void RecordBuiltTuning(NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
+{
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    nr.builtPreset = t.preset;
+    nr.builtIntensity = t.intensity;
+    nr.builtStyle = t.style;
+    nr.builtLocalStructure = t.localStructure;
+    nr.builtLocalTone = t.localTone;
+    nr.builtGlobalTone = t.globalTone;
+    nr.builtSkinStructure = t.skinStructure;
+    nr.builtAutoMask = t.autoMask;
+    nr.pendingTuningValid = false;
+}
+
+void LogCreatePresetReadback(NVSDK_NGX_Parameter* createParams, unsigned int wrotePreset)
+{
+    if (!createParams) return;
+    unsigned int preset = 0;
+    const NVSDK_NGX_Result r = createParams->Get("DLSSNR.Hint.Render.Preset", &preset);
+    LOG_INFO("DLSS-NR create readback DLSSNR.Hint.Render.Preset -> {} (we wrote {}, result 0x{:X})",
+             preset, wrotePreset, (uint32_t) r);
 }
 
 bool FailSecondPass(NrPerHandle& nr, std::string reason)
@@ -1101,7 +1500,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     if (nr.second && nr.second->output) {
         const auto desc = nr.second->output->GetDesc();
         if (desc.Width != workWidth || desc.Height != workHeight || desc.Format != format ||
-            !TuningMatchesFeature(*nr.second, cfg)) ParkSecondPass(nr);
+            ShouldRebuildForTuning(*nr.second, cfg, true)) ParkSecondPass(nr);
     }
     if (nr.secondFailed) return SecondPassPreparation::failed;
     if (!nr.second) nr.second = std::make_unique<NrModelFeature>();
@@ -1113,7 +1512,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
         return SecondPassPreparation::failed;
     }
     if (second.feature) return SecondPassPreparation::ready;
-    RecordBuiltTuning(second, cfg); // retain the failed key, never retry it every frame
+    RecordBuiltTuning(second, cfg, true); // retain the failed key, never retry it every frame
     if (!EnsureHandleParams(second, device)) {
         FailSecondPass(nr, g_runtime.reason);
         return SecondPassPreparation::failed;
@@ -1126,14 +1525,14 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     }
     g_runtime.setContract(second.params, workWidth, workHeight, workWidth, workHeight,
                           createFlags, hdr ? 1 : 0, 0);
-    SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
+    SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0, second.builtGlobalTone);
     MarkNrRecorded(sourceHandleId, submissionList);
     second.feature = g_runtime.create(snippet->wstring().c_str(), NrApplicationDataPath().c_str(),
         device, cmdList, second.params, workWidth, workHeight,
-        (int)cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
-        (int)cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-        cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-        cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, 0);
+        (int)second.builtPreset, second.builtIntensity,
+        (int)second.builtStyle, second.builtLocalStructure,
+        second.builtLocalTone, second.builtSkinStructure,
+        second.builtAutoMask ? 1 : 0, 0);
     if (!second.feature) {
         const auto result = static_cast<unsigned>(g_runtime.lastCreate ? *g_runtime.lastCreate : 0);
         FailSecondPass(nr, std::format("model creation failed (0x{:X}, {})", result, NgxResultName(result)));
@@ -1141,8 +1540,10 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     }
     second.reset = true;
     nr.secondSucceeded = false;
-    LOG_INFO("DLSS-NR second pass created handle {} feature {:X} at {}x{}; shared preset {}, independent history",
-        sourceHandleId, (size_t)second.feature, workWidth, workHeight, second.builtPreset);
+    LOG_INFO("DLSS-NR second pass created handle {} feature {:X} at {}x{}; {} preset {}, intensity {}, style {}, independent history",
+        sourceHandleId, (size_t)second.feature, workWidth, workHeight,
+        cfg.DlssNrSecondPassCustom.value_or_default() ? "custom" : "shared",
+        second.builtPreset, second.builtIntensity, second.builtStyle);
     return SecondPassPreparation::created;
 }
 
@@ -1163,12 +1564,23 @@ bool FailNrStage(const char* stage,unsigned handle) {
     g_runtime.failed=true;g_runtime.reason=reason.c_str();
     LOG_ERROR("{}",g_runtime.reason);return false;
 }
+bool ShouldUseAutoExposure(const NrConfiguration& cfg, bool isHdrBuffer, DXGI_FORMAT format, float& outMinScale)
+{
+    outMinScale = 1.0f;
+    if (!isHdrBuffer) return false;
+    const uint32_t mode = cfg.DlssNrExposureMode.value_or_default();
+    if (mode == 1u) return false; // Manual paper white
+    if (mode == 2u) { outMinScale = 0.125f; return true; } // Auto (all linear HDR, lifts dark scenes)
+    return format == DXGI_FORMAT_R11G11B10_FLOAT; // 0 = Format default
+}
+
 bool PrepareNrExposure(NrPerHandle& nr,unsigned handle,ID3D12Device* device,
-    ID3D12GraphicsCommandList* list,ID3D12Resource* source,bool active) {
+    ID3D12GraphicsCommandList* list,ID3D12Resource* source,bool active,float minScale=1.0f) {
     if(!active)return true;
     if(!nr.exposure) {nr.exposure=CreateScratch(device,DXGI_FORMAT_R32_FLOAT,1,1);nr.exposureInitialized=false;}
     if(!nr.exposure)return FailNrStage("HDR exposure allocation",handle);
     DlssNrConstants c{};c.Mode=DlssNrMode_MeasureExposure;c.Width=c.Height=1;
+    c.MaxRatio=minScale;
     c.Passthrough=(!nr.exposureInitialized || nr.reset)?1:0;
     if(!nr.compose->Dispatch(list,c,source,nullptr,nullptr,nullptr,nullptr,nr.exposure,nullptr))return FailNrStage("HDR exposure measurement",handle);
     Barrier(list,nr.exposure,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR measured HDR exposure ready");
@@ -1245,6 +1657,7 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
         ID3D12Resource* depth;
         ID3D12Resource* motion;
         unsigned int width, height, guideWidth, guideHeight;
+        bool hdr;
         float mvScaleX, mvScaleY;
         const NrConfiguration& cfg;
         void first_readable() {
@@ -1281,13 +1694,13 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
                 NrFlightTrace::Write("NR_MODEL_PASS2", list, receipt);
             }
             DredScope stage(list, L"OFXR NR independent second model");
-            const auto result = EvaluateNrCaptured(nr.captureSerial,handle,nr.captureBeforeSr,2,cfg,device,FormatCanHoldLinearHdr(nr.colorCopy->GetDesc().Format),
+            const auto result = EvaluateNrCaptured(nr.captureSerial,handle,nr.captureBeforeSr,2,cfg,device,hdr,
                 list, second.feature, parameters, nr.secondClamp,
                 depth, motion, second.output, width, height, guideWidth, guideHeight,
                 nr.guideDepthInverted ? 1 : 0, second.reset ? 1 : 0,
-                cfg.DlssNrIntensity.value_or_default(), (int)cfg.DlssNrStyle.value_or_default(),
-                cfg.DlssNrLocalStructure.value_or_default(), cfg.DlssNrLocalTone.value_or_default(),
-                cfg.DlssNrSkinStructure.value_or_default(), cfg.DlssNrAutoMask.value_or_default() ? 1 : 0,
+                second.builtIntensity, (int)second.builtStyle,
+                second.builtLocalStructure, second.builtLocalTone,
+                second.builtSkinStructure, second.builtAutoMask ? 1 : 0,
                 mvScaleX, mvScaleY);
             if (result != NVSDK_NGX_Result_Success)
                 return FailSecondPass(nr, std::format("model evaluation failed (0x{:X}, {})",
@@ -1296,7 +1709,7 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
             return true;
         }
     } operations{nr, device, second, sourceHandleId, list, parameters, depth, motion,
-        workWidth, workHeight, guideWidth, guideHeight, mvScaleX, mvScaleY, cfg};
+        workWidth, workHeight, guideWidth, guideHeight, hdr, mvScaleX, mvScaleY, cfg};
     nr.secondSucceeded = DlssNr::RunOptionalSecondPass(true, operations);
     return nr.secondSucceeded;
 }
@@ -1435,20 +1848,50 @@ void CompleteCommandListSubmission(ID3D12CommandQueue* queue,
     }
 }
 
+void ReleaseForHandleLocked(unsigned int sourceHandleId);
+
+void RetireInactiveStageHandlesLocked(bool keepPostTonemap)
+{
+    std::vector<unsigned int> stale;
+    for (const auto& [id, unused] : g_nrByHandle) {
+        (void)unused;
+        if (IsPostTonemapHandleId(id) != keepPostTonemap) stale.push_back(id);
+    }
+    for (unsigned int id : stale) ReleaseForHandleLocked(id);
+    if (!stale.empty() && !g_nrRetired.empty()) TickNrRetired();
+}
+
+void RetireMismatchedPostTonemapHandlesLocked(unsigned int activeViewId)
+{
+    const bool activePerEye = (activeViewId == 0xF0000001u || activeViewId == 0xF0000002u);
+    std::vector<unsigned int> stale;
+    for (const auto& [id, unused] : g_nrByHandle) {
+        (void)unused;
+        if (!IsPostTonemapHandleId(id) || id == activeViewId) continue;
+        const bool isPerEye = (id == 0xF0000001u || id == 0xF0000002u);
+        if (isPerEye != activePerEye) stale.push_back(id);
+    }
+    for (unsigned int id : stale) ReleaseForHandleLocked(id);
+    if (!stale.empty() && !g_nrRetired.empty()) TickNrRetired();
+}
+
 void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList* cmdList,
-                          const NVSDK_NGX_Parameter* params, ID3D12CommandQueue* timingQueue)
+                          const NVSDK_NGX_Parameter* params, ID3D12CommandQueue* timingQueue,
+                          int explicitEye)
 {
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
     const NrConfiguration& cfg = *NrConfiguration::Instance();
 
-    if (!cfg.DlssNrRunBeforeSr.value_or_default()) return;
-    NrRetirementScope retirementScope(sourceHandleId);
+    if (cfg.DlssNrInjectPoint.value_or_default() != 0u) return;
 
     if (!cfg.DlssNrEnabled.value_or_default())
     {
         ReportSkipOnce("it is switched off");
         return;
     }
+
+    RetireInactiveStageHandlesLocked(false);
+    NrRetirementScope retirementScope(sourceHandleId);
 
     if (g_runtime.failed || cmdList == nullptr || params == nullptr)
     {
@@ -1508,6 +1951,20 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     BindNrDevice(nr,device);
 
+    DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
+    struct NrStateRestoreLogger {
+        DlssNr::CommandListStateTracker::RestoreSummary& summary;
+        ~NrStateRestoreLogger() {
+            static std::atomic_uint logs{0};
+            if (summary.restored && logs.fetch_add(1, std::memory_order_relaxed) < 4)
+                LOG_INFO("DLSS-NR restored command-list state heaps={} compute_rs={} root_args={} graphics_rs={} pso={} hooks=0x{:X}",
+                         summary.heaps, summary.compute_rs, summary.root_args,
+                         summary.graphics_rs, summary.pso,
+                         DlssNr::CommandListStateTracker::instance().hook_mask());
+        }
+    } nrStateRestoreLogger{restoreSummary};
+    DlssNr::CommandListStateTracker::Scope commandListStateScope(cmdList, submissionList.Get(), &restoreSummary);
+
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     const auto allocationWidth = (unsigned int) desc.Width;
     const auto allocationHeight = desc.Height;
@@ -1534,8 +1991,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     const auto active = BeforeSrExtent({guideWidth, guideHeight}, hasRenderSubrect, generic,
                                        {allocationWidth, allocationHeight});
-    const auto width = active.width;
-    const auto height = active.height;
+    unsigned int width = active.width;
+    unsigned int height = active.height;
     guideWidth = width;
     guideHeight = height;
 
@@ -1544,23 +2001,82 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // Each native DLSS handle owns a view and its own temporal history. Colour,
     // depth and motion can occupy DIFFERENT regions of shared 2D atlases.
     const auto origin=[&](const char* key){unsigned v{};params->Get(key,&v);return v;};
-    const unsigned colorX=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
-    const unsigned colorY=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+    unsigned colorX=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+    unsigned colorY=origin(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
     const auto depthDesc=depth->GetDesc(),motionDesc=motion->GetDesc();
     const auto separate2D=[](const D3D12_RESOURCE_DESC& d){return
         d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize==1 && d.SampleDesc.Count==1;};
-    const unsigned depthX=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
-    const unsigned depthY=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
-    const unsigned motionX=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
-    const unsigned motionY=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
+    unsigned depthX=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+    unsigned depthY=origin(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+    unsigned motionX=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+    unsigned motionY=origin(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
     const bool lowMotion=(createFlags&NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)!=0;
-    const unsigned motionWidth=lowMotion?width:unsigned(srOutput?srOutput->GetDesc().Width:width);
-    const unsigned motionHeight=lowMotion?height:unsigned(srOutput?srOutput->GetDesc().Height:height);
+    const auto outputDesc=srOutput?srOutput->GetDesc():desc;
+    unsigned declaredOutputWidth{},declaredOutputHeight{};
+    params->Get(NVSDK_NGX_Parameter_OutWidth,&declaredOutputWidth);
+    params->Get(NVSDK_NGX_Parameter_OutHeight,&declaredOutputHeight);
+    const auto display=DlssNr::DeclaredOutputExtent({declaredOutputWidth,declaredOutputHeight},
+        {unsigned(outputDesc.Width),outputDesc.Height});
+    const unsigned outputX=origin(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+    const unsigned outputY=origin(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+    unsigned motionWidth=lowMotion?width:display.width;
+    unsigned motionHeight=lowMotion?height:display.height;
+    const auto fullPreWidth = width, fullPreHeight = height;
+    DlssNr::NrFoveatedSubrectEyeInputs eyeInputs{};
+    eyeInputs.colorX = colorX;
+    eyeInputs.colorWidth = fullPreWidth;
+    eyeInputs.colorHeight = fullPreHeight;
+    eyeInputs.colorTextureWidth = static_cast<unsigned int>(desc.Width);
+    eyeInputs.colorTextureHeight = desc.Height;
+    eyeInputs.depthX = depthX;
+    eyeInputs.depthWidth = fullPreWidth;
+    eyeInputs.depthHeight = fullPreHeight;
+    eyeInputs.depthTextureWidth = static_cast<unsigned int>(depthDesc.Width);
+    eyeInputs.depthTextureHeight = depthDesc.Height;
+    eyeInputs.outputX = outputX;
+    eyeInputs.outputWidth = display.width;
+    eyeInputs.outputHeight = display.height;
+    eyeInputs.outputTextureWidth = static_cast<unsigned int>(outputDesc.Width);
+    eyeInputs.outputTextureHeight = outputDesc.Height;
+    eyeInputs.motionX = motionX;
+    eyeInputs.motionWidth = motionWidth;
+    eyeInputs.motionHeight = motionHeight;
+    eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
+    eyeInputs.motionTextureHeight = motionDesc.Height;
+    const int resolvedEye = ResolveNrHandleEye(
+        nr, sourceHandleId, fullPreWidth, fullPreHeight, eyeInputs, explicitEye);
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullPreWidth, fullPreHeight, sourceHandleId, resolvedEye);
+    DlssNr::GuideRegion foveaDepth{}, foveaMotion{};
+    if (fovea.active) {
+        const unsigned mxOff = static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.x) * static_cast<double>(motionWidth) / static_cast<double>(fullPreWidth)));
+        const unsigned myOff = static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.y) * static_cast<double>(motionHeight) / static_cast<double>(fullPreHeight)));
+        const unsigned mwCrop = std::max(1u, static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.w) * static_cast<double>(motionWidth) / static_cast<double>(fullPreWidth))));
+        const unsigned mhCrop = std::max(1u, static_cast<unsigned>(std::lround(
+            static_cast<double>(fovea.h) * static_cast<double>(motionHeight) / static_cast<double>(fullPreHeight))));
+        colorX += fovea.x;
+        colorY += fovea.y;
+        depthX += fovea.x;
+        depthY += fovea.y;
+        motionX += mxOff;
+        motionY += myOff;
+        width = fovea.w;
+        height = fovea.h;
+        guideWidth = fovea.w;
+        guideHeight = fovea.h;
+        motionWidth = mwCrop;
+        motionHeight = mhCrop;
+        foveaDepth = {depthX, depthY, fovea.w, fovea.h};
+        foveaMotion = {motionX, motionY, motionWidth, motionHeight};
+    }
     const std::array<unsigned,6> origins{colorX,colorY,depthX,depthY,motionX,motionY};
     if(!nr.inputOriginsKnown || nr.inputOrigins!=origins) {nr.reset=true;nr.inputOrigins=origins;nr.inputOriginsKnown=true;}
     const auto guide2D=[](const D3D12_RESOURCE_DESC& d){return d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize>=1 && d.SampleDesc.Count==1;};
     if(!separate2D(desc) || !guide2D(depthDesc) || !guide2D(motionDesc) ||
         (desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+        !DlssNr::GuideFits({outputX,outputY,display.width,display.height},outputDesc.Width,outputDesc.Height) ||
         !DlssNr::GuideFits({colorX,colorY,width,height},desc.Width,desc.Height) ||
         !DlssNr::GuideFits({depthX,depthY,width,height},depthDesc.Width,depthDesc.Height) ||
         !DlssNr::GuideFits({motionX,motionY,motionWidth,motionHeight},motionDesc.Width,motionDesc.Height)) {
@@ -1571,8 +2087,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             motionDesc.Width,motionDesc.Height,motionX,motionY,motionDesc.DepthOrArraySize);
         device->Release();return;
     }
-    const bool colorRegion= colorX!=0 || colorY!=0;
-    const bool directTarget=targetSupportsUav && !colorRegion;
+    const bool colorRegion= fovea.active || colorX!=0 || colorY!=0;
+    const bool directTarget=targetSupportsUav && !colorRegion && !fovea.active;
 
     // The game states its depth convention in the flags it created its own feature with, so there is no
     // reason to assume one.
@@ -1618,7 +2134,6 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         return;
     }
 
-    const auto outputDesc = srOutput != nullptr ? srOutput->GetDesc() : desc;
     // WorkingScale is now relative to the active render extent, not the display extent.
     float workScale = cfg.DlssNrWorkingScale.value_or_default();
     workScale = workScale < 0.25f ? 0.25f : (workScale > 1.0f ? 1.0f : workScale);
@@ -1635,7 +2150,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // effect when the feature is rebuilt. TuningMatchesFeature was written to notice that and then
     // never called, which is why every one of these controls appeared to do nothing until something
     // else -- a resolution change -- happened to force a rebuild by accident.
-    const bool tuningChanged = !TuningMatchesFeature(nr, cfg);
+    const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
     if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
     {
@@ -1656,8 +2171,10 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             ParkNrResource(nr.hdrCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
-            ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.depthSmall);
+            ParkNrResource(nr.motionSmall);
         }
     }
 
@@ -1679,8 +2196,12 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     if (!directTarget && nr.resolveCopy == nullptr)
         nr.resolveCopy = CreateScratch(device, desc.Format, width, height);
 
+    if (fovea.active && nr.foveaFeatherCopy == nullptr)
+        nr.foveaFeatherCopy = CreateScratch(device, desc.Format, width, height);
+
     if (nr.output == nullptr || nr.colorCopy == nullptr || nr.hdrCopy == nullptr || (colorRegion && nr.colorRegion==nullptr) ||
-        (reduced && nr.colorSmall == nullptr) || (!directTarget && nr.resolveCopy == nullptr))
+        (reduced && nr.colorSmall == nullptr) || (!directTarget && nr.resolveCopy == nullptr) ||
+        (fovea.active && nr.foveaFeatherCopy == nullptr))
     {
         g_runtime.failed = true;
         g_runtime.reason = "OFXR-BRIDGE V449 pre-SR scratch allocation failed";
@@ -1751,6 +2272,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         nr.height = height;
         nr.reset = true;
         RecordBuiltTuning(nr, cfg);
+        LogCreatePresetReadback(nr.params, nr.builtPreset);
         if (cfg.DlssNrSecondPass.value_or_default())
             static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
                 submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
@@ -1857,7 +2379,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     nr.captureSerial=xrfg::two_frame_capture_claim_nr(sourceHandleId);nr.captureBeforeSr=true;
     NrCaptureImage(nr.captureSerial,sourceHandleId,"nr_source_color",device,cmdList,target,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,colorX,colorY,width,height);
-    const bool autoExposure=isHdrBuffer && desc.Format==DXGI_FORMAT_R11G11B10_FLOAT;
+    float autoExposureMin = 1.0f;
+    const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, desc.Format, autoExposureMin);
     ID3D12Resource* encodeSource=target;
     if(colorRegion) {
         Barrier(cmdList,target,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR colour ROI source");
@@ -1870,7 +2393,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR colour ROI ready");
         encodeSource=nr.colorRegion;
     }
-    if(!PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure)) {
+    if(!PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure,autoExposureMin)) {
         if(colorRegion)Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR failed colour ROI reusable");
         device->Release();return;
     }
@@ -1928,9 +2451,10 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     MatchedNrGuides matchedGuides;
     unsigned modelGuideWidth{},modelGuideHeight{};float modelScaleX{},modelScaleY{};
-    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,(unsigned)(srOutput?srOutput->GetDesc().Width:width),(unsigned)(srOutput?srOutput->GetDesc().Height:height),
+    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,display.width,display.height,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
-        modelScaleX,modelScaleY,matchedGuides)) {
+        modelScaleX,modelScaleY,matchedGuides,
+        fovea.active ? &foveaDepth : nullptr, fovea.active ? &foveaMotion : nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
@@ -1963,10 +2487,10 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
             cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
-            nr.reset ? 1 : 0, cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, modelScaleX, modelScaleY);
+            nr.reset ? 1 : 0, nr.builtIntensity,
+            (int) nr.builtStyle, nr.builtLocalStructure,
+            nr.builtLocalTone, nr.builtSkinStructure,
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
     }
 
 
@@ -2038,10 +2562,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
-        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
-        resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
-        resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+        ApplyNrCompareParams(resolveParams, cfg, resolvedEye, fovea, fullPreWidth);
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-model-output-ready");
@@ -2070,12 +2591,30 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         }
         else
         {
-            Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ID3D12Resource* copySrc = nr.resolveCopy;
+            if (fovea.active && nr.foveaFeatherCopy != nullptr) {
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-fovea-feather-src");
+                DlssNrConstants fp{};
+                fp.Mode = DlssNrMode_FoveatedFeather;
+                fp.Width = width;
+                fp.Height = height;
+                fp.TransferStrength = fovea.featherU;
+                fp.ColourStrength = fovea.featherV;
+                fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
+                    nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"pre-SR-fovea-feather-src-restore");
+                if (feathered) copySrc = nr.foveaFeatherCopy;
+            }
+            Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE, L"pre-SR-resolve-copy-source");
             Barrier(cmdList, target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COPY_DEST, L"pre-SR-resolve-copy-target");
             D3D12_TEXTURE_COPY_LOCATION src {};
-            src.pResource = nr.resolveCopy;
+            src.pResource = copySrc;
             src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             D3D12_TEXTURE_COPY_LOCATION dst {};
             dst.pResource = target;
@@ -2084,7 +2623,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             cmdList->CopyTextureRegion(&dst, colorX, colorY, 0, &src, &rect);
             Barrier(cmdList, target, D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"pre-SR-resolve-copy-target-restore");
-            Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"pre-SR-resolve-copy-source-restore");
         }
 
@@ -2093,8 +2632,8 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,colorX,colorY,width,height);
         ++nr.resolvedFrames;
         if(NrFlightTrace::Enabled() && (nr.resolvedFrames<=4 || nr.resolvedFrames%128==0))
-            LOG_INFO("NR_VIEW resolved handle={} count={} color={}x{} origin={},{} depth_origin={},{} motion_origin={},{} work={}x{} guides={}x{} second={} depth_array={} depth_slice=0",
-                sourceHandleId,nr.resolvedFrames,width,height,colorX,colorY,depthX,depthY,motionX,motionY,
+            LOG_INFO("NR_VIEW resolved handle={} eye={} count={} color={}x{} origin={},{} depth_origin={},{} motion_origin={},{} work={}x{} guides={}x{} second={} depth_array={} depth_slice=0",
+                sourceHandleId,resolvedEye,nr.resolvedFrames,width,height,colorX,colorY,depthX,depthY,motionX,motionY,
                 workWidth,workHeight,modelGuideWidth,modelGuideHeight,cfg.DlssNrSecondPass.value_or_default(),depthDesc.DepthOrArraySize);
         // Matched capture readbacks are mapped only after their native submissions retire.
         if (g_capture.isActive())
@@ -2139,19 +2678,22 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 }
 
 void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList* cmdList,
-                          const NVSDK_NGX_Parameter* params, ID3D12CommandQueue* timingQueue)
+                          const NVSDK_NGX_Parameter* params, ID3D12CommandQueue* timingQueue,
+                          int explicitEye)
 {
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
     const NrConfiguration& cfg = *NrConfiguration::Instance();
 
-    if (cfg.DlssNrRunBeforeSr.value_or_default()) return;
-    NrRetirementScope retirementScope(sourceHandleId);
+    if (cfg.DlssNrInjectPoint.value_or_default() != 1u) return;
 
     if (!cfg.DlssNrEnabled.value_or_default())
     {
         ReportSkipOnce("it is switched off");
         return;
     }
+
+    RetireInactiveStageHandlesLocked(false);
+    NrRetirementScope retirementScope(sourceHandleId);
 
     if (g_runtime.failed || cmdList == nullptr || params == nullptr)
     {
@@ -2209,14 +2751,40 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
     BindNrDevice(nr,device);
 
+    DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
+    struct NrStateRestoreLogger {
+        DlssNr::CommandListStateTracker::RestoreSummary& summary;
+        ~NrStateRestoreLogger() {
+            static std::atomic_uint logs{0};
+            if (summary.restored && logs.fetch_add(1, std::memory_order_relaxed) < 4)
+                LOG_INFO("DLSS-NR restored command-list state heaps={} compute_rs={} root_args={} graphics_rs={} pso={} hooks=0x{:X}",
+                         summary.heaps, summary.compute_rs, summary.root_args,
+                         summary.graphics_rs, summary.pso,
+                         DlssNr::CommandListStateTracker::instance().hook_mask());
+        }
+    } nrStateRestoreLogger{restoreSummary};
+    DlssNr::CommandListStateTracker::Scope commandListStateScope(cmdList, submissionList.Get(), &restoreSummary);
+
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
-    const auto width = (unsigned int) desc.Width;
-    const auto height = desc.Height;
     if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count!=1 || !desc.DepthOrArraySize) {
         FailNrStage("unsupported output surface",sourceHandleId);device->Release();return;
     }
-    const bool stagedOutput=desc.DepthOrArraySize!=1 || (desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
-        !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const auto originU = [&](const char* key) { unsigned int v{}; params->Get(key, &v); return v; };
+    unsigned int declaredOutW{}, declaredOutH{};
+    params->Get(NVSDK_NGX_Parameter_OutWidth, &declaredOutW);
+    params->Get(NVSDK_NGX_Parameter_OutHeight, &declaredOutH);
+    const auto outExtent = DlssNr::DeclaredOutputExtent(
+        {declaredOutW, declaredOutH}, {static_cast<unsigned int>(desc.Width), desc.Height});
+    const unsigned int outputX = originU(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+    const unsigned int outputY = originU(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+    const unsigned int fullOutWidth = outExtent.width;
+    const unsigned int fullOutHeight = outExtent.height;
+    if (!DlssNr::GuideFits({outputX, outputY, fullOutWidth, fullOutHeight}, desc.Width, desc.Height)) {
+        device->Release();
+        return;
+    }
+    unsigned int width = fullOutWidth;
+    unsigned int height = fullOutHeight;
 
     // Depth and motion vectors are the upscaler's inputs and so are at render resolution, while colour
     // and output are at display resolution. The authoritative guide extent is the immutable DLSS render
@@ -2254,6 +2822,59 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     const bool gameSaysInverted = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0;
     const bool gameSaysHdr = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0;
     const bool isHdrBuffer = gameSaysHdr && FormatCanHoldLinearHdr(desc.Format);
+
+    const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
+    const D3D12_RESOURCE_DESC motionDesc = motion->GetDesc();
+    const bool lowMotion = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+    DlssNr::NrFoveatedSubrectEyeInputs eyeInputs{};
+    eyeInputs.outputX = outputX;
+    eyeInputs.outputWidth = fullOutWidth;
+    eyeInputs.outputHeight = fullOutHeight;
+    eyeInputs.outputTextureWidth = static_cast<unsigned int>(desc.Width);
+    eyeInputs.outputTextureHeight = desc.Height;
+    eyeInputs.colorX = originU(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+    eyeInputs.colorWidth = guideWidth;
+    eyeInputs.colorHeight = guideHeight;
+    if (ID3D12Resource* preColor = GetResource(params, NVSDK_NGX_Parameter_Color, "DLSSD.Color")) {
+        const auto cDesc = preColor->GetDesc();
+        eyeInputs.colorTextureWidth = static_cast<unsigned int>(cDesc.Width);
+        eyeInputs.colorTextureHeight = cDesc.Height;
+    }
+    eyeInputs.depthX = originU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+    eyeInputs.depthWidth = guideWidth;
+    eyeInputs.depthHeight = guideHeight;
+    eyeInputs.depthTextureWidth = static_cast<unsigned int>(depthDesc.Width);
+    eyeInputs.depthTextureHeight = depthDesc.Height;
+    eyeInputs.motionX = originU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+    eyeInputs.motionWidth = lowMotion ? guideWidth : fullOutWidth;
+    eyeInputs.motionHeight = lowMotion ? guideHeight : fullOutHeight;
+    eyeInputs.motionTextureWidth = static_cast<unsigned int>(motionDesc.Width);
+    eyeInputs.motionTextureHeight = motionDesc.Height;
+    const int resolvedEye = ResolveNrHandleEye(
+        nr, sourceHandleId, fullOutWidth, fullOutHeight, eyeInputs, explicitEye);
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullOutWidth, fullOutHeight, sourceHandleId, resolvedEye);
+    const unsigned int foveaX = fovea.active ? fovea.x : 0u;
+    const unsigned int foveaY = fovea.active ? fovea.y : 0u;
+    const unsigned int outCopyX = outputX + foveaX;
+    const unsigned int outCopyY = outputY + foveaY;
+    if (fovea.active) {
+        width = fovea.w;
+        height = fovea.h;
+    }
+    const bool outputSubrect = (outputX != 0u || outputY != 0u ||
+        fullOutWidth != static_cast<unsigned int>(desc.Width) || fullOutHeight != desc.Height);
+    const bool stagedOutput = fovea.active || outputSubrect || desc.DepthOrArraySize!=1 ||
+        (desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+        !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const std::array<unsigned int, 6> origins{
+        outCopyX, outCopyY,
+        eyeInputs.depthX, originU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y),
+        eyeInputs.motionX, originU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y)};
+    if (!nr.inputOriginsKnown || nr.inputOrigins != origins) {
+        nr.reset = true;
+        nr.inputOrigins = origins;
+        nr.inputOriginsKnown = true;
+    }
 
     nr.guideDepthInverted = gameSaysInverted;
 
@@ -2325,7 +2946,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     // effect when the feature is rebuilt. TuningMatchesFeature was written to notice that and then
     // never called, which is why every one of these controls appeared to do nothing until something
     // else -- a resolution change -- happened to force a rebuild by accident.
-    const bool tuningChanged = !TuningMatchesFeature(nr, cfg);
+    const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
     if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
     {
@@ -2345,7 +2966,10 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
             ParkNrResource(nr.hdrCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
+            ParkNrResource(nr.depthSmall);
+            ParkNrResource(nr.motionSmall);
         }
     }
 
@@ -2362,7 +2986,8 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         nr.colorSmall = CreateScratch(device, desc.Format, workWidth, workHeight);
     if(stagedOutput && !nr.colorRegion)nr.colorRegion=CreateScratch(device,desc.Format,width,height);
     if(stagedOutput && !nr.resolveCopy)nr.resolveCopy=CreateScratch(device,desc.Format,width,height);
-    if(stagedOutput && (!nr.colorRegion || !nr.resolveCopy)){FailNrStage("output staging allocation",sourceHandleId);device->Release();return;}
+    if(fovea.active && !nr.foveaFeatherCopy)nr.foveaFeatherCopy=CreateScratch(device,desc.Format,width,height);
+    if((stagedOutput && (!nr.colorRegion || !nr.resolveCopy)) || (fovea.active && !nr.foveaFeatherCopy)){FailNrStage("output staging allocation",sourceHandleId);device->Release();return;}
 
 
     if (nr.output != nullptr && nr.colorCopy != nullptr && nr.hdrCopy != nullptr &&
@@ -2428,6 +3053,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         nr.height = height;
         nr.reset = true;
         RecordBuiltTuning(nr, cfg);
+        LogCreatePresetReadback(nr.params, nr.builtPreset);
         if (cfg.DlssNrSecondPass.value_or_default())
             static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
                 submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
@@ -2536,13 +3162,19 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST,L"NR output staging write");
         D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=target;to.pResource=nr.colorRegion;
         from.Type=to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        if (fovea.active || outputSubrect) {
+            const D3D12_BOX box{outCopyX, outCopyY, 0, outCopyX + width, outCopyY + height, 1};
+            cmdList->CopyTextureRegion(&to,0,0,0,&from,&box);
+        } else {
+            cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        }
         Barrier(cmdList,target,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output source restore",0);
         Barrier(cmdList,nr.colorRegion,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"NR output staging ready");
         encodeSource=nr.colorRegion;
     } else Barrier(cmdList,target,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,L"post-SR-encode-source-ready");
-    const bool autoExposure=isHdrBuffer && desc.Format==DXGI_FORMAT_R11G11B10_FLOAT;
-    bool encoded=PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure);
+    float autoExposureMin = 1.0f;
+    const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, desc.Format, autoExposureMin);
+    bool encoded=PrepareNrExposure(nr,sourceHandleId,device,cmdList,encodeSource,autoExposure,autoExposureMin);
     if(encoded) {
         DredScope stage(cmdList, L"OFXR standalone NR post-SR encode");
         encoded=nr.compose->Dispatch(cmdList, encodeParams, encodeSource, nullptr, nullptr, nullptr, autoExposure?nr.exposure:nullptr,
@@ -2593,9 +3225,31 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
     MatchedNrGuides matchedGuides;
     unsigned modelGuideWidth{},modelGuideHeight{};float modelScaleX{},modelScaleY{};
-    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,width,height,
+    DlssNr::GuideRegion afterFoveaDepth{}, afterFoveaMotion{};
+    if (fovea.active) {
+        const auto getU = [&](const char* k){ unsigned v{}; params->Get(k, &v); return v; };
+        const bool lowM = (createFlags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
+        const unsigned refMw = lowM ? guideWidth : fullOutWidth;
+        const unsigned refMh = lowM ? guideHeight : fullOutHeight;
+        const unsigned dxBase = getU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
+        const unsigned dyBase = getU(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
+        const unsigned mxBase = getU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
+        const unsigned myBase = getU(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
+        const unsigned dxOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaX) * guideWidth / fullOutWidth));
+        const unsigned dyOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaY) * guideHeight / fullOutHeight));
+        const unsigned dwCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(width) * guideWidth / fullOutWidth)));
+        const unsigned dhCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(height) * guideHeight / fullOutHeight)));
+        const unsigned mxOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaX) * refMw / fullOutWidth));
+        const unsigned myOff = static_cast<unsigned>(std::lround(static_cast<double>(foveaY) * refMh / fullOutHeight));
+        const unsigned mwCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(width) * refMw / fullOutWidth)));
+        const unsigned mhCrop = std::max(1u, static_cast<unsigned>(std::lround(static_cast<double>(height) * refMh / fullOutHeight)));
+        afterFoveaDepth = {dxBase + dxOff, dyBase + dyOff, dwCrop, dhCrop};
+        afterFoveaMotion = {mxBase + mxOff, myBase + myOff, mwCrop, mhCrop};
+    }
+    if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,fullOutWidth,fullOutHeight,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
-        modelScaleX,modelScaleY,matchedGuides)) {
+        modelScaleX,modelScaleY,matchedGuides,
+        fovea.active ? &afterFoveaDepth : nullptr, fovea.active ? &afterFoveaMotion : nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
@@ -2628,10 +3282,10 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
             cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
-            nr.reset ? 1 : 0, cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, modelScaleX, modelScaleY);
+            nr.reset ? 1 : 0, nr.builtIntensity,
+            (int) nr.builtStyle, nr.builtLocalStructure,
+            nr.builtLocalTone, nr.builtSkinStructure,
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
     }
 
 
@@ -2703,10 +3357,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
         resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
         resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
-        resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
-        resolveParams.CompareSplit = cfg.DlssNrCompareSplit.value_or_default();
-        resolveParams.CompareZoom = std::max(1.0f, cfg.DlssNrCompareZoom.value_or_default());
-        resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
+        ApplyNrCompareParams(resolveParams, cfg, resolvedEye, fovea, fullOutWidth);
 
         Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-SR-model-output-ready");
@@ -2721,13 +3372,36 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
         if(!resolved){FailNrStage("post-SR resolve",sourceHandleId);device->Release();return;}
         if(stagedOutput) {
-            Barrier(cmdList,nr.resolveCopy,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR output resolve copy");
+            ID3D12Resource* copySrc = nr.resolveCopy;
+            if (fovea.active && nr.foveaFeatherCopy != nullptr) {
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-SR-fovea-feather-src");
+                DlssNrConstants fp{};
+                fp.Mode = DlssNrMode_FoveatedFeather;
+                fp.Width = width;
+                fp.Height = height;
+                fp.TransferStrength = fovea.featherU;
+                fp.ColourStrength = fovea.featherV;
+                fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, nr.hdrCopy,
+                    nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-SR-fovea-feather-src-restore");
+                if (feathered) copySrc = nr.foveaFeatherCopy;
+            }
+            Barrier(cmdList,copySrc,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE,L"NR output resolve copy");
             Barrier(cmdList,target,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST,L"NR output target copy",0);
-            D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=nr.resolveCopy;to.pResource=target;
+            D3D12_TEXTURE_COPY_LOCATION from{},to{};from.pResource=copySrc;to.pResource=target;
             from.Type=to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            if (fovea.active || outputSubrect) {
+                const D3D12_BOX rect{0, 0, 0, width, height, 1};
+                cmdList->CopyTextureRegion(&to, outCopyX, outCopyY, 0, &from, &rect);
+            } else {
+                cmdList->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+            }
             Barrier(cmdList,target,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output target restored",0);
-            Barrier(cmdList,nr.resolveCopy,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output resolve reusable");
+            Barrier(cmdList,copySrc,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR output resolve reusable");
         }
         ++g_successfulEvaluations;MarkSuccessfulNrEvaluation();
         NrCaptureImage(nr.captureSerial,sourceHandleId,"nr_resolved_color",device,cmdList,target,
@@ -2772,6 +3446,699 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     if(autoExposure)Barrier(cmdList,nr.exposure,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,L"NR HDR exposure reusable");
 
     device->Release();
+}
+
+bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
+{
+    std::lock_guard<std::mutex> nrLock(g_nrMutex);
+    const NrConfiguration& cfg = *NrConfiguration::Instance();
+    if (!cfg.DlssNrEnabled.value_or_default() ||
+        (cfg.DlssNrInjectPoint.value_or_default() != 2u &&
+         !g_postTonemapFallbackActive.load(std::memory_order_acquire)))
+        return false;
+    if (g_runtime.failed || !req.device || !req.queue || !req.target)
+        return false;
+    if (g_nrRetirementSignalFailed.load(std::memory_order_acquire))
+        return false;
+
+    const bool hasExternalDepth = (req.depth != nullptr);
+    const bool hasExternalMotion = (req.motion != nullptr);
+    const bool hasExternalGuides = hasExternalDepth && hasExternalMotion;
+    const unsigned int sourceHandleId = req.view_id ? req.view_id : 0xF0000001u;
+    RetireInactiveStageHandlesLocked(true);
+    NrRetirementScope retirementScope(sourceHandleId);
+
+    if (!SameDeviceIdentity(req.device, req.target) ||
+        (hasExternalDepth && !SameDeviceIdentity(req.device, req.depth)) ||
+        (hasExternalMotion && !SameDeviceIdentity(req.device, req.motion))) {
+        ReportSkipOnce("post-tonemap target or guides belong to a different D3D12 device");
+        return false;
+    }
+
+    const D3D12_RESOURCE_DESC targetDesc = req.target->GetDesc();
+    if (targetDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || targetDesc.SampleDesc.Count != 1 ||
+        targetDesc.DepthOrArraySize != 1 || targetDesc.Width < 256 || targetDesc.Height < 256) {
+        return false;
+    }
+
+    D3D12_RESOURCE_DESC depthDesc{};
+    D3D12_RESOURCE_DESC motionDesc{};
+    unsigned int guideDepthW = 0, guideDepthH = 0, guideMotionW = 0, guideMotionH = 0;
+    if (hasExternalDepth) {
+        depthDesc = req.depth->GetDesc();
+        if (depthDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depthDesc.SampleDesc.Count != 1 ||
+            (depthDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+            return false;
+        }
+        guideDepthW = req.depth_width ? req.depth_width : static_cast<unsigned int>(depthDesc.Width);
+        guideDepthH = req.depth_height ? req.depth_height : depthDesc.Height;
+        if (!DlssNr::GuideFits({req.depth_x, req.depth_y, guideDepthW, guideDepthH}, depthDesc.Width, depthDesc.Height)) {
+            return false;
+        }
+    }
+    if (hasExternalMotion) {
+        motionDesc = req.motion->GetDesc();
+        if (motionDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || motionDesc.SampleDesc.Count != 1) {
+            return false;
+        }
+        guideMotionW = req.motion_width ? req.motion_width : static_cast<unsigned int>(motionDesc.Width);
+        guideMotionH = req.motion_height ? req.motion_height : motionDesc.Height;
+        if (!DlssNr::GuideFits({req.motion_x, req.motion_y, guideMotionW, guideMotionH}, motionDesc.Width, motionDesc.Height)) {
+            return false;
+        }
+    }
+
+    const unsigned int texW = static_cast<unsigned int>(targetDesc.Width);
+    const unsigned int texH = targetDesc.Height;
+    const unsigned int targetX = req.target_x;
+    const unsigned int targetY = req.target_y;
+    const unsigned int fullW = req.target_width ? req.target_width : texW;
+    const unsigned int fullH = req.target_height ? req.target_height : texH;
+    if (fullW < 256u || fullH < 256u ||
+        !DlssNr::GuideFits({targetX, targetY, fullW, fullH}, texW, texH)) {
+        return false;
+    }
+    RetireMismatchedPostTonemapHandlesLocked(sourceHandleId);
+    const bool targetSubrect = (targetX != 0u || targetY != 0u || fullW != texW || fullH != texH);
+
+    NrPerHandle& nr = g_nrByHandle[sourceHandleId];
+    BindNrDevice(nr, req.device);
+
+    static const double qpcToUs = []() noexcept {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return freq.QuadPart > 0 ? (1000000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    auto qpcNow = []() noexcept -> std::int64_t {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        return t.QuadPart;
+    };
+    auto elapsedUs = [](std::int64_t start, std::int64_t end) noexcept -> std::uint64_t {
+        return (end > start && qpcToUs > 0.0)
+            ? static_cast<std::uint64_t>(static_cast<double>(end - start) * qpcToUs + 0.5)
+            : 0u;
+    };
+    const std::int64_t tStart = qpcNow();
+
+    auto& postSlot = nr.postSlots[nr.postSlotCursor];
+    if (nr.postFence && postSlot.fenceValue != 0) {
+        const std::uint64_t completed = nr.postFence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            g_runtime.failed = true;
+            g_runtime.reason = "NR device was removed while retiring post-tonemap work";
+            return false;
+        }
+        if (completed < postSlot.fenceValue) {
+            if (nr.postFenceEvent &&
+                SUCCEEDED(nr.postFence->SetEventOnCompletion(postSlot.fenceValue, nr.postFenceEvent))) {
+                if (WaitForSingleObject(nr.postFenceEvent, 100) != WAIT_OBJECT_0) {
+                    static std::uint32_t postFenceTimeouts = 0;
+                    if (++postFenceTimeouts <= 4 || postFenceTimeouts % 64 == 0) {
+                        LOG_WARN("NR_POST_TONEMAP skip view={:X}: postFence wait timed out (count={})",
+                                 sourceHandleId, postFenceTimeouts);
+                    }
+                    nr.reset = true;
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    const std::int64_t tAfterFence = qpcNow();
+
+    if (!EnsureForwarder()) {
+        g_runtime.failed = true;
+        LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
+        return false;
+    }
+
+    const DXGI_FORMAT scratchFormat = ScratchFormatForTarget(targetDesc.Format);
+    const bool isHdrBuffer = FormatCanHoldLinearHdr(scratchFormat);
+    const bool depthInverted = hasExternalDepth ? req.depth_inverted : false;
+    const unsigned int createFlags = depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u;
+    nr.guideDepthInverted = depthInverted;
+    if (req.reset) nr.reset = true;
+    if (nr.usingSyntheticGuides != !hasExternalGuides) {
+        nr.usingSyntheticGuides = !hasExternalGuides;
+        nr.prevColorValid = false;
+        nr.reset = true;
+    }
+
+    const auto fovea = ComputeNrFoveatedCrop(nr, cfg, fullW, fullH, sourceHandleId, req.physical_eye);
+    const unsigned int foveaX = fovea.active ? fovea.x : 0u;
+    const unsigned int foveaY = fovea.active ? fovea.y : 0u;
+    const unsigned int copyX = targetX + foveaX;
+    const unsigned int copyY = targetY + foveaY;
+    const unsigned int width = fovea.active ? fovea.w : fullW;
+    const unsigned int height = fovea.active ? fovea.h : fullH;
+    const std::array<unsigned, 6> origins{copyX, copyY,
+        hasExternalDepth ? req.depth_x : 0u, hasExternalDepth ? req.depth_y : 0u,
+        hasExternalMotion ? req.motion_x : 0u, hasExternalMotion ? req.motion_y : 0u};
+    if (!nr.inputOriginsKnown || nr.inputOrigins != origins) {
+        nr.reset = true;
+        nr.prevColorValid = false;
+        nr.inputOrigins = origins;
+        nr.inputOriginsKnown = true;
+    }
+
+    float workScale = cfg.DlssNrWorkingScale.value_or_default();
+    workScale = std::clamp(workScale, 0.25f, 1.0f);
+    const unsigned int workWidth = static_cast<unsigned int>(width * workScale + 0.5f);
+    const unsigned int workHeight = static_cast<unsigned int>(height * workScale + 0.5f);
+    const bool reduced = workWidth != width || workHeight != height;
+
+    ReleaseSurfacesIfFormatChanged(nr, scratchFormat);
+
+    const bool resolutionChanged = nr.width != width || nr.height != height ||
+                                   nr.workWidth != workWidth || nr.workHeight != workHeight;
+    const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
+    if (nr.feature != nullptr && (resolutionChanged || tuningChanged)) {
+        ParkNrFeature(nr.feature);
+        ParkNrParams(nr.params);
+        ParkNrEvaluateParams(nr);
+        ParkSecondPass(nr);
+        if (resolutionChanged) {
+            ParkNrResource(nr.output);
+            ParkNrResource(nr.colorCopy);
+            ParkNrResource(nr.hdrCopy);
+            ParkNrResource(nr.colorRegion);
+            ParkNrResource(nr.resolveCopy);
+            ParkNrResource(nr.foveaFeatherCopy);
+            ParkNrResource(nr.colorSmall);
+            ParkNrResource(nr.depthSmall);
+            ParkNrResource(nr.motionSmall);
+            ParkNrResource(nr.prevColor);
+            ParkNrResource(nr.flowCoarse);
+            nr.prevColorValid = false;
+        }
+    }
+
+    const unsigned int flowW = std::max(32u, (workWidth + 3u) / 4u);
+    const unsigned int flowH = std::max(32u, (workHeight + 3u) / 4u);
+    const bool directTargetRead = !fovea.active && !targetSubrect && !isHdrBuffer &&
+        (reduced || targetDesc.Format == scratchFormat) &&
+        (targetDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+    const bool directGuides = hasExternalGuides && !fovea.active && !targetSubrect && !reduced &&
+        req.depth_x == 0 && req.depth_y == 0 && req.motion_x == 0 && req.motion_y == 0 &&
+        guideDepthW == workWidth && guideDepthH == workHeight &&
+        guideMotionW == workWidth && guideMotionH == workHeight &&
+        depthDesc.Width == workWidth && depthDesc.Height == workHeight &&
+        motionDesc.Width == workWidth && motionDesc.Height == workHeight;
+    const DXGI_FORMAT motionSmallFormat =
+        (!hasExternalGuides ||
+         motionDesc.Format == DXGI_FORMAT_R16G16_FLOAT || motionDesc.Format == DXGI_FORMAT_R16G16_TYPELESS ||
+         motionDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || motionDesc.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
+            ? DXGI_FORMAT_R16G16_FLOAT
+            : DXGI_FORMAT_R32G32_FLOAT;
+    if (nr.motionSmall && nr.motionSmall->GetDesc().Format != motionSmallFormat)
+        ParkNrResource(nr.motionSmall);
+
+    if (nr.output == nullptr) {
+        nr.output = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
+        nr.workWidth = workWidth;
+        nr.workHeight = workHeight;
+    }
+    if (isHdrBuffer && !nr.colorCopy) nr.colorCopy = CreateScratch(req.device, scratchFormat, width, height);
+    if (isHdrBuffer && !nr.hdrCopy) nr.hdrCopy = CreateScratch(req.device, scratchFormat, width, height);
+    if (reduced && !nr.colorSmall) nr.colorSmall = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
+    if (!directTargetRead && !nr.colorRegion) nr.colorRegion = CreateScratch(req.device, scratchFormat, width, height);
+    if (!nr.resolveCopy) nr.resolveCopy = CreateScratch(req.device, scratchFormat, width, height);
+    if (fovea.active && !nr.foveaFeatherCopy) nr.foveaFeatherCopy = CreateScratch(req.device, scratchFormat, width, height);
+    if (!directGuides && !nr.depthSmall) nr.depthSmall = CreateScratch(req.device, DXGI_FORMAT_R32_FLOAT, workWidth, workHeight);
+    if (!directGuides && !nr.motionSmall) nr.motionSmall = CreateScratch(req.device, motionSmallFormat, workWidth, workHeight);
+    if (!hasExternalGuides && !nr.prevColor) {
+        nr.prevColor = CreateScratch(req.device, scratchFormat, workWidth, workHeight);
+        nr.prevColorValid = false;
+    }
+    if (!hasExternalGuides && !nr.flowCoarse) nr.flowCoarse = CreateScratch(req.device, DXGI_FORMAT_R16G16_FLOAT, flowW, flowH);
+    if (!nr.output || (!directTargetRead && !nr.colorRegion) || !nr.resolveCopy ||
+        (isHdrBuffer && (!nr.colorCopy || !nr.hdrCopy)) ||
+        (!directGuides && (!nr.depthSmall || !nr.motionSmall)) || (reduced && !nr.colorSmall) ||
+        (!hasExternalGuides && (!nr.prevColor || !nr.flowCoarse)) ||
+        (fovea.active && !nr.foveaFeatherCopy)) {
+        return false;
+    }
+
+    if (!postSlot.allocator && FAILED(req.device->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&postSlot.allocator))))
+        return false;
+    if (!postSlot.list) {
+        if (FAILED(req.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                postSlot.allocator.Get(), nullptr, IID_PPV_ARGS(&postSlot.list))))
+            return false;
+        postSlot.list->Close();
+    }
+    if (!nr.postFence && FAILED(req.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nr.postFence))))
+        return false;
+    if (!nr.postFenceEvent) {
+        nr.postFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!nr.postFenceEvent) return false;
+    }
+
+    if (FAILED(postSlot.allocator->Reset()) || FAILED(postSlot.list->Reset(postSlot.allocator.Get(), nullptr)))
+        return false;
+    ID3D12GraphicsCommandList* const cmdList = postSlot.list.Get();
+
+    auto submitPostList = [&](bool markEvaluated) -> bool {
+        if (FAILED(cmdList->Close())) return false;
+        if (req.guide_fence && req.guide_fence_value) {
+            if (FAILED(req.queue->Wait(req.guide_fence, req.guide_fence_value))) return false;
+        }
+        ID3D12CommandList* lists[] = { cmdList };
+        req.queue->ExecuteCommandLists(1, lists);
+        const std::uint64_t nextVal = ++nr.postFenceValue;
+        if (FAILED(req.queue->Signal(nr.postFence.Get(), nextVal))) return false;
+        postSlot.fenceValue = nextVal;
+        nr.postSlotCursor = (nr.postSlotCursor + 1) % NrPerHandle::kPostTonemapSlots;
+        {
+            std::lock_guard<std::mutex> flightLock(g_nrFlightMutex);
+            auto& flight = g_nrFlights[sourceHandleId];
+            auto token = std::make_shared<NrRetirementToken>();
+            token->awaitingSubmission = false;
+            token->evaluated = markEvaluated;
+            token->handle = sourceHandleId;
+            token->list = cmdList;
+            token->fence = nr.postFence;
+            token->fenceValue = nextVal;
+            flight.awaitingSubmission = false;
+            flight.recordedList = cmdList;
+            flight.fence = nr.postFence;
+            flight.fenceValue = nextVal;
+            flight.retirement = std::move(token);
+        }
+        if (markEvaluated) {
+            g_nrLastSubmittedMs.store(GetTickCount64(), std::memory_order_release);
+        }
+        return true;
+    };
+
+    if (!EnsureHandleParams(nr, req.device)) {
+        cmdList->Close();
+        return false;
+    }
+
+    if (nr.feature == nullptr) {
+        auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+        if (!snippet) snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+        if (!snippet) {
+            g_runtime.failed = true;
+            g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+            LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
+            cmdList->Close();
+            return false;
+        }
+        constexpr unsigned int uiCorrection = 0;
+        const auto pass1 = DesiredPassTuning(cfg, false);
+        g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight,
+                              createFlags, isHdrBuffer ? 1 : 0, uiCorrection);
+        SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0, pass1.globalTone);
+        nr.feature = g_runtime.create(
+            snippet->wstring().c_str(), NrApplicationDataPath().c_str(), req.device,
+            cmdList, nr.params, workWidth, workHeight,
+            (int)pass1.preset, pass1.intensity, (int)pass1.style,
+            pass1.localStructure, pass1.localTone, pass1.skinStructure,
+            pass1.autoMask ? 1 : 0, (int)uiCorrection);
+        if (!nr.feature) {
+            g_runtime.failed = true;
+            g_runtime.reason = "the model would not initialise (post-tonemap)";
+            LOG_ERROR("DLSS-NR post-tonemap create failed");
+            cmdList->Close();
+            return false;
+        }
+        nr.width = width;
+        nr.height = height;
+        nr.reset = true;
+        RecordBuiltTuning(nr, cfg);
+        LogCreatePresetReadback(nr.params, nr.builtPreset);
+        if (cfg.DlssNrSecondPass.value_or_default()) {
+            static_cast<void>(PrepareSecondPass(nr, sourceHandleId, req.device, cmdList, cmdList,
+                scratchFormat, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
+        }
+        LOG_INFO("DLSS-NR POST-TONEMAP view {:X} eye {} running at {}x{} (full {}x{}, fmt {}, HDR {}, preset {}, intensity {}, style {})",
+                 sourceHandleId, req.physical_eye, width, height, fullW, fullH, (int)targetDesc.Format,
+                 isHdrBuffer ? "on" : "off", nr.builtPreset, nr.builtIntensity, nr.builtStyle);
+        return submitPostList(false);
+    }
+
+    if (cfg.DlssNrSecondPass.value_or_default()) {
+        const auto sp = PrepareSecondPass(nr, sourceHandleId, req.device, cmdList, cmdList,
+            scratchFormat, workWidth, workHeight, createFlags, isHdrBuffer, cfg);
+        if (sp == SecondPassPreparation::created) return submitPostList(false);
+        if (sp != SecondPassPreparation::ready) {
+            cmdList->Close();
+            return false;
+        }
+    }
+
+    if (nr.compose == nullptr)
+        nr.compose = std::make_shared<DlssNr_Dx12>("Neural Rendering", req.device);
+    if (!nr.compose->IsInit()) {
+        cmdList->Close();
+        return false;
+    }
+    NrCodecRecording codecRecording(nr.compose);
+    ++g_frames;
+    TickNrRetired();
+    const std::int64_t tAfterPrep = qpcNow();
+
+    // 1. Copy the active eye region from the finished OpenXR swapchain into nr.colorRegion,
+    // or sample req.target directly on full-frame SDR to avoid a full-frame copy-in.
+    const bool targetNeedsSrvTransition = directTargetRead &&
+        (req.target_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    bool targetRestored = !directTargetRead;
+    if (directTargetRead) {
+        if (targetNeedsSrvTransition)
+            Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct source read");
+    } else {
+        Barrier(cmdList, req.target, req.target_state, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap source copy");
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap staging write");
+        {
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = req.target; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.pResource = nr.colorRegion; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_BOX box{copyX, copyY, 0, copyX + width, copyY + height, 1};
+            cmdList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        }
+        Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_SOURCE, req.target_state, L"post-tonemap source restore");
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap staging ready");
+    }
+
+    // 2. Encode linear HDR buffers; SDR/UNORM swapchains use nr.colorRegion (or req.target) directly
+    // (skipping the passthrough Encode compute pass and saving 2 full-size textures/eye).
+    float autoExposureMin = 1.0f;
+    const bool autoExposure = ShouldUseAutoExposure(cfg, isHdrBuffer, scratchFormat, autoExposureMin);
+    const float whitePoint = cfg.DlssNrWhitePointScale.value_or_default();
+    ID3D12Resource* encodedColor = directTargetRead ? req.target : nr.colorRegion;
+    ID3D12Resource* originalColor = directTargetRead ? req.target : nr.colorRegion;
+    if (isHdrBuffer) {
+        if (!PrepareNrExposure(nr, sourceHandleId, req.device, cmdList, nr.colorRegion, autoExposure, autoExposureMin)) {
+            Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+            cmdList->Close();
+            return false;
+        }
+        DlssNrConstants encodeParams{};
+        encodeParams.Mode = DlssNrMode_Encode;
+        encodeParams.Passthrough = 0u;
+        encodeParams.WhitePoint = whitePoint;
+        encodeParams.Width = width;
+        encodeParams.Height = height;
+        const bool encoded = nr.compose->Dispatch(cmdList, encodeParams, nr.colorRegion, nullptr, nullptr, nullptr,
+            autoExposure ? nr.exposure : nullptr, nr.colorCopy, nr.hdrCopy);
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+        if (!encoded) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap color ready");
+        Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap hdr ready");
+        encodedColor = nr.colorCopy;
+        originalColor = nr.hdrCopy;
+    }
+
+    ID3D12Resource* modelInput = encodedColor;
+    if (reduced && nr.colorSmall) {
+        DlssNrConstants down{};
+        down.Mode = DlssNrMode_Downsample;
+        down.Width = workWidth;
+        down.Height = workHeight;
+        if (!nr.compose->Dispatch(cmdList, down, modelInput, nullptr, nullptr, nullptr, nullptr, nr.colorSmall, nullptr)) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap downsample ready");
+        modelInput = nr.colorSmall;
+    }
+
+    // 3. Prepare depth and motion guides: use external DLSS guides when available,
+    // or synthesize optical-flow motion (+ OpenXR depth if provided, else constant 0.5).
+    const bool depthNeedsTransition = hasExternalDepth &&
+        (req.depth_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    const bool motionNeedsTransition = hasExternalMotion &&
+        (req.motion_state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    ID3D12Resource* modelDepth = nr.depthSmall;
+    ID3D12Resource* modelMotion = nr.motionSmall;
+    float modelScaleX = hasExternalMotion ? req.mv_scale_x : 1.0f;
+    float modelScaleY = hasExternalMotion ? req.mv_scale_y : 1.0f;
+    if (!hasExternalGuides) {
+        Barrier(cmdList, nr.prevColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap prevColor read");
+        DlssNrConstants flowParams{};
+        flowParams.Mode = DlssNrMode_SyntheticFlowCoarse;
+        flowParams.Width = flowW;
+        flowParams.Height = flowH;
+        flowParams.GuideWidth = workWidth;
+        flowParams.GuideHeight = workHeight;
+        flowParams.Passthrough = (nr.prevColorValid && !nr.reset) ? 1u : 0u;
+        const bool flowOk = nr.compose->Dispatch(cmdList, flowParams, modelInput, nr.prevColor, nullptr, nullptr, nullptr,
+            nr.flowCoarse, nullptr);
+        Barrier(cmdList, nr.prevColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap prevColor restore");
+        if (!flowOk) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.flowCoarse, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap flowCoarse read");
+        DlssNrConstants synthParams{};
+        synthParams.Mode = DlssNrMode_SyntheticGuides;
+        synthParams.Width = workWidth;
+        synthParams.Height = workHeight;
+        if (hasExternalDepth) {
+            const unsigned int dxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideDepthW / fullW));
+            const unsigned int dyOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideDepthH / fullH));
+            const unsigned int dwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideDepthW / fullW)));
+            const unsigned int dhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideDepthH / fullH)));
+            synthParams.Passthrough = 1u;
+            synthParams.DepthX = req.depth_x + dxOff;
+            synthParams.DepthY = req.depth_y + dyOff;
+            synthParams.DepthWidth = std::min(dwCrop, static_cast<unsigned int>(depthDesc.Width) - synthParams.DepthX);
+            synthParams.DepthHeight = std::min(dhCrop, depthDesc.Height - synthParams.DepthY);
+            if (depthNeedsTransition)
+                Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap xr depth read");
+        }
+        const bool guidesOk = nr.compose->Dispatch(cmdList, synthParams, nr.flowCoarse,
+            hasExternalDepth ? req.depth : nullptr, nullptr, nullptr, nullptr,
+            nr.depthSmall, nr.motionSmall);
+        if (hasExternalDepth && depthNeedsTransition)
+            Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap xr depth restore");
+        Barrier(cmdList, nr.flowCoarse, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap flowCoarse restore");
+        if (!guidesOk) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap synth depth ready");
+        Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap synth motion ready");
+
+        // Snapshot current modelInput into nr.prevColor for the next frame's optical flow.
+        const D3D12_RESOURCE_STATES modelInputReadState =
+            (modelInput == req.target && !targetNeedsSrvTransition)
+                ? req.target_state
+                : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        Barrier(cmdList, modelInput, modelInputReadState, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap prevColor src");
+        Barrier(cmdList, nr.prevColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap prevColor dst");
+        cmdList->CopyResource(nr.prevColor, modelInput);
+        Barrier(cmdList, nr.prevColor, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap prevColor saved");
+        Barrier(cmdList, modelInput, D3D12_RESOURCE_STATE_COPY_SOURCE, modelInputReadState, L"post-tonemap prevColor src restore");
+        nr.prevColorValid = true;
+        modelScaleX = 1.0f;
+        modelScaleY = 1.0f;
+    } else if (directGuides) {
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct depth read");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap direct motion read");
+        modelDepth = req.depth;
+        modelMotion = req.motion;
+    } else {
+        const unsigned int dxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideDepthW / fullW));
+        const unsigned int dyOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideDepthH / fullH));
+        const unsigned int dwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideDepthW / fullW)));
+        const unsigned int dhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideDepthH / fullH)));
+        const unsigned int mxOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaX) * guideMotionW / fullW));
+        const unsigned int myOff = static_cast<unsigned int>(std::lround(static_cast<double>(foveaY) * guideMotionH / fullH));
+        const unsigned int mwCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(width) * guideMotionW / fullW)));
+        const unsigned int mhCrop = std::max(1u, static_cast<unsigned int>(std::lround(static_cast<double>(height) * guideMotionH / fullH)));
+
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, req.depth_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap depth read");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, req.motion_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap motion read");
+        DlssNrConstants resizeGuides{};
+        resizeGuides.Mode = DlssNrMode_ResizePrivateGuides;
+        resizeGuides.Width = workWidth;
+        resizeGuides.Height = workHeight;
+        resizeGuides.DepthX = req.depth_x + dxOff;
+        resizeGuides.DepthY = req.depth_y + dyOff;
+        resizeGuides.DepthWidth = std::min(dwCrop, static_cast<unsigned int>(depthDesc.Width) - resizeGuides.DepthX);
+        resizeGuides.DepthHeight = std::min(dhCrop, depthDesc.Height - resizeGuides.DepthY);
+        resizeGuides.MotionX = req.motion_x + mxOff;
+        resizeGuides.MotionY = req.motion_y + myOff;
+        resizeGuides.MotionWidth = std::min(mwCrop, static_cast<unsigned int>(motionDesc.Width) - resizeGuides.MotionX);
+        resizeGuides.MotionHeight = std::min(mhCrop, motionDesc.Height - resizeGuides.MotionY);
+        const bool guidesOk = nr.compose->Dispatch(cmdList, resizeGuides, req.depth, req.motion, nullptr, nullptr, nullptr,
+            nr.depthSmall, nr.motionSmall);
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap depth restore");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap motion restore");
+        if (!guidesOk) {
+            cmdList->Close();
+            return false;
+        }
+        Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small depth ready");
+        Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap small motion ready");
+
+        modelScaleX = DlssNr::GuideScale(req.mv_scale_x, workWidth, std::max(1u, resizeGuides.MotionWidth));
+        modelScaleY = DlssNr::GuideScale(req.mv_scale_y, workHeight, std::max(1u, resizeGuides.MotionHeight));
+    }
+    const std::int64_t tAfterPre = qpcNow();
+
+    NVSDK_NGX_Parameter* const evaluateParams = EvaluateParamsForCommandList(nr, cmdList, req.device);
+    if (!evaluateParams) {
+        cmdList->Close();
+        return false;
+    }
+    g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags, isHdrBuffer ? 1 : 0, 0);
+    SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0, nr.builtGlobalTone);
+
+    const int result = EvaluateNrCaptured(0, sourceHandleId, false, 1, cfg, req.device, isHdrBuffer,
+        cmdList, nr.feature, evaluateParams, modelInput, modelDepth, modelMotion, nr.output,
+        workWidth, workHeight, workWidth, workHeight, depthInverted ? 1 : 0,
+        nr.reset ? 1 : 0, nr.builtIntensity, (int)nr.builtStyle,
+        nr.builtLocalStructure, nr.builtLocalTone, nr.builtSkinStructure,
+        nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
+    const std::int64_t tAfterEval1 = qpcNow();
+
+    bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
+    ID3D12Resource* finalModelOutput = nr.output;
+    if (result == NVSDK_NGX_Result_Success && cfg.DlssNrSecondPass.value_or_default()) {
+        secondAccepted = EvaluateSecondPass(nr, sourceHandleId, req.device, cmdList, modelDepth, modelMotion,
+            workWidth, workHeight, workWidth, workHeight, createFlags, isHdrBuffer,
+            modelScaleX, modelScaleY, cfg);
+        if (secondAccepted) finalModelOutput = nr.second->output;
+    }
+    nr.reset = false;
+    const std::int64_t tAfterEval2 = qpcNow();
+
+    bool applied = false;
+    if (result == NVSDK_NGX_Result_Success && secondAccepted) {
+        DlssNrConstants resolveParams{};
+        resolveParams.Mode = DlssNrMode_Resolve;
+        resolveParams.WhitePoint = whitePoint;
+        resolveParams.Width = width;
+        resolveParams.Height = height;
+        resolveParams.TransferStrength = cfg.DlssNrTransferStrength.value_or_default();
+        resolveParams.ColourStrength = cfg.DlssNrColourStrength.value_or_default();
+        resolveParams.DebugView = cfg.DlssNrDebugView.value_or_default();
+        resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
+        resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
+        ApplyNrCompareParams(resolveParams, cfg, req.physical_eye, fovea, fullW);
+
+        Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap model ready");
+        const bool resolved = nr.compose->Dispatch(cmdList, resolveParams, modelInput, finalModelOutput, originalColor, modelMotion,
+            autoExposure ? nr.exposure : nullptr, nr.resolveCopy, nullptr);
+        Barrier(cmdList, finalModelOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap model restore");
+
+        if (resolved) {
+            ID3D12Resource* copySrc = nr.resolveCopy;
+            if (fovea.active && nr.foveaFeatherCopy) {
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"post-tonemap feather src");
+                DlssNrConstants fp{};
+                fp.Mode = DlssNrMode_FoveatedFeather;
+                fp.Width = width;
+                fp.Height = height;
+                fp.TransferStrength = fovea.featherU;
+                fp.ColourStrength = fovea.featherV;
+                fp.DebugView = fovea.elliptical ? 1u : 0u;
+                fp.Passthrough = cfg.DlssNrFoveatedDebugBox.value_or_default() ? 1u : 0u;
+                const bool feathered = nr.compose->Dispatch(cmdList, fp, nr.resolveCopy, nullptr, originalColor,
+                    nullptr, nullptr, nr.foveaFeatherCopy, nullptr);
+                Barrier(cmdList, nr.resolveCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap feather restore");
+                if (feathered) copySrc = nr.foveaFeatherCopy;
+            }
+
+            // Preserve Luke Ross top-row color-origin barcode if full-frame copy touches it.
+            const unsigned int skipTop = (req.preserve_top_rows > copyY) ? std::min(height, req.preserve_top_rows - copyY) : 0u;
+            if (skipTop < height) {
+                Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE, L"post-tonemap copyback src");
+                const D3D12_RESOURCE_STATES targetBeforeCopy = targetNeedsSrvTransition
+                    ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    : req.target_state;
+                Barrier(cmdList, req.target, targetBeforeCopy, D3D12_RESOURCE_STATE_COPY_DEST, L"post-tonemap copyback dst");
+                D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+                src.pResource = copySrc; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.pResource = req.target; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                const D3D12_BOX rect{0, skipTop, 0, width, height, 1};
+                cmdList->CopyTextureRegion(&dst, copyX, copyY + skipTop, 0, &src, &rect);
+                Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_COPY_DEST, req.target_state, L"post-tonemap copyback dst restore");
+                targetRestored = true;
+                Barrier(cmdList, copySrc, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap copyback src restore");
+                applied = true;
+                ++g_successfulEvaluations;
+                ++nr.resolvedFrames;
+            }
+        }
+    } else if (result != NVSDK_NGX_Result_Success) {
+        g_runtime.failed = true;
+        g_runtime.reason = "the model refused to run (post-tonemap)";
+        LOG_ERROR("DLSS-NR post-tonemap evaluate returned 0x{:X} ({}), disabling for this session",
+                  (uint32_t)result, NgxResultName((unsigned int)result));
+    }
+
+    if (directGuides) {
+        if (depthNeedsTransition)
+            Barrier(cmdList, req.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.depth_state, L"post-tonemap direct depth restore");
+        if (motionNeedsTransition)
+            Barrier(cmdList, req.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.motion_state, L"post-tonemap direct motion restore");
+    } else {
+        Barrier(cmdList, nr.depthSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small depth restore");
+        Barrier(cmdList, nr.motionSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap small motion restore");
+    }
+    if (reduced && nr.colorSmall)
+        Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap downsample restore");
+    if (isHdrBuffer) {
+        Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap hdr restore");
+        Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap color restore");
+        if (autoExposure)
+            Barrier(cmdList, nr.exposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap exposure restore");
+    } else if (directTargetRead) {
+        if (!targetRestored && targetNeedsSrvTransition)
+            Barrier(cmdList, req.target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, req.target_state, L"post-tonemap direct source restore");
+    } else {
+        Barrier(cmdList, nr.colorRegion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"post-tonemap staging reusable");
+    }
+
+    const std::int64_t tBeforeSubmit = qpcNow();
+    const bool submitted = submitPostList(applied);
+    const std::int64_t tAfterSubmit = qpcNow();
+    if (applied && submitted) {
+        ++nr.postCpu.samples;
+        nr.postCpu.fenceUs += elapsedUs(tStart, tAfterFence);
+        nr.postCpu.prepUs += elapsedUs(tAfterFence, tAfterPrep);
+        nr.postCpu.preUs += elapsedUs(tAfterPrep, tAfterPre);
+        nr.postCpu.eval1Us += elapsedUs(tAfterPre, tAfterEval1);
+        nr.postCpu.eval2Us += elapsedUs(tAfterEval1, tAfterEval2);
+        nr.postCpu.postUs += elapsedUs(tAfterEval2, tBeforeSubmit);
+        nr.postCpu.submitUs += elapsedUs(tBeforeSubmit, tAfterSubmit);
+        if (NrFlightTrace::Enabled() && (nr.resolvedFrames <= 4 || nr.resolvedFrames % 128 == 0)) {
+            const std::uint64_t n = std::max<std::uint64_t>(1, nr.postCpu.samples);
+            const std::uint64_t fUs = nr.postCpu.fenceUs / n;
+            const std::uint64_t prUs = nr.postCpu.prepUs / n;
+            const std::uint64_t pUs = nr.postCpu.preUs / n;
+            const std::uint64_t e1Us = nr.postCpu.eval1Us / n;
+            const std::uint64_t e2Us = nr.postCpu.eval2Us / n;
+            const std::uint64_t poUs = nr.postCpu.postUs / n;
+            const std::uint64_t sUs = nr.postCpu.submitUs / n;
+            const std::uint64_t totUs = fUs + prUs + pUs + e1Us + e2Us + poUs + sUs;
+            LOG_INFO("NR_POST_TONEMAP resolved view={:X} eye={} count={} crop={}x{} origin={},{} work={}x{} fmt={} hdr={} second={} fovea={} box={} guides={} cpu_us={}(fence={},prep={},pre={},eval1={},eval2={},post={},submit={}) bindings={}",
+                     sourceHandleId, req.physical_eye, nr.resolvedFrames, width, height, copyX, copyY,
+                     workWidth, workHeight, (int)targetDesc.Format, isHdrBuffer, cfg.DlssNrSecondPass.value_or_default(),
+                     fovea.active ? 1 : 0, (fovea.active && cfg.DlssNrFoveatedDebugBox.value_or_default()) ? 1 : 0,
+                     hasExternalGuides ? "dlss" : (hasExternalDepth ? "xr_depth+flow" : "flow"),
+                     totUs, fUs, prUs, pUs, e1Us, e2Us, poUs, sUs, nr.compose->bindings_created());
+            nr.postCpu = {};
+        }
+    }
+    return submitted;
 }
 
 
@@ -2837,14 +4204,15 @@ void ReleaseForHandleLocked(unsigned int sourceHandleId)
         return;
 
     NrPerHandle& nr = it->second;
+    ResetPostTonemapQueue(nr);
     ParkSecondPass(nr);
     ParkNrFeature(nr.feature);
     ParkNrParams(nr.params);
     ParkNrEvaluateParams(nr);
     ParkNrCodec(nr.compose);
 
-    for (ID3D12Resource** r : { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.resolveCopy,
-                                &nr.depthClone, &nr.motionClone })
+    for (ID3D12Resource** r : { &nr.output, &nr.colorCopy, &nr.colorRegion, &nr.hdrCopy, &nr.colorSmall, &nr.exposure, &nr.depthSmall, &nr.motionSmall, &nr.resolveCopy, &nr.foveaFeatherCopy,
+                                &nr.prevColor, &nr.flowCoarse, &nr.depthClone, &nr.motionClone })
         ParkNrResource(*r);
 
     g_nrByHandle.erase(it);
@@ -2881,8 +4249,31 @@ void AbandonCommandListSubmission(const std::vector<NrSubmissionReceipt>& receip
     }
 }
 
+void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
+{
+    if (!list) return;
+    try {
+        auto native = NrNativeCommandList(list);
+        if (!native) return;
+        const auto mask = CommandListStateTracker::instance().observe(native.Get());
+        static std::atomic_bool logged{false};
+        if (!logged.exchange(true, std::memory_order_acq_rel))
+            LOG_INFO("DLSS-NR command-list state hooks installed mask=0x{:X}", mask);
+    } catch (...) {}
+}
+
+void OnCommandListReset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initialState) noexcept
+{
+    if (!list) return;
+    try {
+        auto native = NrNativeCommandList(list);
+        if (native) CommandListStateTracker::instance().on_reset(native.Get(), initialState);
+    } catch (...) {}
+}
+
 void Shutdown()
 {
+    CommandListStateTracker::instance().clear_all();
     std::lock_guard<std::mutex> nrLock(g_nrMutex);
 
     // Never free game-recorded commands during session teardown before their
@@ -2928,6 +4319,7 @@ void Shutdown()
 
     for (auto& [handleId, nr] : g_nrByHandle)
     {
+        ResetPostTonemapQueue(nr);
         if (nr.feature != nullptr && g_runtime.release != nullptr)
             g_runtime.release(nr.feature);
 
@@ -2944,8 +4336,8 @@ void Shutdown()
             }
         }
 
-        for (ID3D12Resource* r : { nr.output, nr.colorCopy, nr.colorRegion, nr.hdrCopy, nr.colorSmall, nr.depthSmall, nr.motionSmall, nr.resolveCopy,
-                                   nr.depthClone, nr.motionClone })
+        for (ID3D12Resource* r : { nr.output, nr.colorCopy, nr.colorRegion, nr.hdrCopy, nr.colorSmall, nr.exposure, nr.depthSmall, nr.motionSmall, nr.resolveCopy,
+                                   nr.foveaFeatherCopy, nr.prevColor, nr.flowCoarse, nr.depthClone, nr.motionClone })
         {
             if (r != nullptr)
                 r->Release();
@@ -2953,6 +4345,7 @@ void Shutdown()
     }
 
     g_nrByHandle.clear();
+    g_nrNextAutoEye = 0;
 
     {
         std::lock_guard<std::mutex> flightLock(g_nrFlightMutex);
@@ -2979,17 +4372,47 @@ void configure(const Settings& settings) {
         DlssNr::RetryAfterFailure();g_nrLastSubmittedMs.store(0,std::memory_order_release);
     }
     c.DlssNrEnabled=settings.enabled;
-    c.DlssNrRunBeforeSr=settings.before_sr;
+    const uint32_t effectiveInject = (settings.inject_point == 0u && !settings.before_sr)
+        ? 1u : std::min(settings.inject_point, 2u);
+    c.DlssNrInjectPoint=effectiveInject;
+    c.DlssNrRunBeforeSr=(effectiveInject == 0u);
+    g_nrEnabledFlag.store(settings.enabled, std::memory_order_release);
+    g_postTonemapActive.store(settings.enabled && effectiveInject == 2u, std::memory_order_release);
+    if (!settings.enabled || effectiveInject == 2u) {
+        g_postTonemapFallbackActive.store(false, std::memory_order_release);
+        g_nrFallbackWaitStartMs.store(0, std::memory_order_release);
+    }
     c.DlssNrSecondPass=settings.second_pass;
-    if (!settings.enabled || !settings.second_pass) {
-        bool parked = false;
-        for (auto& [handle, nr] : g_nrByHandle) {
-            if (!nr.second && !nr.secondClamp && !nr.secondFailed) continue;
-            NrRetirementScope retirementScope(handle);
-            ParkSecondPass(nr);
-            parked = true;
+    c.DlssNrSecondPassCustom=settings.second_pass_custom;
+    c.DlssNrPass2Preset=settings.pass2_preset;
+    c.DlssNrPass2Style=settings.pass2_style;
+    c.DlssNrPass2Intensity=std::clamp(settings.pass2_intensity,0.f,5.f);
+    c.DlssNrPass2LocalStructure=settings.pass2_local_structure;
+    c.DlssNrPass2LocalTone=settings.pass2_local_tone;
+    c.DlssNrGlobalTone=std::clamp(settings.global_tone,0.f,2.f);
+    c.DlssNrExposureMode=std::min(settings.exposure_mode,2u);
+    if (!settings.enabled) {
+        if (!g_nrByHandle.empty()) {
+            while (!g_nrByHandle.empty()) DlssNr::ReleaseForHandleLocked(g_nrByHandle.begin()->first);
+            g_nrLastSubmittedMs.store(0, std::memory_order_release);
         }
-        if (parked) TickNrRetired(); // polling only; never wait in settings
+        if (!g_nrRetired.empty()) TickNrRetired(); // polling only; never wait in settings
+    } else {
+        if (effectiveInject == 2u) {
+            DlssNr::RetireInactiveStageHandlesLocked(true);
+        } else if (!g_postTonemapFallbackActive.load(std::memory_order_acquire)) {
+            DlssNr::RetireInactiveStageHandlesLocked(false);
+        }
+        if (!settings.second_pass) {
+            bool parked = false;
+            for (auto& [handle, nr] : g_nrByHandle) {
+                if (!nr.second && !nr.secondClamp && !nr.secondFailed) continue;
+                NrRetirementScope retirementScope(handle);
+                ParkSecondPass(nr);
+                parked = true;
+            }
+            if (parked) TickNrRetired(); // polling only; never wait in settings
+        }
     }
     c.DlssNrPreset=settings.preset;
     c.DlssNrIntensity=std::clamp(settings.intensity,0.f,5.f);
@@ -3008,6 +4431,15 @@ void configure(const Settings& settings) {
     c.DlssNrCompareSwap=settings.compare_swap;
     c.DlssNrWorkingScale=std::clamp(settings.working_scale,.25f,1.f);
     c.DlssNrWhitePointScale=std::max(.001f,settings.white_point_scale);
+    c.DlssNrFoveated=settings.foveated_enabled;
+    c.DlssNrFoveatedWidth=std::clamp(settings.foveated_width,.20f,.90f);
+    c.DlssNrFoveatedHeight=std::clamp(settings.foveated_height,.20f,.90f);
+    c.DlssNrFoveatedOffsetX=std::clamp(settings.foveated_offset_x,-.25f,.25f);
+    c.DlssNrFoveatedOffsetY=std::clamp(settings.foveated_offset_y,-.25f,.25f);
+    c.DlssNrFoveatedTransition=std::clamp(settings.foveated_transition,.02f,.25f);
+    c.DlssNrFoveatedElliptical=settings.foveated_elliptical;
+    c.DlssNrFoveatedDebugBox=settings.foveated_debug_box;
+    c.DlssNrFoveatedSwapEyes=settings.foveated_swap_eyes;
     c.LogToFile=settings.diagnostic_logging;
     NrFlightTrace::SetEnabled(settings.diagnostic_logging);
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);
@@ -3015,8 +4447,10 @@ void configure(const Settings& settings) {
     DeviceRemovalDred::EnableDiagnosticsOnce();
 }
 void before_sr(unsigned int handle,ID3D12GraphicsCommandList* list,
-    const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue) {
-    DlssNr::EvaluateBeforeUpscale(handle,list,parameters,queue);
+    const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue,int explicit_eye) {
+    g_lastDlssSrCallMs.store(GetTickCount64(), std::memory_order_release);
+    g_postTonemapFallbackActive.store(false, std::memory_order_release);
+    DlssNr::EvaluateBeforeUpscale(handle,list,parameters,queue,explicit_eye);
 }
 std::shared_ptr<void> observe_device_removal(IUnknown* owner) noexcept {
     if(!NrFlightTrace::crashEnabled.load(std::memory_order_relaxed))return {};
@@ -3024,8 +4458,34 @@ std::shared_ptr<void> observe_device_removal(IUnknown* owner) noexcept {
     catch(...){return {};}
 }
 void after_sr(unsigned int handle,ID3D12GraphicsCommandList* list,
-    const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue) {
-    DlssNr::EvaluateAfterUpscale(handle,list,parameters,queue);
+    const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue,int explicit_eye) {
+    g_lastDlssSrCallMs.store(GetTickCount64(), std::memory_order_release);
+    g_postTonemapFallbackActive.store(false, std::memory_order_release);
+    DlssNr::EvaluateAfterUpscale(handle,list,parameters,queue,explicit_eye);
+}
+bool post_tonemap_active() noexcept {
+    if (g_postTonemapActive.load(std::memory_order_acquire))
+        return true;
+    if (!g_nrEnabledFlag.load(std::memory_order_acquire))
+        return false;
+    const uint64_t now = GetTickCount64();
+    const uint64_t lastSr = g_lastDlssSrCallMs.load(std::memory_order_acquire);
+    if (lastSr != 0 && now >= lastSr && (now - lastSr) < 3000) {
+        g_postTonemapFallbackActive.store(false, std::memory_order_release);
+        g_nrFallbackWaitStartMs.store(0, std::memory_order_release);
+        return false;
+    }
+    uint64_t expected = 0;
+    g_nrFallbackWaitStartMs.compare_exchange_strong(expected, now, std::memory_order_acq_rel);
+    const uint64_t start = expected ? expected : now;
+    if (now >= start && (now - start) >= 2500) {
+        g_postTonemapFallbackActive.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+bool post_tonemap(const PostTonemapRequest& request) {
+    return DlssNr::EvaluatePostTonemap(request);
 }
 std::vector<SubmissionReceipt> take_submission_receipts(unsigned int count,
     ID3D12CommandList* const* lists) {
@@ -3046,10 +4506,35 @@ void abandon_submission(const std::vector<SubmissionReceipt>& receipts) {
 void retire_handle(unsigned int handle){DlssNr::ReleaseForHandle(handle);}
 void retry(){std::scoped_lock lock(DlssNr::g_nrMutex);DlssNr::RetryAfterFailure();}
 Status status() {
-    std::scoped_lock lock(DlssNr::g_nrMutex);const auto& c=*NrConfiguration::Instance();
+    std::scoped_lock lock(DlssNr::g_nrMutex);
+    if (!g_nrRetired.empty()) TickNrRetired();
+    const auto& c=*NrConfiguration::Instance();
     return {c.DlssNrEnabled.value_or_default(),c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning(),
         c.DlssNrRunBeforeSr.value_or_default(),DlssNr::FailureReason(),g_successfulEvaluations,
-        c.DlssNrEnabled.value_or_default() && DlssNr::ModelMissing()};
+        c.DlssNrEnabled.value_or_default() && DlssNr::ModelMissing(),
+        c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning() &&
+            g_postTonemapFallbackActive.load(std::memory_order_acquire)};
+}
+void observe_command_list(ID3D12GraphicsCommandList* list) noexcept {
+    DlssNr::ObserveCommandList(list);
+}
+void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept {
+    DlssNr::OnCommandListReset(list, initial_state);
+}
+bool run_with_preserved_command_list_state(
+    ID3D12GraphicsCommandList* list,
+    bool (*fn)(void*) noexcept,
+    void* context) noexcept {
+    if (!fn) return false;
+    if (!list) return fn(context);
+    try {
+        auto native = DlssNr::NrNativeCommandList(list);
+        if (native) DlssNr::CommandListStateTracker::instance().observe(native.Get());
+        DlssNr::CommandListStateTracker::Scope guard(list, native.Get(), nullptr);
+        return fn(context);
+    } catch (...) {
+        return false;
+    }
 }
 void shutdown(){DlssNr::Shutdown();}
 void request_capture(unsigned int frames) {

@@ -1,0 +1,101 @@
+#version 450
+
+// OFXR Foveated DLSS - Vulkan input crop packing and periphery downsampling compute shaders.
+// Compiled with glslangValidator -V --target-env vulkan1.1 into foveated_vulkan_shaders.hpp.
+// Mode macro:
+//   MODE_PACK_CENTER    (1): exact 1:1 zero-origin crop pack for center DLSS
+//   MODE_PACK_MV_FULL   (2): standalone full-res MV pack (MVLowRes == 0)
+//   MODE_DOWNSAMPLE     (3): periphery downsampler (bilinear color/bias, point depth/MV)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform PackParams {
+    uvec2 dst_size;
+    uvec2 src_color_origin;
+    uvec2 src_depth_origin;
+    uvec2 src_mv_origin;
+    uvec2 src_bias_origin;
+    uvec2 src_color_extent;
+    uvec2 src_depth_extent;
+    uvec2 src_mv_extent;
+    uvec2 src_bias_extent;
+    uvec2 src_color_max;
+    uvec2 src_depth_max;
+    uvec2 src_mv_max;
+    uvec2 src_bias_max;
+    vec2  mv_delta;
+    uint  flags;      // bit0: has_bias, bit1: skip_mv_in_main_pack
+    uint  reserved0;
+} pc;
+
+layout(set = 0, binding = 0) uniform texture2D SrcColor;
+layout(set = 0, binding = 1) uniform texture2D SrcDepth;
+layout(set = 0, binding = 2) uniform texture2D SrcMv;
+layout(set = 0, binding = 3) uniform texture2D SrcBias;
+
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D DstColor;
+layout(set = 0, binding = 5, r32f)    uniform writeonly image2D DstDepth;
+layout(set = 0, binding = 6, rg32f)   uniform writeonly image2D DstMv;
+layout(set = 0, binding = 7, r32f)    uniform writeonly image2D DstBias;
+
+layout(set = 0, binding = 8) uniform sampler LinearClamp;
+
+void main() {
+    const uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_size.x || gid.y >= pc.dst_size.y) {
+        return;
+    }
+
+#if defined(MODE_PACK_CENTER)
+    const uvec2 c_pos = min(pc.src_color_origin + gid, pc.src_color_max);
+    const uvec2 d_pos = min(pc.src_depth_origin + gid, pc.src_depth_max);
+
+    imageStore(DstColor, ivec2(gid), texelFetch(sampler2D(SrcColor, LinearClamp), ivec2(c_pos), 0));
+    imageStore(DstDepth, ivec2(gid), vec4(texelFetch(sampler2D(SrcDepth, LinearClamp), ivec2(d_pos), 0).x, 0.0, 0.0, 0.0));
+
+    if ((pc.flags & 2u) == 0u) {
+        const uvec2 m_pos = min(pc.src_mv_origin + gid, pc.src_mv_max);
+        const vec2 mv = texelFetch(sampler2D(SrcMv, LinearClamp), ivec2(m_pos), 0).xy + pc.mv_delta;
+        imageStore(DstMv, ivec2(gid), vec4(mv, 0.0, 0.0));
+    }
+
+    if ((pc.flags & 1u) != 0u) {
+        const uvec2 b_pos = min(pc.src_bias_origin + gid, pc.src_bias_max);
+        imageStore(DstBias, ivec2(gid), vec4(texelFetch(sampler2D(SrcBias, LinearClamp), ivec2(b_pos), 0).x, 0.0, 0.0, 0.0));
+    }
+
+#elif defined(MODE_PACK_MV_FULL)
+    const vec2 uv = (vec2(gid) + 0.5) / vec2(pc.dst_size);
+    const uvec2 rel = uvec2(uv * vec2(pc.src_mv_extent));
+    const uvec2 m_pos = min(pc.src_mv_origin + min(rel, pc.src_mv_extent - 1u), pc.src_mv_max);
+    const vec2 mv = texelFetch(sampler2D(SrcMv, LinearClamp), ivec2(m_pos), 0).xy + pc.mv_delta;
+    imageStore(DstMv, ivec2(gid), vec4(mv, 0.0, 0.0));
+
+#elif defined(MODE_DOWNSAMPLE)
+    const vec2 uv = (vec2(gid) + 0.5) / vec2(pc.dst_size);
+
+    const vec2 c_tex_dim = vec2(pc.src_color_max + 1u);
+    const vec2 c_min = (vec2(pc.src_color_origin) + 0.5) / c_tex_dim;
+    const vec2 c_max = (vec2(pc.src_color_origin + pc.src_color_extent) - 0.5) / c_tex_dim;
+    const vec2 c_uv = clamp(mix(c_min, c_max, uv), c_min, c_max);
+    imageStore(DstColor, ivec2(gid), textureLod(sampler2D(SrcColor, LinearClamp), c_uv, 0.0));
+
+    const uvec2 d_rel = min(uvec2(uv * vec2(pc.src_depth_extent)), pc.src_depth_extent - 1u);
+    const uvec2 d_pos = min(pc.src_depth_origin + d_rel, pc.src_depth_max);
+    imageStore(DstDepth, ivec2(gid), vec4(texelFetch(sampler2D(SrcDepth, LinearClamp), ivec2(d_pos), 0).x, 0.0, 0.0, 0.0));
+
+    if ((pc.flags & 2u) == 0u) {
+        const uvec2 m_rel = min(uvec2(uv * vec2(pc.src_mv_extent)), pc.src_mv_extent - 1u);
+        const uvec2 m_pos = min(pc.src_mv_origin + m_rel, pc.src_mv_max);
+        imageStore(DstMv, ivec2(gid), vec4(texelFetch(sampler2D(SrcMv, LinearClamp), ivec2(m_pos), 0).xy, 0.0, 0.0));
+    }
+
+    if ((pc.flags & 1u) != 0u) {
+        const vec2 b_tex_dim = vec2(pc.src_bias_max + 1u);
+        const vec2 b_min = (vec2(pc.src_bias_origin) + 0.5) / b_tex_dim;
+        const vec2 b_max = (vec2(pc.src_bias_origin + pc.src_bias_extent) - 0.5) / b_tex_dim;
+        const vec2 b_uv = clamp(mix(b_min, b_max, uv), b_min, b_max);
+        imageStore(DstBias, ivec2(gid), vec4(textureLod(sampler2D(SrcBias, LinearClamp), b_uv, 0.0).x, 0.0, 0.0, 0.0));
+    }
+#endif
+}

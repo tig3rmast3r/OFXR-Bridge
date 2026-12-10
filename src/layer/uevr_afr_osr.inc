@@ -27,6 +27,8 @@ struct UevrCameraFeed {
     std::uint64_t sequence{};
     std::uint64_t views{}, unknown_eye{};
     std::atomic_bool registered{};
+    std::atomic_bool viewport_draw_paired{};
+    std::atomic_bool viewport_draw_seen{};
     // UEVR's latest stage-space pose query; each view computed after it was
     // rendered with it.
     std::array<xrfg::UevrXrPose, 2> last_xr{};
@@ -36,6 +38,15 @@ struct UevrCameraFeed {
     struct Located { std::int64_t time{}; std::array<XrPosef, 2> poses{}; };
     std::array<Located, 8> located{};
     unsigned located_next{};
+    // AER Frame Gen (ofr_enabled=1, OSR off): un-freeze Eye 1's stick yaw/pitch
+    // and pace Eye 1 halfway through the pair period so both eyes advance 50/50.
+    std::atomic_bool aer_yaw_active{};
+    std::atomic_bool aer_decoupled_pitch{};
+    std::atomic_int aer_sync_mode{-1};
+    std::atomic_int64_t aer_half_pair_ns{};
+    unsigned last_post_eye{2};
+    std::uint64_t last_post_eye_frame{};
+    xrfg::UevrAerPairYaw aer_yaw;
 };
 UevrCameraFeed& uevr_camera_feed() {
     static UevrCameraFeed feed;
@@ -45,6 +56,53 @@ UevrCameraFeed& uevr_camera_feed() {
 thread_local std::array<double, 3> t_uevr_base_location{};
 thread_local std::array<double, 3> t_uevr_base_rotation{};
 thread_local bool t_uevr_base_valid{};
+struct UevrGameYaw {
+    std::array<double, 3> rotation{}, orbit_target{};
+    std::optional<bool> pawn_airborne;
+    double yaw{};
+    std::uintptr_t camera{}, orbit_target_id{};
+    std::uint64_t frame{};
+    ULONGLONG ticks{};
+    bool valid{}, rotation_valid{}, orbit_target_valid{};
+};
+thread_local UevrGameYaw t_uevr_game_yaw{};
+struct UevrGameFrame { std::uint64_t serial{}; ULONGLONG ticks{}; bool sample_orbit_target{}; };
+thread_local UevrGameFrame t_uevr_game_frame{};
+thread_local std::chrono::steady_clock::time_point t_uevr_draw_started{};
+thread_local std::chrono::steady_clock::time_point t_uevr_post_wake_time{};
+thread_local xrfg::UevrAerHalfPairPacer t_uevr_aer_pacer{};
+thread_local bool t_uevr_post_wake_valid{};
+thread_local bool t_uevr_draw_is_eye0{};
+thread_local unsigned t_uevr_viewport_draw_depth{};
+
+void uevr_high_res_sleep_until(std::chrono::steady_clock::time_point target) noexcept {
+    auto now = std::chrono::steady_clock::now();
+    if (now >= target) return;
+    struct Timer {
+        HANDLE handle{};
+        Timer() noexcept {
+            handle = CreateWaitableTimerExW(nullptr, nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+        ~Timer() { if (handle) CloseHandle(handle); }
+    };
+    thread_local Timer timer;
+    while (true) {
+        now = std::chrono::steady_clock::now();
+        const auto remaining_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(target - now).count();
+        if (remaining_ns <= 0) break;
+        if (timer.handle && remaining_ns > 500'000) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -((remaining_ns - 250'000) / 100);
+            if (due.QuadPart < 0 && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(timer.handle, 50);
+                continue;
+            }
+        }
+        if (remaining_ns > 2'000'000) Sleep(1);
+        else YieldProcessor();
+    }
+}
 
 const UEVR_PluginInitializeParam* uevr_api() noexcept {
     const auto module = GetModuleHandleW(L"UEVRBackend.dll");
@@ -53,6 +111,204 @@ const UEVR_PluginInitializeParam* uevr_api() noexcept {
         GetProcAddress(module, "g_plugin_initialize_param"));
     if (!api || !api->version || api->version->major != 2) return nullptr;
     return api;
+}
+
+#include "uevr_stock_bootstrap.inc"
+
+// Both const Unreal getters return one POD triple: pitch/yaw/roll or X/Y/Z.
+// Validate the function's entire parameter buffer before invoking it. A getter
+// that leaves its output untouched must not become a valid origin or angle.
+std::optional<std::array<double, 3>> uevr_read_triple(const UEVR_SDKData& sdk,
+    UEVR_UObjectHandle object, const wchar_t* name) {
+    if (!object) return {};
+    const auto klass = sdk.uobject->get_class(object);
+    if (!klass) return {};
+    const auto function = sdk.ustruct->find_function(reinterpret_cast<UEVR_UStructHandle>(klass), name);
+    if (!function) return {};
+    const auto type = reinterpret_cast<UEVR_UStructHandle>(function);
+    const auto result = sdk.ustruct->find_property(type, L"ReturnValue");
+    const auto bytes = sdk.ustruct->get_properties_size(type);
+    using Floats = std::array<float, 3>;
+    using Doubles = std::array<double, 3>;
+    static_assert(sizeof(Floats) == sizeof(UEVR_Rotatorf) && sizeof(Floats) == sizeof(UEVR_Vector3f));
+    static_assert(sizeof(Doubles) == sizeof(UEVR_Rotatord) && sizeof(Doubles) == sizeof(UEVR_Vector3d));
+    if (!result || !sdk.fproperty->is_return_param(result) || sdk.fproperty->get_offset(result) != 0 ||
+        (bytes != sizeof(Floats) && bytes != sizeof(Doubles))) return {};
+    alignas(16) std::array<std::byte, sizeof(Doubles)> parameters;
+    parameters.fill(std::byte{0xff}); // NaN for both float and double.
+    sdk.uobject->process_event(object, function, parameters.data());
+    if (bytes == sizeof(Doubles)) {
+        Doubles values{};
+        std::memcpy(values.data(), parameters.data(), sizeof(values));
+        return values;
+    }
+    Floats values{};
+    std::memcpy(values.data(), parameters.data(), sizeof(values));
+    return Doubles{values[0], values[1], values[2]};
+}
+
+bool uevr_property_has_type(const UEVR_SDKData& sdk, UEVR_FPropertyHandle property, std::wstring_view expected) {
+    if (!property) return false;
+    const auto type = sdk.ffield->get_class(reinterpret_cast<UEVR_FFieldHandle>(property));
+    const auto name = type ? sdk.ffield_class->get_fname(type) : nullptr;
+    if (!name) return false;
+    std::array<wchar_t, 32> text{};
+    sdk.fname->to_string(name, text.data(), static_cast<unsigned>(text.size() - 1));
+    return expected == text.data();
+}
+
+std::optional<bool> uevr_read_bool_getter(const UEVR_SDKData& sdk, UEVR_UObjectHandle object,
+    UEVR_UStructHandle object_type, const wchar_t* name) {
+    const auto function = sdk.ustruct->find_function(object_type, name);
+    if (!function) return {};
+    const auto type = reinterpret_cast<UEVR_UStructHandle>(function);
+    const auto result = sdk.ustruct->find_property(type, L"ReturnValue");
+    if (sdk.ustruct->get_properties_size(type) != 1 || !uevr_property_has_type(sdk, result, L"BoolProperty") ||
+        !sdk.fproperty->is_return_param(result) || sdk.fproperty->get_offset(result) != 0) return {};
+    std::uint8_t value = 0xff;
+    sdk.uobject->process_event(object, function, &value);
+    if (value > 1) return {};
+    return value != 0;
+}
+
+// Sample stock CharacterMovement on the very pawn whose position was read.
+// Flying, swimming and custom movement can report false for both getters.
+std::optional<bool> uevr_pawn_airborne(const UEVR_SDKData& sdk, UEVR_UObjectHandle pawn) {
+    if (!sdk.uobject->get_property_data || !sdk.ffield || !sdk.ffield->get_class ||
+        !sdk.ffield_class || !sdk.ffield_class->get_fname || !sdk.fname || !sdk.fname->to_string) return {};
+    const auto pawn_type = reinterpret_cast<UEVR_UStructHandle>(sdk.uobject->get_class(pawn));
+    if (!pawn_type || !uevr_property_has_type(sdk, sdk.ustruct->find_property(pawn_type, L"CharacterMovement"),
+        L"ObjectProperty")) return {};
+    const auto component_storage = sdk.uobject->get_property_data(pawn, L"CharacterMovement");
+    UEVR_UObjectHandle component{};
+    if (component_storage) std::memcpy(&component, component_storage, sizeof(component));
+    // A tagged engine object handle is not a resolved UObject pointer.
+    if (!component || reinterpret_cast<std::uintptr_t>(component) % alignof(void*) != 0) return {};
+    const auto component_type = reinterpret_cast<UEVR_UStructHandle>(sdk.uobject->get_class(component));
+    if (!component_type) return {};
+    const auto falling = uevr_read_bool_getter(sdk, component, component_type, L"IsFalling");
+    if (!falling || *falling) return falling;
+    if (uevr_read_bool_getter(sdk, component, component_type, L"IsMovingOnGround") == true) return false;
+    return {};
+}
+
+UevrGameYaw uevr_read_game_yaw(const UEVR_PluginInitializeParam* api, bool sample_orbit_target = false) noexcept {
+    UevrGameYaw out{};
+    if (!api || !api->sdk) return out;
+    const auto* sdk = api->sdk;
+    if (!sdk->functions || !sdk->uobject || !sdk->uobject->get_class || !sdk->uobject->process_event ||
+        !sdk->ustruct || !sdk->ustruct->find_function || !sdk->ustruct->find_property ||
+        !sdk->ustruct->get_properties_size || !sdk->fproperty || !sdk->fproperty->get_offset ||
+        !sdk->fproperty->is_return_param) return out;
+    try {
+        if (sdk->functions->get_player_controller && sdk->uobject->get_property_data) {
+            const auto player = sdk->functions->get_player_controller(0);
+            const auto property = player ? sdk->uobject->get_property_data(player, L"PlayerCameraManager") : nullptr;
+            UEVR_UObjectHandle manager{};
+            if (property) std::memcpy(&manager, property, sizeof(manager));
+            if (const auto rotation = uevr_read_triple(*sdk, manager, L"GetCameraRotation")) {
+                const auto angle = [](double value) { return std::isfinite(value) && std::abs(value) <= 36'000; };
+                out.rotation = *rotation;
+                out.rotation_valid = std::all_of(rotation->begin(), rotation->end(), angle);
+                out.yaw = (*rotation)[1];
+                out.valid = angle(out.yaw);
+                out.camera = reinterpret_cast<std::uintptr_t>(manager);
+            }
+        }
+    } catch (...) {}
+    if (sample_orbit_target && sdk->functions->get_local_pawn) {
+        try {
+            const auto pawn = sdk->functions->get_local_pawn(0);
+            if (const auto location = uevr_read_triple(*sdk, pawn, L"K2_GetActorLocation")) {
+                if (std::all_of(location->begin(), location->end(), [](double value) { return std::isfinite(value); })) {
+                    out.orbit_target = *location;
+                    out.orbit_target_id = reinterpret_cast<std::uintptr_t>(pawn);
+                    out.orbit_target_valid = true;
+                    out.pawn_airborne = uevr_pawn_airborne(*sdk, pawn);
+                }
+            }
+        } catch (...) {}
+    }
+    return out;
+}
+
+void uevr_pre_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle, UEVR_FCanvasHandle) {
+    ++t_uevr_viewport_draw_depth;
+    uevr_camera_feed().viewport_draw_seen.store(true, std::memory_order_release);
+    const auto now_tp = std::chrono::steady_clock::now();
+    const bool aer_yaw_active = uevr_camera_feed().aer_yaw_active.load(std::memory_order_relaxed);
+    if (!aer_yaw_active) {
+        t_uevr_aer_pacer.reset();
+        t_uevr_post_wake_valid = false;
+    } else if (t_uevr_post_wake_valid) {
+        const auto gap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now_tp - t_uevr_post_wake_time).count();
+        const auto half_ns = uevr_camera_feed().aer_half_pair_ns.load(std::memory_order_acquire);
+        t_uevr_aer_pacer.observe_wake_to_draw(gap_ns, half_ns);
+        t_uevr_post_wake_valid = false;
+    }
+    t_uevr_draw_started = now_tp;
+    t_uevr_draw_is_eye0 = false;
+    uevr_stock_bootstrap::before_draw(viewport);
+    static std::atomic_uint64_t next_frame{};
+    t_uevr_game_yaw = {};
+    t_uevr_game_frame = {};
+    const bool osr_active = xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed);
+    if (!osr_active && !aer_yaw_active) return;
+    const auto control = xrfg::embedded::snapshot();
+    const bool standalone_osr = osr_active && !control.desired.enabled;
+    if (!standalone_osr && (!control.desired.enabled || (!aer_yaw_active && !control.desired.hybrid))) return;
+    t_uevr_game_frame = {++next_frame, GetTickCount64(), standalone_osr};
+}
+
+void uevr_post_viewport_draw(UEVR_UGameViewportClientHandle viewport, UEVR_FViewportHandle fviewport, UEVR_FCanvasHandle canvas) {
+    if (t_uevr_viewport_draw_depth > 0) --t_uevr_viewport_draw_depth;
+    const bool bootstrap_pulsed = uevr_stock_bootstrap::draw.pulse;
+    uevr_stock_bootstrap::after_draw(viewport, fviewport, canvas);
+    t_uevr_game_frame = {};
+    t_uevr_game_yaw = {};
+    if (!bootstrap_pulsed && t_uevr_draw_is_eye0 &&
+        !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
+        t_uevr_draw_is_eye0 = false;
+        auto& feed = uevr_camera_feed();
+        if (!feed.aer_yaw_active.load(std::memory_order_acquire)) return;
+        const auto half_ns = feed.aer_half_pair_ns.load(std::memory_order_acquire);
+        if (half_ns >= 4'000'000 && half_ns <= 40'000'000) {
+            const auto desired_ns = t_uevr_aer_pacer.desired_wait_from_draw_start_ns(half_ns);
+            const auto target = t_uevr_draw_started + std::chrono::nanoseconds(desired_ns);
+            const auto before_wait = std::chrono::steady_clock::now();
+            uevr_high_res_sleep_until(target);
+            const auto after_wait = std::chrono::steady_clock::now();
+            t_uevr_post_wake_time = after_wait;
+            t_uevr_post_wake_valid = true;
+            const auto waited_us = std::chrono::duration_cast<std::chrono::microseconds>(after_wait - before_wait).count();
+            // 1425: Eye 0 -> Eye 1 half-pair pacing wait; result = waited us,
+            // b = half-pair target us, c = measured post-wake -> pre-draw tick overhead us.
+            xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+                waited_us, 1425, static_cast<std::uint64_t>(half_ns / 1000),
+                static_cast<std::uint64_t>(t_uevr_aer_pacer.tick_overhead_ns() / 1000));
+        }
+    } else {
+        t_uevr_draw_is_eye0 = false;
+    }
+}
+
+void uevr_sample_game_yaw(const UEVR_PluginInitializeParam* api) noexcept {
+    const auto now = GetTickCount64();
+    if (!t_uevr_game_frame.serial || now < t_uevr_game_frame.ticks ||
+        now - t_uevr_game_frame.ticks > 200) {
+        t_uevr_game_yaw = {};
+        return;
+    }
+    if (t_uevr_game_yaw.frame == t_uevr_game_frame.serial) return;
+    const auto started = std::chrono::steady_clock::now();
+    t_uevr_game_yaw = uevr_read_game_yaw(api, t_uevr_game_frame.sample_orbit_target);
+    t_uevr_game_yaw.frame = t_uevr_game_frame.serial;
+    t_uevr_game_yaw.ticks = now;
+    // 1423: getter availability, its CPU microseconds and viewport serial.
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+        t_uevr_game_yaw.valid ? 1 : 0, 1423,
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count(),
+        t_uevr_game_yaw.frame);
 }
 
 std::array<double, 3> uevr_location(const UEVR_Vector3f* position, bool is_double) noexcept {
@@ -65,13 +321,71 @@ std::array<double, 3> uevr_location(const UEVR_Vector3f* position, bool is_doubl
 
 void uevr_pre_view_offset(UEVR_StereoRenderingDeviceHandle, int, float, UEVR_Vector3f* position,
     UEVR_Rotatorf* rotation, bool is_double) {
+    // Stock bootstrap constructs a second view that UEVR removes before
+    // rendering. It must not become the next real colour's camera receipt.
+    if(uevr_stock_bootstrap::draw.overrode && uevr_stock_bootstrap::draw.camera_kept) {
+        t_uevr_base_valid=false;return;
+    }
+    auto& feed = uevr_camera_feed();
+    if (!xrfg::uevr_accept_view_offset_call(
+            feed.viewport_draw_paired.load(std::memory_order_acquire),
+            feed.viewport_draw_seen.load(std::memory_order_acquire),
+            t_uevr_viewport_draw_depth)) {
+        t_uevr_base_valid = false;
+        return;
+    }
     if (!position || !rotation) return;
+    // Sample after this frame's viewpoint has been computed, rather than
+    // possibly reading last frame's cache at the start of Draw. The TLS Draw
+    // stamp restricts Unreal object access to the same game thread.
+    uevr_sample_game_yaw(uevr_api());
     t_uevr_base_location = uevr_location(position, is_double);
     if (is_double) {
         const auto* r = reinterpret_cast<const UEVR_Rotatord*>(rotation);
         t_uevr_base_rotation = {r->pitch, r->yaw, r->roll};
     } else {
         t_uevr_base_rotation = {rotation->pitch, rotation->yaw, rotation->roll};
+    }
+    if (feed.aer_yaw_active.load(std::memory_order_acquire) &&
+        !xrfg::autonomous::uevr_osr_attached.load(std::memory_order_relaxed)) {
+        xrfg::UevrAerPairYaw::Decision decision{};
+        const bool decoupled_pitch = feed.aer_decoupled_pitch.load(std::memory_order_acquire);
+        const bool late_sync = feed.aer_sync_mode.load(std::memory_order_acquire) == xrfg::kUevrSynchronizationLate;
+        {
+            std::scoped_lock lock(feed.mutex);
+            const unsigned prev_eye = (feed.last_post_eye <= 1u && t_uevr_game_frame.serial > 0 &&
+                feed.last_post_eye_frame + 1 == t_uevr_game_frame.serial) ? feed.last_post_eye : 2u;
+            decision = feed.aer_yaw.observe(t_uevr_base_rotation[1], feed.last_xr_time, feed.last_xr_valid,
+                t_uevr_game_yaw.yaw, t_uevr_game_yaw.camera, t_uevr_game_yaw.frame, t_uevr_game_yaw.valid,
+                t_uevr_base_rotation[0], t_uevr_game_yaw.rotation[0], t_uevr_game_yaw.rotation_valid, decoupled_pitch,
+                late_sync, prev_eye);
+        }
+        if ((decision.status & 32u) != 0) {
+            t_uevr_draw_is_eye0 = true;
+        }
+        if (decision.apply || decision.apply_pitch) {
+            if (is_double) {
+                auto* r = reinterpret_cast<UEVR_Rotatord*>(rotation);
+                if (decision.apply) r->yaw += decision.delta;
+                if (decision.apply_pitch) r->pitch += decision.delta_pitch;
+            } else {
+                if (decision.apply) rotation->yaw = static_cast<float>(static_cast<double>(rotation->yaw) + decision.delta);
+                if (decision.apply_pitch) rotation->pitch = static_cast<float>(static_cast<double>(rotation->pitch) + decision.delta_pitch);
+            }
+        }
+        const auto bits = [](float v) {
+            std::uint32_t b{};
+            std::memcpy(&b, &v, sizeof(b));
+            return static_cast<std::uint64_t>(b);
+        };
+        // 1424: AER second-eye stick yaw un-freeze; result = status bits
+        // (1 second eye, 2 base held, 4 qualified, 8 applied, 16 repeat);
+        // b = base_yaw << 32 | delta (float bits); c = game_yaw << 32 | frame << 8 | matches.
+        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+            static_cast<std::int64_t>(decision.status), 1424,
+            (bits(static_cast<float>(t_uevr_base_rotation[1])) << 32) | bits(static_cast<float>(decision.delta)),
+            (bits(static_cast<float>(t_uevr_game_yaw.yaw)) << 32) |
+                ((t_uevr_game_yaw.frame & 0xffffffULL) << 8) | (decision.matches & 0xffULL));
     }
     t_uevr_base_valid = true;
 }
@@ -93,6 +407,19 @@ void uevr_post_view_offset(UEVR_StereoRenderingDeviceHandle, int, float world_to
         }
         camera.world_to_meters = world_to_meters;
         camera.ticks = GetTickCount64();
+        if (t_uevr_game_yaw.frame && camera.ticks >= t_uevr_game_yaw.ticks &&
+            camera.ticks - t_uevr_game_yaw.ticks <= 200) {
+            camera.game_yaw = t_uevr_game_yaw.yaw;
+            camera.game_camera = t_uevr_game_yaw.camera;
+            camera.game_frame = t_uevr_game_yaw.frame;
+            camera.game_yaw_valid = t_uevr_game_yaw.valid;
+            camera.game_rotation = t_uevr_game_yaw.rotation;
+            camera.game_rotation_valid = t_uevr_game_yaw.rotation_valid;
+            camera.orbit_target = t_uevr_game_yaw.orbit_target;
+            camera.orbit_target_id = t_uevr_game_yaw.orbit_target_id;
+            camera.orbit_target_valid = t_uevr_game_yaw.orbit_target_valid;
+            camera.pawn_airborne = t_uevr_game_yaw.pawn_airborne;
+        }
         for (const double v : camera.location) if (!std::isfinite(v)) return;
         for (const double v : camera.rotation) if (!std::isfinite(v)) return;
         auto& feed = uevr_camera_feed();
@@ -106,7 +433,12 @@ void uevr_post_view_offset(UEVR_StereoRenderingDeviceHandle, int, float world_to
         // is 0.05; UE titles use about 100 units per metre).
         const float min_separation = std::max(0.02F, world_to_meters * 0.02F);
         const auto eye = feed.phase.observe(camera, min_separation);
+        if (t_uevr_game_frame.serial > 0) {
+            feed.last_post_eye = eye.value_or(2u);
+            feed.last_post_eye_frame = t_uevr_game_frame.serial;
+        }
         feed.queue.push(camera, eye.value_or(2));
+        if(uevr_stock_bootstrap::draw.overrode)uevr_stock_bootstrap::draw.camera_kept=true;
         if (!eye) ++feed.unknown_eye;
     } catch (...) {
     }
@@ -125,8 +457,16 @@ bool uevr_register_camera_feed() noexcept {
     if (!feed.registered.compare_exchange_strong(expected, true)) return true;
     const bool pre = api->sdk->callbacks->on_pre_calculate_stereo_view_offset(&uevr_pre_view_offset);
     const bool post = api->sdk->callbacks->on_post_calculate_stereo_view_offset(&uevr_post_view_offset);
+    const bool game_camera = api->sdk->callbacks->on_pre_viewport_client_draw &&
+        api->sdk->callbacks->on_pre_viewport_client_draw(&uevr_pre_viewport_draw);
+    const bool end = api->sdk->callbacks->on_post_viewport_client_draw &&
+        api->sdk->callbacks->on_post_viewport_client_draw(&uevr_post_viewport_draw);
+    feed.viewport_draw_paired.store(game_camera && end, std::memory_order_release);
+    if(uevr_stock_bootstrap::state().installed.load(std::memory_order_acquire)) {
+        uevr_stock_bootstrap::state().callbacks_ready.store(pre && post && game_camera && end,std::memory_order_release);
+    }
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
-        (pre ? 1 : 0) | (post ? 2 : 0), 1405, api->version->minor, 0);
+        (pre ? 1 : 0) | (post ? 2 : 0) | (game_camera ? 4 : 0) | (end ? 8 : 0), 1405, api->version->minor, 0);
     return pre && post;
 }
 
@@ -144,6 +484,8 @@ struct UevrModSettings {
     int rendering_method{-1};
     int synchronization{-1};
     bool ghosting_fix{};
+    bool decoupled_pitch{};
+    unsigned bootstrap_reasons{64};
     float world_scale{1.0F};
 };
 
@@ -171,7 +513,9 @@ UevrModSettings uevr_mod_settings() noexcept {
             s.valid = !method.empty();
             s.rendering_method = method.empty() ? -1 : std::atoi(method.c_str());
             s.ghosting_fix = ghosting == "true" || ghosting == "1";
+            s.decoupled_pitch = api->vr->is_decoupled_pitch_enabled ? api->vr->is_decoupled_pitch_enabled() : false;
             s.synchronization = synchronization.empty() ? -1 : std::atoi(synchronization.c_str());
+            s.bootstrap_reasons = xrfg::uevr_stock_bootstrap_setting_reasons(read);
             const float parsed = scale.empty() ? 1.0F : static_cast<float>(std::atof(scale.c_str()));
             s.world_scale = std::isfinite(parsed) && parsed > 0.0F ? parsed : 1.0F;
         } catch (...) {
@@ -182,13 +526,26 @@ UevrModSettings uevr_mod_settings() noexcept {
     return cached;
 }
 
+bool uevr_reports_aer() noexcept {
+    const auto settings=uevr_mod_settings();
+    return settings.valid && settings.rendering_method==xrfg::kUevrRenderingMethodAlternating;
+}
+
 // ---- Per session ----
 
 // Marks this layer's own frame and swapchain calls for the hooks above.
 struct UevrInsideScope {
     bool& inside;
-    explicit UevrInsideScope(bool& flag) noexcept : inside(flag) { inside = true; }
-    ~UevrInsideScope() { inside = false; }
+    std::atomic_bool& atomic_inside;
+    UevrInsideScope(bool& flag, std::atomic_bool& atomic_flag) noexcept
+        : inside(flag), atomic_inside(atomic_flag) {
+        inside = true;
+        atomic_inside.store(true, std::memory_order_release);
+    }
+    ~UevrInsideScope() {
+        atomic_inside.store(false, std::memory_order_release);
+        inside = false;
+    }
 };
 
 struct UevrCachedLayer {
@@ -234,12 +591,27 @@ struct UevrAfrOsrState {
     XrDuration display_period{};
     std::optional<XrTime> rewrite_display_time;
     unsigned eye_releases{};
+    bool pair_reconstructed{};
     bool inside{}; // our own frame calls and swapchain cycles
+    std::atomic_bool inside_flag{};
     bool active{};
+    bool aer_yaw_active{};
     std::uint64_t last_publication{};
+    std::uint64_t source_generation{1};
+    std::uint64_t last_camera_sequence{};
+    std::array<std::uint64_t, 2> used_source_serial{};
+    struct SourceIdentity { XrSwapchain swapchain{}; std::uint64_t stream{}, epoch{}; };
+    std::array<SourceIdentity, 2> source_identity{};
     // OSR's guide for the real eye of the frame being released, bound once
     // UEVR's own release has bound the game's.
     std::shared_ptr<const xrfg::DlssMotionVectorSet> source_guide;
+    // Eye-aligned OSR guide handed to Post-Tonemap NR during the destination
+    // and source swapchain releases so NR never consumes the opposite eye's
+    // raw unwarped DLSS depth/motion vectors.
+    mutable std::mutex nr_guide_mutex;
+    XrSwapchain nr_guide_swapchain{XR_NULL_HANDLE};
+    bool nr_guide_forbid_raw_fallback{};
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame> nr_guide;
     unsigned last_physical{2}; // physical eye of the last reconstructed source
     unsigned reconstructed_eye{2}; // the eye whose frame was built before its release
     // UEVR's engine yaw per pair (held for the pair's second frame) and its
@@ -249,6 +621,13 @@ struct UevrAfrOsrState {
     bool pair_yaw_valid{};
     double pair_head_yaw{}, pair_added_yaw{};
     bool pair_head_valid{};
+    double pair_game_yaw{}, game_yaw_offset{}, pair_slot_yaw{}, game_yaw_delta{};
+    std::uintptr_t game_camera{};
+    std::uint64_t pair_game_frame{};
+    unsigned game_yaw_matches{}, game_yaw_motion_checks{}, game_yaw_head_independent_checks{}, game_yaw_status{};
+    bool pair_game_valid{};
+    xrfg::UevrHeldCamera held_camera;
+    xrfg::UevrFollowedJump followed_jump;
     // The pair's first frame: its camera and the head pose it was rendered
     // for, which the second frame must agree with.
     xrfg::UevrMatrix pair_view{};
@@ -264,13 +643,91 @@ struct UevrAfrOsrState {
     ULONGLONG next_report{};
     std::uint64_t reconstructions{}, refusals{}, inserted{};
     xrfg::UevrOsrRenderer renderer;
+    ~UevrAfrOsrState() {
+        if (aer_yaw_active) {
+            auto& feed = uevr_camera_feed();
+            feed.aer_yaw_active.store(false, std::memory_order_release);
+            feed.aer_sync_mode.store(-1, std::memory_order_release);
+            feed.aer_half_pair_ns.store(0, std::memory_order_release);
+            std::scoped_lock lock(feed.mutex);
+            feed.last_post_eye = 2;
+            feed.last_post_eye_frame = 0;
+            feed.aer_yaw.reset();
+        }
+    }
 };
 
+// One release owns these observations and its exact private colour capture.
+// Reconstruction must never take another camera or resolve a newer guide.
+struct UevrAfrSource {
+    XrSwapchain swapchain{};
+    unsigned eye{}, image_index{}, physical_eye{};
+    std::uint64_t generation{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> application_image;
+    xrfg::UevrOsrSource pixels;
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
+    std::optional<xrfg::UevrEyeCamera> camera;
+    std::optional<std::pair<std::int64_t, std::array<XrPosef, 2>>> pair_pose;
+    xrfg::UevrXrPose newest_xr{};
+    std::int64_t newest_xr_time{};
+    std::size_t queued_before{};
+    std::int64_t front_offset_us{INT32_MIN};
+    bool fresh_guide{};
+    HRESULT result{E_FAIL};
+};
+
+void uevr_afr_source_gap(UevrAfrOsrState& afr) noexcept {
+    afr.reset_pending = true;
+    afr.pair_view_valid = afr.pair_yaw_valid = afr.pair_head_valid = false;
+    afr.pair_game_valid = false;
+    afr.game_yaw_matches = afr.game_yaw_motion_checks = afr.game_yaw_head_independent_checks = 0;
+    afr.held_camera = {};
+}
+
+void uevr_afr_reset_sources(UevrAfrOsrState& afr) {
+    uevr_afr_source_gap(afr);
+    ++afr.source_generation;
+    afr.source_identity = {};
+    afr.last_camera_sequence = 0;
+    afr.frame_pose_valid = afr.second_pose_valid = afr.pair_reconstructed = false;
+    auto& feed = uevr_camera_feed();
+    std::scoped_lock lock(feed.mutex);
+    feed.queue.clear();
+    feed.phase.reset();
+    feed.last_xr_valid = false;
+    feed.located = {};
+    feed.last_post_eye = 2;
+    feed.last_post_eye_frame = 0;
+    feed.aer_yaw.reset();
+}
+
 std::shared_ptr<UevrAfrOsrState> make_uevr_afr_osr_state() noexcept {
+    uevr_stock_bootstrap::install();
     try { return std::make_shared<UevrAfrOsrState>(); } catch (...) { return {}; }
 }
 
 UevrAfrOsrState* uevr_afr_state(SessionState& session) { return session.uevr_afr.get(); }
+
+bool uevr_afr_inside(const SessionState& session) noexcept {
+    const auto* afr = session.uevr_afr.get();
+    return afr && afr->inside_flag.load(std::memory_order_acquire);
+}
+
+bool uevr_afr_nr_guide(const SessionState& session, XrSwapchain swapchain,
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame>& out_guide,
+    bool& forbid_raw_fallback) noexcept {
+    const auto* afr = session.uevr_afr.get();
+    if (!afr || swapchain == XR_NULL_HANDLE) return false;
+    std::scoped_lock lock(afr->nr_guide_mutex);
+    if (afr->nr_guide_swapchain != swapchain) return false;
+    forbid_raw_fallback = afr->nr_guide_forbid_raw_fallback;
+    if (afr->nr_guide && afr->nr_guide->depth && afr->nr_guide->motion_vectors) {
+        out_guide = afr->nr_guide;
+    } else {
+        out_guide.reset();
+    }
+    return true;
+}
 
 bool uevr_afr_osr_overlay_active(const SessionState& session) noexcept {
     const auto* afr = session.uevr_afr.get();
@@ -287,6 +744,7 @@ bool uevr_afr_osr_wanted(const SessionState& session) noexcept {
 
 // UEVR's xrEndFrame as it must reach the layer: owned copies of what changed.
 struct UevrEndFrameRewrite {
+    bool discard{};
     XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
     std::vector<const XrCompositionLayerBaseHeader*> layers;
     std::deque<XrCompositionLayerProjection> projections;
@@ -296,6 +754,12 @@ struct UevrEndFrameRewrite {
 float uevr_angle_degrees(const XrQuaternionf& a, const XrQuaternionf& b) noexcept {
     const float dot = std::abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
     return 2.0F * std::acos(std::min(1.0F, dot)) * 57.29578F;
+}
+
+bool uevr_afr_uses_direct_content_time(SessionState& session) noexcept {
+    if (!session.private_runtime || session.menu_enabled) return false;
+    std::scoped_lock presenter_lock(session.presenter_mutex);
+    return !(session.presenter_active && !session.presenter_stop_requested);
 }
 
 // Called with UEVR's xrEndFrame before the layer handles it. Records the
@@ -313,6 +777,7 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
     afr->rewrite_display_time.reset();
     afr->eye_releases = 0;
     const auto second_pose = afr->second_pose_valid ? std::optional<std::array<XrPosef, 2>>(afr->second_pose) : std::nullopt;
+    const bool pair_reconstructed = std::exchange(afr->pair_reconstructed, false);
     const XrTime second_time = afr->second_pose_valid ? afr->second_time : 0;
     afr->second_pose_valid = false;
     bool layout = false;
@@ -384,6 +849,32 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         (settings.rendering_method == xrfg::kUevrRenderingMethodAlternating ? 0u : 4u) |
         (settings.synchronization == xrfg::kUevrSynchronizationVeryLate ? 0u : 8u) | (layout ? 0u : 16u);
     const bool wanted = off_reasons == 0;
+    auto& stock=uevr_stock_bootstrap::state();
+    const bool native=session.graphics_binding==SessionGraphicsBinding::d3d12 && !session.d3d11_bridge && !session.vulkan_bridge;
+    const bool uevr_alt=settings.valid && settings.rendering_method==xrfg::kUevrRenderingMethodAlternating;
+    const bool osr_requested=uevr_afr_osr_wanted(session) && layout && uevr_alt;
+    const bool guided_aer_requested=!osr_requested && layout && native && uevr_alt &&
+        session.menu_enabled && session.nvidia_options.ofr && session.nvidia_options.rife_model<0 &&
+        (session.hybrid_requested || session.frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr);
+    const bool stock_installed=stock.installed.load(std::memory_order_acquire);
+    if(stock_installed) {
+        const bool requested=wanted || guided_aer_requested;
+        stock.requested.store(requested,std::memory_order_release);
+        if(!requested){std::scoped_lock stock_lock(stock.mutex);stock.policy.begin({},false);}
+        if(requested)uevr_register_camera_feed();
+    }
+    const bool any_aer_requested = !osr_requested && layout && uevr_alt &&
+        session.menu_enabled && session.nvidia_options.ofr;
+    const bool stock_ready = stock_installed && uevr_stock_bootstrap::ready();
+    session.uevr_blocker_mask.store(
+        xrfg::uevr_setup_blocker_mask(settings.bootstrap_reasons, stock_ready,
+            osr_requested, guided_aer_requested, uevr_alt,
+            settings.ghosting_fix, settings.synchronization, stock_installed, any_aer_requested),
+        std::memory_order_release);
+    // Changed pixels require a completed second-frame receipt. Untouched raw
+    // pairs can pass through when no reconstruction source was available.
+    out.discard = wanted && session.independent_pacing && session.private_runtime &&
+        !session.menu_enabled && pair_reconstructed && (!second_pose || second_time <= 0);
     if (off_reasons != afr->off_reasons) {
         // 1407: why OSR is off (0 = on): 1 session (binding, Luke, Reconstruction
         // setting, ini), 2 UEVR settings unreadable, 4 not Alternating/AFR,
@@ -394,26 +885,70 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
             static_cast<std::uint64_t>(static_cast<std::int64_t>(settings.synchronization)));
         afr->off_reasons = off_reasons;
     }
-    if (wanted) uevr_register_camera_feed();
+    const bool aer_sync_supported = settings.synchronization == xrfg::kUevrSynchronizationVeryLate ||
+        settings.synchronization == xrfg::kUevrSynchronizationLate;
+    const bool aer_yaw_wanted = !wanted && layout && session.menu_enabled && session.nvidia_options.ofr &&
+        settings.valid && settings.rendering_method == xrfg::kUevrRenderingMethodAlternating &&
+        aer_sync_supported;
+    const std::int64_t half_pair_ns = aer_yaw_wanted
+        ? xrfg::uevr_aer_half_pair_ns(afr->display_period, session.independent_pacing, session.independent_aer_double_requested)
+        : 0;
+    auto& aer_feed = uevr_camera_feed();
+    aer_feed.aer_half_pair_ns.store(half_pair_ns, std::memory_order_release);
+    aer_feed.aer_decoupled_pitch.store(settings.decoupled_pitch, std::memory_order_release);
+    const int sync_value = aer_yaw_wanted ? settings.synchronization : -1;
+    const int prev_sync = aer_feed.aer_sync_mode.exchange(sync_value, std::memory_order_acq_rel);
+    if (aer_yaw_wanted != afr->aer_yaw_active || prev_sync != sync_value) {
+        afr->aer_yaw_active = aer_yaw_wanted;
+        aer_feed.aer_yaw_active.store(aer_yaw_wanted, std::memory_order_release);
+        std::scoped_lock feed_lock(aer_feed.mutex);
+        aer_feed.last_post_eye = 2;
+        aer_feed.last_post_eye_frame = 0;
+        aer_feed.aer_yaw.reset();
+    }
+    if (wanted || aer_yaw_wanted) uevr_register_camera_feed();
     if (wanted != afr->active) {
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
             wanted ? 1 : 0, 1400, static_cast<std::uint64_t>(settings.rendering_method),
             (layout ? 1u : 0u) | (settings.valid ? 2u : 0u) | (settings.ghosting_fix ? 4u : 0u) |
             (static_cast<std::uint64_t>(settings.synchronization & 0xff) << 8));
         afr->active = wanted;
-        afr->reset_pending = true;
+        uevr_afr_reset_sources(*afr);
         afr->captured_eye.reset();
         {std::scoped_lock pose_lock(afr->pose_mutex); afr->located = false;}
+        if (!wanted) {
+            afr->source_guide.reset();
+            {
+                std::scoped_lock nr_lock(afr->nr_guide_mutex);
+                afr->nr_guide_swapchain = XR_NULL_HANDLE;
+                afr->nr_guide_forbid_raw_fallback = false;
+                afr->nr_guide.reset();
+            }
+            for (const auto sc : afr->eye_swapchain) {
+                if (const auto chain = find_swapchain(sc)) {
+                    std::scoped_lock chain_lock(chain->mutex);
+                    if (chain->last_released_motion_vectors &&
+                        chain->last_released_motion_vectors->eye_count >= 1 &&
+                        chain->last_released_motion_vectors->eyes[0] &&
+                        (chain->last_released_motion_vectors->eyes[0]->stream >> 32) == 0x55455652ULL) {
+                        chain->last_released_motion_vectors.reset();
+                    }
+                }
+            }
+            afr->used_source_serial = {};
+            std::scoped_lock gpu_lock(session.gpu_mutex);
+            afr->renderer.release_resources();
+        }
         session.uevr_osr_active.store(wanted, std::memory_order_release);
         xrfg::autonomous::uevr_osr_attached.store(wanted, std::memory_order_release);
     }
     if (layout) {
-        if (afr->eye_swapchain != eyes) afr->reset_pending = true;
+        if (afr->eye_swapchain != eyes) uevr_afr_reset_sources(*afr);
         afr->layout = true;
         afr->eye_swapchain = eyes;
         afr->eye_layer = eye_layer;
         afr->space = space;
-        afr->located_space.store(wanted ? space : XR_NULL_HANDLE, std::memory_order_release);
+        afr->located_space.store((wanted || aer_yaw_wanted) ? space : XR_NULL_HANDLE, std::memory_order_release);
         afr->fov = fov;
         afr->submitted_pose = poses;
         afr->rect = rects;
@@ -423,10 +958,14 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
         afr->layers = std::move(layers);
     } else {
         afr->layout = false;
+        afr->located_space.store(XR_NULL_HANDLE, std::memory_order_release);
     }
-    // UEVR's frame: the runtime reprojects it from the pose its second eye
-    // was relocated for (set before the layer forwards this End).
-    if (wanted && second_pose && second_time && session.private_runtime)
+    // UEVR's frame: in OSR-only direct submission the runtime reprojects from
+    // the pose its second eye was relocated for. When frame generation's
+    // presenter is active, xrEndFrame queues a synthesis job instead of calling
+    // private_runtime->end_frame() directly; setting next_content_time here
+    // would be stolen by an unrelated worker packet and trigger stale_pose drops.
+    if (wanted && second_pose && second_time && uevr_afr_uses_direct_content_time(session))
         session.private_runtime->set_next_end_content_time(second_time);
     // 1416: a frame without the two-eye AFR layout while OSR ran: result =
     // layer count; b = type of each of the first four layers (16 bits each);
@@ -532,112 +1071,246 @@ xrfg::UevrXrPose uevr_xr_pose(const XrPosef& pose) noexcept {
         {pose.position.x, pose.position.y, pose.position.z}};
 }
 
-bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned source_eye,
-    ID3D12Resource* same_image);
+bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const UevrAfrSource& captured);
 
-// Before the application's release of an eye image: copy it while UEVR owns
-// it, then build both eyes of this frame.
+// Consume observations for EVERY actual source capture, including a source
+// that reconstruction will refuse. Otherwise its camera survives to warp the
+// next image. Observation advances independently of generation, as in AER.
+UevrAfrSource uevr_afr_capture_source(SessionState& session, UevrAfrOsrState& afr,
+    XrSwapchain swapchain, unsigned eye, unsigned index, ID3D12Resource* image) {
+    UevrAfrSource captured{};
+    captured.swapchain = swapchain; captured.eye = eye; captured.image_index = index;
+    captured.application_image = image; captured.generation = afr.source_generation;
+    captured.physical_eye = afr.last_physical < 2 ? 1 - afr.last_physical : eye;
+    const auto now = GetTickCount64();
+    {
+        auto& feed = uevr_camera_feed();
+        std::scoped_lock lock(feed.mutex);
+        captured.newest_xr = feed.last_xr[0]; captured.newest_xr_time = feed.last_xr_time;
+        captured.queued_before = feed.queue.size();
+        if (const auto* front = feed.queue.front()) captured.front_offset_us = front->xr_valid
+            ? (front->xr_time - afr.application_display_time) / 1000 : INT32_MIN;
+        const auto latest_pose = afr.application_display_time > 0 && afr.display_period > 0
+            ? afr.application_display_time + afr.display_period / 2 : 0;
+        if (const auto taken = feed.queue.take_eye(eye, now, 200, latest_pose)) {
+            captured.camera = taken->camera;
+            captured.physical_eye = taken->eye;
+        }
+        for (const auto& located : feed.located) {
+            if (!located.time) continue;
+            if (!captured.pair_pose || std::llabs(located.time - afr.application_display_time) <
+                std::llabs(captured.pair_pose->first - afr.application_display_time))
+                captured.pair_pose = std::make_pair(located.time, located.poses);
+        }
+    }
+    afr.last_physical = captured.physical_eye;
+    if (captured.camera) {
+        if (afr.last_camera_sequence && captured.camera->sequence != afr.last_camera_sequence + 1)
+            uevr_afr_source_gap(afr);
+        afr.last_camera_sequence = captured.camera->sequence;
+    } else uevr_afr_source_gap(afr);
+    const auto guides = xrfg::resolve_dlss_motion_vectors(1, session.d3d12_queue.Get());
+    captured.guide = guides && guides->eye_count ? guides->eyes[0] : nullptr;
+    if (captured.guide && captured.guide->publication > afr.last_publication) {
+        const auto& guide = *captured.guide;
+        captured.fresh_guide = true;
+        if (afr.last_publication && guide.publication != afr.last_publication + 1)
+            uevr_afr_source_gap(afr);
+        auto& prior = afr.source_identity[eye];
+        if (prior.swapchain && (prior.swapchain != swapchain || prior.stream != guide.stream || prior.epoch != guide.epoch))
+            uevr_afr_source_gap(afr);
+        prior = {swapchain, guide.stream, guide.epoch};
+        afr.last_publication = guide.publication;
+        xrfg::foveated::report_stream_eye_exact(guide.stream, static_cast<int>(eye));
+        uevr_stock_bootstrap::observe(eye,{guide.stream,guide.epoch,guide.serial,guide.previous_serial,guide.publication,guide.reset});
+    } else uevr_afr_source_gap(afr);
+    {
+        std::scoped_lock gpu_lock(session.gpu_mutex);
+        captured.result = afr.renderer.capture_source(session.d3d12_device.Get(), session.d3d12_queue.Get(),
+            image, D3D12_RESOURCE_STATE_RENDER_TARGET, eye, &captured.pixels);
+    }
+    if (FAILED(captured.result)) uevr_afr_source_gap(afr);
+    // 1420/1421 join the exact colour-capture serial to its guide and camera.
+    auto& logger = xrfg::bridge_flight_logger();
+    logger.event(xrfg::BridgeFlightOperation::luke_afw_stage, eye, 1420,
+        captured.pixels.serial, captured.guide ? captured.guide->publication : 0);
+    logger.event(xrfg::BridgeFlightOperation::luke_afw_stage, eye, 1421,
+        captured.pixels.serial, captured.camera ? captured.camera->sequence : 0);
+    logger.event(xrfg::BridgeFlightOperation::luke_afw_stage, eye | (captured.physical_eye << 8), 1409,
+        captured.camera ? captured.camera->sequence : 0,
+        (static_cast<std::uint64_t>(captured.queued_before) << 32) |
+            static_cast<std::uint32_t>(static_cast<std::int32_t>(captured.front_offset_us)));
+    return captured;
+}
+
+// Before the application's release: own the pixels, guide and pose together.
 void uevr_afr_before_release(const std::shared_ptr<SwapchainState>& chain) {
     if (!chain || !chain->session) return;
     auto* afr = chain->session->uevr_afr.get();
     if (!afr) return;
     std::scoped_lock lock(afr->mutex);
+    if(!afr->inside && afr->layout && !afr->active && uevr_stock_bootstrap::active()) {
+        unsigned native_eye=2;
+        for(unsigned e=0;e<2;++e)if(afr->eye_swapchain[e]==chain->handle)native_eye=e;
+        if(native_eye<2) {
+            const bool was_ready=uevr_stock_bootstrap::ready();
+            const auto [preferred_stream,min_publication]=uevr_stock_bootstrap::expected_eye(native_eye);
+            const auto id=xrfg::peek_dlss_motion_vector_identity(chain->session->d3d12_queue.Get(),
+                chain->create_info.width,chain->create_info.height,preferred_stream,min_publication);
+            if (id.stream) xrfg::foveated::report_stream_eye_exact(id.stream, static_cast<int>(native_eye));
+            uevr_stock_bootstrap::observe(native_eye,id);
+            if(!was_ready)for(auto handle:afr->eye_swapchain)if(auto eye_chain=find_swapchain(handle)) {
+                std::scoped_lock eye_lock(eye_chain->mutex);eye_chain->fsr_eye_identity={};
+            }
+        }
+    }
     if (!afr->active || afr->inside || !afr->layout) return;
     unsigned eye = 2;
     for (unsigned i = 0; i < 2; ++i) if (afr->eye_swapchain[i] == chain->handle) eye = i;
     if (eye > 1) return;
-    afr->captured_eye.reset();
+    afr->captured_eye.reset(); afr->reconstructed_eye = 2;
+    afr->frame_pose_valid = false; afr->source_guide.reset();
     Microsoft::WRL::ComPtr<ID3D12Resource> image;
+    unsigned index{};
     {
         std::scoped_lock chain_lock(chain->mutex);
         if (chain->acquired_indices.empty()) return;
-        const auto index = chain->acquired_indices.front();
-        if (index >= chain->enumerated_d3d12_images.size()) return;
-        image = chain->enumerated_d3d12_images[index];
+        index = chain->acquired_indices.front();
+        if (index < chain->enumerated_d3d12_images.size()) image = chain->enumerated_d3d12_images[index];
     }
-    if (!image) return;
     auto& session = *chain->session;
-    HRESULT hr;
-    {
-        std::scoped_lock gpu_lock(session.gpu_mutex);
-        hr = afr->renderer.capture_source(session.d3d12_device.Get(), session.d3d12_queue.Get(),
-            image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, eye);
-    }
-    if (FAILED(hr)) {
-        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, hr, 1406, eye, 0);
+    const auto captured = uevr_afr_capture_source(session, *afr, chain->handle, eye, index, image.Get());
+    if (FAILED(captured.result)) {
+        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, captured.result, 1406, eye, 0);
         return;
     }
     afr->captured_eye = eye;
-    // Both eyes of this frame are built now, while UEVR still owns the image:
-    // the other eye into its own swapchain, this eye relocated in place.
-    afr->reconstructed_eye = uevr_afr_reconstruct(session, *afr, eye, image.Get()) ? eye : 2;
+    afr->reconstructed_eye = uevr_afr_reconstruct(session, *afr, captured) ? eye : 2;
+}
+
+// Use verified game-camera movement for the held eye, otherwise retain the
+// half-step that smooths stick turns. HMD motion is relocated separately.
+// Keep this policy separate from GPU reconstruction for regression coverage.
+double uevr_afr_stick_yaw(const SessionState& session, UevrAfrOsrState& afr,
+    const xrfg::UevrEyeCamera& camera, bool relocated, double& carried, double slot_yaw = 0,
+    double pair_turn = 0) noexcept {
+    const double base_yaw = camera.base_rotation[1];
+    const bool hybrid = session.menu_enabled && session.hybrid_requested &&
+        session.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr && session.nvidia_options.rife_model < 0;
+    afr.game_yaw_status = camera.game_yaw_valid ? 1 : 0;
+    afr.game_yaw_delta = 0;
+    if (afr.eye_releases == 0) {
+        const double step = afr.pair_yaw_valid ? xrfg::uevr_wrap_degrees(base_yaw - afr.pair_yaw) : 0;
+        // UE yaw turns right; the OpenXR yaw turns left.
+        const double head_yaw = camera.xr_valid ? -xrfg::uevr_xr_yaw_degrees(camera.xr_eyes[0].orientation) : 0;
+        const double added_yaw = xrfg::uevr_wrap_degrees(camera.rotation[1] - base_yaw);
+        double stick = step;
+        if (camera.xr_valid && afr.pair_head_valid) {
+            const double head_step = xrfg::uevr_wrap_degrees(head_yaw - afr.pair_head_yaw);
+            const double added_step = xrfg::uevr_wrap_degrees(added_yaw - afr.pair_added_yaw);
+            stick = xrfg::uevr_stick_yaw_step(step, head_step, added_step);
+            carried = step - stick;
+            // Distinguish games where UEVR adds HMD yaw on top of base_yaw
+            // (so PlayerCameraManager yaw is head-independent) from HMD-aiming
+            // profiles where the engine camera carries HMD rotation itself.
+            if (std::abs(head_step) >= 0.05) {
+                if (std::abs(carried) < 0.05 && head_step * added_step > 0 &&
+                    std::abs(added_step) >= 0.5 * std::abs(head_step)) {
+                    afr.game_yaw_head_independent_checks =
+                        std::min(3U, afr.game_yaw_head_independent_checks + 1);
+                } else if (std::abs(carried) >= 0.15 ||
+                    (std::abs(head_step) >= 0.15 &&
+                     (head_step * added_step <= 0 || std::abs(added_step) < 0.35 * std::abs(head_step)))) {
+                    afr.game_yaw_head_independent_checks = 0;
+                }
+            }
+        } else if (!camera.xr_valid) {
+            afr.game_yaw_head_independent_checks = 0;
+        }
+        afr.pair_yaw_step = std::abs(stick) < 30 ? stick : 0;
+        afr.pair_yaw = base_yaw;
+        afr.pair_yaw_valid = true;
+        afr.pair_head_yaw = head_yaw;
+        afr.pair_added_yaw = added_yaw;
+        afr.pair_head_valid = camera.xr_valid;
+        afr.pair_game_valid = hybrid && camera.game_yaw_valid && camera.game_camera && camera.game_frame;
+        if (afr.pair_game_valid) {
+            const double offset = xrfg::uevr_wrap_degrees(base_yaw - camera.game_yaw);
+            if (afr.game_camera != camera.game_camera) afr.game_yaw_head_independent_checks = 0;
+            if (afr.game_camera == camera.game_camera && afr.game_yaw_matches &&
+                std::abs(xrfg::uevr_wrap_degrees(offset - afr.game_yaw_offset)) < .25)
+                afr.game_yaw_matches = std::min(3U, afr.game_yaw_matches + 1);
+            else { afr.game_yaw_matches = 1; afr.game_yaw_motion_checks = 0; }
+            afr.game_yaw_offset = offset; afr.game_camera = camera.game_camera;
+            afr.pair_game_yaw = camera.game_yaw; afr.pair_game_frame = camera.game_frame;
+            afr.pair_slot_yaw = slot_yaw;
+        } else { afr.game_yaw_matches = afr.game_yaw_motion_checks = afr.game_yaw_head_independent_checks = 0; }
+    } else if (afr.pair_yaw_valid && std::abs(xrfg::uevr_wrap_degrees(base_yaw - afr.pair_yaw)) < 1e-3 && relocated) {
+        const double predicted = afr.pair_yaw_step * .5;
+        const double slot_delta = std::abs(xrfg::uevr_wrap_degrees(slot_yaw - afr.pair_slot_yaw));
+        const bool head_quiet = slot_delta < .05;
+        const bool head_independent = camera.xr_valid &&
+            afr.game_yaw_head_independent_checks >= 2 && pair_turn <= .08 && slot_delta < 15.0;
+        if (head_independent) afr.game_yaw_status |= 8;
+        if (hybrid && afr.pair_game_valid && camera.game_yaw_valid && afr.game_yaw_matches >= 2 &&
+            camera.game_camera == afr.game_camera && camera.game_frame > afr.pair_game_frame &&
+            (head_quiet || head_independent)) {
+            const double observed = xrfg::uevr_wrap_degrees(camera.game_yaw - afr.pair_game_yaw);
+            afr.game_yaw_delta = observed; afr.game_yaw_status |= 2;
+            // A stale pair-held cache must never disable smooth turning.
+            // First prove that this source advances on moving second frames.
+            if (std::abs(predicted) > .1 && observed * predicted > 0 &&
+                std::abs(observed - predicted) < .25 + .25 * std::abs(predicted))
+                afr.game_yaw_motion_checks = std::min(2U, afr.game_yaw_motion_checks + 1);
+            if (std::abs(observed) >= 30) afr.game_yaw_motion_checks = 0;
+            if (afr.game_yaw_motion_checks >= 2) {
+                afr.game_yaw_status |= 4;
+                return observed;
+            }
+        }
+        return afr.pair_yaw_step * 0.5;
+    }
+    return 0;
 }
 
 // Reconstructs the other eye from the eye just released and writes it into
 // the other eye's swapchain. Locked by the caller.
-bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned source_eye,
-    ID3D12Resource* same_image) {
+bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, const UevrAfrSource& captured) {
+    const unsigned source_eye = captured.eye;
+    const auto same_image = captured.application_image.Get();
     const unsigned destination_eye = 1 - source_eye;
     const auto refuse = [&](std::uint32_t reason, std::uint64_t detail = 0) {
         ++afr.refusals;
+        uevr_afr_source_gap(afr);
+        afr.frame_pose_valid = false;
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
             static_cast<std::int64_t>(reason), 1404, source_eye, detail);
         return false;
     };
+    if (source_eye > 1 || captured.swapchain != afr.eye_swapchain[source_eye] ||
+        captured.generation != afr.source_generation || !afr.renderer.source_matches(captured.pixels) ||
+        captured.pixels.serial <= afr.used_source_serial[source_eye]) return refuse(11, captured.pixels.serial);
+    afr.used_source_serial[source_eye] = captured.pixels.serial;
     const auto destination = find_swapchain(afr.eye_swapchain[destination_eye]);
     const auto source = find_swapchain(afr.eye_swapchain[source_eye]);
     if (!destination || !source) return refuse(1);
     if (destination->create_info.width != source->create_info.width ||
         destination->create_info.height != source->create_info.height) return refuse(2);
 
-    // This frame's DLSS depth and vectors: the newest evaluation, which must
-    // be newer than the one the previous eye used.
-    const auto set = xrfg::resolve_dlss_motion_vectors(1, session.d3d12_queue.Get());
-    const auto guide = set && set->eye_count ? set->eyes[0] : nullptr;
+    if(!uevr_stock_bootstrap_ready())return refuse(12);
+    const auto& guide = captured.guide;
     if (!guide) return refuse(3);
-    if (guide->publication <= afr.last_publication) return refuse(4, guide->publication);
-
-    // The eye's world camera from UEVR, and the units of its world.
+    if (!captured.fresh_guide) return refuse(4, guide->publication);
     const auto now = GetTickCount64();
-    std::optional<xrfg::UevrEyeCamera> camera;
-    // The eye the released image was rendered from, by where UEVR placed its
-    // viewpoint; it decides the baseline. The swapchain index keys the history.
-    unsigned physical_source = afr.last_physical < 2 ? 1 - afr.last_physical : source_eye;
-    std::size_t queued_before{};
-    std::int64_t front_offset_us{INT32_MIN};
-    // The pose query for this pair's own display time (UEVR's xrWaitFrame):
-    // the one this pair's eyes were rendered with when the camera carries none.
-    std::optional<std::pair<std::int64_t, std::array<XrPosef, 2>>> pair_pose;
-    xrfg::UevrXrPose newest_xr{};
-    std::int64_t newest_xr_time{};
-    {
-        auto& feed = uevr_camera_feed();
-        std::scoped_lock feed_lock(feed.mutex);
-        newest_xr = feed.last_xr[0];
-        newest_xr_time = feed.last_xr_time;
-        queued_before = feed.queue.size();
-        if (const auto* front = feed.queue.front()) front_offset_us = front->xr_valid
-            ? (front->xr_time - afr.application_display_time) / 1000 : INT32_MIN;
-        // The view of the eye this swapchain shows. In Dead Island 2 every
-        // release's view had this eye while the pairing held (3,500 of 3,500).
-        if (auto taken = feed.queue.take_eye(source_eye, now, 200)) {
-            camera = taken->camera;
-            if (taken->eye < 2) physical_source = taken->eye;
-        }
-        for (const auto& located : feed.located) {
-            if (!located.time) continue;
-            const auto distance = std::llabs(located.time - afr.application_display_time);
-            if (!pair_pose || distance < std::llabs(pair_pose->first - afr.application_display_time))
-                pair_pose = std::make_pair(located.time, located.poses);
-        }
+    const auto& camera = captured.camera;
+    const unsigned physical_source = captured.physical_eye;
+    const auto& pair_pose = captured.pair_pose;
+    const auto& newest_xr = captured.newest_xr;
+    const auto newest_xr_time = captured.newest_xr_time;
+    if (session.independent_pacing && session.private_runtime && (!camera || !camera->xr_valid)) {
+        afr.reset_pending = true;
+        return refuse(9, camera ? camera->sequence : 0);
     }
-    afr.last_physical = physical_source;
-    // 1409: result = released eye | physical eye << 8; a = stage; b = camera sequence (0 none);
-    // c = views queued before taking << 32 | (pose time of the oldest queued
-    // view - this frame's display time, microseconds, int32).
-    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye | (physical_source << 8), 1409,
-        camera ? camera->sequence : 0,
-        (static_cast<std::uint64_t>(queued_before) << 32) | static_cast<std::uint32_t>(static_cast<std::int32_t>(front_offset_us)));
     const auto settings = uevr_mod_settings();
     const float world_to_meters = camera && camera->world_to_meters > 0 ? camera->world_to_meters : 100.0F;
     const float units = world_to_meters * settings.world_scale;
@@ -682,13 +1355,12 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
     XrTime slot_time = afr.application_display_time;
     bool snapped = false;
     if (session.private_runtime && afr.display_period > 0 && slot_time) {
-        const XrTime last = session.private_runtime->last_native_display_time();
-        if (last > 0) {
-            const double periods = static_cast<double>(slot_time - last) / static_cast<double>(afr.display_period);
-            const auto k = static_cast<std::int64_t>(std::floor(periods + kUevrSlotSnapBias + 0.5));
-            const XrTime grid = last + k * afr.display_period;
-            if (k >= 1 && std::llabs(grid - slot_time) <= afr.display_period) { slot_time = grid; snapped = true; }
-        }
+        const auto anchor = session.private_runtime->native_slot_anchor();
+        const auto [snapped_time, did_snap] = xrfg::uevr_snap_osr_slot_time(
+            slot_time, anchor.last_display_time, afr.display_period,
+            anchor.pending, anchor.last_delivered_time, session.independent_pacing, kUevrSlotSnapBias);
+        slot_time = snapped_time;
+        snapped = did_snap;
     }
     if (camera && camera->xr_valid && afr.space != XR_NULL_HANDLE && slot_time &&
         session.dispatch && session.dispatch->locate_views) {
@@ -709,6 +1381,10 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
         }
     }
     const auto& submitted = relocated ? slot : poses;
+    if (session.independent_pacing && session.private_runtime && !relocated) {
+        afr.reset_pending = true;
+        return refuse(10, static_cast<std::uint64_t>(pose_time));
+    }
     // 1408: result = source eye | pose source << 8 (0 last submitted, 1 the
     // query nearest this pair's display time, 2 the camera's own query, 3 the
     // slot pose both eyes are relocated to, 4 the same snapped to the native
@@ -738,6 +1414,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
         uevr_xr_pose(slot[physical_source]), units);
 
     xrfg::UevrOsrFrame frame{};
+    frame.source = captured.pixels;
     frame.guide = guide.get();
     frame.source_eye = source_eye;
     // Whole images: the field of each eye's image, from its submitted field and rectangle.
@@ -772,46 +1449,17 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
     frame.destination_view_to_world = xrfg::uevr_multiply(eye_to_eye, frame.source_view_to_world);
     frame.same_view_to_world = xrfg::uevr_multiply(eye_to_same, frame.source_view_to_world);
     frame.relocate_same = relocated && same_image != nullptr;
-    // UEVR holds the engine rotation for the pair (calculate_stereo_view_offset,
-    // m_last_afr_rotation): a stick turn advances only on the pair's first
-    // frame. At a steady turn the second frame lies halfway, so both its eyes
-    // are turned by half the last pair's yaw step, in place, when its engine
-    // yaw is indeed the held one. Yaw only; the engine's pitch and roll are
-    // rare on a stick and the HMD's are per frame already. Only the stick's
-    // share of the step: where the engine camera follows the head (Atomic
-    // Heart), its step is the head's turn, which the slot pose already has;
-    // turned by half of it again, every second frame overshot while the head
-    // turned and the view doubled.
+    frame.publish_guides = session.menu_enabled && !session.afw_only;
+    // Head relocation and pair-world alignment remain independent of stick prediction.
     double extra_yaw = 0;
     double carried = 0;
+    if (camera && !session.menu_enabled && !frame.reset && frame.relocate_same) {
+        frame.followed_vertical_step = afr.followed_jump.observe(*camera);
+    } else {
+        afr.followed_jump = {};
+    }
+    if (frame.reset || !camera || session.menu_enabled) afr.held_camera = {};
     if (camera) {
-        const double base_yaw = camera->base_rotation[1];
-        if (afr.eye_releases == 0) {
-            const double step = afr.pair_yaw_valid ? xrfg::uevr_wrap_degrees(base_yaw - afr.pair_yaw) : 0;
-            // UE yaw turns right; the OpenXR yaw turns left.
-            const double head_yaw = camera->xr_valid ? -xrfg::uevr_xr_yaw_degrees(camera->xr_eyes[0].orientation) : 0;
-            const double added_yaw = xrfg::uevr_wrap_degrees(camera->rotation[1] - base_yaw);
-            double stick = step;
-            if (camera->xr_valid && afr.pair_head_valid) {
-                const double head_step = xrfg::uevr_wrap_degrees(head_yaw - afr.pair_head_yaw);
-                const double added_step = xrfg::uevr_wrap_degrees(added_yaw - afr.pair_added_yaw);
-                stick = xrfg::uevr_stick_yaw_step(step, head_step, added_step);
-                carried = step - stick;
-            }
-            afr.pair_yaw_step = std::abs(stick) < 30 ? stick : 0;
-            afr.pair_yaw = base_yaw;
-            afr.pair_yaw_valid = true;
-            afr.pair_head_yaw = head_yaw;
-            afr.pair_added_yaw = added_yaw;
-            afr.pair_head_valid = camera->xr_valid;
-        } else if (afr.pair_yaw_valid && std::abs(xrfg::uevr_wrap_degrees(base_yaw - afr.pair_yaw)) < 1e-3 && relocated) {
-            extra_yaw = afr.pair_yaw_step * 0.5;
-        }
-        if (extra_yaw != 0) {
-            frame.destination_view_to_world = xrfg::uevr_yaw_about_up(frame.destination_view_to_world, extra_yaw);
-            frame.same_view_to_world = xrfg::uevr_yaw_about_up(frame.same_view_to_world, extra_yaw);
-            frame.destination_engine_to_world = xrfg::uevr_yaw_about_up(frame.destination_engine_to_world, extra_yaw);
-        }
         // Both frames of a pair are rendered for one head pose and should sit
         // on one world: the second frame's camera where the first frame's
         // would be from its eye. In Atomic Heart (aim from a controller, the
@@ -819,9 +1467,11 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
         // frame only and the second keeps the engine's, 1-1.3 deg behind
         // while turning (r40 log); every frame of OSR shows both eyes from
         // one source, so the view alternated and doubled sideways (F8: 20-52
-        // px back on each second frame). Turned onto the first frame's world
-        // here; where both agree (Dead Island 2) the turn is nil.
+        // px back on each second frame). Computed before uevr_afr_stick_yaw so
+        // head-independent game_yaw checks see pair_turn, and applied after.
         double pair_turn = 0, pair_turn_yaw = 0;
+        xrfg::UevrTurn pair_turn_matrix{};
+        bool apply_pair_turn = false;
         if (afr.eye_releases == 0) {
             afr.pair_view = frame.source_view_to_world;
             afr.pair_pose = uevr_xr_pose(poses[physical_source]);
@@ -830,13 +1480,26 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
         } else if (afr.pair_view_valid && camera->xr_valid && camera->xr_time == afr.pair_pose_time && !frame.reset) {
             const auto expected = xrfg::uevr_multiply(
                 xrfg::uevr_eye_to_eye(uevr_xr_pose(poses[physical_source]), afr.pair_pose, units), frame.source_view_to_world);
-            const auto turn = xrfg::uevr_turn_between(expected, afr.pair_view);
-            pair_turn = xrfg::uevr_turn_degrees(turn);
-            pair_turn_yaw = xrfg::uevr_turn_yaw_degrees(turn);
-            if (pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees) {
-                frame.destination_view_to_world = xrfg::uevr_turn_in_place(frame.destination_view_to_world, turn);
-                frame.same_view_to_world = xrfg::uevr_turn_in_place(frame.same_view_to_world, turn);
-            }
+            pair_turn_matrix = xrfg::uevr_turn_between(expected, afr.pair_view);
+            pair_turn = xrfg::uevr_turn_degrees(pair_turn_matrix);
+            pair_turn_yaw = xrfg::uevr_turn_yaw_degrees(pair_turn_matrix);
+            apply_pair_turn = pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees;
+        }
+        const double base_yaw = camera->base_rotation[1];
+        extra_yaw = uevr_afr_stick_yaw(session, afr, *camera, relocated, carried,
+            xrfg::uevr_xr_yaw_degrees(uevr_xr_pose(slot[0]).orientation), pair_turn);
+        std::optional<xrfg::UevrHeldCamera::Correction> measured;
+        if (!session.menu_enabled && !frame.reset)
+            measured = afr.held_camera.observe(*camera, afr.eye_releases == 0, frame.relocate_same,
+                uevr_xr_pose(slot[0]), settings.decoupled_pitch);
+        if (!measured && extra_yaw != 0) {
+            frame.destination_view_to_world = xrfg::uevr_yaw_about_up(frame.destination_view_to_world, extra_yaw);
+            frame.same_view_to_world = xrfg::uevr_yaw_about_up(frame.same_view_to_world, extra_yaw);
+            frame.destination_engine_to_world = xrfg::uevr_yaw_about_up(frame.destination_engine_to_world, extra_yaw);
+        }
+        if (apply_pair_turn) {
+            frame.destination_view_to_world = xrfg::uevr_turn_in_place(frame.destination_view_to_world, pair_turn_matrix);
+            frame.same_view_to_world = xrfg::uevr_turn_in_place(frame.same_view_to_world, pair_turn_matrix);
         }
         if (afr.eye_releases != 0) {
             // 1417: the pair's second frame. result = source eye; b = float
@@ -845,16 +1508,65 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
             const auto bits = [](float v) { std::uint32_t b{}; std::memcpy(&b, &v, sizeof(b)); return static_cast<std::uint64_t>(b); };
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1417,
                 (bits(static_cast<float>(pair_turn)) << 32) | bits(static_cast<float>(pair_turn_yaw)),
-                pair_turn > 0.01 && pair_turn < kUevrPairTurnLimitDegrees ? 1 : 0);
+                apply_pair_turn ? 1 : 0);
         }
         // 1413: result = source eye; b = float bits of the last pair's stick
         // yaw step << 32 | float bits of the yaw added to this frame;
         // c = float bits of the share of the engine's step the head carried
         // (pair's first frame, else 0) << 32 | float bits of this view's engine yaw.
         const auto bits = [](float v) { std::uint32_t b{}; std::memcpy(&b, &v, sizeof(b)); return static_cast<std::uint64_t>(b); };
+        if (measured) {
+            if (measured->axes & 2u) extra_yaw = measured->yaw;
+            const auto turn = [&](const xrfg::UevrMatrix& view) {
+                return xrfg::uevr_apply_game_turn(view, frame.source_engine_to_world,
+                    measured->pitch, extra_yaw, camera->base_rotation);
+            };
+            // Correct the common display view after pair alignment. The input
+            // camera continues to describe exactly what the game rendered.
+            frame.destination_view_to_world = turn(frame.destination_view_to_world);
+            frame.same_view_to_world = turn(frame.same_view_to_world);
+            frame.destination_engine_to_world = turn(frame.destination_engine_to_world);
+        }
+        // 1426: source mask and axes, applied UE pitch/yaw, viewport frame.
+        if (!session.menu_enabled) {
+            const auto code = measured ? (measured->source | (measured->axes << 4)) : 0;
+            const auto applied = (bits(static_cast<float>(measured ? measured->pitch : 0)) << 32) |
+                bits(static_cast<float>(extra_yaw));
+            if (afr.eye_releases != 0)
+                xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
+                    code, 1426, applied, camera->game_frame);
+            if (xrfg::two_frame_capture_images_active()) {
+                const auto time = static_cast<std::uint64_t>(afr.application_display_time);
+                xrfg::two_frame_capture_timeline("uevr_held_camera", code | (afr.eye_releases != 0 ? 256u : 0u),
+                    guide->publication, time, applied);
+                xrfg::two_frame_capture_timeline("uevr_game_rotation", camera->game_rotation_valid,
+                    camera->game_frame, time, (bits(static_cast<float>(camera->game_rotation[0])) << 32) |
+                    bits(static_cast<float>(camera->game_rotation[1])));
+                if (camera->orbit_target_valid) {
+                    const auto relative = [&](unsigned i) { return bits(static_cast<float>(
+                        camera->orbit_target[i] - camera->base_location[i])); };
+                    xrfg::two_frame_capture_timeline("uevr_camera_to_pawn", relative(2), camera->game_frame,
+                        time, (relative(0) << 32) | relative(1));
+                    const auto position = [&](unsigned i) { return bits(static_cast<float>(
+                        camera->base_location[i] - afr.origin[i])); };
+                    xrfg::two_frame_capture_timeline("uevr_game_camera_position", position(2), camera->game_frame,
+                        time, (position(0) << 32) | position(1));
+                    // 0 unavailable, 1 grounded, 2 falling. The position and
+                    // camera-to-pawn rows are in the same Unreal world axes.
+                    const unsigned mode = camera->pawn_airborne ? (*camera->pawn_airborne ? 2u : 1u) : 0u;
+                    xrfg::two_frame_capture_timeline("uevr_pawn_airborne", mode, camera->game_frame,
+                        time, bits(camera->world_to_meters));
+                }
+            }
+        }
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1413,
             (bits(static_cast<float>(afr.pair_yaw_step)) << 32) | bits(static_cast<float>(extra_yaw)),
             (bits(static_cast<float>(carried)) << 32) | bits(static_cast<float>(base_yaw)));
+        // 1422: raw game yaw | measured held-frame delta as float bits;
+        // c = frame serial << 8 | valid(1), matched(2), measured yaw used(4), head-independent(8).
+        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage, source_eye, 1422,
+            (bits(static_cast<float>(camera->game_yaw)) << 32) | bits(static_cast<float>(afr.game_yaw_delta)),
+            (camera->game_frame << 8) | afr.game_yaw_status);
     }
     frame.history_motion = settings.ghosting_fix;
     const auto afw = xrfg::embedded::afw_snapshot().desired;
@@ -868,7 +1580,7 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
     // calls so its history and bookkeeping see it like any release.
     XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     std::uint32_t index{};
-    std::optional<UevrInsideScope> inside(std::in_place, afr.inside);
+    std::optional<UevrInsideScope> inside(std::in_place, afr.inside, afr.inside_flag);
     XrResult xr = layer_acquire_swapchain_image_impl(destination->handle, &acquire, &index);
     if (XR_FAILED(xr)) return refuse(5, static_cast<std::uint64_t>(xr));
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -886,13 +1598,17 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
             image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, same_image, D3D12_RESOURCE_STATE_RENDER_TARGET);
         // F8: the same stage names as Luke Ross OSR, so the same tools read them.
         if (SUCCEEDED(result.result) && xrfg::two_frame_capture_images_active()) {
-            const auto capture = [&](const char* stage, ID3D12Resource* resource, unsigned eye) {
+            xrfg::two_frame_capture_timeline("uevr_followed_vertical",
+                unsigned(frame.followed_vertical_step) | (unsigned(result.followed_motion_bound) << 1),
+                guide->publication, static_cast<std::uint64_t>(afr.application_display_time), guide->previous_serial);
+            xrfg::TwoFrameImageInfo publication{};
+            publication.stream = guide->stream;
+            publication.capture_serial = guide->publication;
+            publication.display_time = static_cast<std::uint64_t>(afr.application_display_time);
+            const auto capture = [&](const char* stage, ID3D12Resource* resource, unsigned eye,
+                xrfg::TwoFrameImageInfo info) {
                 if (!resource) return;
-                xrfg::TwoFrameImageInfo info{};
                 info.stage = stage;
-                info.stream = guide->stream;
-                info.capture_serial = guide->publication;
-                info.display_time = static_cast<std::uint64_t>(afr.application_display_time);
                 info.eye = static_cast<std::int32_t>(eye);
                 const auto desc = resource->GetDesc();
                 info.width = static_cast<std::uint32_t>(desc.Width);
@@ -900,13 +1616,41 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
                 static_cast<void>(xrfg::two_frame_capture_record_queue(info, session.d3d12_device.Get(),
                     session.d3d12_queue.Get(), resource, D3D12_RESOURCE_STATE_COMMON));
             };
-            capture("afw_source_color", afr.renderer.source_image(source_eye), source_eye);
-            capture("afw_generated_eye", afr.renderer.output(), destination_eye);
-            if (result.same_rendered) capture("osr_relocated_eye", afr.renderer.same_output(), source_eye);
+            capture("afw_source_color", afr.renderer.source_image(source_eye), source_eye, publication);
+            capture("afw_generated_eye", afr.renderer.output(), destination_eye, publication);
+            if (result.same_rendered) capture("osr_relocated_eye", afr.renderer.same_output(), source_eye, publication);
+            const auto prior = afr.renderer.previous_native_peer(source_eye, guide->publication);
+            if (prior.image && xrfg::two_frame_capture_claim_uevr_history()) {
+                xrfg::TwoFrameImageInfo reference{};
+                reference.stream = prior.stream;
+                reference.capture_serial = prior.publication;
+                capture("osr_previous_native_eye", prior.image, destination_eye, reference);
+            }
         }
+    }
+    {
+        std::scoped_lock nr_lock(afr.nr_guide_mutex);
+        afr.nr_guide_swapchain = destination->handle;
+        afr.nr_guide_forbid_raw_fallback = true;
+        afr.nr_guide = (result.guides[destination_eye] && result.guides[destination_eye]->eye_count >= 1)
+            ? result.guides[destination_eye]->eyes[0] : nullptr;
     }
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     const XrResult released = XR_SUCCEEDED(xr) ? layer_release_swapchain_image_impl(destination->handle, &release) : xr;
+    {
+        std::scoped_lock nr_lock(afr.nr_guide_mutex);
+        if (XR_SUCCEEDED(released) && SUCCEEDED(result.result) &&
+            result.guides[source_eye] && result.guides[source_eye]->eye_count >= 1 &&
+            result.guides[source_eye]->eyes[0]) {
+            afr.nr_guide_swapchain = captured.swapchain;
+            afr.nr_guide_forbid_raw_fallback = false;
+            afr.nr_guide = result.guides[source_eye]->eyes[0];
+        } else {
+            afr.nr_guide_swapchain = XR_NULL_HANDLE;
+            afr.nr_guide_forbid_raw_fallback = false;
+            afr.nr_guide.reset();
+        }
+    }
     // The release bound the newest DLSS evaluation to the reconstructed eye:
     // this frame's, the real eye's own; frame generation then saw one
     // evaluation for both eyes and DLSS-G refused every frame (generation
@@ -951,13 +1695,14 @@ bool uevr_afr_reconstruct(SessionState& session, UevrAfrOsrState& afr, unsigned 
     if (XR_FAILED(xr) || !image) return refuse(6, static_cast<std::uint64_t>(xr));
     if (XR_FAILED(released)) return refuse(7, static_cast<std::uint64_t>(released));
     if (FAILED(result.result)) return refuse(8, result.reason);
-    afr.last_publication = guide->publication;
     afr.frame_pose = submitted;
     afr.frame_pose_valid = true;
     afr.frame_time = relocated ? slot_time : 0;
     afr.reset_pending = false;
     afr.reconstructed_at = now;
     ++afr.reconstructions;
+    if (xrfg::two_frame_capture_images_active())
+        xrfg::two_frame_capture_mark_afw_evaluation();
     // The tray and the headset meter show OSR running as for Luke Ross.
     xrfg::embedded::report_osr_configuration(2, result.lower_quality);
     xrfg::embedded::report_afw_evaluation(guide->publication, source_eye, guide->motion_width,
@@ -1012,9 +1757,11 @@ void uevr_afr_insert_frame(SessionState& session, UevrAfrOsrState& afr) {
     bool presenter_was_active{};
     {std::scoped_lock presenter_lock(session.presenter_mutex);
      presenter_was_active = session.presenter_active && !session.presenter_stop_requested;}
-    std::optional<UevrInsideScope> inside(std::in_place, afr.inside);
-    // The runtime reprojects the frame from the pose it was relocated for.
-    if (session.private_runtime && afr.frame_time) session.private_runtime->set_next_end_content_time(afr.frame_time);
+    std::optional<UevrInsideScope> inside(std::in_place, afr.inside, afr.inside_flag);
+    // In OSR-only direct submission the runtime reprojects from the relocated
+    // pose; skip when frame generation's presenter submits asynchronously.
+    if (afr.frame_time && uevr_afr_uses_direct_content_time(session))
+        session.private_runtime->set_next_end_content_time(afr.frame_time);
     const XrResult ended = layer_end_frame_impl(session.handle, &end);
     XrResult waited = XR_ERROR_CALL_ORDER_INVALID, begun = XR_ERROR_CALL_ORDER_INVALID;
     XrFrameState state{XR_TYPE_FRAME_STATE};
@@ -1068,13 +1815,22 @@ void uevr_afr_after_release(const std::shared_ptr<SwapchainState>& chain, XrResu
     const bool reconstructed = afr->reconstructed_eye == eye;
     afr->reconstructed_eye = 2;
     afr->captured_eye.reset();
+    {
+        std::scoped_lock nr_lock(afr->nr_guide_mutex);
+        if (afr->nr_guide_swapchain == chain->handle) {
+            afr->nr_guide_swapchain = XR_NULL_HANDLE;
+            afr->nr_guide_forbid_raw_fallback = false;
+            afr->nr_guide.reset();
+        }
+    }
     if (reconstructed && afr->source_guide && XR_SUCCEEDED(release_result)) {
         std::scoped_lock chain_lock(chain->mutex);
         chain->last_released_motion_vectors = afr->source_guide;
     }
     afr->source_guide.reset();
     const bool first_eye = afr->eye_releases++ == 0;
-    if (XR_FAILED(release_result)) return;
+    if (reconstructed) afr->pair_reconstructed = true;
+    if (XR_FAILED(release_result)) { uevr_afr_source_gap(*afr); return; }
     // Only a pair whose first eye was completed gets a frame of its own;
     // otherwise UEVR's frame goes out as UEVR made it.
     if (reconstructed && first_eye && session.application_frame_in_progress) uevr_afr_insert_frame(session, *afr);

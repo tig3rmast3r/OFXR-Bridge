@@ -24,6 +24,37 @@ static_assert(xrfg::flow_input_flags(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, corrected)
 static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM, corrected) == 0);
 static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R16G16B16A16_FLOAT, corrected) == 0);
 
+// Serial legacy NVIDIA 0.2.1 retains reference_linear and unenhanced input.
+static_assert(xrfg::flow_encoding_for_session(false, false, false) ==
+              D3D12OpticalFlowInputEncoding::reference_linear);
+static_assert(!xrfg::nvidia_enhanced_flow_input(false, false));
+static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                  xrfg::flow_encoding_for_session(false, false, false)) == 0);
+
+// Serial NVIDIA 0.3.0 / 0.2.13 gets perceptual_srgb and enhanced input.
+static_assert(xrfg::flow_encoding_for_session(false, false, true) ==
+              D3D12OpticalFlowInputEncoding::perceptual_srgb);
+static_assert(xrfg::nvidia_enhanced_flow_input(false, true));
+static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                  xrfg::flow_encoding_for_session(false, false, true)) == 2);
+
+// Independent Pacing NVIDIA maps to backend 1 internally, yet gets perceptual_srgb and enhanced input.
+static_assert(xrfg::flow_encoding_for_session(false, true, false) ==
+              D3D12OpticalFlowInputEncoding::perceptual_srgb);
+static_assert(xrfg::nvidia_enhanced_flow_input(true, false));
+static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                  xrfg::flow_encoding_for_session(false, true, false)) == 2);
+
+// FidelityFX (serial and Independent Pacing) gets perceptual_srgb for its SRGB dispatch.
+static_assert(xrfg::flow_encoding_for_session(true, false, false) ==
+              D3D12OpticalFlowInputEncoding::perceptual_srgb);
+static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                  xrfg::flow_encoding_for_session(true, false, false)) == 2);
+static_assert(xrfg::flow_encoding_for_session(true, true, false) ==
+              D3D12OpticalFlowInputEncoding::perceptual_srgb);
+static_assert(xrfg::flow_input_flags(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                  xrfg::flow_encoding_for_session(true, true, false)) == 2);
+
 void require(bool condition,const char* message) { if(!condition) throw std::runtime_error(message); }
 void checked(HRESULT result,const char* message) { require(SUCCEEDED(result),message); }
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* image,D3D12_RESOURCE_STATES before,

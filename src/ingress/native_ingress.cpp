@@ -148,7 +148,10 @@ HRESULT STDMETHODCALLTYPE create_queue(ID3D12Device* device,const D3D12_COMMAND_
 HRESULT STDMETHODCALLTYPE reset_command_list(ID3D12GraphicsCommandList* list,
     ID3D12CommandAllocator* allocator,ID3D12PipelineState* initial) {
     const auto result=hooks().reset(list,allocator,initial);
-    if(SUCCEEDED(result))report_dlss_motion_vector_reset(list);
+    if(SUCCEEDED(result)) {
+        report_dlss_motion_vector_reset(list);
+        neural_rendering::on_command_list_reset(list,initial);
+    }
     return result;
 }
 bool kcd() {
@@ -300,7 +303,9 @@ void install_device(ID3D12Device* input) noexcept {
     }
 }
 void observe_guide_list(ID3D12GraphicsCommandList* input) noexcept {
-    if(!input || has_reset_hook.load(std::memory_order_acquire))return;
+    if(!input)return;
+    neural_rendering::observe_command_list(input);
+    if(has_reset_hook.load(std::memory_order_acquire))return;
     const auto now=GetTickCount64();
     if(now<reset_hook_retry_at.load(std::memory_order_relaxed))return;
     try {
@@ -575,7 +580,10 @@ bool apply_camera(DlssMotionVectorPublication& g,ID3D12GraphicsCommandList* list
         g.camera_frame_token=packet.token;g.camera_frame_token_valid=true;
         g.camera_data_valid=g.camera_matrices_valid=true;++camera_accepted;return true;
     }
-    const auto c=streamline_camera::current(is_luke);if(!c.valid){++camera_rejected;return false;}
+    // Ordinary native games need the same exact-packet projection recovery as
+    // Luke: an unset scalar FOV must not discard otherwise validated camera
+    // geometry needed to place foveated periphery guides on the XR eye image.
+    const auto c=streamline_camera::current(true);if(!c.valid){++camera_rejected;return false;}
     g.camera_view_to_clip=c.projection;g.camera_clip_to_view=c.inverse;
     g.camera_position=c.position;g.camera_up=c.up;g.camera_right=c.right;g.camera_forward=c.forward;
     g.camera_near=c.near_z;g.camera_far=c.far_z;g.camera_fov_vertical=c.fov;
@@ -590,6 +598,7 @@ Statistics statistics() noexcept {
     return {luke_detected(),streamline_camera::hooked(),camera_accepted.load(),camera_rejected.load(),submissions.load()};
 }
 void record_native_camera_accepted() noexcept {++camera_accepted;}
+void record_native_camera_rejected() noexcept {++camera_rejected;}
 LukeContextDiagnostics luke_context_diagnostics() noexcept {
     auto& s=hooks();std::scoped_lock lock(s.mutex);
     return {has_luke_context.load(std::memory_order_acquire),bool(s.execute),bool(s.create_queue),

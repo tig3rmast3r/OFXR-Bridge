@@ -102,6 +102,7 @@ struct LauncherSettings {
     bool diagnostics{};
     bool overlay_enabled{true};
     FpsOverlayPosition overlay_position{FpsOverlayPosition::elliott_bottom};
+    int desktop_font_scale{100};
     // Global Configure keybinds preferences, in parse_hotkey's form. Framegen
     // retains the armed tray pause/resume registration; the other actions are
     // read live by the runtime. Empty, "off" or invalid values disable a key.
@@ -135,9 +136,66 @@ struct StatusInputs {
     std::string updated;  // ISO 8601 UTC, e.g. 2026-10-17T09:12:03.512Z
     bool session_present{};
     StatusSession session;
+    // Modern per-route configuration, supplied by the tray without a game.
+    // Zero retains the legacy LauncherSettings fallback for older callers.
+    std::uint32_t configured_multiplier{};
     LauncherSettings settings;
 };
 [[nodiscard]] std::string build_status_json(const StatusInputs& inputs);
+
+// Phase-locked 1.0 s schedule for status.json writes: advances on a fixed
+// monotonic 1000 ms grid so Windows timer quantization (15.625 ms ticks) and
+// MoveFileExW flush latency never accumulate into a ~1.1 s drift.
+struct StatusSchedule {
+    static constexpr std::int64_t kIntervalMs = 1000;
+    static constexpr unsigned kMinDelayMs = 10;
+    static constexpr unsigned kMaxDelayMs = 1100;
+    std::int64_t next_due_ms{};
+    bool active{};
+
+    void reset() noexcept {
+        next_due_ms = 0;
+        active = false;
+    }
+
+    // Anchor on `started_ms` after an immediate write and return the delay
+    // from `after_write_ms` until the next 1.0 s grid point.
+    [[nodiscard]] unsigned start(
+        std::int64_t started_ms, std::int64_t after_write_ms) noexcept {
+        active = true;
+        next_due_ms = started_ms + kIntervalMs;
+        if (after_write_ms >= next_due_ms) {
+            next_due_ms = after_write_ms + kIntervalMs;
+        }
+        return delay_until(after_write_ms);
+    }
+
+    // Advance the fixed 1000 ms grid for a tick firing at `fired_ms`, then
+    // return the delay from `after_write_ms` so write/flush latency is absorbed
+    // into the interval. If a full interval was missed (e.g. sleep/stall) or
+    // the write itself overran the next deadline, re-anchor without bursting.
+    [[nodiscard]] unsigned next_delay(
+        std::int64_t fired_ms, std::int64_t after_write_ms) noexcept {
+        if (!active) return start(fired_ms, after_write_ms);
+        if (fired_ms >= next_due_ms + kIntervalMs) {
+            next_due_ms = fired_ms + kIntervalMs;
+        } else {
+            next_due_ms += kIntervalMs;
+        }
+        if (after_write_ms >= next_due_ms) {
+            next_due_ms = after_write_ms + kIntervalMs;
+        }
+        return delay_until(after_write_ms);
+    }
+
+private:
+    [[nodiscard]] unsigned delay_until(std::int64_t now_ms) const noexcept {
+        const std::int64_t remaining = next_due_ms - now_ms;
+        if (remaining <= kMinDelayMs) return kMinDelayMs;
+        if (remaining > kMaxDelayMs) return kMaxDelayMs;
+        return static_cast<unsigned>(remaining);
+    }
+};
 
 // A key chord for RegisterHotKey: `modifiers` in its MOD_ALT (1),
 // MOD_CONTROL (2), MOD_SHIFT (4), MOD_WIN (8) bits and a virtual-key code.
@@ -172,6 +230,10 @@ Keybinds runtime_keybinds(const LauncherSettings& settings);
     std::uint32_t implementation_version);
 
 [[nodiscard]] std::string build_implicit_layer_manifest(
+    const std::filesystem::path& layer_dll,
+    std::uint32_t implementation_version);
+
+[[nodiscard]] std::string build_foveated_layer_manifest(
     const std::filesystem::path& layer_dll,
     std::uint32_t implementation_version);
 

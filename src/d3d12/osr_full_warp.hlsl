@@ -87,6 +87,27 @@ cbuffer Osr : register(b0) {
 static const uint TagStereo = 1u;
 static const uint TagHistory = 2u;
 static const uint TagMoved = 3u; // history the source eye should have seen: a surface that moved
+
+// Foveated OSR periphery flag (kOsrFullFlagFoveated = 1 << 21):
+// CurrentHistoryData[21] = (u0, v0, u1, v1) padded foveal UV bounds,
+// CurrentHistoryData[22] = (active, elliptical, 0, 0).
+static bool g_fovea_periphery = false;
+
+bool osr_outside_fovea(uint2 px) {
+    bool outside = false;
+    if ((Flags & 2097152u) != 0u) {
+        const float4 bounds = CurrentHistoryData[21];
+        const float4 meta = CurrentHistoryData[22];
+        if (meta.x >= 0.5) {
+            const float2 uv = (float2(px) + 0.5) / max(float2(ColorSize), float2(1.0, 1.0));
+            const float2 center = 0.5 * (bounds.xy + bounds.zw);
+            const float2 half_ext = max(0.5 * (bounds.zw - bounds.xy), float2(1.0e-4, 1.0e-4));
+            const float2 norm = (uv - center) / half_ext;
+            outside = (meta.y >= 0.5) ? (dot(norm, norm) > 1.0) : (max(abs(norm.x), abs(norm.y)) > 1.0);
+        }
+    }
+    return outside;
+}
 // Reversed depth puts the sky and the far plane at exactly 0, where the
 // inverse of an infinite projection has no finite point. A tiny far depth keeps
 // the maths finite (about 10^5 m with a 0.1 m near plane) and leaves a nonzero
@@ -123,49 +144,64 @@ groupshared uint SceneValid[64];
 groupshared uint SceneChanged[64];
 groupshared uint SceneSource[64];
 
-groupshared uint IntervalOne[64];
-groupshared uint IntervalTwo[64];
-// RDR2's original field can reference either retained eye. Classify once per
-// frame, using a fixed 576-sample colour vote, never a per-pixel interval mix.
-// Exact CPU history identities are a prerequisite; ambiguity disables motion.
+#define INTERVAL_CURRENT SourceColor
+#define INTERVAL_ADJACENT HistoryColor
+#define INTERVAL_SAME_EYE NativePreviousColor
+#include "motion_interval.hlsli"
+
+void LoadIntervalMotion(float2 uv, float2 motion_size,
+    out int2 texel, out float2 raw_motion, out bool valid) {
+    // The OSR classifier works in the cropped depth grid. The original
+    // motion resource still contains the full native image.
+    texel=int2(floor(uv*motion_size-SourceDejitter));
+    const int2 address=texel+int2(CurrentHistoryData[15].xy);
+    raw_motion=0;
+    uint width,height;
+    AdjacentMotion.GetDimensions(width,height);
+    valid=all(texel>=0) && all(texel<int2(DepthSize)) &&
+        all(address>=0) && all(address<int2(width,height));
+    if (valid) raw_motion=AdjacentMotion.Load(int3(address,0));
+}
+float LoadIntervalDepth(int2 texel) {
+    return SourceDepth.Load(int3(texel,0));
+}
+void StoreIntervalProbe(uint index, MotionIntervalProbe probe) {
+    // OSR keeps the GPU decision in SceneState for reconstruction and F8.
+}
+
 void classify_interval(uint lane) {
-    uint one=0,two=0;
-    if((Flags&4096u)!=0) {
-        uint aw,ah;AdjacentMotion.GetDimensions(aw,ah);
-        [loop] for(uint i=lane;i<576u;i+=64u) {
-            const float2 uv=.05+.9*(float2(i%32u,i/32u)+.5)/float2(32,18);
-            const int2 t=int2(floor(uv*DepthSize-SourceDejitter));
-            const int2 address=t+int2(CurrentHistoryData[15].xy);
-            if(any(address<0)||any(address>=int2(aw,ah)))continue;
-            const float2 raw=AdjacentMotion.Load(int3(address,0))*CurrentHistoryData[14].xy;
-            if(!all(isfinite(raw))||any(abs(raw)>4096))continue;
-            const float2 at=uv+raw/float2(DepthSize);
-            if(any(at<0)||any(at>=1))continue;
-            const float3 a=SourceColor.SampleLevel(LinearClamp,uv,0).rgb;
-            const float3 b=HistoryColor.SampleLevel(LinearClamp,at,0).rgb;
-            const float3 c=NativePreviousColor.SampleLevel(LinearClamp,at,0).rgb;
-            if(!all(isfinite(a))||!all(isfinite(b))||!all(isfinite(c)))continue;
-            const float e1=dot(abs(a-b),float3(1,1,1))/3;
-            const float e2=dot(abs(a-c),float3(1,1,1))/3;
-            one+=(e1<.15 && e1+.015<e2)?1u:0u;
-            two+=(e2<.15 && e2+.015<e1)?1u:0u;
-        }
+    const bool enabled=(Flags&4096u)!=0;
+    const bool camera_enabled=enabled && (Flags&131072u)!=0;
+    float2 scale=0;
+    float4x4 to_adjacent=0, to_same_eye=0;
+    if (enabled) scale=CurrentHistoryData[14].xy/float2(DepthSize);
+    if (camera_enabled) {
+        // The existing cropped OSR transforms multiply row vectors. Convert
+        // their rows for the classifier's column-vector convention.
+        to_adjacent=transpose(float4x4(CurrentHistoryData[0],CurrentHistoryData[1],
+            CurrentHistoryData[2],CurrentHistoryData[3]));
+        to_same_eye=transpose(float4x4(CurrentHistoryData[8],CurrentHistoryData[9],
+            CurrentHistoryData[10],CurrentHistoryData[11]));
     }
-    IntervalOne[lane]=one;IntervalTwo[lane]=two;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll] for(uint stride=32;stride>0;stride>>=1) {
-        if(lane<stride){IntervalOne[lane]+=IntervalOne[lane+stride];IntervalTwo[lane]+=IntervalTwo[lane+stride];}
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if(lane==0) {
-        SceneState[uint2(5,0)]=IntervalOne[0]>=32 && IntervalOne[0]>2*IntervalTwo[0]?1u:
-            (IntervalTwo[0]>=32 && IntervalTwo[0]>2*IntervalOne[0]?2u:0u);
+    const float4 whole=float4(0,0,1,1);
+    const MotionIntervalGeometry geometry={whole,whole,whole,float2(DepthSize),scale,float2(0,0)};
+    const MotionIntervalDecision result=ClassifyMotionInterval(lane,geometry,enabled,camera_enabled,
+        to_adjacent,to_same_eye,false);
+    if (lane==0) {
+        SceneState[uint2(5,0)]=result.interval;
         SceneState[uint2(6,0)]=(Flags&65536u)!=0?HistoryInterval.Load(int3(0,0,0)):0u;
         SceneState[uint2(7,0)]=asuint((Flags&32768u)!=0?CurrentHistoryData[20].x:.5);
+        SceneState[uint2(8,0)]=result.evidence;
     }
 }
 bool original_is_adjacent() {
     return CurrentHistoryData[15].z==1 && ((Flags&4096u)==0 || SceneState[uint2(5,0)]==1);
+}
+float2 original_colour_phase(float2 raster_phase) {
+    // Some original producers already remove projection jitter from motion.
+    // Their vectors map resolved colour centres directly; the raster phase
+    // still belongs in depth lookups, never in that colour displacement.
+    return (Flags&262144u)!=0 ? float2(0,0) : raster_phase;
 }
 
 // Only group zero participates. Reuse the clear dispatch, existing cameras,
@@ -284,7 +320,7 @@ float2 history_texel_now(int2 t, float z, out bool locked) {
     locked = z >= LockedDepth;
     if((Flags&2048u)!=0 && z>SkyDepth && SceneState[uint2(4,0)]!=0) {
         const float2 total=HistoryMotion.Load(int3(t,0))*MotionScale;
-        const float2 at=pos+total+SourceDejitter-HistoryDejitter;
+        const float2 at=pos+total+original_colour_phase(SourceDejitter-HistoryDejitter);
         const float4 scene_point=float4(pos.x/DepthSize.x*2-1,1-pos.y/DepthSize.y*2,z,1);
         const float4 world=mul(scene_point,BackwardHistory),peer=mul(scene_point,BackwardSource);
         if(all(isfinite(total))&&all(abs(total)<4096)&&all(isfinite(world))&&all(isfinite(peer))&&world.w>1e-8&&peer.w>1e-8&&all(at>=0)&&all(at<float2(DepthSize))) {
@@ -474,32 +510,38 @@ void OsrFullSplat(uint3 id : SV_DispatchThreadID) {
 // Cyberpunk F8s of 2026-11-01 12:05/12:17) where AFW keeps 1.00, and in
 // foliage the sharp/soft alternation between the eyes' frames is shimmer.
 float4 sample_sharp(Texture2D<float4> tex, float2 uv) {
-    const float2 size = float2(ColorSize);
-    const float2 position = uv * size;
-    const float2 centre1 = floor(position - 0.5) + 0.5;
-    const float2 f = position - centre1;
-    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    const float2 w3 = f * f * (-0.5 + 0.5 * f);
-    const float2 w12 = w1 + w2;
-    const float2 t0 = (centre1 - 1.0) / size;
-    const float2 t3 = (centre1 + 2.0) / size;
-    const float2 t12 = (centre1 + w2 / w12) / size;
-    float4 result = 0;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * w0.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * w12.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * w3.x * w0.y;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * w0.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * w12.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * w3.x * w12.y;
-    result += tex.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * w0.x * w3.y;
-    result += tex.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * w12.x * w3.y;
-    result += tex.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * w3.x * w3.y;
-    const int2 i0 = clamp(int2(centre1 - 0.5), int2(0, 0), int2(ColorSize) - 2);
-    const float4 a = tex.Load(int3(i0, 0)), b = tex.Load(int3(i0 + int2(1, 0), 0));
-    const float4 c = tex.Load(int3(i0 + int2(0, 1), 0)), d = tex.Load(int3(i0 + int2(1, 1), 0));
-    return clamp(result, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+    float4 out_color = 0;
+    [branch] if (g_fovea_periphery) {
+        out_color = tex.SampleLevel(LinearClamp, uv, 0);
+    } else {
+        const float2 size = float2(ColorSize);
+        const float2 position = uv * size;
+        const float2 centre1 = floor(position - 0.5) + 0.5;
+        const float2 f = position - centre1;
+        const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+        const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+        const float2 w3 = f * f * (-0.5 + 0.5 * f);
+        const float2 w12 = w1 + w2;
+        const float2 t0 = (centre1 - 1.0) / size;
+        const float2 t3 = (centre1 + 2.0) / size;
+        const float2 t12 = (centre1 + w2 / w12) / size;
+        float4 result = 0;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t0.y), 0) * w0.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t0.y), 0) * w12.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t0.y), 0) * w3.x * w0.y;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t12.y), 0) * w0.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t12.y), 0) * w12.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t12.y), 0) * w3.x * w12.y;
+        result += tex.SampleLevel(LinearClamp, float2(t0.x, t3.y), 0) * w0.x * w3.y;
+        result += tex.SampleLevel(LinearClamp, float2(t12.x, t3.y), 0) * w12.x * w3.y;
+        result += tex.SampleLevel(LinearClamp, float2(t3.x, t3.y), 0) * w3.x * w3.y;
+        const int2 i0 = clamp(int2(centre1 - 0.5), int2(0, 0), int2(ColorSize) - 2);
+        const float4 a = tex.Load(int3(i0, 0)), b = tex.Load(int3(i0 + int2(1, 0), 0));
+        const float4 c = tex.Load(int3(i0 + int2(0, 1), 0)), d = tex.Load(int3(i0 + int2(1, 1), 0));
+        out_color = clamp(result, min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
+    }
+    return out_color;
 }
 
 // Colour of the pixel under uv, unfiltered. The history is this eye's own
@@ -513,6 +555,35 @@ float4 sample_sharp(Texture2D<float4> tex, float2 uv) {
 float4 sample_nearest(Texture2D<float4> tex, float2 uv) {
     const int2 i = clamp(int2(floor(uv * float2(ColorSize))), int2(0, 0), int2(ColorSize) - 1);
     return tex.Load(int3(i, 0));
+}
+
+// Keep the nearest texel's finest detail, and move its blurred component to
+// the fractional sample position. Four bilinear quadrant means average to
+// the separable [1 2 1]/4 blur at the nearest texel. At its centre the
+// correction is zero. Clamp to the original footprint on both sides.
+float4 sample_surface_detail(Texture2D<float4> tex, float2 uv) {
+    const float2 size = float2(ColorSize);
+    const float2 pixel = uv * size;
+    const int2 nearest = int2(floor(pixel));
+    const int2 base = int2(floor(pixel - 0.5));
+    const int2 limit = int2(ColorSize) - 1;
+    const int2 lo = clamp(base, int2(0,0), limit);
+    const int2 hi = clamp(base + 1, int2(0,0), limit);
+    const float4 a = tex.Load(int3(lo, 0));
+    const float4 b = tex.Load(int3(hi.x, lo.y, 0));
+    const float4 c = tex.Load(int3(lo.x, hi.y, 0));
+    const float4 d = tex.Load(int3(hi, 0));
+    const float4 raw = nearest.y == base.y
+        ? (nearest.x == base.x ? a : b) : (nearest.x == base.x ? c : d);
+    const float2 corner = float2(nearest) / size;
+    const float4 q00 = tex.SampleLevel(LinearClamp, corner, 0);
+    const float4 q10 = tex.SampleLevel(LinearClamp, corner, 0, int2(1,0));
+    const float4 q01 = tex.SampleLevel(LinearClamp, corner, 0, int2(0,1));
+    const float4 q11 = tex.SampleLevel(LinearClamp, corner, 0, int2(1,1));
+    const float2 f = pixel - float2(nearest);
+    const float4 low = lerp(lerp(q00, q10, f.x), lerp(q01, q11, f.x), f.y);
+    const float4 detail = raw + (low - 0.25 * (q00 + q10 + q01 + q11));
+    return clamp(detail, min(min(a,b), min(c,d)), max(max(a,b), max(c,d)));
 }
 
 // Does the image hold, around continuous texel position p, a surface at the
@@ -570,7 +641,17 @@ bool fetch(Texture2D<float> depth, Texture2D<float4> color, float4x4 backward,
         float expected = max(q.z / q.w, 0.0); // at or beyond a finite far plane is far
         if (all(isfinite(p)) && all(p >= 0.0) && all(p < float2(DepthSize)) &&
             surface_agrees(depth, p, expected, dejitter)) {
-            result = nearest_pixel ? sample_nearest(color, p / float2(DepthSize)) : sample_sharp(color, p / float2(DepthSize));
+            const float2 uv = p / float2(DepthSize);
+            // The fresh UEVR eye is warped without history. Missing-eye
+            // arbitration keeps its original source colour until a surface wins.
+            if (nearest_pixel) result = sample_nearest(color, uv);
+            else {
+                bool continuous = false;
+                [branch] if ((Flags & (524288u | 2u)) == 524288u)
+                    continuous = surface_quad_agrees(depth, p, expected, dejitter);
+                [branch] if (continuous) result = sample_surface_detail(color, uv);
+                else result = sample_sharp(color, uv);
+            }
             g_fetch_position = p; g_fetch_depth = expected;
             found = true;
         }
@@ -891,6 +972,26 @@ static uint g_pick = 0;
 static uint g_pick_word = 0;
 static uint g_pick_tag = 0;
 static float2 g_pick_at = 0;
+static bool g_subpixel_history = false;
+static bool g_blended_history = false;
+
+// UEVR relocates even the game's fresh eye. Sample the accepted history at
+// its fractional position with that same kernel on continuous surfaces.
+// The original history lookup still decides visibility and motion.
+float4 sample_subpixel_history(float2 at) {
+    const float2 uv = at / float2(DepthSize);
+    float4 color = 0;
+    [branch] if (g_fovea_periphery) {
+        color = HistoryColor.SampleLevel(LinearClamp, uv, 0);
+    } else {
+        const int2 t = clamp(int2(floor(at - HistoryDejitter)), int2(0,0), int2(DepthSize)-1);
+        const float z = HistoryDepth.Load(int3(t, 0));
+        [branch] if (surface_quad_agrees(HistoryDepth, at, z, HistoryDejitter))
+            color = sample_surface_detail(HistoryColor, uv);
+        else color = sample_nearest(HistoryColor, uv);
+    }
+    return color;
+}
 // A CURRENT same-eye vector points two publications back. Reconstruct both
 // endpoints in the peer history camera and interpolate their 3D positions at
 // the intervening publication. The old extrapolation instead used the field
@@ -898,6 +999,32 @@ static float2 g_pick_at = 0;
 float4 current_history_transform(float4 p, uint first) {
     return p.x * CurrentHistoryData[first] + p.y * CurrentHistoryData[first+1] +
            p.z * CurrentHistoryData[first+2] + p.w * CurrentHistoryData[first+3];
+}
+// In a followed jump the two-eye camera interval is valid on the scenery,
+// but extrapolating the previous eye's object motion duplicates suit details.
+// Prefer the visible, current stereo surface when its native vector cancels
+// a substantial part of that camera travel. Both lengths use colour pixels.
+bool follows_current_camera(float2 at, float z) {
+    bool follows = false;
+    [unroll] do {
+        if (z <= SkyDepth || z >= LockedDepth) break;
+        const int2 t = int2(floor(at - SourceDejitter));
+        if (any(t < 0) || any(t >= int2(DepthSize))) break;
+        const float sampled_z = SourceDepth.Load(int3(t, 0));
+        if (!isfinite(sampled_z) || abs(z - sampled_z) > DepthTolerance * max(z, sampled_z) + FarDepth) break;
+        const float2 total = HistoryMotion.Load(int3(t, 0)) * CurrentHistoryData[14].xy;
+        const float4 source_clip = float4(at / float2(DepthSize) * float2(2,-2) + float2(-1,1), z, 1);
+        const float4 old = current_history_transform(source_clip, 8);
+        if (!all(isfinite(total)) || any(abs(total) > 4096) || !all(isfinite(old)) || old.w <= 1e-8) break;
+        const float2 before = (old.xy / old.w * float2(.5,-.5) + .5) * float2(DepthSize);
+        const float2 scale = float2(ColorSize) / float2(DepthSize);
+        const float2 camera = (before - at) * scale;
+        const float2 residual = camera - total * scale;
+        const float travel = dot(camera, camera), motion = dot(residual, residual);
+        const float along = dot(residual, camera);
+        follows = travel > 16 && motion > 16 && along > .25 * travel && along * along > .64 * travel * motion;
+    } while (false);
+    return follows;
 }
 // A static-world N1 correspondence can land on an old foreground occluder.
 // That foreground is not a temporal sample of the newly visible background.
@@ -912,7 +1039,7 @@ bool adjacent_history_disoccluded(float2 source_at,float source_z,float2 ndc) {
     if(any(address<0)||any(address>=int2(aw,ah)))break;
     const float2 original=AdjacentMotion.Load(int3(address,0));
     if(!all(isfinite(original))||any(abs(original)>=65504))break;
-    const float2 at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):HistoryDejitter-SourceDejitter);
+    const float2 at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):original_colour_phase(HistoryDejitter-SourceDejitter));
     if(any(at<0)||any(at>=float2(DepthSize)))break;
     const float4 now=float4(source_at.x/DepthSize.x*2-1,1-source_at.y/DepthSize.y*2,source_z,1);
     const float4 camera=current_history_transform(now,0);
@@ -954,7 +1081,7 @@ bool adjacent_local_history(float2 source_at,float source_z,bool strict_surface,
     if(any(address<0)||any(address>=int2(aw,ah)))break;
     const float2 original=AdjacentMotion.Load(int3(address,0));
     if(!all(isfinite(original))||any(abs(original)>=65504))break;
-    const float2 at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):HistoryDejitter-SourceDejitter);
+    const float2 at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):original_colour_phase(HistoryDejitter-SourceDejitter));
     if(any(abs(at-source_at)>4096)||any(at<0)||any(at>=float2(DepthSize)))break;
     const float4 now=float4(source_at.x/DepthSize.x*2-1,1-source_at.y/DepthSize.y*2,source_z,1);
     const float4 peer=mul(now,Forward);
@@ -1052,7 +1179,7 @@ bool current_history(float2 source_at, float source_z, float2 target_at, bool st
         if(any(address<0)||any(address>=int2(aw,ah)))break;
         const float2 original=AdjacentMotion.Load(int3(address,0));
         if(!all(isfinite(original))||any(abs(original)>=65504))break;
-        previous_at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):HistoryDejitter-SourceDejitter);
+        previous_at=source_at+original*CurrentHistoryData[14].xy+((Flags&4096u)!=0?float2(0,0):original_colour_phase(HistoryDejitter-SourceDejitter));
         if(any(abs(previous_at-source_at)>4096))break;
     }
     const float expected=middle.z/middle.w;
@@ -1114,9 +1241,12 @@ bool cabin_background_history(int2 c,float2 ndc,out float4 color,out uint word,o
     return found;
 }
 
-void resolve_pixel(uint3 id) {
+void resolve_pixel(uint3 id, bool map_only = false) {
     g_pick = 0;
+    g_subpixel_history = false;
+    g_blended_history = false;
     if (any(id.xy >= ColorSize)) return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     float2 pixel = float2(id.xy) + 0.5;
     float2 ndc = float2(pixel.x / ColorSize.x * 2.0 - 1.0, 1.0 - pixel.y / ColorSize.y * 2.0);
     float2 depth_pixel = pixel * float2(DepthSize) / float2(ColorSize);
@@ -1155,7 +1285,10 @@ void resolve_pixel(uint3 id) {
         // correlation 0.95, the warped other eye 0.70; AFW's output matches
         // its previous frame exactly in fine detail. (Rounds 7-11 applied
         // this only at silhouettes, bands and sky.)
-        if (history && (Flags&8192u)==0 && !adjacent_history_disoccluded(stereo_at,stereo_depth,ndc)) {
+        bool use_peer = history && (Flags&8192u)==0;
+        [branch] if (use_peer && (Flags & 1048576u) != 0)
+            use_peer = !follows_current_camera(stereo_at, stereo_depth);
+        if (use_peer && !adjacent_history_disoccluded(stereo_at,stereo_depth,ndc)) {
             const float zs = asfloat(word & ~3u);
             const bool sky = zs <= SkyDepth;
             // A silhouette in the destination (depth contrast) or a band next
@@ -1208,6 +1341,7 @@ void resolve_pixel(uint3 id) {
                     // camera-only previous frame differ, the other eye's warp,
                     // which shows this very instant, decides which is right.
                     float2 picked_history_at = g_history_position;
+                    float history_weight = 1.0;
                     float4 still = 0; uint still_word = 0;
                     if ((previous_word & HistoryLockedBit) == 0 && HistoryOffset.Load(int3(c, 0)) != 0 &&
                         resolve_history(c, depth_pixel, ndc, false, still, still_word)) {
@@ -1223,6 +1357,7 @@ void resolve_pixel(uint3 id) {
                             // a tie, fall back continuously to the current
                             // stereo surface, not a blend of two old positions.
                             const float confidence = saturate(abs(moved_error - still_error) / gap);
+                            history_weight = confidence;
                             if (still_error < moved_error) {
                                 previous = still; previous_word = still_word;
                                 picked_history_at = g_history_position;
@@ -1278,6 +1413,12 @@ void resolve_pixel(uint3 id) {
                     // neighbours than they are from each other.
                     if (warp_attached || (same && !near_attached) || nearer_unseen || (fringe && !attached)) {
                         g_pick=2;g_pick_at=picked_history_at;g_pick_word=previous_word;g_pick_tag=TagStereo;
+                        g_subpixel_history = (Flags & 524288u) != 0 && !fringe && same && !near_attached && !nearer_unseen;
+                        g_blended_history = g_subpixel_history && history_weight < 1;
+                        [branch] if (g_subpixel_history && !map_only) {
+                            previous = sample_subpixel_history(picked_history_at);
+                            previous.rgb = lerp(color.rgb, previous.rgb, history_weight);
+                        }
                         WarpedOut[id.xy] = previous;
                         ResolvedOut[id.xy] = (previous_word & ~3u) | TagStereo;
                         return;
@@ -1342,13 +1483,14 @@ float2 lower_project(float2 pixel,float z,bool history) {
 [numthreads(8,8,1)]
 void OsrFullResolveMap(uint3 id:SV_DispatchThreadID) {
     uint2 base=id.xy*2;if(any(base>=ColorSize))return;
-    resolve_pixel(uint3(base,0));
-    uint metadata=g_pick+4*g_pick_tag;
+    resolve_pixel(uint3(base,0), true);
+    uint metadata=g_pick+4*g_pick_tag+(g_subpixel_history?16u:0u)+(g_blended_history?32u:0u);
     LowerMapOut[id.xy]=float4(g_pick_at,asfloat(g_pick_word),float(metadata));
 }
 [numthreads(8,8,1)]
 void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
     if(any(id.xy>=ColorSize))return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     float4 map=LowerMap.Load(int3(id.xy/2,0));
     uint metadata=uint(map.w);uint pick=metadata&3;uint word=asuint(map.z);
     float2 at=map.xy;
@@ -1359,6 +1501,9 @@ void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
     else at+=lower_project(float2(id.xy)+.5,asfloat(word&~3u),pick==2)-lower_project(float2(base)+.5,asfloat(word&~3u),pick==2);
     if(!all(isfinite(at)) || any(at<0) || any(at>=float2(DepthSize))){WarpedOut[id.xy]=0;ResolvedOut[id.xy]=0;return;}
 
+    // Two colour positions are needed when arbitration blends sources. The
+    // reduced map holds one, so retain the full decision on those blocks.
+    bool full_decision=(metadata&32u)!=0;
     [branch] if(pick==2 && (Flags&4096u)!=0) {
         // A shared 2x2 lookup can step from clean background into the old edge
         // on its second colour pixel. Re-evaluate only mixed-depth history
@@ -1368,9 +1513,11 @@ void OsrFullResolveLower(uint3 id:SV_DispatchThreadID) {
             const float z=HistoryDepth.Load(int3(clamp(t+int2(x,y),int2(0,0),int2(DepthSize)-1),0));
             near=max(near,z);farthest=min(farthest,z);
         }
-        [branch] if(near>farthest*EdgeRatio+FarDepth){resolve_pixel(id);return;}
+        full_decision = full_decision || near>farthest*EdgeRatio+FarDepth;
     }
-    [branch] if(pick==2)WarpedOut[id.xy]=sample_nearest(HistoryColor,at/float2(DepthSize));
+    [branch] if(full_decision){resolve_pixel(id);return;}
+    [branch] if(pick==2 && (metadata&16u)!=0)WarpedOut[id.xy]=sample_subpixel_history(at);
+    else if(pick==2)WarpedOut[id.xy]=sample_nearest(HistoryColor,at/float2(DepthSize));
     else WarpedOut[id.xy]=sample_sharp(SourceColor,at/float2(DepthSize));
     ResolvedOut[id.xy]=(word&~3u)|((metadata>>2)&3);
 }
@@ -1417,9 +1564,10 @@ float4 background_fill(int2 p, out float weight) {
     float depths[8];
     int steps[8];
     float far_depth = 1e9;
+    const int max_reach = g_fovea_periphery ? min(int(FillReach), 12) : int(FillReach);
     [loop] for (int d = 0; d < 8; ++d) {
         steps[d] = 0; depths[d] = 1e9;
-        [loop] for (int k = 1; k <= FillReach; ++k) {
+        [loop] for (int k = 1; k <= max_reach; ++k) {
             const int2 s = p + FillDirections[d] * k;
             if (any(s < 0) || any(s >= int2(ColorSize))) break;
             const uint r = Resolved.Load(int3(s, 0));
@@ -1449,6 +1597,7 @@ float4 background_fill(int2 p, out float weight) {
 [numthreads(8, 8, 1)]
 void OsrFullInpaint(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= ColorSize)) return;
+    g_fovea_periphery = osr_outside_fovea(id.xy);
     const bool debug = (Flags & 1u) != 0;
     uint r = Resolved.Load(int3(id.xy, 0));
     float4 color = Warped.Load(int3(id.xy, 0));

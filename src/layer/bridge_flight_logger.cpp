@@ -33,6 +33,9 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
     switch (operation) {
     case BridgeFlightOperation::steamvr_delivery_attach: return "steamvr_delivery_attach";
     case BridgeFlightOperation::view_configuration: return "view_configuration";
+    case BridgeFlightOperation::realvr_kcd2_mode_list: return "realvr_kcd2_mode_list";
+    case BridgeFlightOperation::realvr_spiderman_resize: return "realvr_spiderman_resize";
+    case BridgeFlightOperation::realvr_resolution_fix: return "realvr_resolution_fix";
     case BridgeFlightOperation::vulkan_negotiation: return "vulkan_negotiation";
     case BridgeFlightOperation::compositor_vsync: return "compositor_vsync";
     case BridgeFlightOperation::compositor_presentation: return "compositor_presentation";
@@ -153,6 +156,8 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
     case BridgeFlightOperation::embedded_configuration: return "embedded_configuration";
     case BridgeFlightOperation::synthesis_gpu_span:
         return "synthesis_gpu_span";
+    case BridgeFlightOperation::gpu_history: return "gpu_history";
+    case BridgeFlightOperation::gpu_timing_error: return "gpu_timing_error";
     case BridgeFlightOperation::virtual_clock_clamp:
         return "virtual_clock_clamp";
     case BridgeFlightOperation::session_state:
@@ -166,6 +171,7 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
     case BridgeFlightOperation::luke_frame_contract: return "luke_frame_contract";
     case BridgeFlightOperation::luke_pose_contract: return "luke_pose_contract";
     case BridgeFlightOperation::luke_afw_stage: return "luke_afw_stage";
+    case BridgeFlightOperation::eye_frame_metadata: return "eye_frame_metadata";
     case BridgeFlightOperation::gpu_fence_snapshot: return "gpu_fence_snapshot";
     case BridgeFlightOperation::luke_inline_view: return "luke_inline_view";
     case BridgeFlightOperation::luke_inline_pose_bits: return "luke_inline_pose_bits";
@@ -194,6 +200,9 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
         operation == BridgeFlightOperation::benchmark_configuration ||
         operation == BridgeFlightOperation::presenter_clock_capability ||
         operation == BridgeFlightOperation::view_configuration ||
+        operation == BridgeFlightOperation::realvr_kcd2_mode_list ||
+        operation == BridgeFlightOperation::realvr_spiderman_resize ||
+        operation == BridgeFlightOperation::realvr_resolution_fix ||
         operation == BridgeFlightOperation::instance_create ||
         operation == BridgeFlightOperation::session_create ||
         operation == BridgeFlightOperation::swapchain_eligibility ||
@@ -202,7 +211,7 @@ constexpr std::uint64_t kMegabyte = 1024ull * 1024ull;
         operation == BridgeFlightOperation::native_dlssg_provider ||
         operation == BridgeFlightOperation::negotiation ||
         (operation == BridgeFlightOperation::d3d11_bridge && result != 4) ||
-        (operation == BridgeFlightOperation::presenter_transition && result >= 600 && result <= 604) ||
+        (operation == BridgeFlightOperation::presenter_transition && result >= 600 && result <= 605) ||
         operation == BridgeFlightOperation::vulkan_bridge;
 }
 
@@ -410,25 +419,39 @@ struct BridgeFlightLogger::Impl {
         const bool fsr_description=record.operation>=BridgeFlightOperation::fsr_eye_binding &&
             record.operation<=BridgeFlightOperation::fsr_hudless_pair;
         const bool pacing_receipt=record.operation==BridgeFlightOperation::presenter_transition &&
-            (record.result==5711 || record.result==5712 || record.result==5715 || record.result==5718 || record.result==5743 ||
+            ((record.result>=5770 && record.result<=5783) || (record.result>=113500 && record.result<=113512) || record.result==5800 || record.result==5796 || record.result==5797 || record.result==5798 || record.result==5711 || record.result==5712 || record.result==5715 || record.result==5718 || record.result==5743 ||
              record.result==5716 || record.result==5717 || record.result==5733 ||
              record.result==5734 || record.result==5741 || record.result==5750 || record.result==5751 || record.result==9230 ||
-             record.result==5756 || record.result==5757 || record.result==5758);
+             record.result==5756 || record.result==5757 || record.result==5758 || record.result==110010 || (record.result>=112900 && record.result<=112903) || record.result==98610 || record.result==112000 ||
+             (record.result>=5793 && record.result<=5795) || (record.result>=5806 && record.result<=5821) || (record.result>=111000 && record.result<=111119) || record.result==110740 || record.result==110741 ||
+             (record.result>=110100 && record.result<=110141) || record.result==110400 || record.result==605);
         const bool rife_timing=record.phase=='E' &&
             (record.operation==BridgeFlightOperation::rife_pack_wait ||
              record.operation==BridgeFlightOperation::rife_infer ||
              record.operation==BridgeFlightOperation::rife_compose_wait ||
              record.operation==BridgeFlightOperation::rife_worker ||
              record.operation==BridgeFlightOperation::timing_worker_run ||
+             record.operation==BridgeFlightOperation::timing_worker_build ||
+             record.operation==BridgeFlightOperation::timing_synthesis_complete ||
              record.operation==BridgeFlightOperation::timing_publication_complete);
         const bool rife_dependency=record.operation==BridgeFlightOperation::gpu_fence_snapshot &&
             record.result>=86700 && record.result<=86799;
-        const bool ui_progress=record.operation==BridgeFlightOperation::menu_status && record.result>=89800 && record.result<=89813;
+        const bool ui_progress=record.operation==BridgeFlightOperation::menu_status && record.result>=89800 && record.result<=89814;
         const bool control_transition=record.operation==BridgeFlightOperation::embedded_configuration && (record.result==89830 || record.result==89910 || record.result<0);
         const bool allocation_failure=record.operation==BridgeFlightOperation::swapchain_eligibility && record.result==13;
         const bool hybrid_guide_receipt=record.operation==BridgeFlightOperation::luke_afw_stage &&
-            ((record.a==1496 && record.result>=0) || (record.a>=1490 && record.a<=1492));
-        const bool benchmark = record.operation==BridgeFlightOperation::vram_usage || hybrid_guide_receipt || allocation_failure || ui_progress || control_transition || rife_dependency || pacing_receipt || rife_timing || eye_changed || fsr_description ||
+            ((record.a==1496 && record.result>=0) || record.a==1498 || (record.a>=1490 && record.a<=1492));
+        // Preserve OSR gaps and measured-camera qualification/cost in normal
+        // diagnostic logs without requiring an on-demand capture.
+        const bool osr_continuity = record.operation==BridgeFlightOperation::luke_afw_stage &&
+            (record.a==1352 || record.a==1422 || record.a==1423 || record.a==1424 || record.a==1425 || (record.a>=1460 && record.a<=1466) ||
+             (record.a==1310 && record.result>=256 && record.result<512));
+        const bool input_gpu=record.operation==BridgeFlightOperation::gpu_history ||
+            record.operation==BridgeFlightOperation::synthesis_gpu_span ||
+            record.operation==BridgeFlightOperation::nvidia_gpu_stages || record.operation==BridgeFlightOperation::nvidia_gpu_total ||
+            (record.operation==BridgeFlightOperation::gpu_fence_snapshot && record.result==110402);
+        const bool benchmark = osr_continuity || input_gpu || record.operation==BridgeFlightOperation::vram_usage || hybrid_guide_receipt || allocation_failure || ui_progress || control_transition || rife_dependency || pacing_receipt || rife_timing || eye_changed || fsr_description ||
+            record.operation==BridgeFlightOperation::composition_layer || record.operation==BridgeFlightOperation::composition_publish ||
             record.operation==BridgeFlightOperation::generation_prepare ||
             record.operation==BridgeFlightOperation::continuity_reset ||
             record.operation==BridgeFlightOperation::fsr_recovery ||

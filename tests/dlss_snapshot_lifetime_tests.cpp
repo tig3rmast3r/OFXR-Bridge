@@ -125,7 +125,7 @@ struct Fixture {
         ok(result,"resource-local destruction observer");
     }
     Recording publish(std::uint64_t stream,const std::shared_ptr<Counts>& counts,bool protected_lifetime=true,
-        ID3D12CommandQueue* producer=nullptr,bool close_list=true) {
+        ID3D12CommandQueue* producer=nullptr,bool close_list=true,bool rdr2_guide=false) {
         auto recording=make_recording();xrfg::DlssMotionVectorPublication publication;
         publication.stream=stream;publication.output=inputs[0].Get();publication.motion_vectors=inputs[1].Get();publication.depth=inputs[2].Get();
         publication.producer_queue=producer?producer:queue.Get();publication.producer_command_list=recording.list.Get();
@@ -133,9 +133,12 @@ struct Fixture {
         publication.depth_width=publication.depth_height=64;publication.scale_x=publication.scale_y=1;
         publication.resource_state=publication.depth_resource_state=D3D12_RESOURCE_STATE_COMMON;
         publication.frame_time_delta_ms=16.6f;publication.camera_near=.1f;publication.camera_far=100;
-        publication.snapshot_output=true;publication.direct_output_receipt=protected_lifetime;
+        publication.snapshot_output=!rdr2_guide;publication.direct_output_receipt=protected_lifetime && !rdr2_guide;
+        publication.protect_snapshot_lifetime=rdr2_guide;
+        publication.raw_motion_variable_interval=rdr2_guide;
         recording.frame=xrfg::publish_dlss_motion_vectors(publication);require(bool(recording.frame),"real snapshot publication");
-        observe(recording.frame->output.Get(),counts);observe(recording.frame->motion_vectors.Get(),counts);observe(recording.frame->depth.Get(),counts);
+        if(publication.snapshot_output && recording.frame->output)observe(recording.frame->output.Get(),counts);
+        observe(recording.frame->motion_vectors.Get(),counts);observe(recording.frame->depth.Get(),counts);
         if(close_list)ok(recording.list->Close(),"published original list close");return recording;
     }
     void submit(Recording& recording,ID3D12CommandQueue* target=nullptr) {
@@ -174,6 +177,105 @@ struct ReleaseGate {
 };
 void begin_tracking(){xrfg::configure_dlss_motion_vector_tracking(false);xrfg::retire_disabled_dlss_motion_vector_resources();xrfg::configure_dlss_motion_vector_tracking(true);}
 void disable(){xrfg::configure_dlss_motion_vector_tracking(false);xrfg::retire_disabled_dlss_motion_vector_resources();}
+
+void rdr2_guide_pool(Fixture& fixture) {
+    begin_tracking();
+    const auto counts=std::make_shared<Counts>();
+    {
+        std::vector<std::uint32_t> tokens;
+        for (unsigned i=0; i<36; ++i) {
+            auto recording=fixture.publish(41010,counts,true,nullptr,true,true);
+            tokens.push_back(recording.frame->color_origin_token);
+            fixture.submit(recording);
+            fixture.wait();
+            if (i>=8) {
+                const auto delayed=xrfg::resolve_luke_guide_token(tokens[i-6],fixture.queue.Get(),fixture.device.Get());
+                require(delayed && delayed->previous_opposite_guide &&
+                    delayed->previous_opposite_guide->color_origin_token==tokens[i-7] &&
+                    delayed->previous_same_guide && delayed->previous_same_guide->color_origin_token==tokens[i-8],
+                    "six-publication delay lost its exact predecessor guides");
+            }
+        }
+        require(counts->live==20,"unconsumed RDR2 lookup grew instead of reusing compatible completed pairs");
+        disable();
+        require(!counts->live,"unconsumed guide backing survived retirement");
+        begin_tracking();
+    }
+    std::vector<std::uint32_t> tokens;
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame> held;
+    for(unsigned i=0;i<180;++i) {
+        auto recording=fixture.publish(41011,counts,true,nullptr,true,true);
+        tokens.push_back(recording.frame->color_origin_token);
+        fixture.submit(recording);fixture.wait();
+        if(i==14)held=xrfg::resolve_luke_guide_token(tokens[9],fixture.queue.Get(),fixture.device.Get());
+        if(i>=16) {
+            // The accepted color can arrive four publications behind ingress.
+            const auto frame=xrfg::resolve_luke_guide_token(tokens[i-4],fixture.queue.Get(),fixture.device.Get());
+            require(frame && frame->previous_opposite_guide,"delayed RDR2 color lost its guides");
+            xrfg::retire_consumed_luke_guides(*frame);
+        }
+    }
+    require(held && held->motion_vectors && held->depth,"retiring lookup records lost a pinned guide");
+    require(counts->live < 28,"completed RDR2 guide backing did not shrink after the burst");
+    held.reset();fixture.wait();disable();
+    require(!counts->live,"disabled RDR2 guide pool retained textures");
+}
+
+void rdr2_guide_rejection_reuse(Fixture& fixture) {
+    begin_tracking();
+    constexpr std::uint64_t stream=41012;
+    const auto counts=std::make_shared<Counts>();
+    std::pair<ID3D12Resource*,ID3D12Resource*> available;
+    std::shared_ptr<const xrfg::DlssMotionVectorFrame> held;
+    for(unsigned i=0;i<4;++i) {
+        auto recording=fixture.publish(stream,counts,true,nullptr,true,true);
+        fixture.submit(recording);
+        fixture.wait();
+        if(i==0)available={recording.frame->motion_vectors.Get(),recording.frame->depth.Get()};
+        if(i==3)held=xrfg::resolve_luke_guide_token(recording.frame->color_origin_token,
+            fixture.queue.Get(),fixture.device.Get());
+    }
+    require(held && held->previous_opposite_guide,"old guide pair must resolve before rejection");
+    auto unsubmitted=fixture.publish(stream,counts,true,nullptr,true,true);
+    const auto writer_motion=unsubmitted.frame->motion_vectors.Get();
+    const auto writer_depth=unsubmitted.frame->depth.Get();
+    unsubmitted.frame.reset();
+    const auto live=counts->live.load();
+
+    xrfg::invalidate_dlss_motion_vector_stream_history(stream);
+    require(!xrfg::resolve_luke_guide_token(held->color_origin_token,fixture.queue.Get(),fixture.device.Get()),
+        "the rejected epoch still resolves old markers");
+    {
+        auto resumed=fixture.publish(stream,counts,true,nullptr,true,true);
+        const auto& frame=*resumed.frame;
+        require(frame.epoch>held->epoch && frame.serial==1 && frame.previous_serial==0 &&
+            !frame.previous_opposite_guide && !frame.previous_same_guide,
+            "resumed guides joined across a rejected source");
+        require(frame.motion_vectors.Get()==available.first && frame.depth.Get()==available.second &&
+            counts->live==live,"compatible completed snapshots were allocated again after rejection");
+        require(frame.motion_vectors.Get()!=writer_motion && frame.depth.Get()!=writer_depth &&
+            frame.motion_vectors.Get()!=held->motion_vectors.Get() && frame.depth.Get()!=held->depth.Get(),
+            "reused the unsubmitted writer's snapshots or a consumer-pinned pair");
+        fixture.submit(resumed);
+        fixture.wait();
+    }
+    fixture.submit(unsubmitted);
+    fixture.wait();
+    {
+        auto resumed=fixture.publish(stream,counts,true,nullptr,true,true);
+        fixture.submit(resumed);
+        fixture.wait();
+        const auto resolved=xrfg::resolve_luke_guide_token(resumed.frame->color_origin_token,
+            fixture.queue.Get(),fixture.device.Get());
+        require(resolved && resolved->previous_opposite_guide &&
+            resolved->previous_opposite_guide->epoch==resolved->epoch &&
+            resolved->previous_opposite_guide->serial==1,
+            "new marker failed to join its exact post-rejection guide pair");
+    }
+    held.reset();
+    disable();
+    require(!counts->live,"reused snapshot backing outlived capture shutdown");
+}
 
 void unsubmitted_and_blocked_writer(Fixture& fixture) {
     begin_tracking();auto counts=std::make_shared<Counts>();auto recording=fixture.publish(41001,counts);
@@ -414,6 +516,26 @@ void failed_receipt_allocation_is_quarantined(Fixture& fixture) {
     std::puts("Snapshots: deterministic post-Execute bad_alloc seals markers; later Reset/reuse cannot clear quarantine (3 expected textures) PASS");
 }
 #endif
+void peek_identity_cross_queue(Fixture& fixture) {
+    begin_tracking();auto counts=std::make_shared<Counts>();
+    auto consumer=fixture.make_queue();
+    auto first=fixture.publish(41130,counts);
+    const auto same_before=xrfg::peek_dlss_motion_vector_identity(fixture.queue.Get(),64,64);
+    require(same_before.stream==41130 && same_before.serial==1,"same-queue peek missed published stream");
+    const auto cross_unsubmitted=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(cross_unsubmitted.stream==0,"cross-queue peek admitted unsubmitted publication without fence");
+    fixture.submit(first);
+    const auto cross_submitted=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(cross_submitted.stream==41130 && cross_submitted.serial==1,"cross-queue peek missed fence-synchronized same-device stream");
+    const auto wrong_size=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),32,64);
+    require(wrong_size.stream==0,"cross-queue peek ignored output dimensions");
+    auto second=fixture.publish(41131,counts);fixture.submit(second);
+    const auto newer=xrfg::peek_dlss_motion_vector_identity(consumer.Get(),64,64);
+    require(newer.stream==41131 && newer.serial==1,"cross-queue peek did not advance to newest same-device eye stream");
+    first.frame.reset();second.frame.reset();fixture.wait();disable();
+    require(!counts->live,"peek_identity_cross_queue retained snapshot allocations");
+    std::puts("Snapshots: peek_dlss_motion_vector_identity accepts fence-synced same-device queue and rejects unsubmitted/mismatched PASS");
+}
 void protected_history_pressure(Fixture& fixture) {
     begin_tracking();
     std::vector<std::shared_ptr<const xrfg::DlssMotionVectorFrame>> held;
@@ -446,7 +568,11 @@ int main(int argc,char** argv) {
         const bool no_registry_allocation=fail_next_snapshot_test_allocation.exchange(false);
         require(no_registry_allocation,"empty begin/abandon lazily allocated registry storage");
 #endif
-        std::setvbuf(stdout,nullptr,_IONBF,0);Fixture fixture(argc>1 && std::string_view(argv[1])=="warp");
+        std::setvbuf(stdout,nullptr,_IONBF,0);
+        const auto mode=argc>1?std::string_view(argv[1]):std::string_view{};
+        Fixture fixture(mode=="warp" || mode=="rdr2-pool" || mode=="rdr2-rejection");
+        if(mode=="rdr2-pool") {rdr2_guide_pool(fixture);fixture.check_debug();return 0;}
+        if(mode=="rdr2-rejection") {rdr2_guide_rejection_reuse(fixture);fixture.check_debug();return 0;}
         if(argc>1 && std::string_view(argv[1])=="history-pressure") {protected_history_pressure(fixture);return 0;}
         unsubmitted_and_blocked_writer(fixture);retired_stream_and_reenable(fixture);protected_consumer(fixture);
         independent_writer_queues(fixture);repeated_toggles(fixture);
@@ -459,6 +585,7 @@ int main(int argc,char** argv) {
 #ifndef XRFG_SNAPSHOT_LIFETIME_FIXTURE_ONLY
         failed_receipt_allocation_is_quarantined(fixture);
 #endif
-        unknown_writer_is_not_reset_cancellation(fixture);fixture.check_debug();return 0;
+        unknown_writer_is_not_reset_cancellation(fixture);
+        peek_identity_cross_queue(fixture);fixture.check_debug();return 0;
     }catch(const std::exception& error){std::fprintf(stderr,"DLSS snapshot lifetime FAIL: %s\n",error.what());return 1;}
 }

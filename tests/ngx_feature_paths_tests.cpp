@@ -26,8 +26,19 @@ void test_paths(){
     const wchar_t* complete[]={L"GAME",L"layer"};caller.PathListInfo={complete,2};
     NgxFeaturePaths unchanged(&caller,L"LAYER",L"game");
     require(!unchanged.changed()&&unchanged.get()->PathListInfo.Length==2,"duplicate paths");
+    NgxFeaturePaths plugin_loaded(nullptr,L"layer",L"game",
+        {L"LAYER",L"reframework\\plugins",L"GAME",L"reframework\\plugins"});
+    info=plugin_loaded.get();
+    require(info->PathListInfo.Length==3&&!wcscmp(info->PathListInfo.Path[0],L"game")&&
+        !wcscmp(info->PathListInfo.Path[1],L"reframework\\plugins")&&
+        !wcscmp(info->PathListInfo.Path[2],L"layer"),
+        "loaded plugin NGX path missing, duplicated, or placed after layer");
     require(!xrfg::ngx_application_directory().empty(),"actual executable directory");
-    std::cout<<"NGX private/game-first search, caller precedence, duplicate and policy preservation PASS\n";
+    require(xrfg::ngx_address_module_directory(reinterpret_cast<const void*>(&test_paths))==
+        xrfg::ngx_application_directory(),"caller module directory lookup");
+    require(xrfg::ngx_address_module_directory(reinterpret_cast<const void*>(&test_paths),
+        GetModuleHandleW(nullptr)).empty(),"excluded caller module was not skipped");
+    std::cout<<"NGX private/game-first search, plugin directories, caller precedence, duplicate and policy preservation PASS\n";
 }
 
 int hardware(const wchar_t* model,const wchar_t* layer,bool legacy){

@@ -1,8 +1,10 @@
 #include "xrfg/ngx_guide_capture.hpp"
+#include "xrfg/reshade_dxgi_compat.hpp"
 #include "xrfg/upscaler_observation.hpp"
 #ifdef XRFG_NATIVE_DLSSG
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "xrfg/third_party/uevr_api.h"
+#include "xrfg/uevr_osr.hpp"
 #include "xrfg/native_ingress.hpp"
 #include "xrfg/native_ingress/streamline_camera.hpp"
 #include "xrfg/native_ingress/DeadSpaceCameraSource.h"
@@ -11,9 +13,13 @@
 #include "xrfg/luke_native_motion_interval.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/luke_origin_capture_policy.hpp"
+#include "xrfg/eye_frame_metadata.h"
+#include "xrfg/luke_render_identity.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/two_frame_capture.hpp"
 #include "xrfg/neural_rendering.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/d3d12_native_binding.hpp"
 #include "xrfg/vulkan_native_ingress.hpp"
 #include "xrfg/ngx_feature_metadata.hpp"
@@ -22,7 +28,10 @@
 #include "xrfg/luke_dispatch_module.hpp"
 #include "xrfg/ngx_feature_paths.hpp"
 #include "xrfg/ngx_evaluation_boundary.hpp"
+#include "xrfg/optiscaler_module.hpp"
+#include <ffx_upscale.h>
 #include <windows.h>
+#include <intrin.h>
 #include <wrl/client.h>
 #include <nvsdk_ngx_params.h>
 #include <safetyhook.hpp>
@@ -34,6 +43,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cmath>
+#include <chrono>
 #include <share.h>
 #include <mutex>
 #include <memory>
@@ -69,6 +79,7 @@ struct Module {
     Create create{}; Evaluate evaluate{}, evaluate_c{}; Release release{};
     HMODULE retained{};
     bool typed_implementation{};
+    bool replacement_implementation{}; // Verified stock OptiScaler NGX host, not NVIDIA DLSS.
 };
 struct OutlawsPublicLifetime {
     std::uint32_t identity{};
@@ -81,7 +92,7 @@ struct OutlawsPublicLifetime {
 struct Capture {
     std::mutex mutex, log_mutex;
     ComPtr<ID3D12CommandQueue> queue;
-    std::array<Module,5> modules;
+    std::array<Module,6> modules;
     std::unordered_map<const NVSDK_NGX_Handle*,Feature> features;
     std::unordered_map<const NVSDK_NGX_Handle*,std::uint64_t> native_production_sequences;
     std::unordered_map<const NVSDK_NGX_Handle*,std::uint64_t> guide_streams;
@@ -94,10 +105,16 @@ struct Capture {
     DWORD debug_cookie{};
     float camera_near{}, camera_far{};
     bool depth_inverted{}, depth_infinite{}, camera_valid{}, camera_from_xr{};
+    NgxApplicationCadence application_cadence;
+    std::atomic_uint64_t timing_fallbacks{0};
 };
 // Hooks retain their trampolines and pin this module for process lifetime.
 // No CRT static destructor tries to unhook under the Windows loader lock.
 Capture& state() { static auto* s=new Capture; return *s; }
+std::uint64_t cadence_clock_ns() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 constexpr std::uint64_t kKcdPublicStreamNamespace=std::uint64_t{1}<<63;
 bool public_guide_stream(std::uint64_t stream) noexcept {
     return (stream&kKcdPublicStreamNamespace)!=0;
@@ -1195,7 +1212,13 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     if(observed_motion_span) {g.raw_motion_native_span=observed_motion_span;g.raw_motion_native_span_confirmed=true;}
     g.osr_native_cabin_motion=luke && cyberpunk_process() &&
         observed_motion_span==1 && g.raw_motion_native_span_confirmed;
-    g.compose_native_object_history=luke && (gta_enhanced_process() || g.osr_native_cabin_motion) && g.raw_motion_native_span==1;
+    // Stock OptiScaler consumes the original public DLSS guides. Ghost's
+    // R1000 F8s fit adjacent-eye N-1 (<.6px), not the NVIDIA-only N-2 title
+    // contract (up to39px). Reuse the depth/camera-aware N-1 history path;
+    // do not apply the replacement contract to NVIDIA's native DLSS body.
+    const bool replacement_motion=OptiscalerEvaluationScope::observing() && observed_motion_span==1;
+    g.compose_native_object_history=luke &&
+        (gta_enhanced_process() || g.osr_native_cabin_motion || replacement_motion) && g.raw_motion_native_span==1;
     if(luke&&gta_enhanced_process())
         g.gta_headlock=query_luke_gta_headlock(bridge_flight_logger().enabled());
     // Scoped camera values replace apply_camera's camera read, while its Luke
@@ -1269,8 +1292,28 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     g.reset=get<int>(p,NVSDK_NGX_Parameter_Reset)!=0;
     g.resource_state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     g.depth_resource_state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    g.frame_time_delta_ms=get<float>(p,NVSDK_NGX_Parameter_FrameTimeDeltaInMsec,16.6667F);
+    const bool uevr_timing=!luke && GetModuleHandleW(L"UEVRBackend.dll");
+    g.frame_time_delta_ms=get<float>(p,NVSDK_NGX_Parameter_FrameTimeDeltaInMsec,uevr_timing?0.F:16.6667F);
     if(luke)g.frame_time_delta_ms=ngx_luke_frame_time_ms(g.frame_time_delta_ms);
+    else if(uevr_timing &&
+        (!std::isfinite(g.frame_time_delta_ms) || g.frame_time_delta_ms<=0.F)) {
+        const float supplied=g.frame_time_delta_ms;
+        { std::scoped_lock lock(s.mutex);
+          g.frame_time_delta_ms=s.application_cadence.frame_time(supplied,cadence_clock_ns()); }
+        if(std::isfinite(g.frame_time_delta_ms) && g.frame_time_delta_ms>0.F) {
+            const auto count=++s.timing_fallbacks;
+            if(count<=8 || count%300==0)
+                log("uevr_frame_time_fallback",call,g.stream,
+                    std::bit_cast<std::uint32_t>(supplied),
+                    std::bit_cast<std::uint32_t>(g.frame_time_delta_ms));
+        }
+    }
+    else if(!uevr_timing && (!(g.frame_time_delta_ms>0.F) || g.frame_time_delta_ms>1000.F)) {
+        // Match D3D11/Vulkan ingress: PureDark's UpscalerBasePlugin (PDPerfPlugin,
+        // used by REFramework's TemporalUpscaler) passes FrameTimeDeltaInMsec = 0,
+        // which the registry refuses with depth (1187 b=2 c=64).
+        g.frame_time_delta_ms=16.6667F;
+    }
     g.camera_near=get<float>(p,"DLSSG.CameraNear",camera_near);
     g.camera_far=get<float>(p,"DLSSG.CameraFar",camera_far);
     // Unknown flags defer to the camera's own depth convention.
@@ -1308,6 +1351,10 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
             rw?rw:UINT(mv.Width),rh?rh:mv.Height,exact_camera);
     }
     if(!scoped_camera)exact_camera=native_ingress::apply_camera(g,cmd.Get());
+    // OSR may consume this DLSS submission on a different D3D12 queue.
+    if ((uevr_timing && autonomous::uevr_osr_attached.load(std::memory_order_acquire)) ||
+        (!luke && autonomous::reframework_osr_attached.load(std::memory_order_acquire)))
+        g.direct_output_receipt = true;
     g.native_production_sequence=production_sequence;
     if(exact_camera)g.depth=depth.Get();
     if(luke && exact_camera && g.camera_matrices_valid && g.camera_view_to_clip[0]<0) {
@@ -1348,7 +1395,14 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
         return {};
     }
     if(snapshot_attempted)*snapshot_attempted=true;
+    if (luke) {
+        if (const auto selected = query_real_vr_selected_render())
+            g.eye_render = {selected->object, selected->render, OFXR_EYE_SOURCE_REAL_VR};
+    }
     auto frame=publish_dlss_motion_vectors(g);
+    if (frame && frame->eye_render.producer)
+        bridge_flight_logger().event(BridgeFlightOperation::eye_frame_metadata, 49,
+            frame->eye_render.owner, frame->eye_render.render, frame->color_origin_token);
     if(g.osr_native_cabin_motion && (call<=8 || call%300==0))
         log("cyberpunk_original_n1",call,frame?frame->publication:0,g.camera_frame_token,g.compose_native_object_history);
     if(frame && camera_at_submission) {
@@ -1410,8 +1464,151 @@ std::shared_ptr<const DlssMotionVectorFrame> capture(ID3D12GraphicsCommandList* 
     }
     return frame;
 }
+thread_local bool g_foveated_internal_ngx = false;
+struct FoveatedInternalNgxGuard {
+    bool previous{};
+    FoveatedInternalNgxGuard() noexcept : previous(g_foveated_internal_ngx) { g_foveated_internal_ngx = true; }
+    ~FoveatedInternalNgxGuard() noexcept { g_foveated_internal_ngx = previous; }
+};
+template<UINT slot> int foveated_ngx_create(ID3D12GraphicsCommandList* list, int feature_id,
+    NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
+    return static_cast<int>(state().modules[slot].create(
+        list, static_cast<NVSDK_NGX_Feature>(feature_id), params, out));
+}
+template<UINT slot> int foveated_ngx_evaluate(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params, void* cb) {
+    return static_cast<int>(state().modules[slot].evaluate(list, handle, params, cb));
+}
+template<UINT slot> int foveated_ngx_release(NVSDK_NGX_Handle* handle) {
+    return static_cast<int>(state().modules[slot].release(handle));
+}
+// Resolves the DLSS stream eye hint once per evaluation so before_sr,
+// Foveated DLSS, and after_sr all share the same physical eye without calling
+// stateful single-stream AFR prediction multiple times on the same frame.
+int resolve_eval_stream_eye(
+    std::uint64_t primary_stream,
+    std::uint64_t fallback_stream = 0u,
+    std::uint64_t note_stream = 0u) noexcept {
+    const std::uint64_t effective_note = note_stream ? note_stream : (primary_stream ? primary_stream : fallback_stream);
+    if (effective_note) {
+        foveated::note_dlss_stream_eval(effective_note);
+    }
+    const bool allow_afr = !native_ingress::luke_detected();
+    int eye = primary_stream ? foveated::lookup_stream_eye(primary_stream, allow_afr) : -1;
+    if (eye < 0 && fallback_stream && fallback_stream != primary_stream) {
+        eye = foveated::lookup_stream_eye(fallback_stream, allow_afr);
+    }
+    return eye;
+}
+template<UINT slot> bool try_evaluate_foveated(ID3D12GraphicsCommandList* list,
+    const NVSDK_NGX_Handle* h, const Feature& meta, const NVSDK_NGX_Parameter* p,
+    NVSDK_NGX_Result& out_result, std::uint64_t fallback_eye_stream = 0u,
+    int pre_resolved_eye = -2) noexcept {
+    const bool foveated_eligible =
+        meta.type == NVSDK_NGX_Feature_SuperSampling || meta.type == NVSDK_NGX_Feature_RayReconstruction;
+    const std::uint64_t eye_stream = fallback_eye_stream ? fallback_eye_stream : reinterpret_cast<std::uint64_t>(h);
+    if (pre_resolved_eye == -2 && foveated_eligible && eye_stream) {
+        foveated::note_dlss_stream_eval(eye_stream);
+    }
+    if (!foveated::is_enabled()) return false;
+    if (!foveated_eligible) return false;
+    if (state().modules[slot].replacement_implementation) return false;
+    const auto api = foveated::resolve_api();
+    if (!api || !api->evaluate_d3d12) return false;
+    if (!state().modules[slot].create || !state().modules[slot].evaluate || !state().modules[slot].release)
+        return false;
+
+    foveated::SourceFeatureInfo info{};
+    info.handle_id = meta.identity;
+    info.create_flags = meta.flags;
+    info.flags_known = meta.flags_known;
+    info.width = meta.width;
+    info.height = meta.height;
+    info.out_width = meta.out_width;
+    info.out_height = meta.out_height;
+    info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
+    info.luke_detected = native_ingress::luke_detected();
+    int eye_hint = pre_resolved_eye;
+    if (eye_hint == -2) {
+        eye_hint = h ? foveated::lookup_stream_eye(reinterpret_cast<std::uint64_t>(h), !info.luke_detected) : -1;
+        if (eye_hint < 0 && fallback_eye_stream) {
+            eye_hint = foveated::lookup_stream_eye(fallback_eye_stream, !info.luke_detected);
+        }
+    }
+    info.eye_hint = eye_hint;
+    if (info.luke_detected) {
+        const auto cam = native_ingress::streamline_camera::current(false);
+        if (cam.valid) {
+            const auto proj = foveated::projection_info_from_matrix(cam.projection);
+            if (proj.optical_valid) {
+                info.dlss_optical_valid = true;
+                info.dlss_optical_u = proj.optical_u;
+                info.dlss_optical_v = proj.optical_v;
+            }
+            if (proj.focal_valid) {
+                info.dlss_focal_valid = true;
+                info.dlss_focal_x = proj.focal_x;
+                info.dlss_focal_y = proj.focal_y;
+            }
+        }
+    }
+
+    foveated::D3D12NgxDispatch ngx{};
+    ngx.create = &foveated_ngx_create<slot>;
+    ngx.evaluate = &foveated_ngx_evaluate<slot>;
+    ngx.release = &foveated_ngx_release<slot>;
+
+    struct InvokeCtx {
+        const foveated::ApiV1* api;
+        ID3D12GraphicsCommandList* list;
+        const foveated::SourceFeatureInfo* info;
+        const NVSDK_NGX_Parameter* params;
+        const foveated::D3D12NgxDispatch* ngx;
+        int result{};
+    } ctx{api.get(), list, &info, p, &ngx, static_cast<int>(NVSDK_NGX_Result_Fail)};
+
+    FoveatedInternalNgxGuard internal_guard;
+    const bool handled = neural_rendering::run_with_preserved_command_list_state(
+        list,
+        [](void* raw) noexcept -> bool {
+            auto* c = static_cast<InvokeCtx*>(raw);
+            return c->api->evaluate_d3d12(c->list, c->info, c->params, c->ngx, &c->result);
+        },
+        &ctx);
+    if (!handled) return false;
+    out_result = static_cast<NVSDK_NGX_Result>(ctx.result);
+    return true;
+}
+
+struct FoveatedBaselineTimingScope {
+    foveated::ApiRef api{};
+    ID3D12GraphicsCommandList* list{};
+    int token{-1};
+    FoveatedBaselineTimingScope(ID3D12GraphicsCommandList* l, const Feature& meta,
+        const NVSDK_NGX_Parameter* p, bool active_slot) noexcept {
+        if (!active_slot || !l || !p || !foveated::is_enabled()) return;
+        if (meta.type != NVSDK_NGX_Feature_SuperSampling && meta.type != NVSDK_NGX_Feature_RayReconstruction) return;
+        auto a = foveated::resolve_api();
+        if (!a || !a->begin_baseline_timing_d3d12 || !a->end_baseline_timing_d3d12) return;
+        foveated::SourceFeatureInfo info{};
+        info.handle_id = meta.identity;
+        info.width = meta.width;
+        info.height = meta.height;
+        info.out_width = meta.out_width;
+        info.out_height = meta.out_height;
+        info.is_ray_reconstruction = (meta.type == NVSDK_NGX_Feature_RayReconstruction);
+        token = a->begin_baseline_timing_d3d12(l, &info, p);
+        if (token >= 0) { api = std::move(a); list = l; }
+    }
+    ~FoveatedBaselineTimingScope() noexcept {
+        if (api && list && token >= 0) api->end_baseline_timing_d3d12(list, token);
+    }
+};
+
 template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSDK_NGX_Feature id,
     NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_internal_ngx)return state().modules[slot].create(list,id,p,out);
+    if(list)neural_rendering::observe_command_list(list);
     // Preserve the caller's real creation contract before an injector or the
     // native implementation mutates its parameter map. No opaque handle reads.
     Feature f{0,id,get<int>(p,NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags),
@@ -1450,6 +1647,37 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
         }
         log("feature",reinterpret_cast<UINT64>(*out),f.flags,(UINT64(f.width)<<32)|f.height,
             (UINT64(f.out_width)<<32)|f.out_height);
+        if((id==NVSDK_NGX_Feature_SuperSampling || id==NVSDK_NGX_Feature_RayReconstruction) &&
+            !state().modules[slot].replacement_implementation) {
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_create) {
+                foveated::SourceFeatureInfo finfo{};
+                finfo.handle_id=f.identity;
+                finfo.create_flags=f.flags;
+                finfo.flags_known=f.flags_known;
+                finfo.width=f.width;
+                finfo.height=f.height;
+                finfo.out_width=f.out_width;
+                finfo.out_height=f.out_height;
+                finfo.is_ray_reconstruction=(id==NVSDK_NGX_Feature_RayReconstruction);
+                if(finfo.is_ray_reconstruction) {
+                    int dm=1; UINT rm=0, hwd=1;
+                    const bool dm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode",&dm));
+                    const bool rm_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode",&rm));
+                    const bool hw_ok=NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth",&hwd));
+                    finfo.rr_denoise_mode=dm;
+                    finfo.rr_roughness_mode=rm;
+                    finfo.rr_use_hw_depth=hwd;
+                    finfo.rr_params_known=dm_ok||rm_ok||hw_ok;
+                }
+                int pq{};
+                if(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue,&pq))) {
+                    finfo.perf_quality=pq;finfo.perf_quality_known=true;
+                }
+                finfo.creation_node_mask=get<UINT>(p,NVSDK_NGX_Parameter_CreationNodeMask,1u);
+                finfo.visibility_node_mask=get<UINT>(p,NVSDK_NGX_Parameter_VisibilityNodeMask,1u);
+                fapi->on_d3d12_create(&finfo);
+            }
+        }
     }
     return result;
 }
@@ -1495,11 +1723,29 @@ HRESULT complete_color(ID3D12GraphicsCommandList* list,const NVSDK_NGX_Parameter
 template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Handle* h,const NVSDK_NGX_Parameter* p,void* callback) {
     const auto original = c_entry ? state().modules[slot].evaluate_c : state().modules[slot].evaluate;
+    if(g_foveated_internal_ngx)return original(list,h,p,callback);
+    // OptiScaler implements the public SR contract without calling NVIDIA's
+    // typed DLSS body. Only its outermost entry witnesses completion; a nested
+    // C alias or DLSS passthrough must not double-claim the same production.
+    OptiscalerEvaluationScope replacement(state().modules[slot].replacement_implementation);
+    const bool implementation=state().modules[slot].typed_implementation ||
+        state().modules[slot].replacement_implementation;
+    const bool witness=replacement.outermost() ||
+        (state().modules[slot].typed_implementation && !replacement.active());
+    const auto report_replacement=[&](NVSDK_NGX_Result result) {
+        if(!replacement.outermost())return;
+        static std::atomic_uint64_t successes{},failures{};
+        const bool ready=NVSDK_NGX_SUCCEED(result)&&replacement.completed();
+        auto& counter=ready?successes:failures;
+        const auto count=counter.fetch_add(1,std::memory_order_relaxed)+1;
+        if(count<=8||count%300==0)log("optiscaler_sr_completion",ready,count,slot,
+            reinterpret_cast<UINT64>(h));
+    };
     const bool kcd_production=kingdom_come_process();
     const bool outlaws_production=outlaws_public_process();
     bool diagnostic_entry{};
     if(kingdom_come_process()||cached_luke_title()) {
-        static std::array<std::atomic_uint64_t,5> last_entries{};
+        static std::array<std::atomic_uint64_t,6> last_entries{};
         auto& last_entry=last_entries[cached_luke_title()?slot:0];
         const auto now=GetTickCount64();auto previous=last_entry.load();
         if(now-previous>=1000&&last_entry.compare_exchange_strong(previous,now)) {
@@ -1511,6 +1757,10 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         }
     }
     auto native_list=native(list);
+    if(state().modules[slot].replacement_implementation&&p) {
+        replacement.expect(native_list.Get(),native(get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Output)).Get());
+        if(h) replacement.set_outer_stream(reinterpret_cast<std::uint64_t>(h));
+    }
     ComPtr<IUnknown> native_list_identity;
     if(native_list)static_cast<void>(native_list.As(&native_list_identity));
     ComPtr<IUnknown> native_device_identity;
@@ -1590,7 +1840,8 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
        (it->second.type==NVSDK_NGX_Feature_SuperSampling||it->second.type==NVSDK_NGX_Feature_RayReconstruction);
      if(it!=state().features.end()) {identity=it->second.identity;
          evaluation_metadata=it->second;
-         if(sr)native_available=state().modules[it->second.type==NVSDK_NGX_Feature_SuperSampling?0:1].typed_implementation;
+         if(sr)native_available=state().modules[it->second.type==NVSDK_NGX_Feature_SuperSampling?0:1].typed_implementation ||
+             (it->second.type==NVSDK_NGX_Feature_SuperSampling && state().modules[5].replacement_implementation);
          hdr=it->second.flags_known&&(it->second.flags&NVSDK_NGX_DLSS_Feature_Flags_IsHDR)!=0;}}
     if(diagnostic_entry)title_capture_log("dead_space_evaluation_state",slot,sr,
         (evaluation_metadata.flags_known?1U:0U)|(evaluation_metadata.creation_observed?2U:0U),identity);
@@ -1599,7 +1850,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
     // Before this call forwards, and so before REAL VR's hook, which OFXR's
     // generic hooks wrap, can replace them: what the game passed.
     std::optional<PublicMotionScope> public_motion;
-    if(!state().modules[slot].typed_implementation&&native_ingress::luke_detected()&&p)
+    if(!implementation&&native_ingress::luke_detected()&&p)
         public_motion.emplace(native(get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_MotionVectors)).Get(),
             native_ingress::real_vr_bind_mark());
     // An untyped core dispatch may reach the typed SR module, where recovery
@@ -1616,14 +1867,14 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         return forward();
     }
     std::uint32_t public_production{};
-    if(kingdom_come_process()&&state().modules[slot].typed_implementation)
+    if(kingdom_come_process()&&implementation)
         public_production=NgxCreationEvaluationScope::public_production(evaluation_metadata.type,
             native_list_identity.Get(),native_device_identity.Get());
     NgxCreationEvaluationScope creation_scope(evaluation_metadata,native_list_identity.Get(),
-        !state().modules[slot].typed_implementation,native_device_identity.Get());
-    GtaFinalColorScope gta_final(!state().modules[slot].typed_implementation,evaluation_metadata,h,
+        !implementation,native_device_identity.Get());
+    GtaFinalColorScope gta_final(!implementation,evaluation_metadata,h,
         list,p,native_list_identity.Get(),native_device_identity.Get());
-    if(kingdom_come_process()&&!state().modules[slot].typed_implementation)
+    if(kingdom_come_process()&&!implementation)
         public_production=NgxCreationEvaluationScope::public_production(evaluation_metadata.type,
             native_list_identity.Get(),native_device_identity.Get());
     if(public_production) {
@@ -1636,7 +1887,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         if(!live)public_production=0; // An inherited alias cannot revive a retired creator.
     }
     KcdCameraInvocationScope invocation_camera(evaluation_metadata,native_list_identity.Get(),
-        native_device_identity.Get(),public_production,!state().modules[slot].typed_implementation,
+        native_device_identity.Get(),public_production,!implementation,
         native_list.Get(),p,h);
     invocation_camera.prepare_public_frame();
     const auto forward_public=[&] {
@@ -1654,12 +1905,12 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
     // N1. Its original public Output is marked after the wrapper completes,
     // including when another injector bypasses the typed-native hook.
     const bool original_public=(crimson_desert_process() || gta_enhanced_process() || cyberpunk_original_motion()) && native_ingress::luke_detected() &&
-        !state().modules[slot].typed_implementation;
+        !implementation;
     const bool delegate_nr=original_public && native_available;
-    NgxEvaluationBoundary scope(slot,state().modules[slot].typed_implementation,
+    NgxEvaluationBoundary scope(slot,implementation,
         native_available && !original_public,original_public);
     if(diagnostic_entry)title_capture_log("dead_space_observation_state",slot,scope.observes(),state().active.load(),scope.outermost());
-    if(sr && scope.outermost() && !state().modules[slot].typed_implementation &&
+    if(sr && scope.outermost() && !implementation &&
         crimson_desert_process() && two_frame_capture_images_active() && native_ingress::luke_detected()) {
         // F8 evidence before the generic dispatcher forwards to REALVR/native
         // SR. Do not publish a guide, alter a camera or select runtime motion.
@@ -1703,9 +1954,9 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
 
     static std::atomic_uint boundary_reports{};
     if(boundary_reports.fetch_add(1,std::memory_order_relaxed)<16)
-        log("ngx_observation_boundary",slot,state().modules[slot].typed_implementation,
+        log("ngx_observation_boundary",slot,implementation,
             native_available,scope.observes());
-    if(public_production&&!state().modules[slot].typed_implementation&&
+    if(public_production&&!implementation&&
         evaluation_metadata.identity==public_production&&
         evaluation_metadata.creation_source_identity==public_production) {
         // The public lifetime owns the family even when its wrapper delegates
@@ -1716,16 +1967,39 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         state().guide_streams[h]=kKcdPublicStreamNamespace|public_production;
     }
     if(!scope.observes()) {
+        // When OptiScaler proxies DLSS/DLSS-RR onto NVIDIA's real typed
+        // implementation (slots 0/1), outer slot 5 owns guide capture while
+        // the nested typed call still runs Foveated DLSS and before/after-SR NR.
+        const bool optiscaler_typed_passthrough =
+            sr && !state().modules[slot].replacement_implementation &&
+            state().modules[slot].typed_implementation &&
+            replacement.active() && !scope.public_guide_parent();
+        OptiscalerTypedPassthroughGuard passthrough(optiscaler_typed_passthrough);
         // Only guide/color ownership moves to the public boundary. NR retains
         // its existing typed-native before/after SR execution points.
-        if(sr && state().modules[slot].typed_implementation && scope.public_guide_parent()) {
-            try {neural_rendering::before_sr(identity,list,p,queue.Get());}
+        if((sr && witness && scope.public_guide_parent()) || passthrough.active()) {
+            const std::uint64_t fallback_stream = passthrough.active()
+                ? OptiscalerEvaluationScope::active_outer_stream() : 0u;
+            const bool run_native_effects = !replacement.active() || passthrough.active();
+            const int eval_eye = run_native_effects
+                ? resolve_eval_stream_eye(
+                      reinterpret_cast<std::uintptr_t>(h),
+                      fallback_stream,
+                      fallback_stream ? fallback_stream : reinterpret_cast<std::uintptr_t>(h))
+                : -1;
+            try {if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_pre_sr_exception");}
-            const auto result=forward_public();
-            if(NVSDK_NGX_SUCCEED(result))try {neural_rendering::after_sr(identity,list,p,queue.Get());}
+            NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
+            if(!(run_native_effects && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,fallback_stream,eval_eye))) {
+                FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,run_native_effects);
+                result=forward_public();
+            } else {invocation_camera.finish_public(result);result=gta_final.complete(result);}
+            report_replacement(result);
+            if(NVSDK_NGX_SUCCEED(result))try {if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);}
             catch(...){log("native_completion_exception");}
             if(gta_enhanced_process())GtaFinalColorScope::native_complete(evaluation_metadata,
-                native_list_identity.Get(),native_device_identity.Get(),list,p,result);
+                native_list_identity.Get(),native_device_identity.Get(),list,p,
+                replacement.completed()?result:NVSDK_NGX_Result_Fail);
             return result;
         }
         const auto result=forward_public();
@@ -1736,7 +2010,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         // the titles whose generic and native fields differ (KCD, Outlaws,
         // Crimson Desert, GTA), which keep their exact boundaries.
         const bool deferred=sr&&!scope.observes()&&!scope.public_guide_parent()&&
-            !state().modules[slot].typed_implementation;
+            !implementation;
         const bool fallback=deferred&&NVSDK_NGX_SUCCEED(result)&&scope.unobserved()&&
             !kcd_production&&!outlaws_production&&!original_public&&!gta_enhanced_process()&&
             !public_production;
@@ -1766,7 +2040,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         return result;
     }
     bool outlaws_family{};
-    if(outlaws_production&&state().modules[slot].typed_implementation) {
+    if(outlaws_production&&implementation) {
         outlaws_family=OutlawsPublicInvocationScope::claim(evaluation_metadata.type,
             native_list_identity.Get(),native_device_identity.Get(),public_production);
         if(outlaws_family&&!public_production)return forward();
@@ -1794,6 +2068,13 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
         get<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Depth) != nullptr);
     std::shared_ptr<const DlssMotionVectorFrame> frame;
     bool public_transaction{};
+    const bool run_native_effects = sr && !delegate_nr && !replacement.active();
+    const int eval_eye = run_native_effects
+        ? resolve_eval_stream_eye(
+              guide_stream,
+              reinterpret_cast<std::uintptr_t>(h),
+              guide_stream ? guide_stream : reinterpret_cast<std::uintptr_t>(h))
+        : -1;
     if(sr)try {
         if(kcd_production)public_transaction=invocation_camera.consume_public_frame(production_sequence,
             native_list_identity.Get(),native_device_identity.Get(),public_production,frame,list,h,p,evaluation_metadata);
@@ -1801,30 +2082,36 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
             production_sequence,native_list_identity.Get(),native_device_identity.Get(),frame);
         if(!public_transaction&&(!logical_production || production_sequence))frame=capture(list,h,p,production_sequence,guide_stream,
             kcd_production?&invocation_camera:nullptr,public_production,nullptr,nullptr,nullptr,
-            original_public?1U:0U);
-        if(!delegate_nr)neural_rendering::before_sr(identity,list,p,queue.Get());
+            (original_public||replacement.outermost())?1U:0U);
+        if(run_native_effects)neural_rendering::before_sr(identity,list,p,queue.Get(),eval_eye);
     }catch(...){log("native_pre_sr_exception");}
     if(original_public&&gta_enhanced_process())
         GtaFinalColorScope::record(evaluation_metadata,native_list_identity.Get(),native_device_identity.Get(),frame,hdr,
             NVSDK_NGX_Result_Success,scope.can_complete());
-    const auto result=forward();
+    NVSDK_NGX_Result result=NVSDK_NGX_Result_Fail;
+    const bool foveated_slot = run_native_effects && (witness || !native_available);
+    if(!(foveated_slot && try_evaluate_foveated<slot>(list,h,evaluation_metadata,p,result,0u,eval_eye))) {
+        FoveatedBaselineTimingScope base_timer(list,evaluation_metadata,p,foveated_slot);
+        result=forward();
+    } else result=outlaws_invocation.complete(result);
+    report_replacement(result);
     if(sr&&NVSDK_NGX_SUCCEED(result))try {
-        if(!delegate_nr)neural_rendering::after_sr(identity,list,p,queue.Get());
+        if(run_native_effects)neural_rendering::after_sr(identity,list,p,queue.Get(),eval_eye);
         // GTA's enclosing final-caller scope marks after wrapper composition.
-        if(scope.can_complete()&&!public_transaction&&!outlaws_family&&
+        if(scope.can_complete()&&replacement.completed()&&!public_transaction&&!outlaws_family&&
             !(original_public&&gta_enhanced_process())) {
             if(original_public&&frame)complete_color_resource(list,frame->output.Get(),frame,hdr);
             else complete_color(list,p,frame,hdr);
         }
     }catch(...){log("native_completion_exception");}
     if(outlaws_family)OutlawsPublicInvocationScope::complete_native(evaluation_metadata.type,
-        native_list_identity.Get(),native_device_identity.Get(),frame,hdr,result,scope.can_complete());
-    if(public_transaction)invocation_camera.complete_native(result,scope.can_complete());
+        native_list_identity.Get(),native_device_identity.Get(),frame,hdr,replacement.completed()?result:NVSDK_NGX_Result_Fail,scope.can_complete());
+    if(public_transaction)invocation_camera.complete_native(replacement.completed()?result:NVSDK_NGX_Result_Fail,scope.can_complete());
     invocation_camera.finish_public(result);
     if(original_public && (NVSDK_NGX_FAILED(result)||!scope.can_complete()))
         invalidate_dlss_motion_vector_stream_history(guide_stream);
     if(logical_production) {
-        if(NVSDK_NGX_FAILED(result) || !scope.can_complete() || !production_sequence)
+        if(NVSDK_NGX_FAILED(result) || !replacement.completed() || !scope.can_complete() || !production_sequence)
             invalidate_dlss_motion_vector_stream_history(guide_stream);
         if(production_sequence<=8 || production_sequence%300==0 || NVSDK_NGX_FAILED(result))
             log(kcd_production?"kcd_production_identity":"outlaws_production_identity",production_sequence,frame?frame->camera_frame_token:0,
@@ -1835,6 +2122,7 @@ template<UINT slot, bool c_entry = false> NVSDK_NGX_Result evaluate(ID3D12Graphi
     return gta_final.complete(result);
 }
 template<UINT slot> NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if(g_foveated_internal_ngx)return state().modules[slot].release(handle);
     unsigned id{};std::uint64_t guide_stream=reinterpret_cast<UINT64>(handle);
     std::shared_ptr<OutlawsPublicLifetime> outlaws_lifetime;
     {std::scoped_lock lock(state().mutex);auto it=state().features.find(handle);if(it!=state().features.end())id=it->second.identity;
@@ -1884,6 +2172,9 @@ template<UINT slot> NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
             }
         }
         neural_rendering::retire_handle(id);
+        foveated::erase_stream_eye(reinterpret_cast<std::uint64_t>(handle));
+        if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_d3d12_release)
+            fapi->on_d3d12_release(id);
     }
     return result;
 }
@@ -1896,7 +2187,7 @@ void install(UINT i,HMODULE mod,void* create_fn,void* eval_fn,void* release_fn,v
     // KCD embeds its public NGX SDK dispatcher in WHGame.dll. Its exports
     // and C-callback evaluation can bypass both the NVIDIA and REAL VR bodies.
     // Resolve only declared executable exports from the matching module PE.
-    if(i==4) {
+    if(i==4||i==5) {
         c=native_export_address(mod,"NVSDK_NGX_D3D12_CreateFeature");
         e=native_export_address(mod,"NVSDK_NGX_D3D12_EvaluateFeature");
         r=native_export_address(mod,"NVSDK_NGX_D3D12_ReleaseFeature");
@@ -1915,6 +2206,7 @@ void install(UINT i,HMODULE mod,void* create_fn,void* eval_fn,void* release_fn,v
     }
     HMODULE implementation{};GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(e),&implementation);
     m.typed_implementation=i<2&&implementation==mod;
+    m.replacement_implementation=i==5&&implementation==mod;
     HMODULE retained{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
         reinterpret_cast<LPCWSTR>(e),&retained))return;
     m.create_hook=safetyhook::create_inline(c,create_fn,SafetyHookInline::StartDisabled);
@@ -1935,7 +2227,63 @@ template<UINT slot> void install_dispatch(HMODULE module) {
         reinterpret_cast<void*>(&evaluate<slot>),reinterpret_cast<void*>(&release<slot>),
         reinterpret_cast<void*>(&evaluate<slot,true>));
 }
+using FfxDispatch=ffxReturnCode_t(*)(ffxContext*,const ffxDispatchDescHeader*);
+FfxDispatch ffx_dispatch_original{};
+ffxReturnCode_t optiscaler_ffx_dispatch(ffxContext* context,const ffxDispatchDescHeader* header) {
+    const auto result=ffx_dispatch_original(context,header);
+    if(OptiscalerEvaluationScope::observing()&&header&&header->type==FFX_API_DISPATCH_DESC_TYPE_UPSCALE) {
+        const auto& dispatch=*reinterpret_cast<const ffxDispatchDescUpscale*>(header);
+        auto list=native(static_cast<ID3D12GraphicsCommandList*>(dispatch.commandList));
+        auto output=native(static_cast<ID3D12Resource*>(dispatch.output.resource));
+        OptiscalerEvaluationScope::dispatched(list.Get(),output.Get(),result==FFX_API_RETURN_OK);
+    }
+    return result;
+}
+void poll_optiscaler_ffx() {
+    static std::mutex mutex;std::scoped_lock lock(mutex);
+    static SafetyHookInline hook; if(hook)return;
+    const auto module=GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll");
+    if(!module)return;
+    const auto entry=native_export_address(module,"ffxDispatch");if(!entry)return;
+    HMODULE pinned{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(entry),&pinned))return;
+    hook=safetyhook::create_inline(entry,reinterpret_cast<void*>(&optiscaler_ffx_dispatch),SafetyHookInline::StartDisabled);
+    if(hook){ffx_dispatch_original=hook.original<FfxDispatch>();(void)hook.enable();log("optiscaler_ffx_dispatch_hooked");}
+}
+void poll_optiscaler() {
+    // Inspect only already-loaded supported proxy names. No DLL injection,
+    // filesystem search, game changes or dependence on an NVIDIA NGX core.
+    static std::mutex mutex;std::scoped_lock lock(mutex);
+    if(state().modules[5].retained)return;
+    static ULONGLONG retry{};const auto now=GetTickCount64();
+    if(now<retry)return;retry=now+1000;
+    for(const auto* name:{L"winmm.dll",L"OptiScaler.dll",L"dxgi.dll",L"version.dll",L"d3d12.dll",L"dbghelp.dll"}) {
+        const auto module=GetModuleHandleW(name);
+        if(!optiscaler_module_valid(module))continue;
+        install_dispatch<5>(module);
+        if(state().modules[5].retained){log("optiscaler_sr_hook_installed",5);return;}
+    }
+}
+void poll_optiscaler_reshade_compat() {
+    if(!capture_steamvr_runtime.load(std::memory_order_relaxed))return;
+    static std::atomic_bool ready{};
+    if(!ready.load(std::memory_order_acquire)) {
+        if(!GetModuleHandleW(L"ReShade64.dll")&&!GetModuleHandleW(L"ReShade32.dll"))return;
+        for(const auto* name:{L"winmm.dll",L"OptiScaler.dll",L"dxgi.dll",L"version.dll",L"d3d12.dll",L"dbghelp.dll"}) {
+            if(optiscaler_module_valid(GetModuleHandleW(name))&&ensure_reshade_dxgi_compat()) {
+                if(!ready.exchange(true,std::memory_order_acq_rel))log("optiscaler_reshade_dxgi_compat");
+                break;
+            }
+        }
+    }
+    static std::atomic<std::uint64_t> reported{};
+    const auto count=reshade_dxgi_unwrapped_factories();
+    if(count&&reported.exchange(count,std::memory_order_relaxed)!=count)
+        log("optiscaler_reshade_internal_factory",count);
+}
 void install_feature_hooks() {
+    poll_optiscaler_ffx();poll_optiscaler();
+    poll_optiscaler_reshade_compat();
     install_dispatch<0>(GetModuleHandleW(L"nvngx_dlss.dll"));
     install_dispatch<1>(GetModuleHandleW(L"nvngx_dlssd.dll"));
     install_dispatch<2>(GetModuleHandleW(L"_nvngx.dll"));
@@ -1979,8 +2327,14 @@ struct Discovery {
 Discovery& discovery() { static auto* d=new Discovery; return *d; }
 struct DiscoveryInfo {
     std::unique_ptr<NgxFeaturePaths> paths;
-    const NVSDK_NGX_FeatureCommonInfo* with_directory(const NVSDK_NGX_FeatureCommonInfo* given) {
-        paths=std::make_unique<NgxFeaturePaths>(given,discovery().directory);
+    const NVSDK_NGX_FeatureCommonInfo* with_directory(const NVSDK_NGX_FeatureCommonInfo* given,
+        const void* return_address=nullptr) {
+        auto extra=ngx_loaded_feature_directories();
+        if(auto caller_dir=ngx_address_module_directory(
+                return_address,GetModuleHandleW(L"_nvngx.dll"));!caller_dir.empty())
+            extra.push_back(std::move(caller_dir));
+        paths=std::make_unique<NgxFeaturePaths>(
+            given,discovery().directory,ngx_application_directory(),std::move(extra));
         log("ngx_discovery_paths",paths->get()->PathListInfo.Length);
         return paths->changed()?paths->get():given;
     }
@@ -1988,7 +2342,7 @@ struct DiscoveryInfo {
 NVSDK_NGX_Result init_ext(unsigned long long id,const wchar_t* data,ID3D12Device* device,
     NVSDK_NGX_Version version,const NVSDK_NGX_FeatureCommonInfo* given) {
     DiscoveryInfo extended; const NVSDK_NGX_FeatureCommonInfo* info=given;
-    try { info=extended.with_directory(given); } catch(...) {}
+    try { info=extended.with_directory(given,_ReturnAddress()); } catch(...) {}
     native_ingress::install_device(device);
     install_feature_hooks();
     const auto result=discovery().ext(id,data,device,version,info);
@@ -2000,7 +2354,7 @@ NVSDK_NGX_Result init_project(const char* project,NVSDK_NGX_EngineType engine,
     const char* engine_version,const wchar_t* data,ID3D12Device* device,
     NVSDK_NGX_Version version,const NVSDK_NGX_FeatureCommonInfo* given) {
     DiscoveryInfo extended; const NVSDK_NGX_FeatureCommonInfo* info=given;
-    try { info=extended.with_directory(given); } catch(...) {}
+    try { info=extended.with_directory(given,_ReturnAddress()); } catch(...) {}
     native_ingress::install_device(device);
     install_feature_hooks();
     const auto result=discovery().project(project,engine,engine_version,data,device,version,info);
@@ -2030,8 +2384,8 @@ void prepare_ngx_feature_discovery(const wchar_t* directory) noexcept {
     try {
         native_ingress::refresh_luke_detection();
         auto& d=discovery(); if(d.ext_hook||d.project_hook||!directory||!*directory)return;
-        const HMODULE core=load_ngx_core(); if(!core)return;
         install_feature_hooks();start_hook_monitor();
+        const HMODULE core=load_ngx_core(); if(!core)return;
         auto ext=GetProcAddress(core,"NVSDK_NGX_D3D12_Init_Ext");
         auto project=GetProcAddress(core,"NVSDK_NGX_D3D12_Init_ProjectID");
         if(!ext||!project)return;
@@ -2052,6 +2406,9 @@ void prepare_ngx_feature_discovery(const wchar_t* directory) noexcept {
 }
 void configure_ngx_guide_capture(ID3D12CommandQueue* queue,bool enabled) noexcept {
     try {
+        // Synchronous before the private SteamVR consumer can enter its first
+        // Begin/End. The monitor also handles ReShade loaded later in a session.
+        if(queue)poll_optiscaler_reshade_compat();
         ComPtr<ID3D12Device> luke_device;ComPtr<ID3D12CommandQueue> luke_queue;
         if(queue && native_ingress::query_luke_context(luke_device.GetAddressOf(),luke_queue.GetAddressOf()))
             queue=luke_queue.Get();
@@ -2075,7 +2432,14 @@ void configure_ngx_guide_capture(ID3D12CommandQueue* queue,bool enabled) noexcep
         if(enabled&&queue)configure_dlss_motion_vector_tracking(true);
         // Observe SR/RR input availability even when optical flow needs no
         // owned guide copies. capture() still checks s.active before GPU work.
-        if(!queue||s.started.exchange(true))return;
+        // When Foveated DLSS is enabled without a D3D12 queue (e.g. native
+        // Vulkan or unbridged D3D11 with FG off), still ensure the NGX hook
+        // monitor is running.
+        if(!queue) {
+            if(foveated::is_enabled() || foveated::was_ever_enabled()) start_hook_monitor();
+            return;
+        }
+        if(s.started.exchange(true))return;
         HMODULE pin{}; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&configure_ngx_guide_capture),&pin);
         if(GetEnvironmentVariableW(L"XRFG_TEST_NATIVE_DLSSG_DRED",nullptr,0)) {
@@ -2114,7 +2478,12 @@ void set_ngx_capture_steamvr_runtime(bool steamvr) noexcept {
 void stop_ngx_guide_capture(ID3D12CommandQueue* queue) noexcept {
     native_ingress::stop_queue(queue);
     auto& s=state(); std::scoped_lock lock(s.mutex);
-    if(s.queue.Get()==queue) {s.active=false;s.queue.Reset();}
+    if(s.queue.Get()==queue) {s.active=false;s.queue.Reset();s.application_cadence={};}
+}
+void observe_ngx_application_begin(std::uint64_t session) noexcept {
+    if(!GetModuleHandleW(L"UEVRBackend.dll"))return;
+    auto& s=state();std::scoped_lock lock(s.mutex);
+    s.application_cadence.begin(session,cadence_clock_ns());
 }
 void update_ngx_guide_depth(float near_z,float far_z,float min_depth,float max_depth) noexcept {
     if(min_depth!=0.F||max_depth!=1.F||!std::isfinite(near_z)||!std::isfinite(far_z)||
@@ -2135,6 +2504,7 @@ namespace xrfg {
 void configure_ngx_guide_capture(ID3D12CommandQueue*,bool) noexcept {}
 void set_ngx_capture_steamvr_runtime(bool) noexcept {}
 void stop_ngx_guide_capture(ID3D12CommandQueue*) noexcept {}
+void observe_ngx_application_begin(std::uint64_t) noexcept {}
 void update_ngx_guide_depth(float,float,float,float) noexcept {}
 void prepare_ngx_feature_discovery(const wchar_t*) noexcept {}
 }

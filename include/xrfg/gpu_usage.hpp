@@ -22,7 +22,7 @@ class GpuUsageSampler {
 public:
     GpuUsageSampler();
     ~GpuUsageSampler();
-    GpuUsageStatus request(LUID) noexcept;
+    GpuUsageStatus request(LUID, bool fast_poll = false) noexcept;
     CpuUsageStatus cpu_usage() noexcept; // same visibility lease and worker
 private:
     struct Impl;

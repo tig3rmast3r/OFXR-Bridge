@@ -76,12 +76,23 @@ void copy_whole(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 }
 
+// First-person melee weapons (cleaver ~0.66 m) and rifle barrels (~0.97 m)
+// extend past the generic 0.6 m Luke Ross cutoff; keep UEVR's camera-attached
+// zone at 1.0 m so both OSR history and FG guides cover the whole weapon.
+constexpr float kUevrLockedDistanceMetres = 1.0F;
 void store(float* destination, const UevrMatrix& m) noexcept { std::memcpy(destination, m.data(), sizeof(float) * 16); }
 UevrMatrix load(const std::array<float, 16>& m) noexcept { return m; }
 }  // namespace
 
 struct UevrOsrRenderer::Impl {
     static constexpr UINT kSlots = 3;
+    static constexpr UINT kInputDescriptors = 4, kGuideDescriptors = 6;
+    static constexpr UINT kGuideCbvStride = 512;
+    struct BorrowedResources {
+        ComPtr<ID3D12Resource> depth, motion, color, other_color;
+        std::shared_ptr<DlssSnapshotRetention> depth_retention, motion_retention;
+    };
+    std::array<BorrowedResources, kSlots> borrowed;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     std::array<ComPtr<ID3D12CommandAllocator>, kSlots> allocators;
@@ -126,6 +137,8 @@ struct UevrOsrRenderer::Impl {
 
     std::array<ComPtr<ID3D12Resource>, 2> source_color{};
     std::array<bool, 2> source_valid{};
+    std::array<std::uint64_t, 2> source_serial{};
+    std::uint64_t next_source_serial{};
     DXGI_FORMAT color_format{DXGI_FORMAT_UNKNOWN};
     UINT color_width{}, color_height{};
     bool typed_store_checked{};
@@ -134,7 +147,7 @@ struct UevrOsrRenderer::Impl {
     ComPtr<ID3D12Resource> depth, motion;
     UINT grid_width{}, grid_height{};
 
-    OsrFullWarp osr;
+    OsrFullWarp osr{kSlots};
 
     // Frame generation guides (uevr_osr_guide.hlsl), one stream per eye. A
     // ring of textures per eye: a published guide is read by frame generation
@@ -144,15 +157,19 @@ struct UevrOsrRenderer::Impl {
         float shown_to_previous[16];
         float shown_to_source[16];
         float source_to_history[16];
+        float attached_to_previous[16];
         std::uint32_t size[2];
         float motion_scale[2];
         float object_weight;
+        float locked_depth;
         std::uint32_t flags;
     };
-    static_assert(sizeof(GuideConstants) == 54 * sizeof(std::uint32_t));
+    static_assert(sizeof(GuideConstants) <= kGuideCbvStride);
     ComPtr<ID3D12RootSignature> guide_root;
     ComPtr<ID3D12PipelineState> guide_pipeline;
     ComPtr<ID3D12DescriptorHeap> guide_heap;
+    ComPtr<ID3D12Resource> guide_cbv;
+    std::uint8_t* guide_cbv_mapped{};
     bool guide_failed{};
     std::array<std::array<ComPtr<ID3D12Resource>, kGuideSlots>, 2> guide_motion{}, guide_depth{};
     UINT guide_width{}, guide_height{};
@@ -162,8 +179,8 @@ struct UevrOsrRenderer::Impl {
     float guide_near{};
     // Each eye's camera as last shown (the guide's previous frame) and the
     // real eye's render camera as last rendered (where its vectors point).
-    std::array<bool, 2> shown_valid{}, render_valid{};
-    std::array<UevrMatrix, 2> shown_view_to_world{}, shown_view_to_clip{};
+    std::array<bool, 2> shown_valid{}, shown_engine_valid{}, render_valid{};
+    std::array<UevrMatrix, 2> shown_view_to_world{}, shown_view_to_clip{}, shown_engine_to_world{};
     std::array<UevrMatrix, 2> render_view_to_world{}, render_view_to_clip{};
 
     HRESULT ensure_guides(UINT width, UINT height) noexcept {
@@ -171,15 +188,15 @@ struct UevrOsrRenderer::Impl {
         HRESULT hr = S_OK;
         if (!guide_pipeline) {
             D3D12_DESCRIPTOR_RANGE ranges[2]{};
-            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 3;
+            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; ranges[0].NumDescriptors = 4;
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; ranges[1].NumDescriptors = 2;
-            ranges[1].OffsetInDescriptorsFromTableStart = 3;
+            ranges[1].OffsetInDescriptorsFromTableStart = 4;
             D3D12_ROOT_PARAMETER parameters[2]{};
             parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             parameters[0].DescriptorTable.NumDescriptorRanges = 2;
             parameters[0].DescriptorTable.pDescriptorRanges = ranges;
-            parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            parameters[1].Constants.Num32BitValues = sizeof(GuideConstants) / sizeof(std::uint32_t);
+            parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            parameters[1].Descriptor.ShaderRegister = 0;
             D3D12_ROOT_SIGNATURE_DESC signature{};
             signature.NumParameters = 2;
             signature.pParameters = parameters;
@@ -196,11 +213,31 @@ struct UevrOsrRenderer::Impl {
             if (SUCCEEDED(hr)) {
                 D3D12_DESCRIPTOR_HEAP_DESC desc{};
                 desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                desc.NumDescriptors = 10; // two eyes, three views read and two written each
+                desc.NumDescriptors = kSlots * 2 * kGuideDescriptors;
                 desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 hr = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(guide_heap.GetAddressOf()));
             }
-            if (FAILED(hr)) { guide_failed = true; guide_pipeline.Reset(); return hr; }
+            if (SUCCEEDED(hr)) {
+                D3D12_HEAP_PROPERTIES heap_props{};
+                heap_props.Type = D3D12_HEAP_TYPE_UPLOAD;
+                D3D12_RESOURCE_DESC buf{};
+                buf.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buf.Width = static_cast<UINT64>(kSlots) * 2 * kGuideCbvStride;
+                buf.Height = 1;
+                buf.DepthOrArraySize = 1;
+                buf.MipLevels = 1;
+                buf.SampleDesc.Count = 1;
+                buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                hr = device->CreateCommittedResource(&heap_props, D3D12_HEAP_FLAG_NONE, &buf,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(guide_cbv.GetAddressOf()));
+                if (SUCCEEDED(hr)) {
+                    void* mapped = nullptr;
+                    D3D12_RANGE empty{0, 0};
+                    hr = guide_cbv->Map(0, &empty, &mapped);
+                    if (SUCCEEDED(hr)) guide_cbv_mapped = static_cast<std::uint8_t*>(mapped);
+                }
+            }
+            if (FAILED(hr)) { guide_failed = true; guide_pipeline.Reset(); guide_cbv.Reset(); guide_cbv_mapped = nullptr; return hr; }
         }
         if (guide_width != width || guide_height != height) {
             for (UINT eye = 0; eye < 2 && SUCCEEDED(hr); ++eye)
@@ -210,7 +247,7 @@ struct UevrOsrRenderer::Impl {
                 }
             if (FAILED(hr)) { guide_width = guide_height = 0; return hr; }
             guide_width = width; guide_height = height;
-            shown_valid = {}; render_valid = {};
+            shown_valid = {}; shown_engine_valid = {}; render_valid = {};
             ++guide_epoch;
         }
         return S_OK;
@@ -219,8 +256,9 @@ struct UevrOsrRenderer::Impl {
     // Same-eye relocation: the source eye warped to its slot pose. Its own
     // instance, history unused: the output eye index is the source eye, so
     // the source is passed as the other eye and no history is recorded.
-    OsrFullWarp osr_same;
+    OsrFullWarp osr_same{kSlots};
     std::array<std::uint64_t, 2> previous_publication{};
+    std::array<std::uint64_t, 2> previous_native_serial{};
     std::array<bool, 2> history_camera_valid{};
     std::array<UevrMatrix, 2> history_engine{}; // the game camera of each eye's history frame
     std::array<bool, 2> history_engine_valid{};
@@ -301,7 +339,7 @@ struct UevrOsrRenderer::Impl {
         if (SUCCEEDED(hr)) {
             D3D12_DESCRIPTOR_HEAP_DESC desc{};
             desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            desc.NumDescriptors = 4;
+            desc.NumDescriptors = kSlots * kInputDescriptors;
             desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             hr = d->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap.GetAddressOf()));
             increment = d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -332,17 +370,29 @@ struct UevrOsrRenderer::Impl {
         return hr;
     }
 
+    HRESULT wait_for(UINT64 value) noexcept {
+        if (!value) return S_OK;
+        auto completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return device->GetDeviceRemovedReason();
+        if (completed >= value) return S_OK;
+        const HRESULT hr = fence->SetEventOnCompletion(value, event);
+        if (FAILED(hr)) return hr;
+        if (WaitForSingleObject(event, 250) != WAIT_OBJECT_0) return DXGI_ERROR_WAS_STILL_DRAWING;
+        // A previous timed-out wait may have signalled this same event.
+        completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return device->GetDeviceRemovedReason();
+        return completed >= value ? S_OK : DXGI_ERROR_WAS_STILL_DRAWING;
+    }
+
     // Opens the list on a slot whose previous use has retired.
     HRESULT begin() noexcept {
         const UINT slot = next_slot;
         next_slot = (next_slot + 1) % kSlots;
-        if (slot_fence[slot] && fence->GetCompletedValue() < slot_fence[slot]) {
-            HRESULT hr = fence->SetEventOnCompletion(slot_fence[slot], event);
-            if (FAILED(hr)) return hr;
-            if (WaitForSingleObject(event, 250) != WAIT_OBJECT_0) return DXGI_ERROR_WAS_STILL_DRAWING;
-        }
+        HRESULT hr = wait_for(slot_fence[slot]);
+        if (FAILED(hr)) return hr;
+        borrowed[slot] = {};
         harvest(slot); // its previous use has completed (fence above)
-        HRESULT hr = allocators[slot]->Reset();
+        hr = allocators[slot]->Reset();
         if (SUCCEEDED(hr)) hr = list->Reset(allocators[slot].Get(), nullptr);
         current_slot = slot;
         mark_base = slot * kMarks;
@@ -372,8 +422,9 @@ struct UevrOsrRenderer::Impl {
             typed_store_checked = true;
         }
         if (!typed_store || desc.Width > 16384 || desc.Height > 16384) return DXGI_ERROR_UNSUPPORTED;
+        HRESULT hr = wait_for(fence_value);
+        if (FAILED(hr)) return hr;
         source_valid = {};
-        HRESULT hr = S_OK;
         for (auto& texture : source_color)
             if (SUCCEEDED(hr)) hr = create_texture(device.Get(), static_cast<UINT>(desc.Width), desc.Height, format, false, texture);
         if (FAILED(hr)) { source_color = {}; return hr; }
@@ -403,20 +454,57 @@ ID3D12Resource* UevrOsrRenderer::same_output() const noexcept {
     return impl_ ? impl_->osr_same.output() : nullptr;
 }
 
+UevrOsrNativeReference UevrOsrRenderer::previous_native_peer(unsigned current_eye,
+    std::uint64_t current_publication) const noexcept {
+    if (!impl_ || current_eye > 1 || current_publication < 2 ||
+        impl_->previous_publication[current_eye] != current_publication) return {};
+    const unsigned peer = 1 - current_eye;
+    const auto& history = impl_->osr.history(peer);
+    if (!history.stream || history.publication != current_publication - 1 ||
+        impl_->previous_publication[peer] != history.publication) return {};
+    return {impl_->osr.history_color(peer), history.stream, history.publication};
+}
+
 void UevrOsrRenderer::reset_history() noexcept {
     if (!impl_) return;
     impl_->previous_publication = {};
+    impl_->previous_native_serial = {};
     impl_->history_camera_valid = {};
+    impl_->history_engine_valid = {};
+    // A source gap also breaks the generated guides' camera/motion chain.
+    // Never advertise motion back to an OSR endpoint from before that gap.
+    impl_->shown_valid = {};
+    impl_->shown_engine_valid = {};
+    impl_->render_valid = {};
+    impl_->guide_serial = {};
+    impl_->guide_near = 0;
+    ++impl_->guide_epoch;
+}
+
+void UevrOsrRenderer::release_resources() noexcept {
+    if (!impl_) return;
+    if (impl_->fence && impl_->fence_value) {
+        HRESULT drained = impl_->wait_for(impl_->fence_value);
+        if (drained == DXGI_ERROR_WAS_STILL_DRAWING) {
+            drained = impl_->wait_for(impl_->fence_value);
+        }
+        if (FAILED(drained) && impl_->device && SUCCEEDED(impl_->device->GetDeviceRemovedReason())) {
+            reset_history();
+            return;
+        }
+    }
+    impl_.reset();
 }
 
 HRESULT UevrOsrRenderer::capture_source(ID3D12Device* device, ID3D12CommandQueue* queue,
-    ID3D12Resource* image, D3D12_RESOURCE_STATES state, unsigned eye) noexcept {
+    ID3D12Resource* image, D3D12_RESOURCE_STATES state, unsigned eye, UevrOsrSource* captured) noexcept {
+    if (captured) *captured = {};
+    if (impl_ && eye < 2) impl_->source_valid[eye] = false;
     try {
         if (!device || !queue || !image || eye > 1) return E_INVALIDARG;
         if (impl_ && (impl_->device.Get() != device || impl_->queue.Get() != queue)) {
-            if (impl_->fence_value && impl_->fence->GetCompletedValue() < impl_->fence_value &&
-                SUCCEEDED(impl_->fence->SetEventOnCompletion(impl_->fence_value, impl_->event)))
-                WaitForSingleObject(impl_->event, 1000);
+            const HRESULT drained = impl_->wait_for(impl_->fence_value);
+            if (FAILED(drained) && SUCCEEDED(impl_->device->GetDeviceRemovedReason())) return drained;
             impl_.reset();
         }
         if (!impl_) impl_ = std::make_unique<Impl>();
@@ -431,6 +519,7 @@ HRESULT UevrOsrRenderer::capture_source(ID3D12Device* device, ID3D12CommandQueue
         s.source_valid[eye] = false;
         hr = s.begin();
         if (FAILED(hr)) return hr;
+        s.borrowed[s.current_slot].color = image;
         s.mark(0);
         BarrierList barriers;
         barriers.add(image, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -444,11 +533,21 @@ HRESULT UevrOsrRenderer::capture_source(ID3D12Device* device, ID3D12CommandQueue
         s.resolve_marks();
         s.slot_kind[s.current_slot] = 1;
         hr = s.submit();
-        if (SUCCEEDED(hr)) s.source_valid[eye] = true;
+        if (SUCCEEDED(hr)) {
+            s.source_valid[eye] = true;
+            s.source_serial[eye] = ++next_source_serial_;
+            if (captured) *captured = {s.source_color[eye], s.source_serial[eye], eye};
+        }
         return hr;
     } catch (...) {
         return E_UNEXPECTED;
     }
+}
+
+bool UevrOsrRenderer::source_matches(const UevrOsrSource& source) const noexcept {
+    return impl_ && source.eye < 2 && source.serial && impl_->source_valid[source.eye] &&
+        source.serial == impl_->source_serial[source.eye] &&
+        source.image.Get() == impl_->source_color[source.eye].Get();
 }
 
 UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* queue,
@@ -464,9 +563,14 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         if (s.device.Get() != device || s.queue.Get() != queue) return refuse(2, E_INVALIDARG);
         const unsigned source_eye = frame.source_eye, peer = 1 - source_eye;
         if (!s.source_valid[source_eye]) return refuse(3, E_NOT_VALID_STATE);
+        if (frame.source.eye != source_eye || !source_matches(frame.source)) return refuse(20, E_NOT_VALID_STATE);
         const auto& guide = *frame.guide;
         if (!guide.depth || !guide.motion_vectors) return refuse(4);
         if (!guide.depth_inverted) return refuse(5);
+        // A producer on another queue can overwrite an unprotected snapshot
+        // after its own fence. Wait for a protected evaluation in that case.
+        if (guide.producer_queue && guide.producer_queue.Get() != queue &&
+            (!guide.depth_retention || !guide.motion_retention)) return refuse(21, E_NOT_VALID_STATE);
         // Vectors at the depth's resolution, or at the output's (DLSS without
         // MVLowRes: Hogwarts Legacy 4197x3287 over depth 2435x1907); either way
         // over the same field.
@@ -490,7 +594,9 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         if (std::abs(grid_aspect / color_aspect - 1.0) > 0.02) return refuse(10);
 
         if (!s.depth || s.grid_width != guide.depth_width || s.grid_height != guide.depth_height) {
-            HRESULT hr = create_texture(s.device.Get(), guide.depth_width, guide.depth_height, DXGI_FORMAT_R32_FLOAT, true, s.depth);
+            HRESULT hr = s.wait_for(s.fence_value);
+            if (FAILED(hr)) return refuse(11, hr);
+            hr = create_texture(s.device.Get(), guide.depth_width, guide.depth_height, DXGI_FORMAT_R32_FLOAT, true, s.depth);
             if (SUCCEEDED(hr)) hr = create_texture(s.device.Get(), guide.depth_width, guide.depth_height, DXGI_FORMAT_R16G16_FLOAT, true, s.motion);
             if (FAILED(hr)) { s.depth.Reset(); s.motion.Reset(); return refuse(11, hr); }
             s.grid_width = guide.depth_width; s.grid_height = guide.depth_height;
@@ -503,11 +609,11 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             const auto same_desc = same_destination->GetDesc();
             if (same_desc.Width != s.color_width || same_desc.Height != s.color_height ||
                 linear_format(same_desc.Format) != s.color_format) return refuse(18);
-            hr = s.osr_same.prepare(s.device.Get(), s.grid_width, s.grid_height, s.color_width, s.color_height, s.color_format);
+            hr = s.osr_same.prepare(s.device.Get(), s.grid_width, s.grid_height, s.color_width, s.color_height, s.color_format, false);
             if (FAILED(hr)) return refuse(19, hr);
         }
 
-        if (frame.reset) { s.previous_publication = {}; s.history_camera_valid = {}; }
+        if (frame.reset) reset_history();
         const auto& history = s.osr.history(peer);
         const int effective_mode = frame.mode == 1 ? 1 : frame.mode == 2 ? 2 : 3;
         const bool history_usable = frame.cameras_valid && s.history_camera_valid[peer] && !frame.reset &&
@@ -528,11 +634,28 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         in.source_motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         in.source_eye = source_eye;
         in.use_history = history_usable;
+        in.subpixel_eye_detail = history_usable && relocate;
         in.reset_history = frame.reset;
         in.use_history_motion = history_usable && frame.history_motion && history.has_motion &&
             history.previous_publication != 0 && history.previous_publication + 2 == history.publication;
         in.history_motion_scale[0] = history.motion_scale[0];
         in.history_motion_scale[1] = history.motion_scale[1];
+        const auto& previous_same = s.osr.history(source_eye);
+        if (history_usable && frame.history_motion && frame.followed_vertical_step && !guide.jittered &&
+            std::isfinite(guide.scale_x) && std::isfinite(guide.scale_y) && guide.scale_x != 0 && guide.scale_y != 0 &&
+            history.stream && history.epoch && history.stream != guide.stream && guide.serial > guide.previous_serial &&
+            guide.previous_serial && guide.previous_serial == s.previous_native_serial[source_eye] &&
+            osr_full_current_motion_usable(guide.publication, history.publication, previous_same.publication,
+                s.previous_publication[source_eye], 2, s.history_camera_valid[source_eye], frame.reset,
+                guide.stream && guide.epoch && previous_same.stream == guide.stream && previous_same.epoch == guide.epoch)) {
+            in.use_current_history_motion = true;
+            in.prefer_current_moving_surface = true;
+            const auto to_previous = uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view,
+                frame.source_view_to_world), load(previous_same.camera.world_to_view)), load(previous_same.camera.view_to_clip));
+            store(in.current_history_data + 32, to_previous);
+            in.current_history_data[56] = guide.scale_x * float(guide.depth_width) / float(guide.motion_width);
+            in.current_history_data[57] = guide.scale_y * float(guide.depth_height) / float(guide.motion_height);
+        }
         // UEVR's eye fills its whole DLSS rectangle: no window residual, only
         // this frame's sub-texel jitter (xrfg/osr_full_warp.hpp).
         in.source_dejitter[0] = -guide.jitter_x;
@@ -540,7 +663,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         in.history_dejitter[0] = history.dejitter[0];
         in.history_dejitter[1] = history.dejitter[1];
         in.locked_depth = osr_full_depth_at(frame.destination_view_to_clip.data(),
-            kOsrFullLockedDistanceMetres * frame.units_per_metre);
+            kUevrLockedDistanceMetres * frame.units_per_metre);
         in.debug = frame.debug;
         in.lower_quality = frame.lower_quality;
         // The weapon hangs on the game camera, not the view: the warp, of this
@@ -583,7 +706,12 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         auto* list = s.list.Get();
         s.mark(0);
         // 1. The guide's depth and vectors into OSR's grids.
+        s.borrowed[s.current_slot] = {guide.depth, guide.motion_vectors, destination, same_destination,
+            guide.depth_retention, guide.motion_retention};
+        in.recording_slot = s.current_slot;
+        const UINT input_offset = s.current_slot * Impl::kInputDescriptors * s.increment;
         auto cpu = s.heap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += input_offset;
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -613,7 +741,9 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         ID3D12DescriptorHeap* heaps[]{s.heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(s.root.Get());
-        list->SetComputeRootDescriptorTable(0, s.heap->GetGPUDescriptorHandleForHeapStart());
+        auto input_gpu = s.heap->GetGPUDescriptorHandleForHeapStart();
+        input_gpu.ptr += input_offset;
+        list->SetComputeRootDescriptorTable(0, input_gpu);
         const std::uint32_t constants[8]{guide.depth_x, guide.depth_y, guide.motion_x, guide.motion_y,
             guide.depth_width, guide.depth_height, guide.motion_width, guide.motion_height};
         list->SetComputeRoot32BitConstants(1, 8, constants, 0);
@@ -673,7 +803,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             store(same.backward_source, uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view, frame.same_view_to_world),
                 source_world_to_view), frame.source_view_to_clip));
             same.locked_depth = osr_full_depth_at(frame.source_view_to_clip.data(),
-                kOsrFullLockedDistanceMetres * frame.units_per_metre);
+                kUevrLockedDistanceMetres * frame.units_per_metre);
             s.osr_same.record(s.device.Get(), list, same);
             barriers.add(same_destination, same_state, D3D12_RESOURCE_STATE_COPY_DEST);
             barriers.add(s.osr_same.output(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -718,14 +848,20 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         // from this OSR's splat, the source from its relocation's.
         std::array<UINT, 2> guide_slots{};
         bool guides_recorded = false;
-        if (relocate && frame.cameras_valid && SUCCEEDED(s.ensure_guides(s.grid_width, s.grid_height))) {
-            if (frame.reset) { s.shown_valid = {}; s.render_valid = {}; ++s.guide_epoch; }
+        if (frame.publish_guides && relocate && frame.cameras_valid && SUCCEEDED(s.ensure_guides(s.grid_width, s.grid_height))) {
+            if (frame.reset) { s.shown_valid = {}; s.shown_engine_valid = {}; s.render_valid = {}; ++s.guide_epoch; }
             if (s.guide_near <= 0) s.guide_near = guide.camera_near > 0 ? guide.camera_near : 10.0F;
             const auto same_world_to_view = uevr_rigid_inverse(frame.same_view_to_world);
+            const auto same_locked_depth = osr_full_depth_at(frame.source_view_to_clip.data(),
+                kUevrLockedDistanceMetres * frame.units_per_metre);
             ID3D12Resource* const shown_depth[2]{s.osr_same.stereo_depth(), s.osr.stereo_depth()}; // [0] source, [1] destination
             const D3D12_RESOURCE_STATES shown_state[2]{s.osr_same.stereo_depth_state(), s.osr.stereo_depth_state()};
+            ID3D12Resource* const history_splat = history_usable ? s.osr.history_splat_depth() : nullptr;
+            const D3D12_RESOURCE_STATES history_splat_state = history_splat ? s.osr.history_splat_depth_state() : D3D12_RESOURCE_STATE_COMMON;
             for (int i = 0; i < 2; ++i)
                 barriers.add(shown_depth[i], shown_state[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (history_splat)
+                barriers.add(history_splat, history_splat_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             for (UINT e = 0; e < 2; ++e) {
                 guide_slots[e] = (s.guide_slot[e] + 1) % Impl::kGuideSlots;
                 barriers.add(s.guide_motion[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -743,11 +879,20 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                 const auto& shown_c2v = i == 0 ? source_clip_to_view : destination_clip_to_view;
                 Impl::GuideConstants c{};
                 c.size[0] = s.grid_width; c.size[1] = s.grid_height;
+                c.locked_depth = i == 0 ? same_locked_depth : in.locked_depth;
                 if (s.shown_valid[eye]) {
                     store(c.shown_to_previous, uevr_multiply(uevr_multiply(uevr_multiply(shown_c2v, shown_v2w),
                         uevr_rigid_inverse(s.shown_view_to_world[eye])), s.shown_view_to_clip[eye]));
                     c.flags |= 1u;
+                    if (frame.engine_valid && s.shown_engine_valid[eye]) {
+                        store(c.attached_to_previous, uevr_multiply(uevr_multiply(uevr_multiply(uevr_multiply(uevr_multiply(
+                            shown_c2v, shown_v2w),
+                            uevr_rigid_inverse(frame.destination_engine_to_world)), s.shown_engine_to_world[eye]),
+                            uevr_rigid_inverse(s.shown_view_to_world[eye])), s.shown_view_to_clip[eye]));
+                        c.flags |= 2u;
+                    }
                 }
+                if (i == 1 && history_splat) c.flags |= 4u;
                 if (i == 0)
                     store(c.shown_to_source, uevr_multiply(uevr_multiply(uevr_multiply(source_clip_to_view, frame.same_view_to_world),
                         source_world_to_view), frame.source_view_to_clip));
@@ -765,8 +910,10 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                     c.motion_scale[1] = guide.scale_y * float(guide.depth_height) / float(guide.motion_height);
                     c.object_weight = 0.5F;
                 }
+                const UINT slot_index = s.current_slot * 2 + i;
+                const UINT offset = slot_index * Impl::kGuideDescriptors * s.increment;
                 auto cpu = s.guide_heap->GetCPUDescriptorHandleForHeapStart();
-                cpu.ptr += static_cast<SIZE_T>(i) * 5 * s.increment;
+                cpu.ptr += offset;
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
                 srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -777,22 +924,34 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
                 s.device->CreateShaderResourceView(s.depth.Get(), &srv, cpu); cpu.ptr += s.increment;
                 srv.Format = DXGI_FORMAT_R16G16_FLOAT;
                 s.device->CreateShaderResourceView(s.motion.Get(), &srv, cpu); cpu.ptr += s.increment;
+                srv.Format = DXGI_FORMAT_R32_UINT;
+                s.device->CreateShaderResourceView(i == 1 && history_splat ? history_splat : shown_depth[i], &srv, cpu); cpu.ptr += s.increment;
                 D3D12_UNORDERED_ACCESS_VIEW_DESC guide_uav{};
                 guide_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
                 guide_uav.Format = DXGI_FORMAT_R16G16_FLOAT;
                 s.device->CreateUnorderedAccessView(s.guide_motion[eye][guide_slots[eye]].Get(), nullptr, &guide_uav, cpu); cpu.ptr += s.increment;
                 guide_uav.Format = DXGI_FORMAT_R32_FLOAT;
                 s.device->CreateUnorderedAccessView(s.guide_depth[eye][guide_slots[eye]].Get(), nullptr, &guide_uav, cpu);
+                const UINT cbv_offset = slot_index * Impl::kGuideCbvStride;
+                std::memcpy(s.guide_cbv_mapped + cbv_offset, &c, sizeof(c));
                 auto gpu = s.guide_heap->GetGPUDescriptorHandleForHeapStart();
-                gpu.ptr += static_cast<UINT64>(i) * 5 * s.increment;
+                gpu.ptr += offset;
                 list->SetComputeRootDescriptorTable(0, gpu);
-                list->SetComputeRoot32BitConstants(1, sizeof(c) / sizeof(std::uint32_t), &c, 0);
+                list->SetComputeRootConstantBufferView(1, s.guide_cbv->GetGPUVirtualAddress() + cbv_offset);
                 list->Dispatch((s.grid_width + 7) / 8, (s.grid_height + 7) / 8, 1);
                 s.shown_view_to_world[eye] = shown_v2w;
                 s.shown_view_to_clip[eye] = shown_v2c;
+                if (frame.engine_valid) {
+                    s.shown_engine_to_world[eye] = frame.destination_engine_to_world;
+                    s.shown_engine_valid[eye] = true;
+                } else {
+                    s.shown_engine_valid[eye] = false;
+                }
             }
             for (int i = 0; i < 2; ++i)
                 barriers.add(shown_depth[i], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, shown_state[i]);
+            if (history_splat)
+                barriers.add(history_splat, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, history_splat_state);
             for (UINT e = 0; e < 2; ++e) {
                 barriers.add(s.guide_motion[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
                 barriers.add(s.guide_depth[e][guide_slots[e]].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
@@ -846,6 +1005,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
             s.render_valid[source_eye] = true;
         }
         s.previous_publication[source_eye] = guide.publication;
+        s.previous_native_serial[source_eye] = guide.serial;
         s.history_camera_valid[source_eye] = frame.cameras_valid;
         s.history_engine[source_eye] = frame.source_engine_to_world;
         s.history_engine_valid[source_eye] = frame.cameras_valid && frame.engine_valid;
@@ -853,6 +1013,7 @@ UevrOsrResult UevrOsrRenderer::render(ID3D12Device* device, ID3D12CommandQueue* 
         out.gpu_us = s.gpu_us;
         out.history_used = history_usable;
         out.history_motion_used = in.use_history_motion;
+        out.followed_motion_bound = in.prefer_current_moving_surface;
         return out;
     } catch (...) {
         return refuse(17, E_UNEXPECTED);

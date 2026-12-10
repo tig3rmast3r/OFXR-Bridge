@@ -45,7 +45,9 @@ class D3D12NativeDlssG final {
     D3D12NativeDlssG();
     ~D3D12NativeDlssG();
     // scale is the feature's resolution in percent of each eye's, 25 to 100;
-    // XRFG_NATIVE_DLSSG_SCALE overrides it.
+    // XRFG_NATIVE_DLSSG_SCALE overrides it. Features always use the private native
+    // provider; the legacy isolated_provider argument only permits Luke guide
+    // allocation aliases. Ordinary consumers keep strict canonical ownership.
     HRESULT initialize(ID3D12Device *device, ID3D12CommandQueue *queue,
                        const D3D12_RESOURCE_DESC &source, DXGI_FORMAT view_format,
                        UINT scale = 100,bool isolated_provider=false) noexcept;
@@ -58,6 +60,9 @@ class D3D12NativeDlssG final {
                    const DlssMotionVectorSet *a_guides, const DlssMotionVectorSet *b_guides,
                    std::span<const Output> outputs, D3D12_RESOURCE_STATES release_state) noexcept;
     void reset() noexcept;
+    // Keep high-water-mark generated output textures allocated across dynamic
+    // Auto multiplier changes instead of retiring and reallocating every step.
+    void set_retain_outputs(bool retain) noexcept;
     void submitted(ID3D12Fence *completion, std::uint64_t value, std::uint64_t decision_value=0) noexcept;
     [[nodiscard]] Skip last_skip() const noexcept;
     [[nodiscard]] std::shared_ptr<D3D12NativeFrameResult> last_result() const noexcept;
@@ -71,7 +76,8 @@ class D3D12NativeDlssG final {
 
 // Frames NGX can generate between two rendered frames on this device's
 // adapter: 0 when native frame generation is unavailable, 1 for 2X only, and
-// 2 or more when 3X is possible. The first call per adapter queries NGX.
+// 2 or more when 3X is possible. Queries use the same private provider as
+// creation, never the game core; the legacy boolean is retained for callers.
 [[nodiscard]] std::uint32_t native_dlssg_max_generated_frames(ID3D12Device *device,bool isolated_provider=false) noexcept;
 
 } // namespace xrfg

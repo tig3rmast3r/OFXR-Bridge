@@ -11,12 +11,13 @@ format and adds `latency_ms`.
 ## Where and when
 
 - **Path:** `%LOCALAPPDATA%\ofxr-bridge\status.json`, next to `tray.ini`.
-- **Opt-in:** enable **Export status.json** in the **Logging** tab.
-  It defaults OFF and follows the active game profile.
-- **Written by the tray** once a second while enabled, and on arm/pause changes.
+- **Enabled by default:** controlled by **Export status.json** in the **Logging** tab.
+  It defaults ON and follows the active game profile.
+- **Written by the tray** on a steady 1.0 s phase-locked cadence while enabled,
+  and immediately on arm/pause changes.
   The exporter keeps its own FPS/latency measurement request alive when panels
   are closed. Turning it OFF releases that request and removes the current file;
-  open panels keep their own requests.
+  other open panels and active benchmarks keep their own requests.
 - **Atomic:** each write goes to `status.json.tmp` first and replaces
   `status.json` in one rename, so a reader never sees half a file. If your
   program keeps the file open, the tray cannot replace it and tries again a
@@ -40,7 +41,7 @@ A game running in 3X:
   "display_hz": 90.0,
   "latency_ms": 41.3,
   "updated": "2026-10-28T09:12:03.512Z",
-  "ofxr": { "build": 1185 },
+  "ofxr": { "build": 1301 },
   "session": {
     "process": "FlightSimulator2024.exe",
     "pid": 23456,
@@ -64,7 +65,7 @@ With no game running, the game's fields are `null`:
   "display_hz": null,
   "latency_ms": null,
   "updated": "2026-10-28T09:15:41.007Z",
-  "ofxr": { "build": 1185 },
+  "ofxr": { "build": 1301 },
   "session": null
 }
 ```
@@ -87,7 +88,7 @@ should read those and ignore everything else.
 | `latency_ms` | number or null | Frame latency in milliseconds, one-second median: the settings window's "Cycle minimum", from the game's WaitFrame entry through the real frame's observed completion at the runtime, bounded below by one refresh per generated frame shown before it. Not panel latency. `null` until measured. |
 | `updated` | string | When this file was written, ISO 8601 UTC. |
 | `ofxr.build` | number | OFXR's internal build number. |
-| `session` | object or null | The running game: `process` (executable name), `pid`, `runtime` (`SteamVR`, `VDXR` or `Other`, which also covers Pimax OpenXR) and `deep_pipeline` (pipeline preference flag). `null` without a game. |
+| `session` | object or null | The running game: `process` (executable name), `pid`, `runtime` (`SteamVR`, `VDXR` or `Other`, as the benchmark CSV names it) and `deep_pipeline` (Prefer FPS over latency). `null` without a game. |
 
 ## Reading it reliably
 
@@ -103,8 +104,10 @@ should read those and ignore everything else.
 
 ## Telling when frame generation is struggling
 
-In ordinary 3X frame generation, a game running at 28 FPS targets about 84
-output FPS. If `output_fps` reads 40 in the same scene, the measured output
-is well below that target. Lowering the game's graphics load can help.
-Check `latency_ms` alongside `output_fps` to see whether frames take longer
-to reach the runtime even when the frame rate holds.
+`app_fps × multiplier` is what the headset should get when frame generation
+keeps up; `output_fps` is what it actually gets. For example, in 3X with the
+game at 28 frames per second, the headset should show about 84; an
+`output_fps` of 40 means frame generation is delivering about half of that,
+usually because the GPU is out of time, and lowering the game's load helps.
+`latency_ms` rising while `output_fps` holds means the frames shown are older:
+the pipeline is deeper, not slower.

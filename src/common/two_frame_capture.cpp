@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -27,6 +28,14 @@
 #include <vector>
 
 namespace xrfg {
+struct TwoFrameAerMotionCapture {
+    std::mutex mutex;
+    TwoFrameAerMotionInfo info;
+    unsigned frame{};
+    HRESULT status{E_PENDING};
+    std::array<unsigned,7> result{}; // intervals and pixel votes, then patch attempt and support
+    std::vector<TwoFrameAerMotionProbe> probes;
+};
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -36,8 +45,14 @@ constexpr std::size_t kMaximumNrImages = 48;
 constexpr std::uint64_t kMaximumNrBytes = 768ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaximumDeliveryBytes=1024ULL*1024ULL*1024ULL;
 constexpr std::size_t kMaximumDeliveryImages=32,kMaximumDeliveries=8;
+constexpr std::size_t kMaximumMarkerImages=16;
+constexpr std::uint64_t kMaximumMarkerBytes=2ULL*1024*1024;
+constexpr std::array kCaptureImageLimits{kMaximumImages,kMaximumNrImages,kMaximumDeliveryImages,kMaximumMarkerImages};
+constexpr std::array kCaptureByteLimits{kMaximumBytes,kMaximumNrBytes,kMaximumDeliveryBytes,kMaximumMarkerBytes};
 int capture_pool(std::string_view stage) {
-    return stage.starts_with("nr_")?1:stage.starts_with("fg_delivery_")?2:0;
+    if(stage.starts_with("nr_"))return 1;
+    if(stage.starts_with("fg_delivery_"))return 2;
+    return stage==kVulkanMarkerCaptureStage?3:0;
 }
 
 struct Shot {
@@ -77,7 +92,7 @@ struct Session {
     std::vector<TwoFrameDelivery> deliveries;
     std::vector<TwoFrameDeliveryView> delivery_views;
     bool want_deliveries{},accept_deliveries{true};
-    std::uint64_t delivery_allocated{};
+    bool uevr_history_claimed{};
     ComPtr<ID3D12Device> footprint_device; // CPU staging layout only; never a native binding
     std::vector<std::shared_ptr<Shot>> shots;
     std::vector<ContractShot> contracts;
@@ -85,11 +100,12 @@ struct Session {
     std::vector<TwoFrameNrEvaluation> nr_evaluations;
     std::vector<std::uint64_t> nr_handles;
     std::vector<TimelineShot> timeline;
+    std::vector<std::shared_ptr<TwoFrameAerMotionCapture>> aer_motion;
     std::vector<std::uint64_t> dlssg_streams;
     std::vector<std::uint64_t> application_swapchains;
     std::filesystem::path directory;
     std::string settings;
-    std::uint64_t allocated{}, nr_allocated{};
+    std::array<std::uint64_t,4> allocated{};
     std::uint32_t dropped_images{};
     std::uint32_t suppressed_upstream_images{};
     TwoFrameCaptureStageBudget stage_budget;
@@ -249,6 +265,7 @@ std::shared_ptr<Shot> prepare_shot(
         format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
         format == DXGI_FORMAT_R24G8_TYPELESS ||
         format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+        format == DXGI_FORMAT_R32G8X24_TYPELESS ||
         format == DXGI_FORMAT_D32_FLOAT ||
         format == DXGI_FORMAT_R32_FLOAT ||
         format == DXGI_FORMAT_R8G8_UNORM ||
@@ -271,8 +288,8 @@ std::shared_ptr<Shot> prepare_shot(
         } else {
             std::scoped_lock lock(session->mutex);
             const auto pool=capture_pool(info.stage);
-            auto& allocated=pool==1?session->nr_allocated:pool==2?session->delivery_allocated:session->allocated;
-            const auto limit=pool==1?kMaximumNrBytes:pool==2?kMaximumDeliveryBytes:kMaximumBytes;
+            auto& allocated=session->allocated[pool];
+            const auto limit=kCaptureByteLimits[pool];
             if (allocated + shot->bytes > limit) {
                 shot->status = E_OUTOFMEMORY;
             } else {
@@ -299,9 +316,10 @@ std::shared_ptr<Shot> prepare_shot(
     }
     {
         std::scoped_lock lock(session->mutex);
+        const auto pool=capture_pool(info.stage);
         if (!session->sealed && std::count_if(session->shots.begin(),session->shots.end(),[&](const auto& existing){
-                return capture_pool(existing->info.stage)==capture_pool(info.stage);
-            }) < (capture_pool(info.stage)==1?kMaximumNrImages:capture_pool(info.stage)==2?kMaximumDeliveryImages:kMaximumImages))
+                return capture_pool(existing->info.stage)==pool;
+            }) < kCaptureImageLimits[pool])
             session->shots.push_back(shot);
         else {
             ++session->dropped_images;
@@ -318,6 +336,7 @@ void record_copy(
     const UINT subresource = shot.info.slice * shot.description.MipLevels;
     const UINT barrier_subresource =
         (shot.description.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+         shot.description.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
          shot.description.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
          shot.description.Format == DXGI_FORMAT_R24G8_TYPELESS)
             ? D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES : subresource;
@@ -346,6 +365,43 @@ bool completed(const Shot& shot) noexcept {
     if (!shot.cpu_pixels.empty()) return shot.cpu_ready;
     return shot.fence && shot.fence_value &&
         shot.fence->GetCompletedValue() >= shot.fence_value;
+}
+
+void write_aer_motion(const std::shared_ptr<Session>& session) {
+    // The session is sealed, so only completion of existing receipts can race.
+    if(session->aer_motion.empty())return;
+    std::ofstream decisions(session->directory/L"aer-motion-decisions.tsv",std::ios::binary);
+    std::ofstream samples(session->directory/L"aer-motion-probes.tsv",std::ios::binary);
+    decisions<<"frame\teye\tpublication\ttoken\tstream\tnative_sequence\tswapchain\trelease_serial\tadjacent_token\tsame_eye_token\tretained_adjacent_token\tretained_same_eye_token\tstatus\theld\thistory_enabled\tinterval\tmiddle_interval\tvotes_n1\tvotes_n2\tmotion_format\tslice\tmotion_size\tmotion_scale\tjitter\tcurrent_rect\tadjacent_rect\tsame_eye_rect\tprobe_count\tpatch_attempted\tpatch_support_n1\tpatch_support_n2\n";
+    samples<<"frame\teye\tpublication\tprobe\ttexel_x\ttexel_y\tcurrent_u\tcurrent_v\tnative_u\tnative_v\traw_x\traw_y\ttarget_native_u\ttarget_native_v\tadjacent_u\tadjacent_v\tsame_eye_u\tsame_eye_v\terror_n1\terror_n2\tflags\n";
+    decisions<<std::setprecision(9);
+    samples<<std::setprecision(9);
+    for(const auto& entry:session->aer_motion) {
+        std::scoped_lock lock(entry->mutex);
+        const auto& i=entry->info;
+        decisions<<entry->frame<<'\t'<<i.eye<<'\t'<<i.publication<<'\t'<<i.token<<'\t'<<i.stream<<'\t'<<i.native_sequence
+            <<'\t'<<i.swapchain<<'\t'<<i.release_serial<<'\t'<<i.adjacent_token<<'\t'<<i.same_eye_token
+            <<'\t'<<i.retained_adjacent_token<<'\t'<<i.retained_same_eye_token<<'\t'
+            <<std::hex<<static_cast<std::uint32_t>(entry->status)<<std::dec<<'\t'<<i.held<<'\t'<<i.history_enabled;
+        for(auto result:std::span(entry->result).first<4>())decisions<<'\t'<<result;
+        decisions<<'\t'<<i.motion_format<<'\t'<<i.slice;
+        const auto array=[&](const auto& values) {
+            decisions<<'\t';
+            for(unsigned n=0;n<values.size();++n){if(n)decisions<<',';decisions<<values[n];}
+        };
+        array(i.motion_size);array(i.scale);array(i.jitter);
+        array(i.current_rect);array(i.adjacent_rect);array(i.same_eye_rect);
+        decisions<<'\t'<<entry->probes.size();
+        for(auto result:std::span(entry->result).subspan<4>())decisions<<'\t'<<result;
+        decisions<<'\n';
+        for(unsigned n=0;n<entry->probes.size();++n) {
+            const auto& p=entry->probes[n];
+            samples<<entry->frame<<'\t'<<i.eye<<'\t'<<i.publication<<'\t'<<n<<'\t'<<p.texel[0]<<'\t'<<p.texel[1];
+            for(const auto& xy:{p.current_uv,p.native_uv,p.raw_motion,p.target_native_uv,p.adjacent_uv,p.same_eye_uv,p.errors})
+                samples<<'\t'<<xy[0]<<'\t'<<xy[1];
+            samples<<'\t'<<p.flags<<'\n';
+        }
+    }
 }
 
 void write_session(const std::shared_ptr<Session>& session) {
@@ -447,7 +503,8 @@ void write_session(const std::shared_ptr<Session>& session) {
         "\tnative_camera_token\tcolor_origin_token\tnative_production_sequence\tinterleaved_history"
         "\tgta_current_render\tgta_current_mode\tgta_current_yaw\tgta_current_tracking_valid\tgta_current_tracking"
         "\tgta_peer_render\tgta_peer_mode\tgta_peer_yaw\tgta_peer_tracking_valid\tgta_peer_tracking"
-        "\tgta_same_render\tgta_same_mode\tgta_same_yaw\tgta_same_tracking_valid\tgta_same_tracking\n";
+        "\tgta_same_render\tgta_same_mode\tgta_same_yaw\tgta_same_tracking_valid\tgta_same_tracking"
+        "\tosr_source_dejitter\tosr_history_dejitter\tosr_motion_color_aligned\n";
     const auto write_array = [&guide_manifest](const auto& values) {
         for (std::size_t i = 0; i < values.size(); ++i) {
             if (i) guide_manifest << ',';
@@ -525,6 +582,9 @@ void write_session(const std::shared_ptr<Session>& session) {
                 << '\t' << c.gta_tracking_yaw[i] << '\t' << c.gta_tracking_valid[i] << '\t';
             write_array(c.gta_tracking_poses[i]);
         }
+        guide_manifest << '\t';write_array(c.osr_source_dejitter);
+        guide_manifest << '\t';write_array(c.osr_history_dejitter);
+        guide_manifest << '\t' << c.osr_motion_color_aligned;
         guide_manifest << '\n';
     }
     std::ofstream nr_manifest(session->directory / L"nr-evaluations.tsv", std::ios::binary);
@@ -601,10 +661,12 @@ void write_session(const std::shared_ptr<Session>& session) {
             << '\t' << shot.info.jitter_x << '\t' << shot.info.jitter_y
             << '\t' << file << '\t' << static_cast<unsigned>(shot.description.Flags) << '\t' << shot.description.DepthOrArraySize << '\t' << shot.description.MipLevels << '\t' << shot.description.SampleDesc.Count << '\n';
     }
+    write_aer_motion(session);
     const std::string message = "OFXR V23286 capture: " +
         session->directory.string() + "\n";
     std::ofstream summary(session->directory / L"README.txt", std::ios::binary);
     summary << "V23286 AFW/OFXR frame-slot and projection-pose audit.\n"
+        << "osr_previous_native_eye is the preceding native publication of the reconstructed eye, copied from committed history. Its stream, serial and eye belong to that native frame. Compare it with the next afw_source_color for the same eye.\n"
         << "Trigger: " << (session->automatic_origin_loss ? "automatic GTA origin loss (F9)" : "F8")
         << "; capture ends after two AFW evaluations or eight XR frames.\n"
         << "NGX source, AFW inputs, OpenXR eyes, camera matrices and xr-timeline.tsv.\n"
@@ -628,7 +690,9 @@ void write_session(const std::shared_ptr<Session>& session) {
     summary << "V576 DLSS-G stages: aligned_previous / packed_current / packed_motion / packed_depth -> ngx_generated -> composed_output.\n"
         << "One pair per stream, at most two streams. Native stage swapchain is resource identity, not XR handle.\n"
         << "native_dlssg_pair: original A/B pose/projection. native_dlssg_output_camera: B -> output-to-B quaternion, mode = output index.\n";
-    summary<<"V885 manual F8: separate max8 private-endpoint packets,32images/1GiB, up to1second after the AFW capture closes. fg_delivery_original is the already reconstructed real FG input; fg_delivery_interpolated is temporal frame generation, unknown remains explicit.\n"
+    summary<<"aer-motion-decisions.tsv records the exact classifier receipt and parameters. Join swapchain and release_serial to xr_final_eye in manifest.tsv when that image was captured. Adjacent and same-eye tokens identify the two tested source frames. aer-motion-probes.tsv records the in-shader inputs and errors for each of 576 probes, grouped by publication and eye. Raw RG is before scale and jitter. Native and image UVs are normalized to their respective domains. Flags: 1 loaded raw motion, 2 motion finite and in range, 4 both history UVs in range, 8 valid color samples and errors, 16 N1 vote, 32 N2 vote. Unused fields are zero. An already held decision made before F8, a missing exact history, or an unfinished GPU pass may have no probes.\n"
+        <<"RDR2 Vulkan vk_color_marker_after_stamp holds only the native HDR marker bands, stacked in 8-row blocks in the same order as vk_marker_band entries in xr-timeline.tsv. For each publication, vk_marker_token contains the expected token in code, native production sequence in display_time and guide stream in detail. vk_marker_band stores the band index in code and native x/y in the high/low 32 bits of detail. In both entries serial is the publication. Match it to manifest serial and guide-contracts publication. The GPU reads the original Vulkan output after stamping, before application work resumes.\n"
+        <<"V885 manual F8: separate max8 private-endpoint packets,32images/1GiB, up to1second after the AFW capture closes. fg_delivery_original is the already reconstructed real FG input; fg_delivery_interpolated is temporal frame generation, unknown remains explicit.\n"
         <<"Join manifest stream to fg-deliveries.tsv token, then fg-delivery-views.tsv token/view/slice. Images are the actual waited native target after its copy, before release. Pose/FOV/rect are the owned submitted projection. content_time and native submitted_time differ deliberately.\n"
         <<"Native End result/completed/layer_count prove acceptance only, not physical headset visibility. Pending/refused/empty remain explicit. Reused already-released targets are never read again; reference_token names an earlier captured identical generation,0 means unavailable. No new copy or CPU wait at native End.\n"
         <<"generated_index is the actual submitted output ordinal (1-based,0 for real or unavailable), not a guessed fraction. Source cycle/owner/serial permit temporal joins; missing identity stays0. V886 image_api/image_result report actual readback method and result per view. Native D3D11 uses the existing private-copy owner thread to copy waited targets to staging and Map CPU bytes before release; this adds synchronous GPU readback only during F8. D12 remains fenced readback. A layout-only D12 device never changes the native binding or supplies image contents. Capture readbacks add GPU work during F8; do not benchmark pacing inside the capture.\n";
@@ -766,6 +830,41 @@ bool two_frame_capture_images_active() noexcept {
     return manager().active_frame.load() != 0;
 }
 
+std::shared_ptr<TwoFrameAerMotionCapture> two_frame_capture_begin_aer_motion(const TwoFrameAerMotionInfo& info) noexcept {
+    if(!two_frame_capture_images_active())return {};
+    try {
+        auto& state=manager();
+        std::scoped_lock state_lock(state.mutex);
+        const auto frame=state.active_frame.load();
+        if(!state.session||!frame)return {};
+        auto& session=*state.session;
+        std::scoped_lock lock(session.mutex);
+        auto& captures=session.aer_motion;
+        if(session.sealed||captures.size()>=24||std::any_of(captures.begin(),captures.end(),[&](const auto& entry){
+            return entry->info.token==info.token&&entry->info.eye==info.eye;
+        }))return {};
+        auto entry=std::make_shared<TwoFrameAerMotionCapture>();
+        entry->info=info;
+        entry->frame=frame;
+        captures.push_back(entry);
+        return entry;
+    } catch(...) {return {};}
+}
+
+void two_frame_capture_finish_aer_motion(const std::shared_ptr<TwoFrameAerMotionCapture>& entry,HRESULT status,
+    const std::array<unsigned,7>& result,std::span<const std::byte> probes) noexcept {
+    if(!entry)return;
+    try {
+        std::scoped_lock lock(entry->mutex);
+        entry->result=result;
+        entry->status=status;
+        if(probes.size()==kAerMotionProbeCount*sizeof(TwoFrameAerMotionProbe)) {
+            entry->probes.resize(kAerMotionProbeCount);
+            std::memcpy(entry->probes.data(),probes.data(),probes.size());
+        }
+    } catch(...) {}
+}
+
 bool two_frame_capture_delivery_active() noexcept {
     return manager().delivery_active.load(std::memory_order_acquire) && bridge_flight_logger().enabled();
 }
@@ -881,6 +980,19 @@ void two_frame_capture_nr_evaluation(const TwoFrameNrEvaluation& info) noexcept 
         if(s.sealed || s.nr_evaluations.size()>=8)return;
         auto value=info;value.frame=state.active_frame;s.nr_evaluations.push_back(value);
     }catch(...){}
+}
+
+bool two_frame_capture_claim_uevr_history() noexcept {
+    if (!two_frame_capture_images_active()) return false;
+    try {
+        auto& state = manager();
+        std::scoped_lock lock(state.mutex);
+        if (!state.session || !state.active_frame) return false;
+        std::scoped_lock session_lock(state.session->mutex);
+        if (state.session->sealed || state.session->automatic_origin_loss || state.session->uevr_history_claimed) return false;
+        state.session->uevr_history_claimed = true;
+        return true;
+    } catch (...) { return false; }
 }
 
 bool two_frame_capture_claim_application(std::uint64_t swapchain) noexcept {
@@ -1000,9 +1112,10 @@ void two_frame_capture_note(
         shot->frame = frame;
         shot->status = status;
         std::scoped_lock lock(session->mutex);
+        const auto pool=capture_pool(info.stage);
         if (!session->sealed && std::count_if(session->shots.begin(),session->shots.end(),[&](const auto& existing){
-                return std::string_view(existing->info.stage).starts_with("nr_")==std::string_view(info.stage).starts_with("nr_");
-            }) < (std::string_view(info.stage).starts_with("nr_") ? kMaximumNrImages : kMaximumImages))
+                return capture_pool(existing->info.stage)==pool;
+            }) < kCaptureImageLimits[pool])
             session->shots.push_back(std::move(shot));
         else
             ++session->dropped_images;
@@ -1027,6 +1140,7 @@ void two_frame_capture_record_ng_x(
         auto shot = prepare_shot(session, frame, info, device, source);
         if (!shot) return;
         record_copy(*shot, list, source, source_state);
+        std::scoped_lock lock(session->mutex);
         if (SUCCEEDED(shot->status)) shot->producer_list = list;
     } catch (...) {
     }
@@ -1174,6 +1288,20 @@ void two_frame_capture_submission(
         }
     } catch (...) {
     }
+}
+
+void two_frame_capture_abandon_list(ID3D12CommandList* list,HRESULT status) noexcept {
+    if(!list||SUCCEEDED(status))return;
+    try {
+        auto& state=manager();
+        std::scoped_lock lock(state.mutex);
+        if(!state.session)return;
+        std::scoped_lock capture(state.session->mutex);
+        for(const auto& shot:state.session->shots)if(shot->producer_list.Get()==list&&!shot->fence) {
+            shot->status=status;
+            shot->producer_list.Reset();
+        }
+    } catch (...) {}
 }
 
 void two_frame_capture_annotate_projection(

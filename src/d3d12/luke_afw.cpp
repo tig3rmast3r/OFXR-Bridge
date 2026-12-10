@@ -26,6 +26,7 @@
 #include "xrfg/osr_hole_fill.hpp"
 #include "osr_full_warp_pass.hpp"
 #include "rdr2_camera_phase_pass.hpp"
+#include "xrfg/motion_interval_evidence.hpp"
 #include "xrfg/osr_full_warp.hpp"
 
 #include <Windows.h>
@@ -1173,7 +1174,7 @@ struct LukeAfwSynthesizer::Impl {
         }
         parameters[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         parameters[2].Constants.ShaderRegister=0;
-        parameters[2].Constants.Num32BitValues=60;
+        parameters[2].Constants.Num32BitValues=sizeof(LukeNativeMotionConstants)/4;
         D3D12_ROOT_SIGNATURE_DESC root_description{};
         root_description.NumParameters =
             static_cast<UINT>(parameters.size());
@@ -1293,7 +1294,8 @@ struct LukeAfwSynthesizer::Impl {
         list->SetComputeRootDescriptorTable(0,gpu);
         gpu.ptr+=4*composed_motion_descriptor_size;
         list->SetComputeRootDescriptorTable(1,gpu);
-        list->SetComputeRoot32BitConstants(2,60,&constants,0);
+        const auto sampling=luke_native_motion_sampling_constants(guide,constants);
+        list->SetComputeRoot32BitConstants(2,sizeof(sampling)/4,&sampling,0);
         list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         for(UINT i=0;i<history_barrier_count;++i)
             std::swap(history_barriers[i].Transition.StateBefore,history_barriers[i].Transition.StateAfter);
@@ -1681,6 +1683,8 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
         const UINT depth_crop_y = depth_window->y;
         const UINT motion_crop_x = motion_window->x;
         const UINT motion_crop_y = motion_window->y;
+        const auto source_depth_dejitter=osr_full_depth_dejitter(
+            {depth_window->fraction_x,depth_window->fraction_y},{guide.jitter_x,guide.jitter_y},guide.osr_depth_alignment);
 
         if(cropped_depth_width!=cropped_motion_width || cropped_depth_height!=cropped_motion_height ||
             depth_crop_x!=motion_crop_x || depth_crop_y!=motion_crop_y) return reject_input(42);
@@ -2682,6 +2686,10 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
                 contract.motion_current_to_middle_opposite.begin());
             contract.raw_previous_clip_to_clip = guide.raw_previous_clip_to_clip;
             contract.camera_position = guide.camera_position;
+            contract.osr_source_dejitter=source_depth_dejitter;
+            contract.osr_motion_color_aligned=guide.raw_motion_color_aligned && !guide.jittered &&
+                guide.raw_motion_native_span_confirmed && guide.raw_motion_native_span==1;
+            std::copy_n(impl_->osr_full.history(1-source_eye).dejitter,2,contract.osr_history_dejitter.begin());
             const DlssMotionVectorFrame* tracked[]{&guide,
                 guide.previous_opposite_guide.get(),guide.previous_same_guide.get()};
             for(unsigned i=0;i<3;++i)if(tracked[i]&&tracked[i]->gta_headlock) {
@@ -2763,17 +2771,36 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
             const auto& history = impl_->osr_full.history(peer_eye);
             const bool gap_background = guide.raw_motion_variable_interval && effective_mode == 1 &&
                 (settings.mode == 2 || settings.mode == 3);
-            const bool history_usable = osr_full_history_usable(gap_background ? settings.mode : effective_mode,
+            // Original N1 OSR can reproject an OWNED recent peer history
+            // through its exact camera/depth after a skipped production. Do
+            // not inherit AFW's two-prime colour protocol and flash between
+            // history-first and the all-current warp for these short gaps.
+            const bool owned_history = !guide.raw_motion_variable_interval &&
+                guide.raw_motion_native_span_confirmed && guide.raw_motion_native_span==1 &&
+                osr_full_owned_history_usable(settings.mode,
+                    {guide.publication,guide.stream,guide.epoch},
+                    {history.publication,history.stream,history.epoch},
+                    {impl_->previous_source_publication[peer_eye],impl_->previous_source_stream[peer_eye],impl_->previous_source_epoch[peer_eye]},
+                    have_previous_camera && guide.camera_data_valid && guide.camera_matrices_valid,guide.reset);
+            const bool history_usable = owned_history || osr_full_history_usable(gap_background ? settings.mode : effective_mode,
                 guide.publication, history.publication,
                 peer_retained?middle->publication:impl_->previous_source_publication[peer_eye]);
+            const bool history_adjacent=history.publication && history.publication+1==guide.publication;
+            if(owned_history && effective_mode==1)
+                bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,history_adjacent?3:1,
+                    1352,guide.publication,history.publication);
             OsrFullWarp::Inputs in{};
             in.source_depth = input.depth.texture;
             in.source_depth_state = input.depth.initial_state;
-            in.source_color = source_color;
-            in.source_color_state = D3D12_RESOURCE_STATE_COMMON;
+            // The canvas FOV and history copy cover the padded extent, not
+            // the smaller application texture. Keep equal-size input unchanged.
+            in.source_color = eye_canvas ? input.color.texture : source_color;
+            in.source_color_state = eye_canvas ? input.color.initial_state : D3D12_RESOURCE_STATE_COMMON;
             in.source_motion = impl_->motion_resource.Get(); // composed same-eye motion, COMMON after compose_motion
             in.source_motion_state = D3D12_RESOURCE_STATE_COMMON;
             in.source_eye = source_eye;
+            in.original_motion_color_aligned=guide.raw_motion_color_aligned && !guide.jittered &&
+                guide.raw_motion_native_span_confirmed && guide.raw_motion_native_span==1;
             in.use_history = history_usable;
             // RDR2's field is classified only later, inside the OSR shader.
             // The earlier N1 composition is therefore NOT verified N2 motion.
@@ -2791,7 +2818,8 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
             in.reset_history = guide.reset;
             // The history frame's own motion needs that eye's frame before it
             // for the camera's share: the two publications back it points to.
-            in.use_history_motion = history_usable && !gap_background && history.has_motion &&
+            in.use_history_motion = history_usable && (!owned_history || history_adjacent) &&
+                !gap_background && history.has_motion &&
                 (!guide.raw_motion_variable_interval || history.classified_motion) &&
                 history.previous_publication != 0 && history.previous_publication + (history.native_motion?1:2) == history.publication;
             in.use_classified_history_motion=guide.raw_motion_variable_interval && history.classified_motion &&
@@ -2803,8 +2831,7 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
             // rounded to a texel (fraction = exact - rounded), Luke's eye crop
             // adds the measured alignment, and the DLSS depth was rendered with
             // this frame's sub-texel jitter (xrfg/osr_full_warp.hpp).
-            in.source_dejitter[0] = -depth_window->fraction_x + kOsrFullDepthAlignX - guide.jitter_x;
-            in.source_dejitter[1] = -depth_window->fraction_y + kOsrFullDepthAlignY - guide.jitter_y;
+            std::copy(source_depth_dejitter.begin(),source_depth_dejitter.end(),in.source_dejitter);
             in.history_dejitter[0] = history.dejitter[0];
             in.history_dejitter[1] = history.dejitter[1];
             // The history is the destination eye's own frame: its projection.
@@ -2877,6 +2904,10 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
                     std::copy_n(current_to_history.values,16,in.current_history_data);
                     std::copy_n(native_to_history.values,16,in.current_history_data+16);
                     std::copy_n(previous_same_transform.values,16,in.current_history_data+32);
+                    in.motion_interval_camera=in.detect_motion_interval &&
+                        impl_->camera_axes==LukeProducerCameraAxes::native_view_rows &&
+                        impl_->previous_source_publication[source_eye]==native_same.publication &&
+                        motion_interval_camera_ready(guide);
                     for (unsigned r=0;r<4;++r) {
                         in.current_history_data[48+r]=provider_camera.source_clip_to_view.values[r*4+3];
                         in.current_history_data[52+r]=native_same.camera.clip_to_view[r*4+3];
@@ -2931,7 +2962,8 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
                 if(guide.previous_opposite_guide)stamp(*guide.previous_opposite_guide,1);
                 if(guide.previous_same_guide)stamp(*guide.previous_same_guide,2);
                 std::uint32_t a{},b{};std::memcpy(&a,&in.current_motion_fraction,4);std::memcpy(&b,&in.history_advance_fraction,4);
-                log.event(BridgeFlightOperation::luke_afw_stage,(midpoint?1:0)|(advance?2:0)|(in.use_classified_history_motion?4:0),
+                log.event(BridgeFlightOperation::luke_afw_stage,(midpoint?1:0)|(advance?2:0)|
+                    (in.use_classified_history_motion?4:0)|(in.motion_interval_camera?8:0),
                     1382,guide.publication,(std::uint64_t(a)<<32)|b);
                 two_frame_capture_timeline("osr_source_fraction",(midpoint?1:0)|(advance?2:0),guide.publication,a,b);
             }
@@ -2999,7 +3031,8 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
                 scene.stream = guide.stream;
                 scene.capture_serial = guide.publication;
                 scene.eye = static_cast<std::int32_t>(peer_eye);
-                scene.width = 8; scene.height = 1;
+                scene.width = static_cast<std::uint32_t>(impl_->osr_full.scene_state()->GetDesc().Width);
+                scene.height = 1;
                 two_frame_capture_record_ng_x(scene, impl_->device.Get(), command_list,
                     impl_->osr_full.scene_state(), impl_->osr_full.scene_state_state());
                 TwoFrameImageInfo stereo{};

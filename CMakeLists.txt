@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.983.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1301.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -98,6 +98,12 @@ endif()
 if(XRFG_BUILD_TESTS)
     enable_testing()
     if(WIN32)
+        add_executable(xrfg_optiscaler_module_tests tests/optiscaler_module_tests.cpp)
+        target_include_directories(xrfg_optiscaler_module_tests PRIVATE include)
+        target_compile_features(xrfg_optiscaler_module_tests PRIVATE cxx_std_20)
+        target_link_libraries(xrfg_optiscaler_module_tests PRIVATE version)
+    endif()
+    if(WIN32)
         add_library(xrfg_luke_marker_custom SHARED tests/luke_detection_marker.cpp)
         add_library(xrfg_luke_marker_named SHARED tests/luke_detection_marker.cpp)
         set_target_properties(xrfg_luke_marker_named PROPERTIES OUTPUT_NAME RealVR64)
@@ -138,6 +144,33 @@ if(XRFG_BUILD_TESTS)
     target_include_directories(xrfg_private_output_distributor_tests PRIVATE include)
     target_compile_features(xrfg_private_output_distributor_tests PRIVATE cxx_std_20)
     add_test(NAME xrfg_private_output_distributor_tests COMMAND xrfg_private_output_distributor_tests)
+    add_executable(xrfg_independent_pacing_tests tests/independent_pacing_tests.cpp)
+    target_include_directories(xrfg_independent_pacing_tests PRIVATE include)
+    target_compile_features(xrfg_independent_pacing_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_independent_pacing_tests COMMAND xrfg_independent_pacing_tests)
+    add_executable(xrfg_auto_multiplier_tests tests/auto_multiplier_tests.cpp)
+    target_include_directories(xrfg_auto_multiplier_tests PRIVATE include)
+    target_compile_features(xrfg_auto_multiplier_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_auto_multiplier_tests COMMAND xrfg_auto_multiplier_tests)
+    add_executable(xrfg_registry_teardown_tests tests/registry_teardown_tests.cpp)
+    target_include_directories(xrfg_registry_teardown_tests PRIVATE include)
+    target_compile_features(xrfg_registry_teardown_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_registry_teardown_tests COMMAND xrfg_registry_teardown_tests)
+    set_tests_properties(xrfg_registry_teardown_tests PROPERTIES
+        PASS_REGULAR_EXPRESSION "static teardown clean" FAIL_REGULAR_EXPRESSION "FAIL")
+    add_executable(xrfg_half_rate_guide_cadence_tests tests/half_rate_guide_cadence_tests.cpp)
+    target_include_directories(xrfg_half_rate_guide_cadence_tests PRIVATE include)
+    target_compile_features(xrfg_half_rate_guide_cadence_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_half_rate_guide_cadence_tests COMMAND xrfg_half_rate_guide_cadence_tests)
+    add_executable(xrfg_independent_startup_replay_tests tests/independent_startup_replay_tests.cpp)
+    target_include_directories(xrfg_independent_startup_replay_tests PRIVATE include)
+    target_compile_features(xrfg_independent_startup_replay_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_independent_startup_replay COMMAND xrfg_independent_startup_replay_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/pimax_r15_startup_recovery.csv")
+    add_executable(xrfg_independent_receipt_freshness_tests tests/independent_receipt_freshness_tests.cpp)
+    target_include_directories(xrfg_independent_receipt_freshness_tests PRIVATE include)
+    target_compile_features(xrfg_independent_receipt_freshness_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_independent_receipt_freshness COMMAND xrfg_independent_receipt_freshness_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/pimax_r16_phase_receipts.csv")
+
     add_executable(xrfg_rife_handoff_schedule_tests tests/rife_handoff_schedule_tests.cpp)
     target_include_directories(xrfg_rife_handoff_schedule_tests PRIVATE include)
     target_compile_features(xrfg_rife_handoff_schedule_tests PRIVATE cxx_std_20)
@@ -231,6 +264,11 @@ if(XRFG_BUILD_TESTS)
         target_compile_features(xrfg_uevr_afr_osr_tests PRIVATE cxx_std_20)
         target_compile_definitions(xrfg_uevr_afr_osr_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         add_test(NAME xrfg_uevr_afr_osr COMMAND xrfg_uevr_afr_osr_tests)
+        add_executable(xrfg_reframework_afr_osr_tests tests/reframework_afr_osr_tests.cpp)
+        target_include_directories(xrfg_reframework_afr_osr_tests PRIVATE include)
+        target_compile_features(xrfg_reframework_afr_osr_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_reframework_afr_osr_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        add_test(NAME xrfg_reframework_afr_osr COMMAND xrfg_reframework_afr_osr_tests)
     endif()
     add_executable(xrfg_fps_overlay_tests tests/fps_overlay_tests.cpp)
     target_link_libraries(xrfg_fps_overlay_tests PRIVATE xrfg_core)
@@ -314,16 +352,30 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     set(XRFG_NVIDIA_LUMA_INPUT_HEADER "${XRFG_GENERATED_SHADER_DIR}/nvidia_pack_luma_input_shader.hpp")
     set(XRFG_HYBRID_PACK_INPUT_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_pack_flow_input_shader.hpp")
     set(XRFG_HYBRID_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_DEPTH_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_depth_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_FOVEATED_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_foveated_synthesize_midpoint_pixel_shader.hpp")
     set(XRFG_DEPTH_SPLAT_CLEAR_HEADER "${XRFG_GENERATED_SHADER_DIR}/depth_splat_clear_shader.hpp")
     set(XRFG_DEPTH_SPLAT_BUILD_HEADER "${XRFG_GENERATED_SHADER_DIR}/depth_splat_build_shader.hpp")
     set(XRFG_STILL_MASK_BUILD_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_build_shader.hpp")
     set(XRFG_STILL_MASK_DILATE_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_dilate_shader.hpp")
+    set(XRFG_STILL_MASK_COARSE_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_coarse_shader.hpp")
+    set(XRFG_STILL_MASK_GLOBAL_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_global_shader.hpp")
     set(XRFG_EYE_ORDER_CLEAR_HEADER "${XRFG_GENERATED_SHADER_DIR}/eye_order_clear_shader.hpp")
     set(XRFG_EYE_ORDER_MEASURE_HEADER "${XRFG_GENERATED_SHADER_DIR}/eye_order_measure_shader.hpp")
     set(XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_DEPTH_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_depth_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_FOVEATED_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader.hpp")
     set(XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp")
     set(XRFG_HYBRID_NVIDIA_FAST_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_FAST_DEPTH_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_FAST_FOVEATED_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader.hpp")
     set(XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_PACK_INPUT_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_pack_flow_input_shader.hpp")
+    set(XRFG_HYBRID_NVIDIA_LUMA_INPUT_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_pack_luma_input_shader.hpp")
     set(XRFG_NVIDIA_PACK_INPUT_HEADER "${XRFG_GENERATED_SHADER_DIR}/nvidia_pack_flow_input_shader.hpp")
     set(XRFG_NVIDIA_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/nvidia_synthesize_midpoint_pixel_shader.hpp")
     set(XRFG_NVIDIA_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp")
@@ -359,17 +411,31 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             "${XRFG_CINEMA_FLATTEN_VERTEX_HEADER}"
             "${XRFG_CINEMA_FLATTEN_PIXEL_HEADER}"
             "${XRFG_HYBRID_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_DEPTH_SPLAT_CLEAR_HEADER}"
             "${XRFG_DEPTH_SPLAT_BUILD_HEADER}"
             "${XRFG_STILL_MASK_BUILD_HEADER}"
             "${XRFG_STILL_MASK_DILATE_HEADER}"
+            "${XRFG_STILL_MASK_COARSE_HEADER}"
+            "${XRFG_STILL_MASK_GLOBAL_HEADER}"
             "${XRFG_EYE_ORDER_CLEAR_HEADER}"
             "${XRFG_EYE_ORDER_MEASURE_HEADER}"
             "${XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_HYBRID_NVIDIA_FAST_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_FAST_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_FAST_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_HYBRID_PACK_INPUT_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_PACK_INPUT_HEADER}"
+            "${XRFG_HYBRID_NVIDIA_LUMA_INPUT_HEADER}"
             "${XRFG_NVIDIA_PACK_INPUT_HEADER}"
             "${XRFG_NVIDIA_LUMA_INPUT_HEADER}"
             "${XRFG_NVIDIA_SYNTHESIZE_PIXEL_HEADER}"
@@ -431,24 +497,40 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             /Fh "${XRFG_HYBRID_PACK_INPUT_HEADER}" /Vn g_xrfg_hybrid_pack_flow_input_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridMidpointPS
-            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_HYBRID_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_DEPTH_ONLY=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_DEPTH_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_FOVEATED_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E ClearDepthSplat
             /D XRFG_DEPTH_SPLAT=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_DEPTH_SPLAT_CLEAR_HEADER}" /Vn g_xrfg_depth_splat_clear_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E BuildDepthSplat
-            /D XRFG_DEPTH_SPLAT=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_DEPTH_SPLAT=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_DEPTH_SPLAT_BUILD_HEADER}" /Vn g_xrfg_depth_splat_build_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E BuildStillMask
-            /D XRFG_STILL_MASK=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_STILL_MASK=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_STILL_MASK_BUILD_HEADER}" /Vn g_xrfg_still_mask_build_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E DilateStillMask
             /D XRFG_STILL_MASK=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_STILL_MASK_DILATE_HEADER}" /Vn g_xrfg_still_mask_dilate_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E BuildStillMaskCoarse
+            /D XRFG_STILL_MASK=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_STILL_MASK_COARSE_HEADER}" /Vn g_xrfg_still_mask_coarse_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E ReduceStillMaskGlobal
+            /D XRFG_STILL_MASK=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_STILL_MASK_GLOBAL_HEADER}" /Vn g_xrfg_still_mask_global_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E ClearEyeOrder
             /D XRFG_EYE_ORDER=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
@@ -459,20 +541,60 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             /Fh "${XRFG_EYE_ORDER_MEASURE_HEADER}" /Vn g_xrfg_eye_order_measure_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS
-            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader
             "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_DEPTH_ONLY=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_DEPTH_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_FOVEATED_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaBidirectionalMidpointPS
-            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader
             "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaBidirectionalMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_DEPTH_ONLY=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaBidirectionalMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastMidpointPS
-            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_HYBRID_NVIDIA_FAST_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader
             "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_DEPTH_ONLY=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_FAST_DEPTH_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_FAST_FOVEATED_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastBidirectionalMidpointPS
-            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_NO_DEPTH_SEARCH=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastBidirectionalMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /D XRFG_HYBRID_NO_FOVEATED_INSET=1 /D XRFG_HYBRID_DEPTH_ONLY=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E SynthesizeHybridNvidiaFastBidirectionalMidpointPS
+            /D XRFG_HYBRID_EXPLAINED_SCORING=1 /D XRFG_HYBRID_MAX_SURFACE_SOLVES=1 /D XRFG_HYBRID_SINGLE_MOTION_LOAD=1 /D XRFG_HYBRID_RELAXED_AGREE=1 /D XRFG_HYBRID_FAST_AGREE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}" /Vn g_xrfg_hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E PackNvidiaFlowInput
+            /D XRFG_NVIDIA_LUMA_INPUT=1 /D XRFG_HYBRID_PACK_LINEAR=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_LUMA_INPUT_HEADER}" /Vn g_xrfg_hybrid_nvidia_pack_luma_input_shader
+            "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E PackNvidiaFlowInput
+            /D XRFG_HYBRID_PACK_LINEAR=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_HYBRID_NVIDIA_PACK_INPUT_HEADER}" /Vn g_xrfg_hybrid_nvidia_pack_flow_input_shader
             "${XRFG_SYNTHESIS_SHADER}"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E PackNvidiaFlowInput
             /D XRFG_NVIDIA_LUMA_INPUT=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
@@ -581,6 +703,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/luke_compose_motion.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_hole_fill.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/motion_interval.hlsli"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/uevr_osr_input.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/uevr_osr_guide.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/ingress/vulkan_d24_decode.hlsl"
@@ -611,17 +734,31 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         "${XRFG_PACK_INPUT_HEADER}"
 
         "${XRFG_HYBRID_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
         "${XRFG_DEPTH_SPLAT_CLEAR_HEADER}"
         "${XRFG_DEPTH_SPLAT_BUILD_HEADER}"
         "${XRFG_STILL_MASK_BUILD_HEADER}"
         "${XRFG_STILL_MASK_DILATE_HEADER}"
+        "${XRFG_STILL_MASK_COARSE_HEADER}"
+        "${XRFG_STILL_MASK_GLOBAL_HEADER}"
         "${XRFG_EYE_ORDER_CLEAR_HEADER}"
         "${XRFG_EYE_ORDER_MEASURE_HEADER}"
         "${XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
         "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
         "${XRFG_HYBRID_NVIDIA_FAST_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_FAST_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_FAST_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
         "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_DEPTH_SYNTHESIZE_PIXEL_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_FAST_BIDIRECTIONAL_FOVEATED_SYNTHESIZE_PIXEL_HEADER}"
             "${XRFG_HYBRID_PACK_INPUT_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_PACK_INPUT_HEADER}"
+        "${XRFG_HYBRID_NVIDIA_LUMA_INPUT_HEADER}"
         "${XRFG_FULLSCREEN_VERTEX_HEADER}"
         "${XRFG_SYNTHESIZE_PIXEL_HEADER}"
         "${XRFG_REPROJECT_GENERATED_PIXEL_HEADER}"
@@ -656,7 +793,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E Classify /O3 /WX /Ges
             /Qstrip_debug /Qstrip_reflect /Fh "${XRFG_AER_INTERVAL_HEADER}" /Vn g_xrfg_aer_motion_interval_shader
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/aer_motion_interval.hlsl"
-        DEPENDS src/d3d12/aer_motion_interval.hlsl VERBATIM)
+        DEPENDS src/d3d12/aer_motion_interval.hlsl src/d3d12/motion_interval.hlsli VERBATIM)
     target_sources(xrfg_d3d12_history PRIVATE "${XRFG_AER_INTERVAL_HEADER}")
     foreach(stage decide compose)
         set(header "${XRFG_GENERATED_SHADER_DIR}/guide_composer_${stage}_shader.hpp")
@@ -677,7 +814,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     set(SAFETYHOOK_FETCH_ZYDIS ON CACHE BOOL "" FORCE)
     FetchContent_Declare(ofxr_safetyhook
         GIT_REPOSITORY https://github.com/cursey/safetyhook.git
-        GIT_TAG c3f3f306a0f12d1811c0b713ad2ed2a8ddc6cf55)
+        GIT_TAG 8cad1a1d545dadfe2944377c35c9d3cb6218c9e2)
     FetchContent_MakeAvailable(ofxr_safetyhook)
     set(XRFG_DLSSG_RUNTIME "${XRFG_DLSS_SDK_ROOT}/lib/Windows_x86_64/rel/nvngx_dlssg.dll")
     if(NOT EXISTS "${XRFG_DLSS_SDK_ROOT}/include/nvsdk_ngx_helpers_dlssg.h" OR
@@ -855,6 +992,13 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     target_link_libraries(xrfg_steamvr_delivery PUBLIC d3d11 d3d12 dxgi)
     if(XRFG_BUILD_TESTS)
         add_executable(xrfg_private_openxr_runtime_tests tests/private_openxr_runtime_tests.cpp)
+        add_test(NAME xrfg_independent_startup_session COMMAND xrfg_private_openxr_runtime_tests independent-startup)
+        set_tests_properties(xrfg_independent_startup_session PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        if(MSVC)
+            target_compile_options(xrfg_steamvr_delivery PRIVATE /Zi)
+            target_compile_options(xrfg_private_openxr_runtime_tests PRIVATE /Zi)
+            target_link_options(xrfg_private_openxr_runtime_tests PRIVATE /DEBUG)
+        endif()
         add_executable(xrfg_private_fg_capture_tests tests/private_fg_capture_tests.cpp)
         target_include_directories(xrfg_private_fg_capture_tests PRIVATE include "${XRFG_OPENXR_SDK_ROOT}/include")
         target_compile_definitions(xrfg_private_fg_capture_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -866,18 +1010,107 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         target_link_libraries(xrfg_private_release_readiness_tests PRIVATE xrfg_steamvr_delivery xrfg_d3d12_history)
         target_compile_features(xrfg_private_release_readiness_tests PRIVATE cxx_std_20)
         add_test(NAME xrfg_private_d11_release_readiness COMMAND xrfg_private_release_readiness_tests)
-        set_tests_properties(xrfg_private_d11_release_readiness PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+        set_tests_properties(xrfg_private_d11_release_readiness PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_paced COMMAND xrfg_private_openxr_runtime_tests independent-paced)
+        add_test(NAME xrfg_private_independent_osr_content COMMAND xrfg_private_openxr_runtime_tests independent-osr-content)
+        set_tests_properties(xrfg_private_independent_osr_content PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_expired_renewal COMMAND xrfg_private_openxr_runtime_tests independent-expired-renewal)
+        set_tests_properties(xrfg_private_independent_expired_renewal PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_vdxr_window_extend COMMAND xrfg_private_openxr_runtime_tests independent-vdxr-window-extend)
+        set_tests_properties(xrfg_private_independent_vdxr_window_extend PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_steamvr_idle COMMAND xrfg_private_openxr_runtime_tests independent-steamvr-idle)
+        set_tests_properties(xrfg_private_independent_steamvr_idle PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_superseded_expiry COMMAND xrfg_private_openxr_runtime_tests independent-superseded-expiry)
+        set_tests_properties(xrfg_private_independent_superseded_expiry PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_d11_depth_swapchain COMMAND xrfg_private_openxr_runtime_tests independent-d11-depth-swapchain)
+        set_tests_properties(xrfg_private_independent_d11_depth_swapchain PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_d11_pair_copies COMMAND xrfg_private_openxr_runtime_tests independent-d11-pair-copies)
+        add_test(NAME xrfg_private_d11_binding_context_handoff COMMAND xrfg_private_openxr_runtime_tests d11-binding-context-handoff)
+        add_test(NAME xrfg_private_d11_early_begin COMMAND xrfg_private_openxr_runtime_tests d11-early-begin)
+        add_test(NAME xrfg_private_d11_copy_interruption COMMAND xrfg_private_openxr_runtime_tests d11-copy-interruption)
+        set_tests_properties(xrfg_private_independent_d11_pair_copies xrfg_private_d11_binding_context_handoff
+            xrfg_private_d11_early_begin PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        foreach(release_case release-tail completed-proof completed-control)
+            add_test(NAME xrfg_private_independent_${release_case} COMMAND xrfg_private_openxr_runtime_tests independent-${release_case})
+            set_tests_properties(xrfg_private_independent_${release_case} PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        endforeach()
+        foreach(grid_case grid-d12 grid-d11 early-d12 early-d11)
+            add_test(NAME xrfg_private_independent_${grid_case} COMMAND xrfg_private_openxr_runtime_tests independent-${grid_case})
+            set_tests_properties(xrfg_private_independent_${grid_case} PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        endforeach()
+        add_test(NAME xrfg_private_independent_late_guided_window COMMAND xrfg_private_openxr_runtime_tests independent-late-guided-window)
+        add_test(NAME xrfg_private_independent_window_d12 COMMAND xrfg_private_openxr_runtime_tests independent-window-d12)
+        add_test(NAME xrfg_private_independent_window_d11 COMMAND xrfg_private_openxr_runtime_tests independent-window-d11)
+        set_tests_properties(xrfg_private_independent_window_d12 xrfg_private_independent_window_d11 PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_deadline_d12 COMMAND xrfg_private_openxr_runtime_tests independent-deadline-d12)
+        add_test(NAME xrfg_private_independent_deadline_d11 COMMAND xrfg_private_openxr_runtime_tests independent-deadline-d11)
+        set_tests_properties(xrfg_private_independent_deadline_d12 xrfg_private_independent_deadline_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_private_independent_paced PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent COMMAND xrfg_private_openxr_runtime_tests independent)
+        add_test(NAME xrfg_private_independent_queued COMMAND xrfg_private_openxr_runtime_tests independent-queued)
+        set_tests_properties(xrfg_private_independent xrfg_private_independent_queued PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_queued_publication COMMAND xrfg_private_openxr_runtime_tests queued-publication)
+        set_tests_properties(xrfg_private_queued_publication PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_buffer_controls_gpu COMMAND xrfg_private_release_readiness_tests buffer)
         set_tests_properties(xrfg_private_buffer_controls_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
         target_link_libraries(xrfg_private_openxr_runtime_tests PRIVATE xrfg_steamvr_delivery xrfg_d3d12_history)
         target_compile_features(xrfg_private_openxr_runtime_tests PRIVATE cxx_std_20)
+        add_test(NAME xrfg_private_native_image_state_gpu COMMAND xrfg_private_openxr_runtime_tests native-image-state)
+        set_tests_properties(xrfg_private_native_image_state_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_batch_accounting COMMAND xrfg_private_openxr_runtime_tests independent-batch-accounting)
+        set_tests_properties(xrfg_independent_batch_accounting PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_openxr_runtime_gpu COMMAND xrfg_private_openxr_runtime_tests)
         add_test(NAME xrfg_private_optional_ui_retirement_gpu COMMAND xrfg_private_openxr_runtime_tests ui-destroy)
         set_tests_properties(xrfg_private_optional_ui_retirement_gpu PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_private_optional_ui_creation_gpu COMMAND xrfg_private_openxr_runtime_tests ui-create)
+        add_test(NAME xrfg_private_optional_ui_readiness_gpu COMMAND xrfg_private_openxr_runtime_tests ui-ready)
+        add_test(NAME xrfg_independent_startup_learning COMMAND xrfg_private_openxr_runtime_tests startup-learning)
+        add_test(NAME xrfg_independent_source_recovery_gpu COMMAND xrfg_private_openxr_runtime_tests source-recovery)
+        set_tests_properties(xrfg_independent_source_recovery_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_generation_creation_gpu COMMAND xrfg_private_openxr_runtime_tests generation-create)
+        add_test(NAME xrfg_independent_async_generation COMMAND xrfg_private_runtime_layer_tests independent-async-generation)
+        add_test(NAME xrfg_independent_panel_priority COMMAND xrfg_private_runtime_layer_tests independent-panel-priority)
+        add_test(NAME xrfg_independent_required_ui_budget COMMAND xrfg_private_runtime_layer_tests independent-required-ui-budget)
+        set_tests_properties(xrfg_independent_required_ui_budget PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_independent_budget_rearm COMMAND xrfg_private_runtime_layer_tests independent-budget-rearm-probe)
+        set_tests_properties(xrfg_independent_panel_priority xrfg_independent_budget_rearm PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_independent_native_binding_handoff COMMAND xrfg_private_runtime_layer_tests independent-native-binding-handoff)
+        set_tests_properties(xrfg_independent_native_binding_handoff PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_async_generation PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_private_generation_creation_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_private_optional_ui_readiness_gpu xrfg_independent_startup_learning PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_private_optional_ui_creation_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_framework_bypass_gpu COMMAND xrfg_private_openxr_runtime_tests bypass)
         add_test(NAME xrfg_private_content_refusal_gpu COMMAND xrfg_private_openxr_runtime_tests content-refusal)
         add_test(NAME xrfg_private_framework_expired_clock_gpu COMMAND xrfg_private_openxr_runtime_tests bypass-expired)
         set_tests_properties(xrfg_private_framework_expired_clock_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_private_reclaim_policy COMMAND xrfg_private_runtime_layer_tests reclaim-policy)
+        add_test(NAME xrfg_private_reclaim_sampling_gpu COMMAND xrfg_private_runtime_layer_tests reclaim-sampling)
+        set_tests_properties(xrfg_private_reclaim_sampling_gpu PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+        foreach(reclaim_case IN ITEMS multi4-fidelity multi4-new fidelity new held-multi4-fidelity transport-multi4-fidelity transport-fidelity budget-multi4-fidelity budget-fidelity budget-multi4-new budget-new budget-multi3-fidelity budget-multi3-new)
+            add_test(NAME xrfg_private_reclaim_${reclaim_case}_gpu COMMAND xrfg_private_runtime_layer_tests reclaim-${reclaim_case})
+            set_tests_properties(xrfg_private_reclaim_${reclaim_case}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        endforeach()
+        foreach(late_provider IN ITEMS fidelity ref)
+            add_test(NAME xrfg_private_late_shipping_${late_provider}_gpu COMMAND xrfg_private_runtime_layer_tests late-shipping-${late_provider})
+            set_tests_properties(xrfg_private_late_shipping_${late_provider}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        endforeach()
+        foreach(late_case IN ITEMS worker-fidelity worker-reference worker-rife presenter cancel presenter-stop independent-worker independent-cancel)
+            add_test(NAME xrfg_private_late2x_${late_case}_gpu COMMAND xrfg_private_runtime_layer_tests late-2x-${late_case})
+            set_tests_properties(xrfg_private_late2x_${late_case}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        endforeach()
+        foreach(probe_case IN ITEMS prime-fidelity pair-fidelity prime-new pair-new)
+            add_test(NAME xrfg_private_binding_${probe_case}_gpu COMMAND xrfg_private_runtime_layer_tests binding-probe-${probe_case})
+            set_tests_properties(xrfg_private_binding_${probe_case}_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        endforeach()
+        add_test(NAME xrfg_invalid_live_new_gpu COMMAND xrfg_private_runtime_layer_tests invalid-live-new)
+        add_test(NAME xrfg_invalid_live_fidelity_gpu COMMAND xrfg_private_runtime_layer_tests invalid-live-fidelity)
+        set_tests_properties(xrfg_invalid_live_new_gpu xrfg_invalid_live_fidelity_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_invalid_private_rect_gpu COMMAND xrfg_private_runtime_layer_tests invalid-private-rect)
+        add_test(NAME xrfg_private_depth_trim_gpu COMMAND xrfg_private_runtime_layer_tests private-depth-trim)
+        set_tests_properties(xrfg_invalid_private_rect_gpu xrfg_private_depth_trim_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_private_begin_renewal_gpu COMMAND xrfg_private_openxr_runtime_tests begin-renewal)
+        set_tests_properties(xrfg_private_begin_renewal_gpu PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_test(NAME xrfg_private_stalled_renewal_gpu COMMAND xrfg_private_openxr_runtime_tests stalled-renewal)
         add_test(NAME xrfg_private_stalled_renewal_native_gpu COMMAND xrfg_private_openxr_runtime_tests stalled-renewal-native)
         set_tests_properties(xrfg_private_stalled_renewal_gpu xrfg_private_stalled_renewal_native_gpu PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
@@ -894,6 +1127,10 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_private_vram_pool_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
         add_test(NAME xrfg_private_vram_pool_hdr_gpu COMMAND xrfg_private_openxr_runtime_tests vram-hdr)
         set_tests_properties(xrfg_private_vram_pool_hdr_gpu PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_private_owned_d11_output_alias COMMAND xrfg_private_openxr_runtime_tests owned-d11-alias)
+        set_tests_properties(xrfg_private_owned_d11_output_alias PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_owned_completed COMMAND xrfg_private_openxr_runtime_tests owned-completed)
+        set_tests_properties(xrfg_private_owned_completed PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_owned_d11_output_gpu COMMAND xrfg_private_openxr_runtime_tests owned-d11)
         set_tests_properties(xrfg_private_owned_d11_output_gpu PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         # This aggregate includes all ownership/clock cases plus D11/D12 single-source reuse.
@@ -935,8 +1172,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     else()
         set(XRFG_VULKAN_INGRESS_SOURCE src/ingress/vulkan_native_ingress.cpp)
     endif()
-    target_sources(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE src/layer/ngx_guide_capture.cpp src/layer/provider_api.cpp src/ingress/native_ingress.cpp src/ingress/luke_detection.cpp src/ingress/streamline_camera.cpp src/ingress/d3d11_native_ingress.cpp ${XRFG_VULKAN_INGRESS_SOURCE} src/ingress/vulkan_command_stream.cpp src/ingress/vulkan_guide_ingress.cpp)
-    target_link_libraries(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE safetyhook version)
+    target_sources(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE src/layer/ngx_guide_capture.cpp src/layer/reshade_dxgi_compat.cpp src/layer/provider_api.cpp src/ingress/native_ingress.cpp src/ingress/luke_detection.cpp src/ingress/streamline_camera.cpp src/ingress/d3d11_native_ingress.cpp ${XRFG_VULKAN_INGRESS_SOURCE} src/ingress/vulkan_command_stream.cpp src/ingress/vulkan_guide_ingress.cpp)
+    target_link_libraries(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE safetyhook version bcrypt)
     if(TARGET xrfg_vulkan_capture_suspended_tests)
         add_dependencies(xrfg_vulkan_capture_suspended_tests XR_APILAYER_XRFrameBridge_diagnostic)
         set_tests_properties(xrfg_vulkan_capture_suspended_tests PROPERTIES
@@ -1080,6 +1317,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             endif()
             add_test(NAME xrfg_standalone_launcher_tests
                 COMMAND xrfg_standalone_launcher_tests)
+            add_test(NAME xrfg_status_json_tests COMMAND xrfg_standalone_launcher_tests status-json)
             add_executable(xrfg_benchmark_log_tests tests/benchmark_log_tests.cpp)
             target_link_libraries(xrfg_benchmark_log_tests PRIVATE xrfg_autonomous_control xrfg_bridge_flight_logger)
             target_compile_features(xrfg_benchmark_log_tests PRIVATE cxx_std_20)
@@ -1141,6 +1379,10 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_d3d11_bridge_tests COMMAND xrfg_d3d11_bridge_tests)
         set_tests_properties(xrfg_d3d11_bridge_tests PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME xrfg_release_bound_guides COMMAND xrfg_d3d12_history_tests release-bound-guides)
+        add_test(NAME xrfg_aligned_packed_guides COMMAND xrfg_d3d12_history_tests aligned-packed-guides)
+        add_test(NAME xrfg_pimax_ready_queue COMMAND xrfg_private_runtime_layer_tests pimax-ready-queue)
+        set_tests_properties(xrfg_pimax_ready_queue PROPERTIES TIMEOUT 30)
+        set_tests_properties(xrfg_aligned_packed_guides PROPERTIES TIMEOUT 45)
         set_tests_properties(xrfg_release_bound_guides PROPERTIES TIMEOUT 30)
         add_test(NAME xrfg_quarantine_history_recovery COMMAND xrfg_three_slot_director_tests quarantine-history-recovery)
         set_tests_properties(xrfg_quarantine_history_recovery PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
@@ -1159,6 +1401,26 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_fsr_release_identity PROPERTIES TIMEOUT 30)
 
         add_executable(xrfg_d3d11_dlss_guides_tests tests/d3d11_dlss_guides_tests.cpp)
+        add_executable(xrfg_daysgone_camera_tests tests/daysgone_camera_tests.cpp)
+        target_include_directories(xrfg_daysgone_camera_tests PRIVATE include)
+        target_compile_features(xrfg_daysgone_camera_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_daysgone_camera_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        add_test(NAME xrfg_daysgone_exact_camera COMMAND xrfg_daysgone_camera_tests)
+        add_executable(xrfg_daysgone_render_metadata_tests tests/daysgone_render_metadata_tests.cpp)
+        target_include_directories(xrfg_daysgone_render_metadata_tests PRIVATE include)
+        target_compile_features(xrfg_daysgone_render_metadata_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_daysgone_render_metadata_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        add_test(NAME xrfg_daysgone_render_metadata COMMAND xrfg_daysgone_render_metadata_tests)
+        add_library(xrfg_daysgone_source_fixture SHARED tests/daysgone_source_fixture.cpp)
+        set_target_properties(xrfg_daysgone_source_fixture PROPERTIES OUTPUT_NAME DaysGoneDLSS SUFFIX .addon64
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/daysgone-source-fixture")
+        add_executable(xrfg_daysgone_native_source_tests tests/daysgone_native_source_tests.cpp)
+        target_include_directories(xrfg_daysgone_native_source_tests PRIVATE include)
+        target_compile_features(xrfg_daysgone_native_source_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_daysgone_native_source_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+        target_link_libraries(xrfg_daysgone_native_source_tests PRIVATE safetyhook)
+        add_dependencies(xrfg_daysgone_native_source_tests xrfg_daysgone_source_fixture)
+        add_test(NAME xrfg_daysgone_native_camera_source COMMAND xrfg_daysgone_native_source_tests "$<TARGET_FILE:xrfg_daysgone_source_fixture>")
         target_link_libraries(xrfg_d3d11_dlss_guides_tests PRIVATE xrfg_d3d12_history)
         target_compile_definitions(xrfg_d3d11_dlss_guides_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         add_test(NAME xrfg_d3d11_dlss_guides_tests COMMAND xrfg_d3d11_dlss_guides_tests)
@@ -1249,6 +1511,13 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             xrfg_fps_overlay xrfg_implicit_layer psapi xrfg_frame_capture)
         add_test(NAME xrfg_three_slot_director_tests COMMAND xrfg_three_slot_director_tests)
         add_test(NAME xrfg_native_dx11_guide_session COMMAND xrfg_three_slot_director_tests native-dx11-guides)
+        add_test(NAME xrfg_daysgone_capture_context COMMAND xrfg_three_slot_director_tests daysgone-capture-context)
+        add_test(NAME xrfg_daysgone_capture_color COMMAND xrfg_three_slot_director_tests daysgone-capture-color)
+        add_test(NAME xrfg_daysgone_eye_metadata COMMAND ${CMAKE_COMMAND}
+            "-DTEST_EXE=$<TARGET_FILE:xrfg_three_slot_director_tests>"
+            "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/daysgone-eye-metadata"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_daysgone_metadata_test.cmake")
+        set_tests_properties(xrfg_daysgone_eye_metadata PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
         add_test(NAME xrfg_native_prediction_clock COMMAND xrfg_three_slot_director_tests native-prediction-clock)
         add_test(NAME xrfg_luke_route_prediction_clock COMMAND xrfg_three_slot_director_tests luke-route-prediction-clock)
         set_tests_properties(xrfg_native_dx11_guide_session PROPERTIES TIMEOUT 60)
@@ -1393,6 +1662,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_luke_fresh_pacing PROPERTIES TIMEOUT 30)
         add_test(NAME xrfg_luke_inline_diagnostic COMMAND xrfg_three_slot_director_tests luke-inline-diagnostic)
         add_test(NAME xrfg_luke_afw_output_slot COMMAND xrfg_three_slot_director_tests luke-afw-slot)
+        add_test(NAME xrfg_osr_inactive_fsr_release COMMAND xrfg_three_slot_director_tests osr-inactive-fsr-release)
+        set_tests_properties(xrfg_osr_inactive_fsr_release PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
         add_test(NAME xrfg_luke_post_afw_director_packet COMMAND xrfg_three_slot_director_tests post-afw-packet)
         add_test(NAME xrfg_luke_isolated_post_afw COMMAND xrfg_three_slot_director_tests luke-isolated-post-afw)
         add_test(NAME xrfg_hfw_director COMMAND xrfg_private_runtime_layer_tests hfw-solo-luke-d11-new)
@@ -1445,6 +1716,193 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_executable(xrfg_three_slot_d3d12_tests tests/three_slot_d3d12_tests.cpp
             src/common/embedded_control.cpp)
         add_executable(xrfg_private_runtime_layer_tests tests/private_runtime_layer_tests.cpp src/common/embedded_control.cpp)
+        if(MSVC)
+            target_compile_options(xrfg_private_runtime_layer_tests PRIVATE /bigobj)
+        endif()
+        add_test(NAME xrfg_independent_midpoint COMMAND xrfg_private_runtime_layer_tests independent-midpoint)
+        set_tests_properties(xrfg_independent_midpoint PROPERTIES TIMEOUT 15)
+        add_test(NAME xrfg_independent_stereo_recovery COMMAND xrfg_private_runtime_layer_tests independent-stereo-recovery)
+        set_tests_properties(xrfg_independent_stereo_recovery PROPERTIES TIMEOUT 15)
+        add_test(NAME xrfg_independent_aux_d12 COMMAND xrfg_private_runtime_layer_tests independent-aux-d12)
+        add_test(NAME xrfg_independent_aux_d11 COMMAND xrfg_private_runtime_layer_tests independent-aux-d11)
+        add_test(NAME xrfg_independent_luke_aux_d11 COMMAND xrfg_private_runtime_layer_tests independent-luke-aux-d11)
+        set_tests_properties(xrfg_independent_luke_aux_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_legacy_luke_aux_d11 COMMAND xrfg_private_runtime_layer_tests luke-aux-legacy)
+        set_tests_properties(xrfg_legacy_luke_aux_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_frozen_panels COMMAND xrfg_private_runtime_layer_tests independent-panels-fidelity)
+        add_test(NAME xrfg_independent_frozen_panels_aer COMMAND xrfg_private_runtime_layer_tests independent-aer-panels-fidelity)
+        add_test(NAME xrfg_independent_resizing_panels COMMAND xrfg_private_runtime_layer_tests independent-resize-panels-fidelity)
+        add_test(NAME xrfg_independent_resizing_panels_aer COMMAND xrfg_private_runtime_layer_tests independent-resize-aer-panels-fidelity)
+        add_test(NAME xrfg_independent_distinct_ui COMMAND xrfg_private_runtime_layer_tests independent-resize-panel-budget-fidelity 32)
+        add_test(NAME xrfg_independent_distinct_ui_aer COMMAND xrfg_private_runtime_layer_tests independent-resize-aer-panel-budget-fidelity 32)
+        set_tests_properties(xrfg_independent_distinct_ui xrfg_independent_distinct_ui_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_resizing_panels xrfg_independent_resizing_panels_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_legacy_panel_control COMMAND xrfg_private_runtime_layer_tests panels-fidelity)
+        set_tests_properties(xrfg_independent_frozen_panels xrfg_independent_frozen_panels_aer xrfg_independent_legacy_panel_control PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_aux_d12 xrfg_independent_aux_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_source_budget COMMAND xrfg_private_runtime_layer_tests independent-source-budget)
+        add_test(NAME xrfg_independent_pipelined_admission COMMAND xrfg_private_runtime_layer_tests independent-pipelined-admission)
+        add_test(NAME xrfg_independent_credit_lifecycle COMMAND xrfg_private_runtime_layer_tests independent-credit-lifecycle)
+        add_test(NAME xrfg_independent_overlap_recovery COMMAND xrfg_private_runtime_layer_tests independent-overlap-recovery)
+        add_test(NAME xrfg_independent_optical_first COMMAND xrfg_private_runtime_layer_tests independent-optical-first)
+        add_test(NAME xrfg_independent_stale_guide_worker COMMAND xrfg_private_runtime_layer_tests independent-stale-guide-worker)
+        set_tests_properties(xrfg_independent_stale_guide_worker PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_ready_admission COMMAND xrfg_private_runtime_layer_tests independent-ready-admission)
+        add_test(NAME xrfg_independent_stage_overlap COMMAND xrfg_private_runtime_layer_tests independent-stage-overlap)
+        add_test(NAME xrfg_independent_native_wait COMMAND xrfg_private_openxr_runtime_tests independent-native-wait)
+        add_test(NAME xrfg_basic_independent_widgets COMMAND xrfg_settings_widgets_tests --basic-independent)
+        set_tests_properties(xrfg_basic_independent_widgets PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_independent_native_preparation COMMAND xrfg_private_openxr_runtime_tests independent-native-preparation)
+        add_test(NAME xrfg_independent_copy_pipeline COMMAND xrfg_private_openxr_runtime_tests independent-copy-pipeline)
+        set_tests_properties(xrfg_independent_copy_pipeline PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_binding_queue_handoff COMMAND xrfg_private_openxr_runtime_tests binding-queue-handoff)
+        set_tests_properties(xrfg_binding_queue_handoff PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_native_preparation PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_native_wait PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_d11_delivery COMMAND xrfg_private_openxr_runtime_tests independent-d11-delivery)
+        add_test(NAME xrfg_independent_d11_delivery_owned COMMAND xrfg_private_openxr_runtime_tests independent-d11-delivery-owned)
+        add_test(NAME xrfg_independent_d11_binding COMMAND xrfg_private_runtime_layer_tests independent-d11-binding)
+        set_tests_properties(xrfg_independent_d11_binding PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_d11_delivery_owned PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_d11_delivery PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_stage_overlap PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_ready_admission_learned COMMAND xrfg_private_runtime_layer_tests independent-ready-admission-learned)
+        set_tests_properties(xrfg_independent_ready_admission_learned PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_ready_queue_learning COMMAND xrfg_private_openxr_runtime_tests independent-ready-queue)
+        add_test(NAME xrfg_independent_early_release_d12 COMMAND xrfg_private_openxr_runtime_tests independent-early-release-d12)
+        add_test(NAME xrfg_independent_early_release_d11 COMMAND xrfg_private_openxr_runtime_tests independent-early-release-d11)
+        set_tests_properties(xrfg_independent_early_release_d12 xrfg_independent_early_release_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_early_stop_d12 COMMAND xrfg_private_openxr_runtime_tests independent-early-stop-d12)
+        add_test(NAME xrfg_independent_early_stop_d11 COMMAND xrfg_private_openxr_runtime_tests independent-early-stop-d11)
+        set_tests_properties(xrfg_independent_early_stop_d12 xrfg_independent_early_stop_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_ready_admission xrfg_independent_ready_queue_learning PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_auto_d12 COMMAND xrfg_private_openxr_runtime_tests independent-auto-d12)
+        add_test(NAME xrfg_private_independent_auto_d11 COMMAND xrfg_private_openxr_runtime_tests independent-auto-d11)
+        set_tests_properties(xrfg_private_independent_auto_d12 xrfg_private_independent_auto_d11 PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_input_timing COMMAND xrfg_private_runtime_layer_tests independent-input-timing-fidelity)
+        add_test(NAME xrfg_independent_input_timing_off COMMAND xrfg_private_runtime_layer_tests independent-input-timing-off-fidelity)
+        set_tests_properties(xrfg_independent_input_timing xrfg_independent_input_timing_off PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_runtime_tail COMMAND xrfg_private_runtime_layer_tests independent-runtime-tail-separate-fidelity)
+        add_test(NAME xrfg_independent_runtime_tail_aer COMMAND xrfg_private_runtime_layer_tests independent-runtime-tail-aer-separate-fidelity)
+        add_test(NAME xrfg_independent_runtime_tail_off COMMAND xrfg_private_runtime_layer_tests independent-runtime-tail-legacy-separate-fidelity)
+        add_test(NAME xrfg_independent_runtime_tail_off_aer COMMAND xrfg_private_runtime_layer_tests independent-runtime-tail-legacy-aer-separate-fidelity)
+        set_tests_properties(xrfg_independent_runtime_tail_off xrfg_independent_runtime_tail_off_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_optical3 COMMAND xrfg_private_runtime_layer_tests independent-multi3-fidelity)
+        add_test(NAME xrfg_independent_optical4 COMMAND xrfg_private_runtime_layer_tests independent-multi4-fidelity)
+        add_test(NAME xrfg_independent_optical3_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-multi3-fidelity)
+        add_test(NAME xrfg_independent_optical4_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-multi4-fidelity)
+        set_tests_properties(xrfg_independent_optical3 xrfg_independent_optical4 xrfg_independent_optical3_vdxr xrfg_independent_optical4_vdxr PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        foreach(method fidelity ref hybrid fsr dlssg)
+            add_test(NAME xrfg_independent_submit_${method} COMMAND xrfg_private_runtime_layer_tests independent-worker-held-${method})
+            add_test(NAME xrfg_independent_present_${method} COMMAND xrfg_private_runtime_layer_tests independent-blocked-${method})
+            set_tests_properties(xrfg_independent_submit_${method} xrfg_independent_present_${method}
+                PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        endforeach()
+        # Explicit hardware probes for both normalized NVIDIA engines. The
+        # stock reference fixture otherwise injects FidelityFX for CPU/WARP.
+        set_tests_properties(xrfg_independent_submit_ref xrfg_independent_present_ref
+            PROPERTIES ENVIRONMENT "XRFG_TEST_NVIDIA_OPTICAL=1" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        foreach(held worker-held blocked)
+            add_test(NAME xrfg_independent_hybrid_nvidia_${held} COMMAND xrfg_private_runtime_layer_tests independent-${held}-nvidia-hybrid)
+            set_tests_properties(xrfg_independent_hybrid_nvidia_${held}
+                PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_NVIDIA_OPTICAL=1" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        endforeach()
+        foreach(method fsr dlssg)
+            set_tests_properties(xrfg_independent_submit_${method} xrfg_independent_present_${method}
+                PROPERTIES ENVIRONMENT "" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        endforeach()
+        add_test(NAME xrfg_independent_restore_features COMMAND xrfg_private_runtime_layer_tests independent-feature-settings)
+        add_test(NAME xrfg_independent_restore_guide_inputs COMMAND xrfg_private_runtime_layer_tests independent-guide-inputs)
+        add_test(NAME xrfg_independent_restore_afw_inputs COMMAND xrfg_private_runtime_layer_tests independent-post-afw-inputs)
+        add_test(NAME xrfg_independent_restore_fsr COMMAND xrfg_private_runtime_layer_tests independent-fsr)
+        add_test(NAME xrfg_independent_restore_hybrid COMMAND xrfg_private_runtime_layer_tests independent-hybrid)
+        add_test(NAME xrfg_independent_restore_dlssg COMMAND xrfg_private_runtime_layer_tests independent-dlssg)
+        add_test(NAME xrfg_independent_restore_fsr_held COMMAND xrfg_private_runtime_layer_tests independent-worker-held-fsr)
+        add_test(NAME xrfg_independent_restore_hybrid_held COMMAND xrfg_private_runtime_layer_tests independent-worker-held-hybrid)
+        add_test(NAME xrfg_independent_restore_dlssg_held COMMAND xrfg_private_runtime_layer_tests independent-worker-held-dlssg)
+        add_test(NAME xrfg_independent_restore_luke COMMAND xrfg_private_runtime_layer_tests independent-luke-fidelity)
+        add_test(NAME xrfg_independent_restore_luke_native11 COMMAND xrfg_private_runtime_layer_tests independent-luke-d11-fidelity)
+        add_test(NAME xrfg_independent_restore_aer_fsr COMMAND xrfg_private_runtime_layer_tests independent-aer-alt-fsr)
+        add_test(NAME xrfg_independent_restore_aer_hybrid COMMAND xrfg_private_runtime_layer_tests independent-aer-alt-hybrid)
+        add_test(NAME xrfg_independent_restore_aer_dlssg COMMAND xrfg_private_runtime_layer_tests independent-aer-alt-dlssg)
+        set_tests_properties(xrfg_independent_restore_features xrfg_independent_restore_guide_inputs xrfg_independent_restore_afw_inputs xrfg_independent_restore_fsr xrfg_independent_restore_hybrid xrfg_independent_restore_dlssg xrfg_independent_restore_fsr_held xrfg_independent_restore_hybrid_held xrfg_independent_restore_dlssg_held xrfg_independent_restore_luke xrfg_independent_restore_luke_native11 xrfg_independent_restore_aer_fsr xrfg_independent_restore_aer_hybrid xrfg_independent_restore_aer_dlssg PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        # The pinned FSR/DLSS-G providers require a hardware adapter; WARP only
+        # covers the software/Hybrid contract tests above.
+        set_tests_properties(xrfg_independent_restore_fsr xrfg_independent_restore_dlssg
+            xrfg_independent_restore_fsr_held xrfg_independent_restore_dlssg_held
+            xrfg_independent_restore_aer_fsr xrfg_independent_restore_aer_dlssg
+            PROPERTIES ENVIRONMENT "" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        add_test(NAME xrfg_independent_aer4 COMMAND xrfg_private_runtime_layer_tests independent-aer-4x-fidelity)
+        add_test(NAME xrfg_aer4_native_reader COMMAND xrfg_private_runtime_layer_tests aer4-stage-native-reader)
+        add_test(NAME xrfg_aer4_native_reader_d11 COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-native-reader)
+        add_test(NAME xrfg_aer4_disarm_retirement COMMAND xrfg_private_runtime_layer_tests aer4-disarm-retirement)
+        set_tests_properties(xrfg_aer4_disarm_retirement PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_aer4_native_reader xrfg_aer4_native_reader_d11 PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_stage COMMAND xrfg_private_runtime_layer_tests aer4-stage)
+        add_test(NAME xrfg_independent_aer4_stage_d11 COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11)
+        add_test(NAME xrfg_independent_aer4_stage_d11_bgra COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-bgra)
+        add_test(NAME xrfg_independent_aer4_stage_d11_unmarked COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-unmarked)
+        add_test(NAME xrfg_independent_aer4_stage_d11_bgra_unmarked COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-bgra-unmarked)
+        add_test(NAME xrfg_independent_aer4_stage_d11_alias COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-alias)
+        add_test(NAME xrfg_independent_aer4_stage_d11_bgra_alias COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-bgra-alias)
+        set_tests_properties(xrfg_independent_aer4_stage_d11_alias xrfg_independent_aer4_stage_d11_bgra_alias PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_stage_d11_publication COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-publication)
+        set_tests_properties(xrfg_independent_aer4_stage_d11_publication PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_stage_held COMMAND xrfg_private_runtime_layer_tests aer4-stage-held)
+        add_test(NAME xrfg_independent_aer4_stage_d11_held COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-held)
+        set_tests_properties(xrfg_independent_aer4_stage_held xrfg_independent_aer4_stage_d11_held PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_stage_d11_credits COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-credits)
+        set_tests_properties(xrfg_independent_aer4_stage_d11_credits PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_stage_d11_mips COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-mips)
+        add_test(NAME xrfg_independent_aer4_stage_d11_bgra_mips COMMAND xrfg_private_runtime_layer_tests aer4-stage-d11-bgra-mips)
+        set_tests_properties(xrfg_independent_aer4_stage_d11_mips xrfg_independent_aer4_stage_d11_bgra_mips PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_aer4_stage_d11_unmarked xrfg_independent_aer4_stage_d11_bgra_unmarked PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_d11 COMMAND xrfg_private_runtime_layer_tests independent-aer-4x-d11-fidelity)
+        add_test(NAME xrfg_independent_aer4_d11_alternate COMMAND xrfg_private_runtime_layer_tests independent-aer-4x-alt-d11-fidelity)
+        add_test(NAME xrfg_independent_aer4_d11_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-aer-4x-d11-fidelity)
+        add_test(NAME xrfg_independent_aer4_d11_alternate_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-aer-4x-alt-d11-fidelity)
+        set_tests_properties(xrfg_independent_aer4_stage_d11 xrfg_independent_aer4_stage_d11_bgra xrfg_independent_aer4_d11 xrfg_independent_aer4_d11_alternate xrfg_independent_aer4_d11_vdxr xrfg_independent_aer4_d11_alternate_vdxr PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_producer_timelines COMMAND xrfg_private_runtime_layer_tests producer-timelines)
+        add_test(NAME xrfg_producer_timelines_second COMMAND xrfg_private_runtime_layer_tests producer-timelines-second)
+        set_tests_properties(xrfg_producer_timelines xrfg_producer_timelines_second PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_aer4_alternate COMMAND xrfg_private_runtime_layer_tests independent-aer-4x-alt-fidelity)
+        add_test(NAME xrfg_independent_aer4_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-aer-4x-fidelity)
+        add_test(NAME xrfg_independent_aer4_alternate_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-aer-4x-alt-fidelity)
+        set_tests_properties(xrfg_independent_aer4 xrfg_independent_aer4_stage xrfg_independent_aer4_alternate xrfg_independent_aer4_vdxr xrfg_independent_aer4_alternate_vdxr PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_runtime_tail xrfg_independent_runtime_tail_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_tickets COMMAND xrfg_private_runtime_layer_tests independent-tickets-fidelity)
+        add_test(NAME xrfg_independent_tickets_aer COMMAND xrfg_private_runtime_layer_tests independent-tickets-aer-fidelity)
+        add_test(NAME xrfg_independent_tickets_d11 COMMAND xrfg_private_runtime_layer_tests independent-tickets-d11-fidelity)
+        add_test(NAME xrfg_independent_tickets_d11_aer COMMAND xrfg_private_runtime_layer_tests independent-tickets-aer-d11-fidelity)
+        set_tests_properties(xrfg_independent_tickets xrfg_independent_tickets_aer xrfg_independent_tickets_d11 xrfg_independent_tickets_d11_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_offon COMMAND xrfg_private_runtime_layer_tests independent-offon-fidelity)
+        add_test(NAME xrfg_independent_offon_aer COMMAND xrfg_private_runtime_layer_tests independent-offon-aer-fidelity)
+        set_tests_properties(xrfg_independent_offon xrfg_independent_offon_aer PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_aer_first_stream_gpu COMMAND xrfg_d3d12_history_tests aer-first-stream)
+        set_tests_properties(xrfg_aer_first_stream_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        add_test(NAME xrfg_aer_native_first_gpu COMMAND xrfg_private_runtime_layer_tests independent-paired-split-aer-stream-ref)
+        set_tests_properties(xrfg_aer_native_first_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_NVIDIA_OPTICAL=1" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        add_test(NAME xrfg_independent_paired_split_nvidia COMMAND xrfg_private_runtime_layer_tests independent-paired-split-aer-ref)
+        set_tests_properties(xrfg_independent_paired_split_nvidia PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_NVIDIA_OPTICAL=1" ENVIRONMENT_MODIFICATION "XRFG_TEST_WARP=unset:")
+        add_test(NAME xrfg_independent_paired_split COMMAND xrfg_private_runtime_layer_tests independent-paired-split-aer-fidelity)
+        set_tests_properties(xrfg_independent_paired_split PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_source_budget PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_layer_worker_held COMMAND xrfg_private_runtime_layer_tests independent-worker-held-fidelity)
+        set_tests_properties(xrfg_independent_layer_worker_held PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_layer_blocked COMMAND xrfg_private_runtime_layer_tests independent-blocked-fidelity)
+        add_test(NAME xrfg_independent_layer_vdxr COMMAND xrfg_private_runtime_layer_tests independent-native-vdxr-fidelity)
+        add_test(NAME xrfg_independent_layer_other COMMAND xrfg_private_runtime_layer_tests independent-native-other-fidelity)
+        add_test(NAME xrfg_status_multiplier_contract COMMAND xrfg_private_runtime_layer_tests status-multiplier-contract)
+        set_tests_properties(xrfg_status_multiplier_contract PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_layer_blocked xrfg_independent_layer_vdxr xrfg_independent_layer_other PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_layer_aer COMMAND xrfg_private_runtime_layer_tests independent-aer-fidelity)
+        add_test(NAME xrfg_independent_layer_aer_alternate COMMAND xrfg_private_runtime_layer_tests independent-aer-alt-fidelity)
+        set_tests_properties(xrfg_independent_layer_aer xrfg_independent_layer_aer_alternate PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_independent_layer_d12 COMMAND xrfg_private_runtime_layer_tests independent-fidelity)
+        add_test(NAME xrfg_independent_layer_d11 COMMAND xrfg_private_runtime_layer_tests independent-d11-fidelity)
+        add_test(NAME xrfg_outlaws_multiplier_transition COMMAND xrfg_private_runtime_layer_tests independent-outlaws-budget)
+        set_tests_properties(xrfg_outlaws_multiplier_transition PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_independent_layer_d12 xrfg_independent_layer_d11 PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_ordinary_swapchain_inventory COMMAND xrfg_private_runtime_layer_tests ordinary-swapchain-inventory)
         add_test(NAME xrfg_overlay_image_identity COMMAND xrfg_private_runtime_layer_tests overlay-image-identity)
         add_test(NAME xrfg_overlay_multiframe_identity COMMAND xrfg_private_runtime_layer_tests overlay-multiframe-identity)
@@ -1476,6 +1934,26 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_private_overlay_admission COMMAND xrfg_private_runtime_layer_tests overlay-admission)
         add_test(NAME xrfg_private_overlay_admission_measured COMMAND xrfg_private_runtime_layer_tests overlay-admission-measured)
         add_test(NAME xrfg_private_admission_credit COMMAND xrfg_private_runtime_layer_tests admission-credit)
+        add_test(NAME xrfg_private_independent_meter COMMAND xrfg_private_runtime_layer_tests meter-native-confirmation)
+        add_test(NAME xrfg_private_uevr_camera_loss COMMAND xrfg_private_runtime_layer_tests uevr-camera-loss)
+        add_test(NAME xrfg_private_uevr_turn_stop COMMAND xrfg_private_runtime_layer_tests uevr-turn-stop)
+        add_test(NAME xrfg_private_uevr_aer_crop COMMAND xrfg_private_runtime_layer_tests uevr-aer-crop)
+        add_test(NAME xrfg_private_uevr_stock_bootstrap COMMAND xrfg_private_runtime_layer_tests uevr-stock-bootstrap)
+        set_tests_properties(xrfg_private_uevr_stock_bootstrap PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            add_executable(xrfg_uevr_stock_discovery_tests tests/uevr_stock_discovery_tests.cpp)
+            target_include_directories(xrfg_uevr_stock_discovery_tests PRIVATE include)
+            target_compile_features(xrfg_uevr_stock_discovery_tests PRIVATE cxx_std_23)
+            target_compile_definitions(xrfg_uevr_stock_discovery_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+            target_link_libraries(xrfg_uevr_stock_discovery_tests PRIVATE safetyhook)
+            add_test(NAME xrfg_uevr_stock_discovery COMMAND xrfg_uevr_stock_discovery_tests)
+        endif()
+        set_tests_properties(xrfg_private_uevr_camera_loss PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_uevr_source_binding COMMAND xrfg_private_runtime_layer_tests uevr-source-binding)
+        set_tests_properties(xrfg_private_uevr_source_binding PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_source_queue COMMAND xrfg_private_runtime_layer_tests uevr-independent-source-fence)
+        set_tests_properties(xrfg_private_independent_source_queue PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        set_tests_properties(xrfg_private_independent_meter PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
         set_tests_properties(xrfg_private_overlay_admission xrfg_private_overlay_admission_measured xrfg_private_admission_credit
             PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
         foreach(auxiliary_case available lazy all-busy)
@@ -1484,6 +1962,12 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             set_tests_properties(xrfg_private_auxiliary_slot_${auxiliary_case}
                 PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
         endforeach()
+        foreach(retirement_case auxiliary-retirement auxiliary-retirement-pooled)
+            add_test(NAME xrfg_${retirement_case} COMMAND xrfg_private_runtime_layer_tests ${retirement_case})
+            set_tests_properties(xrfg_${retirement_case} PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
+        endforeach()
+        add_test(NAME xrfg_panel_pooled_4x COMMAND xrfg_private_runtime_layer_tests panel-pooled-multi4-fidelity-director)
+        set_tests_properties(xrfg_panel_pooled_4x PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         # OFXR and Hybrid at 3X/4X on RIFE's ordered private route.
         foreach(multi_case multi3-new multi4-new multi3-fidelity multi4-fidelity multi3-ref multi4-ref multi3-hybrid multi4-hybrid)
             add_test(NAME xrfg_private_${multi_case}_gpu COMMAND xrfg_private_runtime_layer_tests ${multi_case})
@@ -1673,6 +2157,11 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             target_compile_options(xrfg_layer_manual_disarm_tests PRIVATE /W4 /permissive- /EHsc)
         endif()
         add_dependencies(xrfg_layer_manual_disarm_tests XR_APILAYER_XRFrameBridge_diagnostic)
+        add_test(NAME xrfg_eye_frame_metadata COMMAND xrfg_layer_manual_disarm_tests
+            ${XRFG_TEST_LAYER_DLL} eye-metadata)
+        add_test(NAME xrfg_eye_frame_metadata_native COMMAND xrfg_layer_manual_disarm_tests
+            ${XRFG_TEST_LAYER_DLL} eye-metadata-native)
+        set_tests_properties(xrfg_eye_frame_metadata xrfg_eye_frame_metadata_native PROPERTIES TIMEOUT 30)
         foreach(mode inline d3d11 steamvr flight)
             add_test(NAME xrfg_manual_disarm_${mode} COMMAND xrfg_layer_manual_disarm_tests
                 ${XRFG_TEST_LAYER_DLL} ${mode})
@@ -1801,9 +2290,22 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         target_include_directories(xrfg_luke_depth_gpu_tests PRIVATE include "${CMAKE_CURRENT_BINARY_DIR}/generated-shaders")
         target_link_libraries(xrfg_luke_depth_gpu_tests PRIVATE d3d12 dxgi)
         target_compile_features(xrfg_luke_depth_gpu_tests PRIVATE cxx_std_20)
+        target_compile_definitions(xrfg_luke_depth_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
         add_dependencies(xrfg_luke_depth_gpu_tests xrfg_implicit_layer xrfg_d3d12_history)
         add_test(NAME xrfg_luke_depth_gpu COMMAND xrfg_luke_depth_gpu_tests)
+        add_test(NAME xrfg_luke_depth_hardware COMMAND xrfg_luke_depth_gpu_tests hardware)
         add_executable(xrfg_d3d12_history_tests tests/d3d12_history_tests.cpp)
+        add_test(NAME xrfg_uevr_osr_inflight_gpu COMMAND xrfg_d3d12_history_tests uevr-osr-inflight)
+        set_tests_properties(xrfg_uevr_osr_inflight_gpu PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_independent_streamed_optical_gpu COMMAND xrfg_d3d12_history_tests independent-streamed-optical)
+        add_test(NAME xrfg_independent_fidelity_overlap_gpu COMMAND xrfg_d3d12_history_tests independent-fidelity-overlap)
+        add_test(NAME xrfg_independent_optical_ready_gpu COMMAND xrfg_d3d12_history_tests independent-optical-ready)
+        add_test(NAME xrfg_array_stereo_guides COMMAND xrfg_d3d12_history_tests array-stereo-guides)
+        set_tests_properties(xrfg_array_stereo_guides PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_hdr_swapchain_formats COMMAND xrfg_d3d12_history_tests hdr-swapchain-formats)
+        set_tests_properties(xrfg_hdr_swapchain_formats PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_adaptive_history_memory COMMAND xrfg_d3d12_history_tests adaptive-history)
+        set_tests_properties(xrfg_adaptive_history_memory PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_test(NAME xrfg_synthesis_memory_lifecycle COMMAND xrfg_d3d12_history_tests memory-lifecycle)
         set_tests_properties(xrfg_synthesis_memory_lifecycle PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_executable(xrfg_dlss_snapshot_lifetime_tests tests/dlss_snapshot_lifetime_tests.cpp)
@@ -1813,11 +2315,18 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         target_link_libraries(xrfg_dlss_snapshot_lifetime_tests PRIVATE xrfg_d3d12_history d3d12 dxgi)
         add_test(NAME xrfg_dlss_snapshot_lifetime_gpu COMMAND xrfg_dlss_snapshot_lifetime_tests)
         add_test(NAME xrfg_dlss_snapshot_history_pressure COMMAND xrfg_dlss_snapshot_lifetime_tests history-pressure)
+        add_test(NAME xrfg_rdr2_guide_pool COMMAND xrfg_dlss_snapshot_lifetime_tests rdr2-pool)
+        add_test(NAME xrfg_rdr2_guide_rejection_reuse COMMAND xrfg_dlss_snapshot_lifetime_tests rdr2-rejection)
+        set_tests_properties(xrfg_rdr2_guide_pool xrfg_rdr2_guide_rejection_reuse PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_test(NAME xrfg_dlss_snapshot_lifetime_warp COMMAND xrfg_dlss_snapshot_lifetime_tests warp)
         set_tests_properties(xrfg_dlss_snapshot_lifetime_gpu xrfg_dlss_snapshot_lifetime_warp xrfg_dlss_snapshot_history_pressure
             PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_test(NAME xrfg_synthesis_init_diagnostics COMMAND xrfg_d3d12_history_tests init-diagnostics)
+        add_test(NAME xrfg_aer_unused_current COMMAND xrfg_d3d12_history_tests aer-unused-current)
+        set_tests_properties(xrfg_aer_unused_current PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         set_tests_properties(xrfg_synthesis_init_diagnostics PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_independent_projection_queues COMMAND xrfg_d3d12_history_tests independent-projection-queues)
+        set_tests_properties(xrfg_independent_projection_queues PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_luke_deferred_flow_copy COMMAND xrfg_d3d12_history_tests copy-deferred)
         add_test(NAME xrfg_luke_ordered_history COMMAND xrfg_d3d12_history_tests ordered-history)
         set_tests_properties(xrfg_luke_ordered_history PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
@@ -1905,6 +2414,13 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_native_dlssg_unsupported COMMAND xrfg_d3d12_history_tests native-unsupported)
         add_test(NAME xrfg_hybrid_occlusion_wall COMMAND xrfg_d3d12_history_tests aer-guide-occlusion)
         set_tests_properties(xrfg_hybrid_occlusion_wall PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
+        add_test(NAME xrfg_hybrid_composition_gpu COMMAND xrfg_d3d12_history_tests hybrid)
+        add_test(NAME xrfg_hybrid_hud_gpu COMMAND xrfg_d3d12_history_tests hybrid-hud)
+        add_test(NAME xrfg_synthetic_camera_gpu COMMAND xrfg_d3d12_history_tests r19-camera)
+        set_tests_properties(xrfg_hybrid_composition_gpu xrfg_hybrid_hud_gpu xrfg_synthetic_camera_gpu
+            PROPERTIES RUN_SERIAL TRUE TIMEOUT 180)
+        add_test(NAME xrfg_hybrid_depth_slices COMMAND xrfg_d3d12_history_tests hybrid-depth-slices)
+        set_tests_properties(xrfg_hybrid_depth_slices PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
         add_test(NAME xrfg_native_resized_eye COMMAND xrfg_d3d12_history_tests native-resized-eye)
         set_tests_properties(xrfg_native_resized_eye PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
         add_test(NAME xrfg_native_dlssg_output_capture COMMAND xrfg_d3d12_history_tests native-dlssg-capture)
@@ -1997,6 +2513,7 @@ if(XRFG_BUILD_TESTS AND XRFG_TEST_NVIDIA_ROUTE STREQUAL "djules")
 endif()
 
 include(cmake/neural_rendering.cmake)
+include(cmake/foveated_rendering.cmake)
 include(cmake/vulkan_contracts.cmake)
 include(cmake/ingress_contracts.cmake)
 include(cmake/autonomous_ui.cmake)
@@ -2010,10 +2527,11 @@ if(TARGET xrfg_streamline_native_interface_tests)
 endif()
 if(XRFG_BUILD_TESTS AND XRFG_BUILD_LAYER)
     foreach(t xrfg_three_slot_director_tests xrfg_three_slot_d3d12_tests xrfg_private_runtime_layer_tests xrfg_openxr_elliott_meter_tests)
-        target_sources(${t} PRIVATE src/layer/ngx_guide_capture.cpp src/ingress/native_ingress.cpp src/ingress/luke_detection.cpp src/ingress/streamline_camera.cpp src/ingress/d3d11_native_ingress.cpp src/ingress/vulkan_native_ingress.cpp src/ingress/vulkan_command_stream.cpp src/ingress/vulkan_guide_ingress.cpp)
+        target_sources(${t} PRIVATE src/layer/ngx_guide_capture.cpp src/layer/reshade_dxgi_compat.cpp src/ingress/native_ingress.cpp src/ingress/luke_detection.cpp src/ingress/streamline_camera.cpp src/ingress/d3d11_native_ingress.cpp src/ingress/vulkan_native_ingress.cpp src/ingress/vulkan_command_stream.cpp src/ingress/vulkan_guide_ingress.cpp)
         target_include_directories(${t} PRIVATE "${XRFG_DLSS_SDK_ROOT}/include" "${XRFG_DEPENDENCY_ROOT}/Streamline")
         target_include_directories(${t} PRIVATE "${XRFG_GENERATED_SHADER_DIR}")
-        target_link_libraries(${t} PRIVATE xrfg_autonomous_control xrfg_neural_rendering safetyhook version)
+        target_link_libraries(${t} PRIVATE xrfg_autonomous_control xrfg_neural_rendering safetyhook version bcrypt)
+        target_include_directories(${t} PRIVATE "${XRFG_FIDELITYFX_API_INCLUDE_DIR}")
         target_compile_definitions(${t} PRIVATE XRFG_NATIVE_DLSSG)
     endforeach()
 endif()
@@ -2023,6 +2541,7 @@ if(XRFG_BUILD_LAYER)
   if(NOT XRFG_X86)
     target_compile_definitions(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE XRFG_NATIVE_DLSSG)
   endif()
+  target_include_directories(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE "${XRFG_FIDELITYFX_API_INCLUDE_DIR}")
   target_link_libraries(XR_APILAYER_XRFrameBridge_diagnostic PRIVATE xrfg_neural_rendering)
   add_dependencies(XR_APILAYER_XRFrameBridge_diagnostic xrfg_neural_forwarder)
 endif()
@@ -2040,10 +2559,11 @@ if(XRFG_BUILD_LAYER AND TARGET OFXRBridgeTray)
       VERBATIM)
   add_dependencies(xrfg_bundle_x86_layer OFXRBridgeTray)
   target_compile_definitions(OFXRBridgeTray PRIVATE XRFG_NATIVE_DLSSG)
-  add_dependencies(OFXRBridgeTray OFXR_vulkan_queue_layer xrfg_neural_forwarder)
+  add_dependencies(OFXRBridgeTray OFXR_vulkan_queue_layer xrfg_neural_forwarder XR_APILAYER_OFXR_foveated)
   add_dependencies(OFXRBridgeTray xrfg_dlssg_forwarder)
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xrfg_dlssg_forwarder>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx.dll_dlssg.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:OFXR_vulkan_queue_layer>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/OFXR_vulkan_queue_layer.dll")
+  add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:XR_APILAYER_OFXR_foveated>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/XR_APILAYER_OFXR_foveated.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${XRFG_DLSSG_RUNTIME}" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx_dlssg.dll")
   add_custom_command(TARGET OFXRBridgeTray POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:xrfg_neural_forwarder>" "$<TARGET_FILE_DIR:OFXRBridgeTray>/ofxr/nvngx.dll_dlssnr.dll")
   foreach(runtime_file "${XRFG_FSR_RUNTIME}" "${XRFG_AFW_RUNTIME}")
@@ -2066,6 +2586,14 @@ if(TARGET xrfg_three_slot_director_tests AND TARGET xrfg_sl_fixture_legacy)
         "$<TARGET_FILE:xrfg_sl_fixture_legacy>")
     set_tests_properties(xrfg_dead_space_ngx_actual_capture PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
         PASS_REGULAR_EXPRESSION "Dead Space public SR:")
+    add_test(NAME xrfg_optiscaler_gta_capture COMMAND xrfg_three_slot_director_tests
+        optiscaler-gta-capture "$<TARGET_FILE:xrfg_luke_ngx_dispatch_fixture>"
+        "$<TARGET_FILE:xrfg_sl_fixture_legacy>")
+    set_tests_properties(xrfg_optiscaler_gta_capture PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+    add_test(NAME xrfg_optiscaler_ghost_capture COMMAND xrfg_three_slot_director_tests
+        optiscaler-ghost-capture "$<TARGET_FILE:xrfg_luke_ngx_dispatch_fixture>"
+        "$<TARGET_FILE:xrfg_sl_fixture_legacy>")
+    set_tests_properties(xrfg_optiscaler_ghost_capture PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
     add_test(NAME xrfg_gta_enhanced_ngx_actual_capture COMMAND xrfg_three_slot_director_tests
         gta-enhanced-ngx-actual-capture "$<TARGET_FILE:xrfg_luke_ngx_dispatch_fixture>"
         "$<TARGET_FILE:xrfg_sl_fixture_legacy>")
@@ -2136,6 +2664,8 @@ if(XRFG_BUILD_TESTS AND TARGET xrfg_three_slot_director_tests)
     add_test(NAME xrfg_luke_shared_session_gpu COMMAND xrfg_private_runtime_layer_tests
         luke-shared-session "$<TARGET_FILE:xrfg_luke_runtime_fixture>")
     set_tests_properties(xrfg_luke_shared_session_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+    add_test(NAME xrfg_independent_restore_reconstruction_only COMMAND xrfg_private_runtime_layer_tests independent-afw-only-session "$<TARGET_FILE:xrfg_luke_runtime_fixture>")
+    set_tests_properties(xrfg_independent_restore_reconstruction_only PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
     foreach(scope IN ITEMS session nonluke vdxr)
         add_test(NAME xrfg_afw_only_${scope}_gpu COMMAND xrfg_private_runtime_layer_tests
             afw-only-${scope} "$<TARGET_FILE:xrfg_luke_runtime_fixture>")
@@ -2562,7 +3092,15 @@ if(WIN32 AND XRFG_BUILD_TESTS)
  target_compile_definitions(xrfg_osr_current_motion_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
  target_link_libraries(xrfg_osr_current_motion_tests PRIVATE d3d12 dxgi)
  add_dependencies(xrfg_osr_current_motion_tests xrfg_d3d12_history)
+ add_test(NAME xrfg_osr_owned_gap_gpu COMMAND xrfg_osr_current_motion_tests owned-gap)
+ set_tests_properties(xrfg_osr_owned_gap_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
  add_test(NAME xrfg_osr_current_motion_gpu COMMAND xrfg_osr_current_motion_tests)
+ add_test(NAME xrfg_uevr_followed_jump_gpu COMMAND xrfg_osr_current_motion_tests uevr-followed-jump)
+ set_tests_properties(xrfg_uevr_followed_jump_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+ add_test(NAME xrfg_daysgone_osr_n1_gpu COMMAND xrfg_osr_current_motion_tests daysgone-n1)
+ add_test(NAME xrfg_daysgone_osr_colour_phase_gpu COMMAND xrfg_osr_current_motion_tests daysgone-colour-phase)
+ set_tests_properties(xrfg_daysgone_osr_colour_phase_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+ set_tests_properties(xrfg_daysgone_osr_n1_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
  set_tests_properties(xrfg_osr_current_motion_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
  add_test(NAME xrfg_osr_rdr2_classified_history COMMAND xrfg_osr_current_motion_tests classified-history)
  add_test(NAME xrfg_osr_rdr2_history_edge COMMAND xrfg_osr_current_motion_tests history-edge)
@@ -2613,14 +3151,16 @@ if(WIN32 AND TARGET xrfg_d3d12_history)
  add_custom_command(OUTPUT "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_lower_shader.hpp"
   COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E OsrFullResolveLower /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
    /Fh "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_lower_shader.hpp" /Vn g_xrfg_osr_full_resolve_lower_shader "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl")
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/motion_interval.hlsli")
  add_custom_target(xrfg_osr_lower_shader DEPENDS "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_lower_shader.hpp")
  add_dependencies(xrfg_d3d12_history xrfg_osr_lower_shader)
 
  add_custom_command(OUTPUT "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_map_shader.hpp"
   COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E OsrFullResolveMap /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
    /Fh "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_map_shader.hpp" /Vn g_xrfg_osr_full_resolve_map_shader "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl"
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl")
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/osr_full_warp.hlsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/motion_interval.hlsli")
  add_custom_target(xrfg_osr_map_shader DEPENDS "${XRFG_GENERATED_SHADER_DIR}/osr_full_resolve_map_shader.hpp")
  add_dependencies(xrfg_d3d12_history xrfg_osr_map_shader)
  if(XRFG_BUILD_TESTS)
@@ -2701,6 +3241,9 @@ endif()
 
 if(TARGET xrfg_private_runtime_layer_tests)
     add_test(NAME xrfg_ofr_controls COMMAND xrfg_private_runtime_layer_tests ofr-controls)
+    add_test(NAME xrfg_aer_input_warning COMMAND xrfg_private_runtime_layer_tests aer-input-warning)
+    add_test(NAME xrfg_aer_stereo_fallback COMMAND xrfg_private_runtime_layer_tests aer-stereo-fallback)
+    set_tests_properties(xrfg_aer_stereo_fallback PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
     set_tests_properties(xrfg_ofr_controls PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
 endif()
 
@@ -2737,6 +3280,10 @@ if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_d3d12_history_tests)
     target_link_libraries(xrfg_luke_aer_guide_geometry_tests PRIVATE xrfg_d3d12_history)
     add_test(NAME xrfg_luke_aer_guide_geometry COMMAND xrfg_luke_aer_guide_geometry_tests)
     add_test(NAME xrfg_aer_guide_fsr_gpu COMMAND xrfg_d3d12_history_tests aer-guide-fsr)
+    foreach(route hybrid fsr native)
+        add_test(NAME xrfg_uevr_aer_crop_${route}_gpu COMMAND xrfg_d3d12_history_tests uevr-aer-crop-${route})
+        set_tests_properties(xrfg_uevr_aer_crop_${route}_gpu PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+    endforeach()
     add_test(NAME xrfg_aer_native_span_compose_gpu COMMAND xrfg_d3d12_history_tests aer-native-compose)
     set_tests_properties(xrfg_aer_native_span_compose_gpu PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
     add_test(NAME xrfg_aer_guide_native_gpu COMMAND xrfg_d3d12_history_tests aer-guide-native)
@@ -2758,7 +3305,7 @@ if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
     add_test(NAME xrfg_aer_native_guide_join_gpu COMMAND xrfg_private_runtime_layer_tests aer-native-guide-join)
     set_tests_properties(xrfg_aer_native_guide_join_gpu PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
     set_tests_properties(xrfg_aer_native_guide_cache PROPERTIES TIMEOUT 15)
-    foreach(route framework framework-buffer director director-buffer framework-missing-guides director-buffer-missing-guides framework-static-first director-buffer-static-last framework-d12-static-first director-buffer-d12-static-last)
+    foreach(route framework framework-buffer director director-buffer framework-missing-guides director-buffer-missing-guides framework-hybrid-missing-guides director-buffer-hybrid-missing-guides independent-hybrid-missing-guides framework-static-first director-buffer-static-last framework-d12-static-first director-buffer-d12-static-last)
         add_test(NAME xrfg_aer_alternate_${route}_gpu COMMAND xrfg_private_runtime_layer_tests aer-alternate-${route})
         set_tests_properties(xrfg_aer_alternate_${route}_gpu PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
     endforeach()
@@ -2771,4 +3318,126 @@ endif()
 if(TARGET xrfg_d3d12_history_tests AND XRFG_TEST_RIFE_GPU)
     add_test(NAME xrfg_rife_switch_lifecycle_gpu COMMAND xrfg_d3d12_history_tests rife-switch-lifecycle)
     set_tests_properties(xrfg_rife_switch_lifecycle_gpu PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(vdxr_case 2 3 4 3-fast 4-fast switch switch-fast switch-overlap switch-overlap-fast 3-fidelity 4-fidelity 3-reference 4-reference 3-hybrid 4-hybrid switch-hybrid switch-unpaced)
+        add_test(NAME xrfg_native_vdxr_${vdxr_case} COMMAND xrfg_private_runtime_layer_tests native-vdxr-${vdxr_case})
+        set_tests_properties(xrfg_native_vdxr_${vdxr_case} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(framework_case 2 3 4 3-fast 4-fast switch switch-fast switch-overlap switch-overlap-fast switch-hybrid)
+        add_test(NAME xrfg_steamvr_framework_${framework_case} COMMAND xrfg_private_runtime_layer_tests steamvr-framework-${framework_case})
+        set_tests_properties(xrfg_steamvr_framework_${framework_case} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+    add_test(NAME xrfg_optical_pressure_recovery COMMAND xrfg_private_runtime_layer_tests optical-pressure-recovery)
+    set_tests_properties(xrfg_optical_pressure_recovery PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+    add_test(NAME xrfg_optical_pressure_delivery COMMAND xrfg_private_runtime_layer_tests pressure-delivery-multi4-solo-fidelity-director)
+    set_tests_properties(xrfg_optical_pressure_delivery PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    add_test(NAME xrfg_optical_high_memory_fast COMMAND xrfg_private_runtime_layer_tests pressure-fast-multi4-solo-fidelity-director)
+    set_tests_properties(xrfg_optical_high_memory_fast PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_three_slot_director_tests)
+    add_test(NAME xrfg_native_multiframe_pacing COMMAND xrfg_three_slot_director_tests native-multiframe-pacing)
+    set_tests_properties(xrfg_native_multiframe_pacing PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+    foreach(osr_factor 2 3 4)
+        add_test(NAME xrfg_native_vdxr_osr${osr_factor} COMMAND xrfg_three_slot_director_tests native-osr${osr_factor})
+        set_tests_properties(xrfg_native_vdxr_osr${osr_factor} PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_three_slot_director_tests)
+    foreach(osr_factor 3 4)
+        add_test(NAME xrfg_native_vdxr_osr${osr_factor}_fidelity COMMAND xrfg_three_slot_director_tests native-osr${osr_factor}-fidelity)
+        set_tests_properties(xrfg_native_vdxr_osr${osr_factor}_fidelity PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(native_runtime pimax other)
+        foreach(native_case 2 3 4 3-fast 4-fast switch switch-fast switch-overlap)
+            add_test(NAME xrfg_native_${native_runtime}_${native_case} COMMAND xrfg_private_runtime_layer_tests native-${native_runtime}-${native_case})
+            set_tests_properties(xrfg_native_${native_runtime}_${native_case} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+        endforeach()
+    endforeach()
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(batch_runtime vdxr pimax other)
+        foreach(batch_case 3-batch 4-batch 3-fast-batch 4-fast-batch 3-hybrid-batch 4-hybrid-batch 3-fidelity-batch 4-fidelity-batch)
+            add_test(NAME xrfg_native_${batch_runtime}_${batch_case} COMMAND xrfg_private_runtime_layer_tests native-${batch_runtime}-${batch_case})
+            set_tests_properties(xrfg_native_${batch_runtime}_${batch_case} PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+        endforeach()
+    endforeach()
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(pub_runtime vdxr pimax other)
+        foreach(pub_case 3-publication 4-publication 3-fast-publication 4-fast-publication 3-hybrid-publication 4-hybrid-publication)
+            add_test(NAME xrfg_native_${pub_runtime}_${pub_case} COMMAND xrfg_private_runtime_layer_tests native-${pub_runtime}-${pub_case})
+            set_tests_properties(xrfg_native_${pub_runtime}_${pub_case} PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+        endforeach()
+    endforeach()
+endif()
+
+# Native optical publication budget: exercise three-image runtime sinks,
+# forced image-index reuse, packed stereo, and both work-bank widths.
+if(WIN32 AND XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(vram_case 3-vram 4-vram 3-fast-vram-reuse 4-fast-vram-reuse 3-vram-packed 4-vram-packed)
+        add_test(NAME xrfg_native_pimax_${vram_case} COMMAND xrfg_private_runtime_layer_tests native-pimax-${vram_case})
+        set_tests_properties(xrfg_native_pimax_${vram_case} PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(XRFG_BUILD_TESTS AND WIN32 AND NOT XRFG_X86 AND TARGET xrfg_bridge_flight_logger)
+    add_executable(xrfg_guide_device_proxy_tests tests/guide_device_proxy_tests.cpp)
+    target_include_directories(xrfg_guide_device_proxy_tests PRIVATE "${XRFG_OPENXR_SDK_ROOT}/include")
+    target_compile_features(xrfg_guide_device_proxy_tests PRIVATE cxx_std_20)
+    target_compile_definitions(xrfg_guide_device_proxy_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(xrfg_guide_device_proxy_tests PRIVATE xrfg_bridge_flight_logger d3d12 dxgi)
+    add_test(NAME xrfg_guide_device_proxy_tests COMMAND xrfg_guide_device_proxy_tests)
+endif()
+
+if(TARGET xrfg_d3d12_history_tests)
+    add_test(NAME xrfg_native_private_context_warp COMMAND xrfg_d3d12_history_tests native-context-isolation)
+    set_tests_properties(xrfg_native_private_context_warp PROPERTIES RUN_SERIAL TRUE TIMEOUT 30)
+endif()
+
+if(WIN32 AND XRFG_BUILD_TESTS)
+    add_executable(xrfg_native_batch_admission_tests tests/native_batch_admission_tests.cpp)
+    target_include_directories(xrfg_native_batch_admission_tests PRIVATE include)
+    target_compile_features(xrfg_native_batch_admission_tests PRIVATE cxx_std_20)
+    add_test(NAME xrfg_native_batch_admission COMMAND xrfg_native_batch_admission_tests)
+endif()
+
+if(TARGET xrfg_private_runtime_layer_tests)
+    add_test(NAME xrfg_legacy_latency_scope COMMAND xrfg_private_runtime_layer_tests legacy-latency-scope)
+    set_tests_properties(xrfg_legacy_latency_scope PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+endif()
+
+if(TARGET xrfg_private_runtime_layer_tests)
+    foreach(factor 3 4)
+        add_test(NAME xrfg_legacy_native_early_${factor} COMMAND xrfg_private_runtime_layer_tests native-vdxr-early-${factor})
+        set_tests_properties(xrfg_legacy_native_early_${factor} PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(TARGET xrfg_private_openxr_runtime_tests)
+    add_test(NAME xrfg_legacy_optical_clock COMMAND xrfg_private_openxr_runtime_tests legacy-optical-clock)
+    set_tests_properties(xrfg_legacy_optical_clock PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+endif()
+
+if(XRFG_BUILD_TESTS AND TARGET xrfg_private_runtime_layer_tests)
+    foreach(kind soft-gap-d12 soft-gap-d11 soft-gap-transfer nonmixed-gap layout-gap failed-gap-owner disabled-gap-owner resized-gap-owner)
+        add_test(NAME xrfg_aer4_resource_${kind} COMMAND xrfg_private_runtime_layer_tests aer4-${kind})
+        set_tests_properties(xrfg_aer4_resource_${kind} PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+endif()
+
+if(XRFG_BUILD_TESTS AND TARGET xrfg_d3d12_history_tests)
+    add_test(NAME xrfg_aer4_optical_reprime_memory COMMAND xrfg_d3d12_history_tests optical-reprime-memory)
+    set_tests_properties(xrfg_aer4_optical_reprime_memory PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
 endif()

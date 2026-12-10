@@ -1,4 +1,5 @@
 #include "xrfg/two_frame_capture.hpp"
+#include "xrfg/d3d11_dlss_guides.hpp"
 #include "xrfg/d3d11_guide_transport.hpp"
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "d3d11_depth_unpack_shader.hpp"
@@ -19,32 +20,46 @@ struct D3D11GuideTransport::Impl {
         ComPtr<ID3D11ShaderResourceView> read_view;
         ComPtr<ID3D11Texture2D> read_from;
     };
+    static constexpr std::size_t kSlotCount = 4;
+    struct CommandSlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        std::uint64_t fence_value{};
+    };
     std::array<Texture,role_count> textures;
     ComPtr<ID3D11ComputeShader> unpack_shader;
     ComPtr<ID3D11Device1> d11;
     ComPtr<ID3D11DeviceContext4> context;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
+    std::array<CommandSlot,kSlotCount> slots;
+    std::size_t active_slot{};
     ComPtr<ID3D11Fence> copy11,done11;
     ComPtr<ID3D12Fence> copy12,done12;
     HANDLE event{};
-    std::uint64_t copied{},submitted{};
-    bool recording{};
+    std::uint64_t copied{},submitted{},waited_done{};
+    bool recording{},d11_dirty{};
     ~Impl() { if (event) CloseHandle(event); }
     bool complete() const { return !submitted || !done12 || done12->GetCompletedValue()>=submitted; }
-    HRESULT drain() {
-        if (complete()) return S_OK;
-        HRESULT result=done12->SetEventOnCompletion(submitted,event);
+    HRESULT wait_fence(std::uint64_t target) {
+        if (!target || !done12) return S_OK;
+        const auto completed=done12->GetCompletedValue();
+        if (completed==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed>=target) return S_OK;
+        HRESULT result=done12->SetEventOnCompletion(target,event);
         if (FAILED(result)) return result;
         return WaitForSingleObject(event,5000)==WAIT_OBJECT_0 ? S_OK : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
+    HRESULT drain() { return wait_fence(submitted); }
     HRESULT prepare(Role role, ID3D11Texture2D* source) {
         D3D11_TEXTURE2D_DESC desc{}; source->GetDesc(&desc);
         if (desc.ArraySize!=1 || desc.MipLevels!=1 || desc.SampleDesc.Count!=1) return E_INVALIDARG;
         auto& texture=textures[role]; const auto& old=texture.source;
         if (texture.d12 && old.Width==desc.Width && old.Height==desc.Height && old.Format==desc.Format) return S_OK;
+        if (texture.d12) {
+            const HRESULT drained=drain();
+            if (FAILED(drained)) return drained;
+        }
         DXGI_FORMAT format=desc.Format;
         if (format==DXGI_FORMAT_D32_FLOAT) format=DXGI_FORMAT_R32_TYPELESS;
         if (format==DXGI_FORMAT_D16_UNORM) format=DXGI_FORMAT_R16_TYPELESS;
@@ -156,7 +171,13 @@ struct D3D11GuideTransport::Impl {
 };
 D3D11GuideTransport::D3D11GuideTransport()=default;
 D3D11GuideTransport::~D3D11GuideTransport() {
-    if (impl_ && FAILED(impl_->drain())) Impl::retain(std::move(impl_));
+    if (impl_) {
+        if (impl_->recording) {
+            (void)impl_->slots[impl_->active_slot].list->Close();
+            impl_->recording=false;
+        }
+        if (FAILED(impl_->drain())) Impl::retain(std::move(impl_));
+    }
 }
 HRESULT D3D11GuideTransport::initialize(ID3D11DeviceContext* context, ID3D12Device* device, ID3D12CommandQueue* queue) noexcept {
     try {
@@ -178,9 +199,11 @@ HRESULT D3D11GuideTransport::initialize(ID3D11DeviceContext* context, ID3D12Devi
         result=device->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(value->done12.GetAddressOf())); if (FAILED(result)) return result;
         result=device->CreateSharedHandle(value->done12.Get(),nullptr,GENERIC_ALL,nullptr,&handle); if (FAILED(result)) return result;
         result=device5->OpenSharedFence(handle,IID_PPV_ARGS(value->done11.GetAddressOf())); CloseHandle(handle); if (FAILED(result)) return result;
-        result=device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(value->allocator.GetAddressOf())); if (FAILED(result)) return result;
-        result=device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,value->allocator.Get(),nullptr,IID_PPV_ARGS(value->list.GetAddressOf())); if (FAILED(result)) return result;
-        result=value->list->Close(); if (FAILED(result)) return result;
+        for (auto& slot : value->slots) {
+            result=device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(slot.allocator.GetAddressOf())); if (FAILED(result)) return result;
+            result=device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,slot.allocator.Get(),nullptr,IID_PPV_ARGS(slot.list.GetAddressOf())); if (FAILED(result)) return result;
+            result=slot.list->Close(); if (FAILED(result)) return result;
+        }
         value->event=CreateEventW(nullptr,FALSE,FALSE,nullptr); if (!value->event) return HRESULT_FROM_WIN32(GetLastError());
         impl_=std::move(value); return S_OK;
     } catch (...) { return E_FAIL; }
@@ -188,30 +211,50 @@ HRESULT D3D11GuideTransport::initialize(ID3D11DeviceContext* context, ID3D12Devi
 HRESULT D3D11GuideTransport::begin() noexcept {
     if (!impl_) return E_UNEXPECTED;
     if (impl_->recording) return E_UNEXPECTED;
-    HRESULT result=impl_->drain(); if (FAILED(result)) return result;
-    result=impl_->allocator->Reset(); if (FAILED(result)) return result;
-    result=impl_->list->Reset(impl_->allocator.Get(),nullptr); if (FAILED(result)) return result;
-    impl_->recording=true; return S_OK;
+    auto& slot=impl_->slots[impl_->active_slot];
+    HRESULT result=impl_->wait_fence(slot.fence_value); if (FAILED(result)) return result;
+    result=slot.allocator->Reset(); if (FAILED(result)) return result;
+    result=slot.list->Reset(slot.allocator.Get(),nullptr); if (FAILED(result)) return result;
+    impl_->recording=true; impl_->d11_dirty=false; return S_OK;
 }
 HRESULT D3D11GuideTransport::copy(Role role, ID3D11Resource* source) noexcept {
     try {
         if (!impl_ || !impl_->recording || role<0 || role>=role_count || !source) return E_INVALIDARG;
         ComPtr<ID3D11Device> source_device; source->GetDevice(source_device.GetAddressOf());
-        ComPtr<IUnknown> a,b; source_device.As(&a); impl_->d11.As(&b); if (!a || a.Get()!=b.Get()) return E_INVALIDARG;
+        if (!same_d3d11_device(source_device.Get(), impl_->d11.Get())) return E_INVALIDARG;
         ComPtr<ID3D11Texture2D> texture; HRESULT result=source->QueryInterface(IID_PPV_ARGS(texture.GetAddressOf())); if (FAILED(result)) return result;
         result=impl_->prepare(role,texture.Get()); if (FAILED(result)) return result;
+        if (impl_->submitted>impl_->waited_done) {
+            result=impl_->context->Wait(impl_->done11.Get(),impl_->submitted); if (FAILED(result)) return result;
+            impl_->waited_done=impl_->submitted;
+        }
         if (impl_->textures[role].unpacked) {result=impl_->unpack(impl_->textures[role],texture.Get()); if (FAILED(result)) return result;}
         else impl_->context->CopyResource(impl_->textures[role].d11.Get(),texture.Get());
-        result=impl_->context->Signal(impl_->copy11.Get(),++impl_->copied); if (FAILED(result)) return result;
-        impl_->context->Flush(); return impl_->queue->Wait(impl_->copy12.Get(),impl_->copied);
+        impl_->d11_dirty=true;
+        return S_OK;
     } catch (...) { return E_FAIL; }
 }
 HRESULT D3D11GuideTransport::submit() noexcept {
     if (!impl_ || !impl_->recording) return E_UNEXPECTED;
-    HRESULT result=impl_->list->Close(); impl_->recording=false; if (FAILED(result)) return result;
-    ID3D12CommandList* lists[]{impl_->list.Get()}; impl_->queue->ExecuteCommandLists(1,lists);
+    auto& slot=impl_->slots[impl_->active_slot];
+    HRESULT result=slot.list->Close(); impl_->recording=false; if (FAILED(result)) return result;
+    if (impl_->d11_dirty) {
+        const auto next_copy=impl_->copied+1;
+        result=impl_->context->Signal(impl_->copy11.Get(),next_copy); if (FAILED(result)) return result;
+        impl_->copied=next_copy;
+        impl_->context->Flush();
+        result=impl_->queue->Wait(impl_->copy12.Get(),impl_->copied); if (FAILED(result)) return result;
+        impl_->d11_dirty=false;
+    }
+    ID3D12CommandList* lists[]{slot.list.Get()}; impl_->queue->ExecuteCommandLists(1,lists);
     two_frame_capture_submission(impl_->queue.Get(),1,lists);
-    result=impl_->queue->Signal(impl_->done12.Get(),++impl_->submitted);
+    const auto next_submit=impl_->submitted+1;
+    result=impl_->queue->Signal(impl_->done12.Get(),next_submit);
+    if (SUCCEEDED(result)) {
+        impl_->submitted=next_submit;
+        slot.fence_value=next_submit;
+        impl_->active_slot=(impl_->active_slot+1)%Impl::kSlotCount;
+    }
     report_dlss_motion_vector_submission(impl_->queue.Get(),1,lists);
     return result;
 }
@@ -230,8 +273,13 @@ HRESULT D3D11GuideTransport::copy_back(Role role, ID3D11Resource* target) noexce
     return impl_->queue->Signal(impl_->done12.Get(),++impl_->submitted);
 }
 HRESULT D3D11GuideTransport::drain() noexcept { return impl_ ? impl_->drain() : S_OK; }
+void D3D11GuideTransport::release(Role role) noexcept {
+    if (!impl_ || impl_->recording || role < 0 || role >= role_count) return;
+    if (!impl_->textures[role].d12 && !impl_->textures[role].d11) return;
+    if (SUCCEEDED(impl_->drain())) impl_->textures[role] = {};
+}
 ID3D12Resource* D3D11GuideTransport::resource(Role role) const noexcept { return impl_ && role>=0 && role<role_count ? impl_->textures[role].d12.Get() : nullptr; }
-ID3D12GraphicsCommandList* D3D11GuideTransport::list() const noexcept { return impl_ && impl_->recording ? impl_->list.Get() : nullptr; }
+ID3D12GraphicsCommandList* D3D11GuideTransport::list() const noexcept { return impl_ && impl_->recording ? impl_->slots[impl_->active_slot].list.Get() : nullptr; }
 ID3D12Device* D3D11GuideTransport::device() const noexcept { return impl_ ? impl_->device.Get() : nullptr; }
 ID3D12CommandQueue* D3D11GuideTransport::queue() const noexcept { return impl_ ? impl_->queue.Get() : nullptr; }
 }

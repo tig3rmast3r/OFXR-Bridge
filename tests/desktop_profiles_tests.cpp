@@ -46,12 +46,12 @@ int main(){
         model.observe(ActiveGameProfile{beta,100});check(model.selected()==beta,"new game overrides offline choice");model.choose(global);model.observe(ActiveGameProfile{beta,100});check(model.selected()==global,"manual Global sticks for same live process");
         model.observe(std::nullopt);check(model.selected()==global,"busy discovery cannot spuriously switch profile");model.observe(ActiveGameProfile{beta,101});check(model.selected()==beta,"restart of same game automatically reattaches desktop");model.observe(ActiveGameProfile{});check(model.selected()==global,"automatic selection returns to defaults on disconnect");
         Frame frame;check(frame.profiles.choose(beta),"preview existing Beta");frame.draw();frame.open();
-        const std::string logged=frame.rendered_text;check(logged.find("Global default")<logged.find("Alpha.exe.ini"),"Global default is above saved profiles in rendered popup");
-        frame.choose("Alpha.exe.ini");check(frame.profiles.selected()==alpha && frame.widgets.draft.nr_intensity==.4F,"clicking saved profile reloads displayed values immediately");
+        const std::string logged=frame.rendered_text;check(logged.find("Global default")<logged.find("Alpha.exe"),"Global default is listed above saved game profiles in rendered popup");
+        frame.choose("Alpha.exe");check(frame.profiles.selected()==alpha && frame.widgets.draft.nr_intensity==.4F,"clicking saved profile reloads displayed values immediately");
         frame.open();const auto gamma=game_configuration_path(L"Gamma.exe");write(gamma,.9F);frame.draw();check(frame.profiles.saved().size()==2,"profile enumeration remains cached while popup stays open");
         frame.choose("Global default");check(frame.profiles.selected()==global,"Global default remains selectable");
         frame.open();check(frame.profiles.saved().size()==3,"reopening dropdown discovers new saved profile");frame.choose("Global default");
-        std::filesystem::remove(gamma);frame.open();check(frame.profiles.saved().size()==2,"reopening dropdown removes deleted profile");frame.choose("Beta.exe.ini");check(frame.widgets.draft.nr_intensity==.75F,"switching back keeps independent persisted settings");
+        std::filesystem::remove(gamma);frame.open();check(frame.profiles.saved().size()==2,"reopening dropdown removes deleted profile");frame.choose("Beta.exe");check(frame.widgets.draft.nr_intensity==.75F,"switching back keeps independent persisted settings");
         check(read(global)==original,"opening/changing desktop profile never writes defaults");
         std::cout<<"Desktop scoped profiles, automatic selection policy, actual dropdown refresh/click/order and independent settings PASS\n";
         return 0;

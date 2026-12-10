@@ -132,6 +132,164 @@ int __cdecl evaluate(ID3D12GraphicsCommandList* list,void* handle,void*,ID3D12Re
 struct Eye {unsigned id;Params params;ComPtr<ID3D12Resource> color,output;};
 }
 
+void padded_output_run(nr_test::Gpu& gpu,float scale) {
+    using namespace nr_test;
+    constexpr auto state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // DetNoir-shaped: two input ROIs in one padded atlas, a padded SR output,
+    // and separate per-eye full-resolution motion with NO output padding.
+    auto color=gpu.texture(208,80,DXGI_FORMAT_R32G32B32A32_FLOAT,state);
+    auto depth=gpu.texture(208,80,DXGI_FORMAT_R32_FLOAT,state);
+    auto output=gpu.texture(204,160,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    gpu.fill(color.Get(),state,{.03f,.03f,.03f,.6f});
+    gpu.fill(depth.Get(),state,{.9f,0,0,0});
+    gpu.fill(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,{.7f,.7f,.7f,1.f});
+    std::array<Eye,2> eyes{{{501},{502}}};
+    std::array<ComPtr<ID3D12Resource>,2> motions;
+    for(unsigned i=0;i<2;++i) {
+        auto& e=eyes[i];e.color=color;e.output=output;const unsigned x=i*104;
+        motions[i]=gpu.texture(200,160,DXGI_FORMAT_R32G32_FLOAT,state);
+        gpu.fill(motions[i].Get(),state,{.01f*(i+1),.02f*(i+1),0,0});
+        gpu.fill(depth.Get(),state,{.1f*(i+1),0,0,0},x,0,100,80);
+        e.params.Set(NVSDK_NGX_Parameter_Color,color.Get());e.params.Set(NVSDK_NGX_Parameter_Output,output.Get());
+        e.params.Set(NVSDK_NGX_Parameter_Depth,depth.Get());e.params.Set(NVSDK_NGX_Parameter_MotionVectors,motions[i].Get());
+        e.params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,100U);e.params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,80U);
+        e.params.Set(NVSDK_NGX_Parameter_OutWidth,200U);e.params.Set(NVSDK_NGX_Parameter_OutHeight,160U);
+        e.params.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X,x);e.params.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X,x);
+        e.params.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,0U);
+        e.params.Set(NVSDK_NGX_Parameter_MV_Scale_X,200.f);e.params.Set(NVSDK_NGX_Parameter_MV_Scale_Y,160.f);
+    }
+    xrfg::neural_rendering::Settings settings;settings.enabled=true;settings.before_sr=true;settings.second_pass=true;settings.working_scale=scale;
+    settings.transfer_strength=settings.colour_strength=1;settings.max_ratio=8;
+    xrfg::neural_rendering::configure(settings);
+    const auto record=[&] {for(unsigned i=0;i<2;++i) {
+        gpu.fill(color.Get(),state,{.1f*(i+1),.2f,.3f,.6f},i*104,0,100,80);
+        xrfg::neural_rendering::before_sr(eyes[i].id,gpu.list.Get(),&eyes[i].params,gpu.queue.Get());
+    }};
+    record();gpu.submit();need(live.size()==4,"padded SR outputs must not reject full-resolution MV before NR initialization");gpu.reset();
+    record();auto result=gpu.capture(color.Get(),state);auto untouched=gpu.capture(output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);gpu.submit();
+    need(gpu.evaluations.size()==4 && xrfg::neural_rendering::status().running,"both padded stereo views run both NR passes");
+    for(unsigned i=0;i<2;++i) {
+        const auto& e=gpu.evaluations[i*2];
+        need(e.source==eyes[i].id && e.width==unsigned(100*scale) && e.height==unsigned(80*scale),"padded view retains exact identity and working extent");
+        const auto guideX=scale<1.f || i?100*scale:200.f;
+        const auto guideY=scale<1.f || i?80*scale:160.f;
+        need(e.x==guideX && e.y==guideY,"high-resolution motion scales from its supplied guide extent,not padded allocation");
+        need(std::abs(gpu.pixel(e.depthPixels)[0]-.1f*(i+1))<.0001f,"padded input depth ROI remains eye-local");
+        need(std::abs(gpu.pixel(e.motionPixels)[0]-.01f*(i+1))<.0001f,"full-resolution motion remains eye-local");
+        std::printf("NR_PADDED_PIXEL scale=%.2f eye=%u pixel=%.7f expected=%.7f\n",scale,i,gpu.pixel(result,i*104+30,30)[0],.1f*(i+1)+.25f);
+        need(std::abs(gpu.pixel(result,i*104+30,30)[0]-(.1f*(i+1)+.25f))<.0001f,"padded stereo NR output reaches the proper color ROI");
+    }
+    need(gpu.pixel(result,102,30)[0]==.03f && gpu.pixel(result,206,30)[0]==.03f,"atlas gaps/padding stay unchanged");
+    need(gpu.pixel(untouched)[0]==.7f,"pre-SR NR leaves padded native output unchanged");
+    gpu.reset();settings.enabled=false;xrfg::neural_rendering::configure(settings);gpu.submit();
+    std::printf("NR_PADDED_DISPLAY scale=%.2f:two eye ROIs,4px output padding,full-resolution MV,2pass exact guides/scales/output,padding preserved PASS\n",scale);
+}
+
+void depth_stencil_scale_run(nr_test::Gpu& gpu, bool cold, bool before) {
+    using namespace nr_test;
+    constexpr unsigned size = 96;
+    constexpr unsigned eye = 901;
+    constexpr auto readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto writable = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr float scene_depth = .375f;
+    need(gpu.messages != nullptr, "depth/stencil test requires D3D12 validation");
+    hr(gpu.messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE));
+    hr(gpu.messages->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE));
+    auto depth = gpu.texture(size, size, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    heap_desc.NumDescriptors = 1;
+    ComPtr<ID3D12DescriptorHeap> dsv;
+    hr(gpu.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&dsv)));
+    const auto view = dsv->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateDepthStencilView(depth.Get(), nullptr, view);
+    gpu.list->ClearDepthStencilView(view, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+        scene_depth, 93, 0, nullptr);
+    move(gpu.list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, readable);
+
+    auto motion = gpu.texture(size, size, DXGI_FORMAT_R32G32_FLOAT, readable);
+    gpu.fill(motion.Get(), readable, {.125f, -.25f, 0, 0});
+    auto color = gpu.texture(size, size, DXGI_FORMAT_R32G32B32A32_FLOAT, readable);
+    const unsigned output_size = before ? 2 * size : size;
+    auto output = gpu.texture(output_size, output_size, DXGI_FORMAT_R32G32B32A32_FLOAT, writable);
+    Params params;
+    params.Set(NVSDK_NGX_Parameter_Color, color.Get());
+    params.Set(NVSDK_NGX_Parameter_Output, output.Get());
+    params.Set(NVSDK_NGX_Parameter_Depth, depth.Get());
+    params.Set(NVSDK_NGX_Parameter_MotionVectors, motion.Get());
+    params.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, 0x6aU);
+    params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, size);
+    params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, size);
+    params.Set(NVSDK_NGX_Parameter_OutWidth, output_size);
+    params.Set(NVSDK_NGX_Parameter_OutHeight, output_size);
+    params.Set(NVSDK_NGX_Parameter_MV_Scale_X, -float(size));
+    params.Set(NVSDK_NGX_Parameter_MV_Scale_Y, -float(size));
+
+    auto* target = before ? color.Get() : output.Get();
+    const auto target_state = before ? readable : writable;
+    const auto record = [&] {
+        gpu.fill(target, target_state, {.2f, .3f, .4f, .6f});
+        if (before)
+            xrfg::neural_rendering::before_sr(eye, gpu.list.Get(), &params, gpu.queue.Get());
+        else
+            xrfg::neural_rendering::after_sr(eye, gpu.list.Get(), &params, gpu.queue.Get());
+    };
+    const auto validate = [&] {
+        unsigned errors{};
+        for (UINT64 i = 0; i < gpu.messages->GetNumStoredMessages(); ++i) {
+            SIZE_T bytes{};
+            hr(gpu.messages->GetMessage(i, nullptr, &bytes));
+            std::vector<char> storage(bytes);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            hr(gpu.messages->GetMessage(i, message, &bytes));
+            if (message->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
+                message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                std::fprintf(stderr, "D3D12: %s\n", message->pDescription);
+                ++errors;
+            }
+        }
+        need(!errors, "NR may only record valid depth/stencil copies and views");
+    };
+    xrfg::neural_rendering::Settings settings;
+    settings.enabled = true;
+    settings.before_sr = before;
+    settings.transfer_strength = settings.colour_strength = 1.f;
+    const std::array scales{cold ? .5f : 1.f, .5f, 1.f};
+    for (float scale : scales) {
+        settings.working_scale = scale;
+        xrfg::neural_rendering::configure(settings);
+        Readback result;
+        // Each working scale first creates its model on its own GPU recording.
+        for (unsigned i = 0; i < 3; ++i) {
+            record();
+            validate();
+            result = gpu.capture(target, target_state);
+            gpu.submit();
+            validate();
+            if (i < 2) gpu.reset();
+        }
+        need(gpu.device->GetDeviceRemovedReason() == S_OK, "GPU survives the NR scale change");
+        need(gpu.evaluations.size() == 1 && xrfg::neural_rendering::status().running,
+            "NR evaluates at the requested scale");
+        const auto& evaluation = gpu.evaluations[0];
+        const auto work = static_cast<unsigned>(size * scale);
+        need(evaluation.width == work && evaluation.height == work, "model uses the requested working extent");
+        need(std::abs(gpu.pixel(evaluation.depthPixels)[0] - scene_depth) < .0001f,
+            "the model receives the depth plane rather than stencil");
+        const auto resolved = gpu.pixel(result, size / 2, size / 2);
+        need(std::abs(resolved[0] - .325f) < .0001f &&
+            std::abs(resolved[3] - .6f) < .0001f, "NR resolves edited colour back to the original extent");
+        gpu.reset();
+    }
+    xrfg::neural_rendering::retire_handle(eye);
+    TickNrRetired();
+    need(live.empty(), "scale changes and final retirement release the models");
+    gpu.submit();
+    validate();
+    std::printf("NR %s %s 50%%: D32+S8 depth, working extent, colour resolve and D3D12 validation PASS\n",
+        before ? "pre-SR" : "post-SR", cold ? "cold" : "live");
+}
 void quad_run(nr_test::Gpu& gpu,float scale,bool noUav=false,bool arrayDepth=false) {
     using namespace nr_test;
     constexpr auto state=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -228,6 +386,8 @@ void two_frame_capture_record_ng_x(const TwoFrameImageInfo& info,ID3D12Device*,I
 }
 }
 
+#include "neural_reshade_submission_tests.inc"
+
 int main(int argc,char** argv)try{
     using namespace nr_test;
     const std::string_view mode=argc<2?"pre":argv[1];
@@ -235,11 +395,23 @@ int main(int argc,char** argv)try{
     const bool arrayOutput=mode=="post-array";
     ComPtr<ID3D12Debug> debug;if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))debug->EnableDebugLayer();
     Gpu gpu;active=&gpu;
+    if(mode=="reshade-submission"){reshade_submission_run(gpu);return 0;}
     auto folder=std::filesystem::temp_directory_path()/(L"ofxr-nr2-host-"+std::to_wstring(GetCurrentProcessId()));std::filesystem::create_directories(folder);
     std::ofstream(folder/L"nvngx_dlssnr.dll",std::ios::binary).put('0');g_dllDir=folder;
     g_runtime.forwarder=LoadLibraryW(L"kernel32.dll");g_runtime.forwarderReady=true;g_runtime.floatSlotKnown=true;
     g_runtime.create=create;g_runtime.evaluate=evaluate;g_runtime.release=release;g_runtime.setContract=contract;g_runtime.setExtras=extras;g_capabilityFloatSlot=1;
     services().initialized=true;services().capability=capabilities;services().destroy=destroy_parameters;
+    if (mode.ends_with("depth-stencil-half") || mode == "depth-stencil-live") {
+        depth_stencil_scale_run(gpu, mode != "depth-stencil-live", before);
+        std::filesystem::remove(folder/L"nvngx_dlssnr.dll");
+        std::filesystem::remove(folder);
+        return 0;
+    }
+    if(mode.starts_with("padded-display")) {
+        padded_output_run(gpu,mode=="padded-display-half"?.5f:1.f);
+        if(gpu.messages)for(UINT64 i=0;i<gpu.messages->GetNumStoredMessages();++i){SIZE_T size{};gpu.messages->GetMessage(i,nullptr,&size);std::vector<char> b(size);auto* m=reinterpret_cast<D3D12_MESSAGE*>(b.data());hr(gpu.messages->GetMessage(i,m,&size));need(m->Severity!=D3D12_MESSAGE_SEVERITY_ERROR&&m->Severity!=D3D12_MESSAGE_SEVERITY_CORRUPTION,m->pDescription);}
+        std::filesystem::remove(folder/L"nvngx_dlssnr.dll");std::filesystem::remove(folder);return 0;
+    }
     if(argc>1 && std::string_view(argv[1]).starts_with("quad")){quad_run(gpu,std::string_view(argv[1]).find("half")!=std::string_view::npos?.5f:1.f,std::string_view(argv[1])=="quad-copy",std::string_view(argv[1]).starts_with("quad-array"));
         if(gpu.messages)for(UINT64 i=0;i<gpu.messages->GetNumStoredMessages();++i){SIZE_T size{};gpu.messages->GetMessage(i,nullptr,&size);std::vector<char> b(size);auto* m=reinterpret_cast<D3D12_MESSAGE*>(b.data());hr(gpu.messages->GetMessage(i,m,&size));need(m->Severity!=D3D12_MESSAGE_SEVERITY_ERROR&&m->Severity!=D3D12_MESSAGE_SEVERITY_CORRUPTION,m->pDescription);}
         std::filesystem::remove(folder/L"nvngx_dlssnr.dll");std::filesystem::remove(folder);return 0;}

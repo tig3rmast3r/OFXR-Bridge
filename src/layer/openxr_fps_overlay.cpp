@@ -1,5 +1,6 @@
 #include <type_traits>
 #include "xrfg/openxr_fps_overlay.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/benchmark_log.hpp"
 #include "xrfg/two_frame_capture.hpp"
@@ -20,10 +21,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace xrfg {
 using Microsoft::WRL::ComPtr;
@@ -76,11 +79,19 @@ struct OpenXrFpsOverlay::Impl {
     FpsCounter counter;
     AcceptedSceneRate accepted_scenes;
     InterfaceTimingWindow timings;
+    std::atomic<std::uint64_t> last_eye_metadata{}, last_eye_marker{};
+    EyeIdentitySource recent_eye_identity() const noexcept {
+        const auto now = GetTickCount64();
+        const auto recent = [now](std::uint64_t at) { return at && now >= at && now - at < 1000; };
+        return (recent(last_eye_metadata.load(std::memory_order_relaxed)) ? EyeIdentitySource::metadata : EyeIdentitySource::none) |
+            (recent(last_eye_marker.load(std::memory_order_relaxed)) ? EyeIdentitySource::pixel_markers : EyeIdentitySource::none);
+    }
     DisplayTimeConverter converter{};
     void* converter_user{};
     std::int64_t next_telemetry{};
     bool native_content_counter{};
     bool direct_acceptance{};
+    bool native_confirmation{};
     std::function<std::optional<float>(std::int64_t)> runtime_acceptance;
     std::function<DeliveryCadenceBatch(std::int64_t)> runtime_cadence;
     std::optional<float> runtime_rate(std::int64_t now) {
@@ -98,6 +109,7 @@ struct OpenXrFpsOverlay::Impl {
         std::shared_ptr<InterfaceDeliveryReceipt> delivery;
         std::int64_t entered_qpc{};
         bool aer_mixed{};
+        bool native_delivery{},requested_synthetic{},new_content{true};
     };
     std::vector<PendingNativeCount> pending_native_counts;
     struct PendingAerOutput {
@@ -132,6 +144,29 @@ struct OpenXrFpsOverlay::Impl {
     void poll_native_counts(std::int64_t now) noexcept {
         poll_aer_outputs();
         for (auto i=pending_native_counts.begin(); i!=pending_native_counts.end();) {
+            if(i->native_delivery) {
+                const auto outcome=i->delivery?i->delivery->outcome.load(std::memory_order_acquire):-1;
+                if(outcome<0){i=pending_native_counts.erase(i);continue;}
+                bool unresolved=false;
+                for(const auto& r:i->results)unresolved|=r && r->resolve()==D3D12NativeFrameResult::pending;
+                if(!outcome || unresolved) {
+                    if(now-i->submitted_ns<2'000'000'000){++i;continue;}
+                    i=pending_native_counts.erase(i);continue;
+                }
+                const auto content=classify_native_frame_content(i->results,i->output,i->requested_synthetic,i->new_content);
+                const auto at=i->delivery->returned_ns;
+                counter.submitted(at,content.synthetic,content.new_content,
+                    i->aer_mixed && (content.synthetic || !i->requested_synthetic));
+                if(luke_scene_measurement && content.new_content) {
+                    auto scene=i->scene;scene.output=content.synthetic?i->output+1:0;
+                    accepted_scenes.accepted(at,scene);
+                }
+                if(i->cycle && content.synthetic && !i->aer_mixed)
+                    i->cycle->synthetic_accepted(at,i->period,i->entered_qpc);
+                if(content.synthetic || (i->aer_mixed && content.new_content))
+                    i->delivery->synthetic_confirmed.store(true,std::memory_order_release);
+                i=pending_native_counts.erase(i);continue;
+            }
             bool pending=false;
             for(const auto& r:i->results) pending |= r && r->resolve()==D3D12NativeFrameResult::pending;
             if(pending && now-i->submitted_ns < 1'000'000'000) { ++i; continue; }
@@ -224,6 +259,7 @@ struct OpenXrFpsOverlay::Impl {
     struct UiProgress { std::uint64_t attempts{},publications{},published_at{};unsigned stage{};std::int64_t result{}; };
     std::array<UiProgress,3> ui_progress;
     std::uint64_t meter_snapshot_revision{},meter_snapshot_index{},meter_snapshot_started{},meter_snapshot_now{};
+    std::uint64_t menu_input_diag_flags{},menu_input_diag_detail{};
     std::int64_t next_ui_diagnostic{},next_ui_submit_diagnostic{};
     void ui_stage(unsigned surface,unsigned stage,std::int64_t result=0) noexcept {
         if(!bridge_flight_logger().enabled())return;
@@ -241,6 +277,7 @@ struct OpenXrFpsOverlay::Impl {
         logger.event(BridgeFlightOperation::menu_status,89800,flags,ui_projected_total,ui_published.size());
         logger.event(BridgeFlightOperation::menu_status,89805,meter_snapshot_revision,meter_snapshot_index,meter_snapshot_started);
         logger.event(BridgeFlightOperation::menu_status,89806,meter_snapshot_now,GetTickCount64(),0);
+        logger.event(BridgeFlightOperation::menu_status,89814,menu_input_diag_flags,menu_input_diag_detail,0);
         const std::array<XrSwapchain,3> handles{swapchain,meter.swapchain,menu_swapchain};
         for(unsigned i=0;i<3;++i){const auto& v=ui_progress[i];
             logger.event(BridgeFlightOperation::menu_status,89801+i,xr_handle_bits(handles[i]),
@@ -270,7 +307,7 @@ struct OpenXrFpsOverlay::Impl {
             xr_handle_bits(menu_swapchain), menu_index);
     }
     bool menu_failure(unsigned stage, std::int64_t result) noexcept {
-        menu_event(stage, result); close_menu(); return false;
+        ui_stage(2,stage,result);menu_event(stage, result); close_menu(); return false;
     }
 
     static void draw_menu(void* user) {
@@ -292,7 +329,70 @@ struct OpenXrFpsOverlay::Impl {
         ImGui::End();
     }
 
+    bool async_surfaces{},surface_builder{};
+    enum class Surface {none,fps,menu,meter};
+    Surface building{Surface::none};
+    std::future<std::unique_ptr<Impl>> surface_future;
+    bool surface_pending() const noexcept {return surface_future.valid();}
+    void finish_surface_creation(bool wait=false) {
+        if(!surface_future.valid() || (!wait && surface_future.wait_for(std::chrono::seconds(0))!=std::future_status::ready))return;
+        const auto kind=std::exchange(building,Surface::none);
+        auto ready=surface_future.get();
+        if(kind==Surface::menu) {
+            menu_swapchain=std::exchange(ready->menu_swapchain,{});
+            menu_images=std::move(ready->menu_images);menu_quad=ready->menu_quad;
+            menu_renderer.swap(ready->menu_renderer);
+            menu_attempted=ready->menu_attempted;menu_initialized=ready->menu_initialized;
+            if(!menu_initialized)close_menu();
+        } else if(kind==Surface::fps) {
+            swapchain=std::exchange(ready->swapchain,{});images=std::move(ready->images);
+            width=ready->width;height=ready->height;
+            const auto placement=quad.pose.position;quad=ready->quad;quad.pose.position=placement;
+            fps_attempted=ready->fps_attempted;fps_initialized=ready->fps_initialized;
+        } else {
+            meter=std::move(ready->meter);ready->meter.swapchain={};
+        }
+        bridge_flight_logger().event(BridgeFlightOperation::menu_status,89809,
+            unsigned(kind),xr_handle_bits(kind==Surface::menu?menu_swapchain:kind==Surface::fps?swapchain:meter.swapchain),0);
+        next_refresh=0;
+    }
+    bool start_surface_creation(Surface kind,std::uint32_t eye_width=0) {
+        if(surface_pending())return false;
+        // The worker mutates only its unpublished owner. Atlas conversion and
+        // D11 context work retain their existing application-thread contract.
+        auto candidate=std::make_unique<Impl>();candidate->surface_builder=true;
+        candidate->instance=instance;candidate->session=session;candidate->system=system;
+        candidate->space=space; // borrowed; candidate has no destroy_space callback
+        candidate->device12=device12;candidate->queue12=queue12;candidate->format=format;
+        candidate->system_properties=system_properties;
+        candidate->runtime_create_swapchain=runtime_create_swapchain;
+        candidate->runtime_destroy_swapchain=runtime_destroy_swapchain;
+        candidate->runtime_enumerate_images=runtime_enumerate_images;
+        candidate->meter.width=meter.width;candidate->meter.height=meter.height;
+        building=kind;
+        const auto started=now_ns();
+        bridge_flight_logger().event(BridgeFlightOperation::menu_status,89807,unsigned(kind),started,0);
+        try {
+            surface_future=std::async(std::launch::async,[owner=std::move(candidate),kind,eye_width,started]() mutable {
+                try {
+                    if(kind==Surface::menu) {
+                        if(owner->create_menu() && FAILED(owner->menu_renderer.prepare_d3d12_pipeline()))owner->menu_initialized=false;
+                    } else if(kind==Surface::fps)owner->create_fps(eye_width);
+                    else owner->create_meter();
+                } catch(...) {owner->menu_initialized=owner->fps_initialized=owner->meter.initialized=false;}
+                bridge_flight_logger().event(BridgeFlightOperation::menu_status,89808,unsigned(kind),
+                    kind==Surface::menu?owner->menu_initialized:kind==Surface::fps?owner->fps_initialized:owner->meter.initialized,now_ns()-started);
+                return std::move(owner);
+            });
+        } catch(...) {building=Surface::none;}
+        return false;
+    }
     bool initialize_menu() {
+        if(menu_attempted)return menu_initialized;
+        if(async_surfaces && device12 && !ui_native_count)return start_surface_creation(Surface::menu);
+        return create_menu();
+    }
+    bool create_menu() {
         if (menu_attempted) return menu_initialized;
         menu_attempted = true;
         XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
@@ -478,6 +578,7 @@ struct OpenXrFpsOverlay::Impl {
     }
 
     bool retire() noexcept {
+        finish_surface_creation(true);
         close_menu();
         if ((last_fence || menu_unfenced_submission || fps_unfenced_submission) && event) {
             if ((device12 && FAILED(device12->GetDeviceRemovedReason())) ||
@@ -508,7 +609,8 @@ struct OpenXrFpsOverlay::Impl {
     }
 
     ~Impl() {
-        autonomous::set_interface_visible(autonomous::InterfaceSurface::meter,false);
+        finish_surface_creation(true);
+        if(!surface_builder)autonomous::set_interface_visible(autonomous::InterfaceSurface::meter,false);
         menu_renderer.shutdown();
         if (meter.swapchain && runtime_destroy_swapchain) destroy_swapchain(meter.swapchain);
         if (local && destroy_space) destroy_space(local);
@@ -565,6 +667,11 @@ struct OpenXrFpsOverlay::Impl {
     }
 
     bool initialize_fps(std::uint32_t eye_width) {
+        if(swapchain || fps_attempted)return fps_initialized;
+        if(async_surfaces && device12 && !ui_native_count)return start_surface_creation(Surface::fps,eye_width);
+        return create_fps(eye_width);
+    }
+    bool create_fps(std::uint32_t eye_width) {
         if(swapchain)return fps_initialized;
         if(fps_attempted)return false;
         fps_attempted=true;
@@ -719,6 +826,11 @@ struct OpenXrFpsOverlay::Impl {
 
 
     bool initialize_meter() {
+        if(meter.attempted)return meter.initialized;
+        if(async_surfaces && device12 && !ui_native_count)return start_surface_creation(Surface::meter);
+        return create_meter();
+    }
+    bool create_meter() {
         if(meter.attempted)return meter.initialized;
         meter.attempted=true;
         XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES};
@@ -944,6 +1056,8 @@ struct OpenXrFpsOverlay::Impl {
         out.game_fps = fps.real_fps;
         out.generated_fps = fps.generated_fps;
         out.aer_eye_equivalents = fps.aer_eye_equivalents;
+        out.aer_all_mixed = fps.aer_all_mixed;
+        out.eye_identity_source = recent_eye_identity();
         out.rates_valid = fps.sample_valid;
         if(luke_scene_measurement) {
             // Preserve the established real/generated OFXR counters. Only the
@@ -963,6 +1077,14 @@ struct OpenXrFpsOverlay::Impl {
                 bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,0,1242,times[0],now);
             }
         }
+        if(native_confirmation) {
+            // These buckets contain only confirmed native receipts classified
+            // as new content. Native call cadence can include SDK fallbacks.
+            out.output_fps=fps.sample_valid?fps.submitted_fps:0.F;
+            out.output_source=InterfaceSource::runtime_accepted_delivery;
+            out.output_cadence=counter.cadence(now);
+            out.accepted_cadence=out.output_cadence;
+        }
         out.generating = fps.generated_fps > 0;
         auto period = display_period_ns.load(std::memory_order_relaxed);
         out.display_source = period > 0 ? InterfaceSource::openxr_period : InterfaceSource::none;
@@ -978,6 +1100,7 @@ struct OpenXrFpsOverlay::Impl {
     }
 
     void application_frame(const XrFrameEndInfo* info) {
+        finish_surface_creation();
         const auto now = now_ns();
         if (!info || info->type != XR_TYPE_FRAME_END_INFO) return;
         bool refresh_fps = now >= next_refresh || ui_policy_warming;
@@ -994,7 +1117,10 @@ struct OpenXrFpsOverlay::Impl {
         }
         if (disabled || !info->layerCount || !info->layers) { close_menu();release_unused_surfaces();return; }
         if (menu_enabled && menu_focused) {
+            if (menu_input) menu_input->set_confine_cursor(autonomous::snapshot().desired.confine_cursor);
             auto input = menu_input_source ? menu_input_source(menu_input_user) : menu_input->poll(menu_width, menu_height);
+            menu_input_diag_flags = input.diagnostic_flags;
+            menu_input_diag_detail = input.diagnostic_detail;
             menu_open = input.open && input.focused;
             if (!menu_open) { close_menu(!input.requested_open); }
             else {
@@ -1054,7 +1180,7 @@ struct OpenXrFpsOverlay::Impl {
         // between corner counter and meter while the old GPU image retires.
         if(!ui_atlas_enabled && ((elliott_mode() && swapchain) || (!elliott_mode() && meter.swapchain)))return;
         if (menu_open) {
-            if (!initialize_menu()) { close_menu(); }
+            if (!initialize_menu()) { if(!surface_pending())close_menu(); }
             else {
                 autonomous::synchronize_settings_widgets(menu_widgets, autonomous::snapshot());
                 menu_fov = {left, right, down, up};
@@ -1076,6 +1202,40 @@ struct OpenXrFpsOverlay::Impl {
         poll_native_counts(now);
         auto snapshot = counter.snapshot(now);
         snapshot.afw_active = afw_active;
+        snapshot.eye_identity_source = recent_eye_identity();
+        {
+            const auto ui_state = autonomous::snapshot();
+            const auto& rt = ui_state.runtime;
+            const auto& ds = ui_state.desired;
+            if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 4) {
+                const bool hybrid_guide_fallback = rt.generation_mode == 3 && rt.motion_source == 1 &&
+                    autonomous::is_guide_fallback_state(rt.generation_state);
+                const bool auto_1x = !ds.ofr_enabled && rt.auto_multiplier_active &&
+                    rt.frame_multiplier == 1 &&
+                    (rt.generation_state == autonomous::GenerationState::ready || hybrid_guide_fallback);
+                if (snapshot.active || auto_1x) {
+                    snapshot.frame_multiplier = static_cast<unsigned>(rt.frame_multiplier);
+                    snapshot.auto_multiplier_active = rt.auto_multiplier_active;
+                    if (auto_1x) snapshot.active = true;
+                }
+            }
+            if (ds.foveated_enabled && rt.foveated_active) {
+                const float fallback_frame_ms = (snapshot.real_fps > 1.0f) ? (1000.0f / snapshot.real_fps) : 0.0f;
+                const auto gain = foveated::compute_foveated_gain(
+                    rt.foveated_gpu_timing_valid, rt.foveated_baseline_ms, rt.foveated_dlss_ms,
+                    rt.foveated_passes_per_frame, rt.foveated_eval_interval_ms, fallback_frame_ms,
+                    ds.foveated_center_width, ds.foveated_center_height, ds.foveated_history_guard,
+                    ds.foveated_center_preset, ds.foveated_periphery_preset, ds.foveated_periphery_scale);
+                snapshot.foveated_active = true;
+                if (gain.fps_gain_valid) {
+                    snapshot.foveated_gain_is_fps = true;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.est_fps_gain_pct));
+                } else {
+                    snapshot.foveated_gain_is_fps = false;
+                    snapshot.foveated_gain_pct = static_cast<int>(std::lround(gain.dlss_reduction_pct));
+                }
+            }
+        }
         if (delivery && !luke_scene_measurement) {
             if (const auto measured = delivery->delivered_fps(now)) {
                 // A compositor also counts copied B slots. Its delivery rate
@@ -1091,9 +1251,11 @@ struct OpenXrFpsOverlay::Impl {
                 snapshot.delivered_fps=scene->output;snapshot.delivered_valid=true;
             }
         }
-        if (const auto period = display_period_ns.load(std::memory_order_relaxed); period > 0) {
+        if (const auto period = estimate_period(); period > 0) {
             const auto hz = 1.0e9f / static_cast<float>(period);
-            snapshot.submitted_fps = displayed_rate(snapshot.submitted_fps, hz);
+            snapshot.delivered_fps = displayed_fps_rates(
+                {snapshot.delivered_fps, snapshot.real_fps, snapshot.generated_fps},
+                hz, snapshot.aer_all_mixed).output;
         }
         if(initialize_fps(eye_width))upload(snapshot);
     }
@@ -1150,6 +1312,13 @@ void OpenXrFpsOverlay::set_afw_active(bool active) noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->afw_active = active;
 }
+void OpenXrFpsOverlay::record_eye_identity(EyeIdentitySource source) noexcept {
+    const auto now = GetTickCount64();
+    if (source == EyeIdentitySource::metadata || source == EyeIdentitySource::both)
+        impl_->last_eye_metadata.store(now, std::memory_order_relaxed);
+    if (source == EyeIdentitySource::pixel_markers || source == EyeIdentitySource::both)
+        impl_->last_eye_marker.store(now, std::memory_order_relaxed);
+}
 void OpenXrFpsOverlay::set_delivery_source(SteamVrDelivery* delivery) noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->delivery = delivery;
@@ -1158,9 +1327,10 @@ void OpenXrFpsOverlay::set_native_swapchain_count_source(NativeSwapchainCount so
     std::scoped_lock lock(impl_->mutex);impl_->ui_native_count=std::move(source);impl_->ui_pair_choice.reset();
 }
 void OpenXrFpsOverlay::set_runtime_acceptance_source(std::function<std::optional<float>(std::int64_t)> source,bool direct,
-    std::function<DeliveryCadenceBatch(std::int64_t)> cadence) noexcept {
+    std::function<DeliveryCadenceBatch(std::int64_t)> cadence,bool native_confirmation) noexcept {
     std::scoped_lock lock(impl_->mutex);impl_->runtime_acceptance=std::move(source);impl_->direct_acceptance=direct;
     impl_->runtime_cadence=std::move(cadence);
+    impl_->native_confirmation=native_confirmation;
 }
 void OpenXrFpsOverlay::set_unique_content_only(bool enabled) noexcept {
     std::scoped_lock lock(impl_->mutex);
@@ -1182,6 +1352,8 @@ void OpenXrFpsOverlay::reset_metrics() noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->counter.reset();
     impl_->accepted_scenes={};
+    impl_->last_eye_metadata.store(0, std::memory_order_relaxed);
+    impl_->last_eye_marker.store(0, std::memory_order_relaxed);
     impl_->timings = {};
     impl_->next_telemetry = 0;
     impl_->native_content_counter=impl_->unique_content_only;
@@ -1202,6 +1374,7 @@ void OpenXrFpsOverlay::suspend() noexcept {
     impl_->native_content_counter=impl_->unique_content_only;
     impl_->pending_native_counts.clear();
     impl_->close_menu();
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(false);
 }
 
 void OpenXrFpsOverlay::close_menu() noexcept {
@@ -1212,6 +1385,7 @@ void OpenXrFpsOverlay::close_menu() noexcept {
 void OpenXrFpsOverlay::set_session_focused(bool focused) noexcept {
     std::scoped_lock lock(impl_->mutex);
     impl_->menu_focused = focused;
+    if (impl_->menu_input) impl_->menu_input->set_session_focused(focused);
     if (!focused) {impl_->close_menu();impl_->gesture.reset();autonomous::set_interface_visible(autonomous::InterfaceSurface::meter,false);}
 }
 
@@ -1227,7 +1401,7 @@ FpsSnapshot OpenXrFpsOverlay::metrics() const noexcept {
     const auto now=now_ns();
     impl_->poll_native_counts(now);
     auto result=impl_->counter.snapshot(now);
-    if(impl_->luke_scene_measurement) {
+    if(impl_->luke_scene_measurement && !impl_->native_confirmation) {
         result.delivered_valid=false;
         if(const auto scene=impl_->accepted_scenes.rate(now)) {
             result.submitted_fps=result.delivered_fps=scene->output;
@@ -1249,6 +1423,9 @@ void OpenXrFpsOverlay::set_private_delivery_end(ObservedEndFrame end,PrepareEndF
     auto admission=prepare?std::make_shared<PrepareEndFrame>(std::move(prepare)):nullptr;
     std::scoped_lock lock(impl_->mutex);impl_->private_delivery_end=std::move(end);
     impl_->private_delivery_prepare.store(std::move(admission),std::memory_order_release);
+}
+void OpenXrFpsOverlay::set_async_surface_creation(bool enabled) noexcept {
+    std::scoped_lock lock(impl_->mutex);impl_->async_surfaces=enabled;
 }
 
 XrResult OpenXrFpsOverlay::end_frame(const XrFrameEndInfo* info, bool synthetic, bool new_content,
@@ -1306,9 +1483,9 @@ XrResult OpenXrFpsOverlay::end_frame(const XrFrameEndInfo* info, bool synthetic,
         if (!impl_->converter(impl_->converter_user, info->displayTime, display)) display = 0;
     std::shared_ptr<InterfaceDeliveryReceipt> delivery;
     const bool capture_delivery=two_frame_capture_delivery_active();
-    if(nonempty && impl_->private_delivery_end && ((measure && stamp.cycle)||capture_delivery||stamp.aer_evidence)) {
+    if(nonempty && impl_->private_delivery_end && (impl_->native_confirmation||(measure && stamp.cycle)||capture_delivery||stamp.aer_evidence)) {
         if(measure && stamp.cycle)stamp.cycle->require_native_delivery();
-        try {delivery=std::make_shared<InterfaceDeliveryReceipt>(synthetic,stamp.aer_mixed);
+        try {delivery=std::make_shared<InterfaceDeliveryReceipt>(synthetic, stamp.aer_mixed, stamp.aer_generated_pair);
             if(capture_delivery){
                 delivery->capture_cycle=stamp.cycle?stamp.cycle->started_ns:0;
                 delivery->capture_owner=stamp.scene_owner;delivery->capture_serial=stamp.scene_serial;
@@ -1330,7 +1507,7 @@ XrResult OpenXrFpsOverlay::end_frame(const XrFrameEndInfo* info, bool synthetic,
             // successful virtual admission or an enabled checkbox is insufficient.
             try {impl_->pending_aer_outputs.push_back({stamp.aer_evidence,delivery,
                 {native_results.begin(),native_results.end()},GetTickCount64(),native_output,
-                stamp.aer_delivery,stamp.aer_mixed,bool(impl_->private_delivery_end)});}
+                stamp.aer_delivery,stamp.aer_mixed || stamp.aer_generated_pair,bool(impl_->private_delivery_end)});}
             catch(...) {stamp.aer_evidence->unknown.fetch_add(1);}
         }
         impl_->poll_aer_outputs();
@@ -1350,6 +1527,14 @@ XrResult OpenXrFpsOverlay::end_frame(const XrFrameEndInfo* info, bool synthetic,
         impl_->native_content_counter=impl_->unique_content_only || !native_results.empty();
         const auto metrics=classify_native_frame_content(native_results,native_output,synthetic,new_content);
         SceneIdentity scene{stamp.scene_owner,stamp.scene_serial,metrics.synthetic?native_output+1:0};
+        if(impl_->native_confirmation) {
+            if(delivery && impl_->pending_native_counts.size()<256)
+                impl_->pending_native_counts.push_back({{native_results.begin(),native_results.end()},now,native_output,
+                    measure?stamp.cycle:nullptr,accepted_clock,impl_->estimate_period(),scene,delivery,submit_clock,
+                    stamp.aer_mixed,true,synthetic,new_content});
+            impl_->poll_native_counts(now);
+            return result;
+        }
         if(impl_->luke_scene_measurement && metrics.new_content) {
             if(!scene&&bridge_flight_logger().enabled())bridge_flight_logger().event(
                 BridgeFlightOperation::luke_afw_stage,scene.owner?1:0,1240,info->displayTime,scene.serial);

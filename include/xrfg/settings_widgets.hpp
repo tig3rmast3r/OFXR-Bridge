@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xrfg/autonomous_control.hpp"
+#include "xrfg/realvr_resolution.hpp"
 #include <functional>
 
 namespace xrfg::autonomous {
@@ -26,7 +27,18 @@ struct SettingsWidgetState {
     int dlssg_model{}; // 0 driver default, 1 A, 2 C; driver writes are explicit only
     std::string dlssg_profile_status;
     int section{}; // selected entry of the left rail
+    int lr_game{-1};
+    std::uint64_t lr_refresh_at{};
+    realvr_resolution::Headset lr_headset;
+    realvr_resolution::Report lr_report;
+    bool lr_enabled{}, lr_save_failed{};
     double reset_armed_until{}; // Reset defaults needs a second click before this ImGui time
+    BenchmarkOptions bench_options{};
+    bool bench_mode_initialized{};
+    bool bench_mode_manual{};
+    bool bench_rife_checked{};
+    bool bench_rife_installed{};
+    std::string bench_apply_status;
     const char* help_title{}; // help for what is hovered or focused this frame
     const char* help_body{};
     const char* footer_help_title{}; // from the headset footer, which draws after the panel
@@ -37,7 +49,10 @@ struct SettingsWidgetState {
 struct SettingsWidgetOptions {
     bool compact{}; // tighter spacing for the in-headset 1024 x 768 surface
     bool defer_publication{}; // containing menu publishes after its drag/size footer
+    float desktop_font_scale{1.F}; // desktop-only UI font/layout scale; ignored when compact is true
+    std::function<void(float)> on_desktop_font_scale; // desktop-only live font size selection callback
     std::function<bool(SettingsWidgetState&)> desktop_profile_header; // never called for compact/headset
+    std::function<void(const Snapshot&, float width, float& height)> desktop_profile_banner; // never called for compact/headset
 };
 
 void synchronize_settings_widgets(SettingsWidgetState& ui, const Snapshot& state) noexcept;

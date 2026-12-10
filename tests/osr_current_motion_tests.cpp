@@ -6,6 +6,8 @@
 #include <bit>
 #include <cmath>
 #include <string_view>
+#include "xrfg/luke_afw_continuity.hpp"
+#include "xrfg/daysgone_camera.hpp"
 #include "rdr2_camera_phase_pass.hpp"
 
 namespace {
@@ -63,7 +65,7 @@ void save(Fixture& f,unsigned eye,const std::vector<UINT>& color,float z,ID3D12R
     xrfg::OsrFullHistory kept{};kept.publication=identity.publication;kept.stream=identity.stream;kept.epoch=identity.epoch;
     f.warp.record_history_update(f.list.Get(),in,kept);submit(f);f.warp.commit();
 }
-void current_vectors(unsigned eye,bool low,float native_z,bool invalid_native=false,bool zero=false,bool hard_near=false,bool reverse=false,bool screen_locked=false,float history_scale=1.F,bool adjacent=false,bool world_near=false) {
+void current_vectors(unsigned eye,bool low,float native_z,bool invalid_native=false,bool zero=false,bool hard_near=false,bool reverse=false,bool screen_locked=false,float history_scale=1.F,bool adjacent=false,bool world_near=false,bool native_colour_phase=false,bool old_phase_control=false) {
     Fixture f;std::vector<UINT> previous(width*height),current(width*height),motion(width*height,0);
     for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x) {
         previous[y*width+x]=grey(35+(x*7+y*11)%90);
@@ -88,6 +90,11 @@ void current_vectors(unsigned eye,bool low,float native_z,bool invalid_native=fa
     }
     begin(f);f.upload(field.Get(),motion.data());submit(f);
     auto in=inputs(f,eye);in.lower_quality=low;in.source_motion=field.Get();
+    if(native_colour_phase) {
+        in.original_motion_color_aligned=!old_phase_control;
+        in.source_dejitter[0]=-.110949159F;in.source_dejitter[1]=-.0556243695F;
+        in.history_dejitter[0]=-.735949159F;in.history_dejitter[1]=-.388957739F;
+    }
     const auto identity=[](const auto& h){return Id{h.publication,h.stream,h.epoch};};
     in.use_current_history_motion=xrfg::osr_full_current_motion_usable(current_id,
         identity(f.warp.history(1-eye)),identity(f.warp.history(eye)),peer_id,same_id,2,true,false);
@@ -133,6 +140,39 @@ void current_vectors(unsigned eye,bool low,float native_z,bool invalid_native=fa
     }
     std::printf("current history eye=%u lower=%u old_z=%.3f invalid=%u static=%u hard_near=%u PASS\n",eye,low,native_z,invalid_native,zero,hard_near);
 }
+void owned_gap_history(unsigned eye,bool low) {
+    Fixture f;std::vector<UINT> previous(width*height),current(width*height);
+    for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x) {
+        previous[y*width+x]=grey(60+(x*7+y*11)%90);
+        current[y*width+x]=previous[y*width+std::max(0,int(x)-2)]^0x00100000u;
+    }
+    warm(f,previous);
+    using Id=xrfg::OsrFullFrameIdentity;
+    const Id accepted{11957,11,3};save(f,1-eye,previous,.2F,nullptr,accepted);
+    for(unsigned age:{3u,4u}) {
+        auto in=inputs(f,eye);in.lower_quality=low;
+        const auto& stored=f.warp.history(1-eye);
+        const auto legacy_mode=xrfg::luke_afw_effective_mode(3,accepted.publication+age,
+            accepted.publication,eye,1-eye,accepted.publication-1);
+        check(!xrfg::osr_full_history_usable(legacy_mode,accepted.publication+age,
+            stored.publication,accepted.publication),"regression must reproduce old all-current prime after this actual gap");
+        in.use_history=xrfg::osr_full_owned_history_usable(3,{accepted.publication+age,22,4},
+            {stored.publication,stored.stream,stored.epoch},accepted,true,false);
+        // No current or historical vector is extrapolated across a missing
+        // endpoint. Camera/depth transport keeps the actual old receipt.
+        in.use_history_motion=false;in.use_current_history_motion=false;
+        in.forward_history[12]=4.F/float(width);in.backward_history[12]=-4.F/float(width);
+        const auto output=render_with_inputs(f,in,current,std::vector<float>(width*height,.2F));
+        unsigned matched{},count{};
+        for(UINT y=8;y<height-8;++y)for(UINT x=8;x<width-8;++x) {
+            ++count;matched+=output[y*width+x]==previous[y*width+x-2];
+        }
+        if(matched!=count)std::fprintf(stderr,"gap eye=%u low=%u age=%u own-history pixels=%u/%u\n",eye,low,age,matched,count);
+        check(matched==count,"N1 skipped production flashes to current warp instead of owned history at its own camera");
+        check(f.warp.history(1-eye).publication==accepted.publication,"gap relabeled retained history as new");
+    }
+}
+
 void transported_depth(unsigned eye,bool low) {
     Fixture f;std::vector<UINT> previous(width*height),current(width*height),zero(width*height,0),motion(width*height,0x4400u);
     std::vector<float> now(width*height),native(width*height),peer(width*height);
@@ -343,37 +383,43 @@ void cabin_background(unsigned eye,bool low) {
 
 // Original N1 distinguishes a camera-following cabin from a static world
 // surface. The composed field and the two-publication camera are unsuitable.
-void cabin_native_history(unsigned eye,bool low,unsigned kind) {
+void cabin_native_history(unsigned eye,bool low,unsigned kind,const xrfg::DlssMotionVectorPublication* policy=nullptr) {
+    // Days Gone reports an outward echo in opposite directions per eye.
+    // Mirror the actual stereo and motion fields, not just the eye index.
+    const int direction=policy&&eye==1?-1:1;
     Fixture f;std::vector<UINT> previous(width*height),current(width*height),zero(width*height,0);
     for(UINT y=0;y<height;++y)for(UINT x=0;x<width;++x) {
         previous[y*width+x]=grey(45+(x*7+y*11)%80);current[y*width+x]=previous[y*width+x]^0x00100000u;
     }
     warm(f,previous);auto field=f.texture(DXGI_FORMAT_R16G16_FLOAT),original=f.texture(DXGI_FORMAT_R16G16_FLOAT);
-    const std::vector<UINT> native(width*height,(kind==1||kind==3)?0x5100u:kind==4?0x4900u:0x4800u); // 40 world; 8 stereo; 10 = stereo + 2 temporal
+    const UINT raw=(kind==1||kind==3)?0x5100u:kind==4?0x4900u:0x4800u; // 40 world; 8 stereo; 10 = stereo + 2 temporal
+    const std::vector<UINT> native(width*height,raw|(direction<0?0x8000u:0u));
     begin(f);f.upload(field.Get(),zero.data());f.upload(original.Get(),native.data());submit(f);
     save(f,eye,previous,kind==2?.8F:.2F,field.Get(),{101,11,3});
     if(kind==3) {
         begin(f);f.upload(f.color.Get(),previous.data());const std::vector<float> depths(width*height,.2F);f.upload(f.depth.Get(),depths.data());
         auto store=inputs(f,1-eye);store.source_motion=field.Get();store.adjacent_motion=original.Get();
-        store.adjacent_motion_state=D3D12_RESOURCE_STATE_COMMON;store.conservative_cabin_history=true;
-        store.use_current_history_motion=true;store.current_history_data[62]=1;store.forward_stereo[12]=.125F;
+        store.adjacent_motion_state=D3D12_RESOURCE_STATE_COMMON;
+        store.conservative_cabin_history=!policy||(policy->osr_native_cabin_motion&&policy->compose_native_object_history);
+        store.use_current_history_motion=true;store.current_history_data[62]=1;store.forward_stereo[12]=.125F*direction;
         xrfg::OsrFullHistory kept{};kept.publication=102;kept.motion_scale[0]=kept.motion_scale[1]=1;
         f.warp.record_history_update(f.list.Get(),store,kept);submit(f);f.warp.commit();
         const auto& saved=f.warp.history(1-eye);
-        check(saved.native_motion&&saved.previous_publication==101&&saved.native_stereo[12]==.125F,
+        check(saved.native_motion&&saved.previous_publication==101&&saved.native_stereo[12]==.125F*direction,
             "native snapshot retains one-publication camera, stereo reference and original motion");
     } else save(f,1-eye,previous,.2F,original.Get(),{102,22,4});
     auto in=inputs(f,eye);in.lower_quality=low;in.source_motion=field.Get();in.adjacent_motion=original.Get();
     in.adjacent_motion_state=D3D12_RESOURCE_STATE_COMMON;in.use_current_history_motion=true;
-    in.conservative_cabin_history=true;in.native_history_motion=true;in.current_history_data[62]=1;
-    in.locked_depth=.6F;in.forward_history[12]=.25F;in.backward_history[12]=-.25F;
-    in.forward_history_previous[12]=.625F;
+    in.conservative_cabin_history=!policy||(policy->osr_native_cabin_motion&&policy->compose_native_object_history);
+    in.native_history_motion=true;in.current_history_data[62]=1;
+    in.locked_depth=.6F;in.forward_history[12]=.25F*direction;in.backward_history[12]=-.25F*direction;
+    in.forward_history_previous[12]=.625F*direction;
     for(unsigned i=0;i<4;++i)in.native_history_stereo[i*5]=1;
-    in.native_history_stereo[12]=.125F;
+    in.native_history_stereo[12]=.125F*direction;
     const std::vector<float> depths(width*height,.2F);
     const auto output=render_with_inputs(f,in,current,depths);
     for(UINT y=16;y<height-16;++y)for(UINT x=48;x<80;++x) {
-        const UINT sample_x=kind==4?x+2:kind==0?x:x-16;
+        const UINT sample_x=kind==4?x+2*direction:kind==0?x:x-16*direction;
         check(output[y*width+x]==previous[y*width+sample_x],
             "original N1 holds attached cabin only; static world and mismatched native depth keep camera projection");
     }
@@ -381,7 +427,7 @@ void cabin_native_history(unsigned eye,bool low,unsigned kind) {
         in.adjacent_motion=nullptr;
         const auto unavailable=render_with_inputs(f,in,current,depths);
         for(UINT y=16;y<height-16;++y)for(UINT x=48;x<80;++x)
-            check(unavailable[y*width+x]==previous[y*width+x-16],
+            check(unavailable[y*width+x]==previous[y*width+x-16*direction],
                 "unavailable current N1 must not reinterpret stored native N1 as composed N2");
     }
     std::printf("native cabin eye=%u lower=%u kind=%u PASS\n",eye,low,kind);
@@ -651,6 +697,142 @@ void classified_history(unsigned eye,bool low,unsigned interval) {
     std::printf("Classified original history eye=%u low=%u interval=%u PASS\n",eye,low,interval);
 }
 
+void camera_classified_interval(unsigned eye, unsigned interval, bool camera_enabled) {
+    Fixture f;
+    const std::vector<UINT> wall(width*height,grey(128));
+    const std::vector<float> depth(width*height,.2F);
+    warm(f,wall);
+    auto field=f.texture(DXGI_FORMAT_R16G16_FLOAT);
+    auto composed=f.texture(DXGI_FORMAT_R16G16_FLOAT);
+    const std::vector<UINT> zero(width*height);
+    begin(f);f.upload(composed.Get(),zero.data());submit(f);
+    save(f,eye,wall,.2F,composed.Get(),{101,11,3});
+    save(f,1-eye,wall,.2F,composed.Get(),{102,22,4});
+    // A flat wall defeats both point and patch matching. Its known
+    // clip-space camera motion is +4 or +8 texels in the two witnesses.
+    const std::vector<UINT> vectors(width*height,interval==1?0x4400u:0x4800u);
+    begin(f);
+    f.upload(field.Get(),vectors.data());f.upload(f.color.Get(),wall.data());f.upload(f.depth.Get(),depth.data());
+    auto in=inputs(f,eye);
+    in.source_motion=composed.Get();in.adjacent_motion=field.Get();
+    in.adjacent_motion_state=D3D12_RESOURCE_STATE_COMMON;
+    in.use_current_history_motion=true;in.detect_motion_interval=true;
+    in.motion_interval_camera=camera_enabled;
+    for(unsigned base:{0u,32u})
+        for(unsigned row=0;row<4;++row)in.current_history_data[base+row*5]=1;
+    in.current_history_data[12]=8.F/width;in.current_history_data[44]=16.F/width;
+    in.current_history_data[56]=in.current_history_data[57]=1;
+    in.current_history_data[62]=1;
+    f.warp.record(f.device.Get(),f.list.Get(),in);
+    auto state=f.readback(f.warp.scene_state());
+    submit(f);
+    void* ptr{};ok(state.buffer->Map(0,nullptr,&ptr),"shared interval state");
+    const auto* values=static_cast<const UINT*>(ptr);
+    check(values[5]==(camera_enabled?interval:0) && values[8]==(camera_enabled?3u:0u),
+        "OSR must use the shared camera decision with verified projections only");
+    state.buffer->Unmap(0,nullptr);
+}
+
+void followed_jump(unsigned eye, bool lower) {
+    Fixture f;
+    constexpr float actor_depth = .0625F, background_depth = actor_depth / 4;
+    std::vector<float> depths(width * height);
+    std::vector<UINT> current(width * height), previous(current.size()), motion(current.size());
+    const int direction = eye ? -1 : 1;
+    const auto on_actor = [](int x, int y) {
+        return x >= 28 && x < 82 && y >= 12 && y < 59;
+    };
+    const auto material = [](int x, int y) {
+        return grey(64 + (x * 3 + (y % 7) * 17) % 147);
+    };
+    for (int y = 0; y < int(height); ++y) for (int x = 0; x < int(width); ++x) {
+        const auto i = y * width + x;
+        const bool actor = on_actor(x, y);
+        const bool near_wall = x >= 88;
+        depths[i] = actor || near_wall ? actor_depth : background_depth;
+        current[i] = material(x, y);
+        // The near wall follows the full camera displacement (24px), the far
+        // wall 6px and the followed actor 13/14px across the same two
+        // publications. Both observed jump captures retained over 50% of
+        // the camera displacement on the actor.
+        const unsigned half_y = actor ? (eye ? 0x4b00u : 0x4a80u) : (near_wall ? 0x4e00u : 0x4600u);
+        motion[i] = (half_y | (direction < 0 ? 0x8000u : 0u)) << 16;
+        // At actor depth the target eye sees the real source two pixels away.
+        // Old strips alternate between matching material and an earlier pose.
+        const int sx = std::clamp(x - 2 * direction, 0, int(width) - 1);
+        previous[i] = on_actor(sx, y)
+            ? material(sx, y + ((x / 8) % 2 ? 3 : 0))
+            : grey(30 + (3 * x + 5 * y) % 115);
+    }
+    warm(f, previous);
+    auto field = f.texture(DXGI_FORMAT_R16G16_FLOAT);
+    using Id = xrfg::OsrFullFrameIdentity;
+    const Id now{105, eye + 10, 5}, same{103, eye + 10, 5}, peer{104, 11 - eye, 7};
+    const auto seed = [&](unsigned target, Id receipt) {
+        begin(f);
+        f.upload(f.color.Get(), previous.data());
+        f.upload(f.depth.Get(), depths.data());
+        auto seed_inputs = inputs(f, target);
+        xrfg::OsrFullHistory history{};
+        history.publication = receipt.publication;
+        history.stream = receipt.stream;
+        history.epoch = receipt.epoch;
+        f.warp.record_history_update(f.list.Get(), seed_inputs, history);
+        submit(f);
+        f.warp.commit();
+    };
+    seed(eye, same);
+    seed(1 - eye, peer);
+    begin(f);
+    f.upload(field.Get(), motion.data());
+    submit(f);
+    auto in = inputs(f, eye);
+    in.lower_quality = lower;
+    in.subpixel_eye_detail = true;
+    in.use_history_motion = false;
+    in.source_motion = field.Get();
+    in.forward_stereo[8] = 4.F * direction / (float(width) * actor_depth);
+    in.backward_source[8] = -in.forward_stereo[8];
+    for (unsigned base : {0u, 16u, 32u, 64u})
+        for (unsigned row = 0; row < 4; ++row) in.current_history_data[base + row * 5] = 1.F;
+    in.current_history_data[32 + 9] = -48.F * direction / (float(height) * actor_depth);
+    in.current_history_data[50] = in.current_history_data[54] = 1.F;
+    in.current_history_data[56] = in.current_history_data[57] = 1.F;
+    const auto legacy = render_with_inputs(f, in, current, depths);
+    auto source_only = in;
+    source_only.use_history = false;
+    const auto fresh = render_with_inputs(f, source_only, current, depths);
+    const auto identity = [](const auto& h) { return Id{h.publication, h.stream, h.epoch}; };
+    const auto usable = [&](Id expected_same, bool reset) {
+        return xrfg::osr_full_current_motion_usable(now, identity(f.warp.history(1 - eye)),
+            identity(f.warp.history(eye)), peer, expected_same, 2, true, reset);
+    };
+    in.prefer_current_moving_surface = true;
+    in.use_current_history_motion = usable(same, false);
+    check(in.use_current_history_motion, "jump history identifies both physical eyes and native N-2");
+    const auto selected = render_with_inputs(f, in, current, depths);
+    unsigned stale{}, matching{}, static_witnesses{};
+    for (unsigned y = 29; y < 43; ++y) for (unsigned x = 8; x < width - 8; ++x) {
+        const auto i = y * width + x;
+        if (x >= 38 && x < 74) {
+            if (legacy[i] != fresh[i]) ++stale; else ++matching;
+            check(selected[i] == fresh[i], "fresh source covers both stale and matching strips of the moving actor");
+        } else if (x < 19 || x >= 97) {
+            static_witnesses += legacy[i] != fresh[i];
+            check(selected[i] == legacy[i], "camera-only motion preserves the prior detail at both wall depths");
+        }
+    }
+    check(stale > 100 && matching > 100 && static_witnesses > 200,
+        "scene contains different native eye detail, fresh actor strips and wrong-time actor strips");
+    auto stale_epoch = same;
+    ++stale_epoch.epoch;
+    check(!usable(stale_epoch, false) && !usable(same, true), "stale or reset associations refuse current-motion evidence");
+    in.use_current_history_motion = false;
+    check(render_with_inputs(f, in, current, depths) == legacy, "without a verified motion field the policy preserves the baseline");
+    std::printf("followed jump eye=%u lower=%u stale=%u matching=%u static=%u PASS\n",
+        eye, lower, stale, matching, static_witnesses);
+}
+
 void unclassified_history(unsigned eye,bool low) {
     Fixture f;
     std::vector<UINT> old(width*height),current(width*height),motion(width*height,eye?0xd000u:0x5000u);
@@ -687,6 +869,37 @@ void unclassified_history(unsigned eye,bool low) {
 }
 #include "rdr2_next_targets.inc"
 int main(int argc,char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "uevr-followed-jump") {
+        for (unsigned eye : {0u, 1u}) for (bool lower : {false, true}) followed_jump(eye, lower);
+        return 0;
+    }
+    if(argc==2&&(std::string_view(argv[1])=="daysgone-colour-phase"||std::string_view(argv[1])=="daysgone-colour-phase-r12")) {
+        for(unsigned eye:{0u,1u})for(bool low:{false,true})for(bool reverse:{false,true})
+            current_vectors(eye,low,.2F,false,false,false,reverse,false,1.F,true,false,true,
+                std::string_view(argv[1])=="daysgone-colour-phase-r12");
+        std::puts("Days Gone unjittered N1: colour correspondence remains exact across independent depth-raster phases PASS");return 0;
+    }
+    if(argc==2&&(std::string_view(argv[1])=="daysgone-n1"||std::string_view(argv[1])=="daysgone-n1-r10-control")) {
+        xrfg::daysgone_camera::Packet packet;packet.frame=4291;packet.sequence=4290;
+        packet.camera.projection[0]=.776647568F;packet.camera.projection[5]=1.03553009F;
+        packet.camera.projection[11]=1;packet.camera.projection[14]=10;
+        packet.camera.translated_view[0]=packet.camera.translated_view[5]=packet.camera.translated_view[10]=packet.camera.translated_view[15]=1;
+        xrfg::native_ingress::streamline_camera::Camera camera;xrfg::daysgone_camera::Rejection why;
+        check(xrfg::daysgone_camera::decode_native(packet.camera,camera,why),"Days Gone native GPU camera");
+        xrfg::DlssMotionVectorPublication guide;xrfg::daysgone_camera::apply(guide,packet,camera,1,true);
+        if(std::string_view(argv[1])=="daysgone-n1-r10-control")guide.osr_native_cabin_motion=guide.compose_native_object_history=false;
+        check(guide.raw_motion_native_span_confirmed&&guide.raw_motion_native_span==1,"Days Gone original N1 producer");
+        for(unsigned eye:{0u,1u})for(bool low:{false,true})for(unsigned kind:{0u,1u,2u,3u,4u})
+            cabin_native_history(eye,low,kind,&guide);
+        xrfg::daysgone_camera::apply(guide,packet,camera,1,false);
+        check(!guide.osr_native_cabin_motion&&!guide.compose_native_object_history,"Days Gone legacy AFW control");
+        std::puts("Days Gone N1 policy: actual history GPU path, both eyes/qualities, attachment/static/depth/missing-guide refusals PASS");return 0;
+    }
+    if(argc==2&&std::string_view(argv[1])=="owned-gap") {
+        for(unsigned eye:{0u,1u})for(bool low:{false,true})owned_gap_history(eye,low);
+        std::puts("OSR owned gap: both eyes/qualities retain own camera/depth colour across skipped original publications PASS");return 0;
+    }
+
     if(argc==2&&std::string_view(argv[1])=="camera-phase") {
         rdr2_phase_cpu();rdr2_phase_gpu(DXGI_FORMAT_R8G8B8A8_UNORM);rdr2_phase_gpu(DXGI_FORMAT_B8G8R8A8_UNORM);return 0;
     }
@@ -695,6 +908,8 @@ int main(int argc,char** argv) {
     }
     if(argc==2&&std::string_view(argv[1])=="classified-history") {
         for(unsigned eye:{0u,1u})for(bool low:{false,true})for(unsigned interval:{0u,1u,2u})classified_history(eye,low,interval);
+        for(unsigned eye:{0u,1u})for(unsigned interval:{1u,2u})for(bool camera:{false,true})
+            camera_classified_interval(eye,interval,camera);
         for(unsigned eye:{0u,1u})for(bool low:{false,true})timed_midpoint(eye,low);return 0;
     }
     if(argc==2&&std::string_view(argv[1])=="unclassified-history") {
@@ -705,6 +920,7 @@ int main(int argc,char** argv) {
     if(argc>2){for(unsigned eye:{0u,1u})for(bool low:{false,true})current_vectors(eye,low,.8F,false,false,true,false,false,1.F,false,true);return 0;}
     if(argc>1){for(unsigned eye:{0u,1u})for(bool low:{false,true})gap_background(eye,low,true);return 0;}
     variable_interval(0);variable_interval(1);
+    for (unsigned eye : {0u, 1u}) for (bool lower : {false, true}) followed_jump(eye, lower);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})unclassified_history(eye,low);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})verified_pair_history(eye,low);
     for(unsigned eye:{0u,1u})for(bool low:{false,true})gap_background(eye,low);

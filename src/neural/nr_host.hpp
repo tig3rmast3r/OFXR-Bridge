@@ -32,13 +32,20 @@ template<class T> struct NrValue {
 };
 struct NrConfiguration {
     NrValue<bool> DlssNrEnabled{false}, DlssNrRunBeforeSr{true};
-    NrValue<bool> DlssNrSecondPass{false};
+    NrValue<uint32_t> DlssNrInjectPoint{0}; // 0=Before SR, 1=After SR, 2=Post-tonemap
+    NrValue<bool> DlssNrSecondPass{false}, DlssNrSecondPassCustom{false};
+    NrValue<uint32_t> DlssNrPass2Preset{0}, DlssNrPass2Style{0}, DlssNrExposureMode{0};
+    NrValue<float> DlssNrPass2Intensity{1.f}, DlssNrPass2LocalStructure{1.f}, DlssNrPass2LocalTone{1.f};
+    NrValue<float> DlssNrGlobalTone{1.f};
     NrValue<uint32_t> DlssNrPreset{0}, DlssNrStyle{0}, DlssNrDebugView{0}, DlssNrCompare{0};
     NrValue<float> DlssNrIntensity{1.f}, DlssNrLocalStructure{1.f}, DlssNrLocalTone{1.f};
     NrValue<float> DlssNrSkinStructure{-1.f}, DlssNrTransferStrength{1.f}, DlssNrColourStrength{1.f};
     NrValue<float> DlssNrMaxRatio{2.f}, DlssNrCompareSplit{.5f}, DlssNrCompareZoom{1.f};
     NrValue<float> DlssNrWorkingScale{1.f}, DlssNrWhitePointScale{1.f};
     NrValue<bool> DlssNrAutoMask{true}, DlssNrCompareSwap{false};
+    NrValue<bool> DlssNrFoveated{false}, DlssNrFoveatedElliptical{true}, DlssNrFoveatedDebugBox{false}, DlssNrFoveatedSwapEyes{false};
+    NrValue<float> DlssNrFoveatedWidth{.45f}, DlssNrFoveatedHeight{.45f};
+    NrValue<float> DlssNrFoveatedOffsetX{0.f}, DlssNrFoveatedOffsetY{0.f}, DlssNrFoveatedTransition{.10f};
     NrValue<bool> LogToFile{false}, LogToConsole{false}, LogToNGX{false};
     static NrConfiguration* Instance() { static auto* c=new NrConfiguration; return c; }
 };

@@ -1,10 +1,12 @@
 # Experimental Radeon Vulkan RIFE
 
-RIFE Vulkan is experimental on AMD Radeon with Windows x64 and uses **RIFE 4.4**.
-Extract the complete OFXR ZIP, then choose **RIFE > Check RIFE...** in the tray.
-If RIFE is missing, choose **AMD Radeon - Vulkan (experimental)** and select
-**Install**. Use **RIFE > Reinstall RIFE...** to reinstall an existing runtime.
-Run **Check RIFE...** again to verify that Vulkan is ready.
+This optional backend targets Radeon on Windows x64. Local validation on NVIDIA
+Vulkan does not establish Radeon, game or headset acceptance. NVIDIA's existing
+CUDA/TensorRT worker remains its normal backend. Select **AMD Radeon - Vulkan
+(experimental)** in the RIFE installation dialog when the package includes the
+sealed `rife-vulkan` payload. The complete V957 ZIP includes it: **RIFE -> Reinstall
+RIFE... -> AMD Radeon - Vulkan (experimental)** selects that installer; NVIDIA is
+the other choice in the same dialog. The first model is **RIFE 4.4** only.
 
 The worker is native C++/ncnn/Vulkan. Portable CPU-only PyTorch and pnnx are used
 by an isolated offline compiler, not for live inference. The installer needs
@@ -21,7 +23,7 @@ resolutions and eye grouping. Vulkan working dimensions round up to multiples of
 can also be prepared on first use, before inference starts; this can take time.
 Offline preparation while the game is closed is recommended.
 
-A missing or outdated plan starts a background compiler. Until
+From V952, a missing or outdated plan starts an owned background compiler. Until
 it is ready, both inline and asynchronous submission paths transport the real
 image, report zero newly generated outputs and retry without latching a worker
 failure. Switching quality or 2X/3X/4X may need a different shape; abandoning an
@@ -29,8 +31,9 @@ unfinished preparation closes only its owned helper processes. Cached plans
 still need an initial model/pipeline load, which can cause a short hitch; offline
 preparation reduces cold work but is not a guarantee of stutter-free loading.
 
-Use the tray's **Reinstall RIFE...** command when a newer release requires an
-updated Vulkan worker or compiler.
+V953 requires its matching native worker and compiler. Install or reinstall through the matching tray dialog; replacing only the
+tray/layer cannot update an older worker/compiler. V957 keeps the V953 worker
+and compiler, plus the V955 pacing behavior tested on Nobody.
 
 Preparation exports the same pinned 4.4 weights and flow/mask contract, fuses
 convolution/activation patterns through pnnx and replaces six image warps with
@@ -39,7 +42,7 @@ arithmetic and cooperative-matrix profiles when supported. The fastest measured
 profile that passes numerical checks is retained. No matrix path is required:
 ordinary Vulkan shaders remain a candidate on devices without it.
 
-The compiler evaluates three mixed-precision graph policies: reduced precision in all feature
+V953 adds three mixed-precision graph policies: reduced precision in all feature
 convolutions (`features`), only the last two refinement blocks (`refine`), or only
 the last block (`final`). Deconvolution heads, flow/mask arithmetic, interpolation,
 warping, inputs/timestep and final output remain FP32. Explicit GPU Cast nodes
@@ -49,7 +52,7 @@ weights. Each policy competes in storage16, FP16 arithmetic and matrix mode wher
 the GPU supports them, under the same numerical gates as the old profiles.
 Every timed candidate receives at least 100 ms of GPU warm-up before its samples.
 
-The worker loads the selected model and pipelines in the background. Pending frames
+V953 also loads the selected model/pipelines in the background. Pending frames
 keep the real-image fallback until the model is resident, including a cached
 plan's first use; shader/model loading no longer holds its frame receipt.
 
@@ -125,8 +128,8 @@ python tools/package_rife_vulkan.py --build build-vulkan --deps D:/ofxr-deps/vul
 ```
 
 Dependencies, CPU Torch, pnnx and the small ncnn Win32 external-memory patch are
-pinned. The payload helper refuses overwrites. `Package-RifeBuild.ps1` requires
-the sealed payload and verifies its files, source hashes and dependency
+pinned. The payload helper refuses overwrites. From V951, `Package-RifeBuild.ps1`
+requires the sealed payload and verifies its files, source hashes and dependency
 pins. Backend changes require rebuilding/resealing before a new distribution can
 be packaged. The default output is one complete OFXR ZIP with the integrated tray installer,
 licenses and compiler tools, without model weights, Python/Torch runtimes or

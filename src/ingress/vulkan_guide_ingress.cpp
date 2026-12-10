@@ -20,6 +20,8 @@
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "xrfg/luke_vulkan_scope.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include <nvsdk_ngx_vk.h>
 #include <safetyhook.hpp>
 #include <wrl/client.h>
@@ -43,7 +45,8 @@ using Microsoft::WRL::ComPtr;
 enum Skip : unsigned {
     unknown_feature = 1, missing_resources = 2, foreign_command_buffer = 3,
     transport_failed = 4, stage_failed = 5, placeholder_failed = 6, entry_points = 7,
-    skip_count = 8,
+    ngx_hook_failed = 8,
+    skip_count = 9,
 };
 
 struct VulkanApi {
@@ -65,35 +68,48 @@ struct VulkanApi {
     PFN_vkCmdCopyImageToBuffer copy_image_to_buffer{};
     PFN_vkCmdCopyBufferToImage copy_buffer_to_image{};
 
-    [[nodiscard]] bool load(const VulkanSessionBinding& session) noexcept {
+    [[nodiscard]] bool load(const VulkanSessionBinding& session, std::uint64_t* failure_detail = nullptr) noexcept {
+        const auto fail = [&](std::uint64_t stage, std::uint64_t detail = 0) {
+            if (failure_detail) *failure_detail = (stage << 32) | (detail & 0xFFFFFFFFULL);
+            return false;
+        };
+        if (failure_detail) *failure_detail = 0;
         binding = session;
         const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
         const auto gipa = loader != nullptr
             ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"))
             : nullptr;
-        if (gipa == nullptr || binding.instance == VK_NULL_HANDLE || binding.device == VK_NULL_HANDLE) return false;
+        if (gipa == nullptr || binding.instance == VK_NULL_HANDLE || binding.device == VK_NULL_HANDLE) return fail(1);
         const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(binding.instance, "vkGetDeviceProcAddr"));
         const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             gipa(binding.instance, "vkGetPhysicalDeviceMemoryProperties"));
-        if (gdpa == nullptr || properties == nullptr) return false;
-        if(!initialize_guide_commands(binding.instance,binding.physical_device,binding.device,gipa,gdpa))return false;
-        const auto get_queue=reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(binding.device,"vkGetDeviceQueue"));
-        if(!get_queue)return false;get_queue(binding.device,binding.queue_family,binding.queue_index,&producer_queue);
-        if(!producer_queue)return false;
+        if (gdpa == nullptr || properties == nullptr) return fail(2);
+        std::uint64_t command_detail{};
+        if (!initialize_guide_commands(binding.instance, binding.physical_device, binding.device, gipa, gdpa, &command_detail))
+            return fail(3, command_detail);
+        const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(binding.device, "vkGetDeviceQueue"));
+        if (!get_queue) return fail(4);
+        get_queue(binding.device, binding.queue_family, binding.queue_index, &producer_queue);
+        if (!producer_queue) return fail(5);
         properties(binding.physical_device, &memory);
+        std::uint64_t entry_index = 0;
         const auto load = [&](auto& target, const char* name) {
+            ++entry_index;
             target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(gdpa(binding.device, name));
             return target != nullptr;
         };
-        return load(create_image, "vkCreateImage") && load(destroy_image, "vkDestroyImage") &&
-            load(image_requirements, "vkGetImageMemoryRequirements") &&
-            load(allocate_memory, "vkAllocateMemory") && load(free_memory, "vkFreeMemory") &&
-            load(bind_image_memory, "vkBindImageMemory") && load(create_buffer, "vkCreateBuffer") &&
-            load(destroy_buffer, "vkDestroyBuffer") &&
-            load(buffer_requirements, "vkGetBufferMemoryRequirements") &&
-            load(bind_buffer_memory, "vkBindBufferMemory") && load(barrier, "vkCmdPipelineBarrier") &&
-            load(copy_image, "vkCmdCopyImage") && load(copy_image_to_buffer, "vkCmdCopyImageToBuffer") &&
-            load(copy_buffer_to_image, "vkCmdCopyBufferToImage");
+        if (!(load(create_image, "vkCreateImage") && load(destroy_image, "vkDestroyImage") &&
+              load(image_requirements, "vkGetImageMemoryRequirements") &&
+              load(allocate_memory, "vkAllocateMemory") && load(free_memory, "vkFreeMemory") &&
+              load(bind_image_memory, "vkBindImageMemory") && load(create_buffer, "vkCreateBuffer") &&
+              load(destroy_buffer, "vkDestroyBuffer") &&
+              load(buffer_requirements, "vkGetBufferMemoryRequirements") &&
+              load(bind_buffer_memory, "vkBindBufferMemory") && load(barrier, "vkCmdPipelineBarrier") &&
+              load(copy_image, "vkCmdCopyImage") && load(copy_image_to_buffer, "vkCmdCopyImageToBuffer") &&
+              load(copy_buffer_to_image, "vkCmdCopyBufferToImage"))) {
+            return fail(6, entry_index);
+        }
+        return true;
     }
 
     [[nodiscard]] std::uint32_t device_memory_type(std::uint32_t bits) const noexcept {
@@ -174,8 +190,8 @@ public:
                     destroy(slot.depth);
                     destroy_buffer(slot.buffer, slot.buffer_memory);
                 }
-                for (Shared& shared : retired_) destroy(shared);
-                for (auto& [buffer, memory] : retired_buffers_) destroy_buffer(buffer, memory);
+                for (RetiredShared& item : retired_) destroy(item.shared);
+                for (RetiredBuffer& item : retired_buffers_) destroy_buffer(item.buffer, item.memory);
             }
             if (event_ != nullptr) CloseHandle(event_);
         } catch (...) {
@@ -222,6 +238,7 @@ public:
         try {
             *staged = {};
             std::scoped_lock lock(mutex_);
+            drain_retired();
             const auto receipt=guide_recording_receipt(buffer);
             if(!receipt)return E_PENDING; // cached/unobserved or reusable command buffer
             bool available=false;
@@ -284,6 +301,7 @@ public:
     template <typename Publish>
     void flush(std::uint64_t cutoff,Publish&& publish) noexcept {
         std::scoped_lock lock(mutex_);
+        drain_retired();
         std::array<Slot*, kSlots> ready{};
         std::uint32_t count = 0;
         for (Slot& slot : slots_) if (slot.pending && slot.recording &&
@@ -344,13 +362,45 @@ private:
         memory = VK_NULL_HANDLE;
     }
 
+    struct RetiredShared {
+        Shared shared;
+        std::uint64_t retire_after{};
+    };
+    struct RetiredBuffer {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        std::uint64_t retire_after{};
+    };
+
+    void drain_retired() noexcept {
+        if ((retired_.empty() && retired_buffers_.empty()) || !done_) return;
+        const auto completed = done_->GetCompletedValue();
+        if (completed == ~std::uint64_t{0}) return;
+        for (auto it = retired_.begin(); it != retired_.end();) {
+            if (completed >= it->retire_after) {
+                destroy(it->shared);
+                it = retired_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = retired_buffers_.begin(); it != retired_buffers_.end();) {
+            if (completed >= it->retire_after) {
+                destroy_buffer(it->buffer, it->memory);
+                it = retired_buffers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     // A D3D12 shared texture, imported into the game's device.
     [[nodiscard]] HRESULT prepare(Shared& shared, DXGI_FORMAT format, VkFormat vk_format,
         std::uint32_t width, std::uint32_t height) noexcept {
         if (shared.d3d12 && shared.format == format && shared.width == width && shared.height == height) return S_OK;
-        // The old one may still be read by a copy in flight: kept until the
-        // transport goes (rare: only a resolution change).
-        if (shared.d3d12) retired_.push_back(std::move(shared));
+        // The old one may still be read by a copy in flight: release once all
+        // previously submitted D3D12 copies have completed on the GPU fence.
+        if (shared.d3d12) retired_.push_back({std::move(shared), submitted_});
         shared = {};
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -427,7 +477,7 @@ private:
     [[nodiscard]] HRESULT prepare_buffer(Slot& slot, VkDeviceSize size) noexcept {
         if (slot.buffer != VK_NULL_HANDLE && slot.buffer_size >= size) return S_OK;
         // As for an image: an old buffer may still be read by a copy in flight.
-        if (slot.buffer != VK_NULL_HANDLE) retired_buffers_.emplace_back(slot.buffer, slot.buffer_memory);
+        if (slot.buffer != VK_NULL_HANDLE) retired_buffers_.push_back({slot.buffer, slot.buffer_memory, submitted_});
         slot.buffer = VK_NULL_HANDLE;
         slot.buffer_memory = VK_NULL_HANDLE;
         const VkDevice device = vk_->binding.device;
@@ -547,8 +597,8 @@ private:
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12Fence> done_;
     std::array<Slot, kSlots> slots_{};
-    std::vector<Shared> retired_;
-    std::vector<std::pair<VkBuffer, VkDeviceMemory>> retired_buffers_;
+    std::vector<RetiredShared> retired_;
+    std::vector<RetiredBuffer> retired_buffers_;
     std::uint32_t next_{};
     std::uint64_t order_{};
     std::uint64_t submitted_{};
@@ -560,23 +610,27 @@ using Create = NVSDK_NGX_Result (*)(VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NG
 using Create1 = NVSDK_NGX_Result (*)(VkDevice, VkCommandBuffer, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
 using Evaluate = NVSDK_NGX_Result (*)(VkCommandBuffer, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
 using Release = NVSDK_NGX_Result (*)(NVSDK_NGX_Handle*);
+using Shutdown = NVSDK_NGX_Result (*)();
+using Shutdown1 = NVSDK_NGX_Result (*)(VkDevice, void*, void*, void*);
 
 struct Feature {
+    std::uint32_t identity{};
     NVSDK_NGX_Feature type{};
     int flags{};
     bool flags_known{};
     std::uint32_t width{}, height{}, out_width{}, out_height{};
     std::shared_ptr<GuideTransport> transport;
-    ComPtr<ID3D12Resource> output_placeholder;
     std::uint64_t publications{};
 };
 
 struct Module {
-    SafetyHookInline create, create1, evaluate, evaluate_c, release;
+    SafetyHookInline create, create1, evaluate, evaluate_c, release, shutdown, shutdown1;
     Create make{};
     Create1 make1{};
     Evaluate eval{}, eval_c{};
     Release retire{};
+    Shutdown shut{};
+    Shutdown1 shut1{};
     HMODULE retained{};
     bool typed{}; // the module implements the export: its features are SR (0) or RR (1)
 };
@@ -587,11 +641,14 @@ struct State {
     std::unordered_map<const NVSDK_NGX_Handle*, Feature> features;
     std::vector<std::shared_ptr<GuideTransport>> retired;
     std::shared_ptr<VulkanApi> api;
+    VulkanSessionBinding session_binding{};
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     std::array<std::uint64_t, skip_count> skips{};
     std::uint64_t dropped{};
-    std::atomic_bool configured{}, active{};
+    std::atomic_bool configured{}, active{}, session_seen{};
+    VkDevice failed_load_device{VK_NULL_HANDLE};
+    std::uint64_t next_load_retry_ms{};
     // Last state recorded as vulkan_bridge 6: the layer configures every frame.
     std::atomic_int recorded{-1};
 };
@@ -645,28 +702,42 @@ Feature creation_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p) {
 
 void register_feature(NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle* handle) {
     if (!handle || !guide_feature(type)) return;
-    auto& s = state();
-    std::scoped_lock lock(s.mutex);
-    s.features[handle] = creation_feature(type, p);
-}
-
-// A texture of the output's size: the registry matches guides to the XR image
-// by the output rectangle; the output itself is never read on this path.
-ComPtr<ID3D12Resource> output_placeholder(ID3D12Device* device, std::uint32_t width, std::uint32_t height) {
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = width;
-    desc.Height = height;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    ComPtr<ID3D12Resource> resource;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(resource.GetAddressOf())))) return {};
-    return resource;
+    Feature f = creation_feature(type, p);
+    f.identity = native_ingress::allocate_handle_key();
+    {
+        auto& s = state();
+        std::scoped_lock lock(s.mutex);
+        s.features[handle] = f;
+    }
+    if (type == NVSDK_NGX_Feature_SuperSampling || type == NVSDK_NGX_Feature_RayReconstruction) {
+        if (const auto fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
+            foveated::SourceFeatureInfo finfo{};
+            finfo.handle_id = f.identity;
+            finfo.create_flags = f.flags;
+            finfo.flags_known = f.flags_known;
+            finfo.width = f.width;
+            finfo.height = f.height;
+            finfo.out_width = f.out_width;
+            finfo.out_height = f.out_height;
+            finfo.is_ray_reconstruction = (type == NVSDK_NGX_Feature_RayReconstruction);
+            if (finfo.is_ray_reconstruction && p) {
+                int dm = 1; UINT rm = 0, hwd = 1;
+                const bool dm_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Denoise.Mode", &dm));
+                const bool rm_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Roughness.Mode", &rm));
+                const bool hw_ok = NVSDK_NGX_SUCCEED(p->Get("DLSS.Use.HW.Depth", &hwd));
+                finfo.rr_denoise_mode = dm;
+                finfo.rr_roughness_mode = rm;
+                finfo.rr_use_hw_depth = hwd;
+                finfo.rr_params_known = dm_ok || rm_ok || hw_ok;
+            }
+            int pq{};
+            if (p && NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_PerfQualityValue, &pq))) {
+                finfo.perf_quality = pq;
+                finfo.perf_quality_known = true;
+            }
+            fapi->on_vulkan_create(&finfo);
+        }
+    }
 }
 
 void flush_transport(GuideTransport& transport,std::uint64_t cutoff) noexcept {
@@ -757,8 +828,13 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
         const std::uint32_t out_height = feature.out_height ? feature.out_height : output->Height;
         const auto output_x = get<UINT>(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
         const auto output_y = get<UINT>(p, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+        const std::uint64_t needed_width = std::uint64_t(output_x) + out_width;
+        const std::uint64_t needed_height = std::uint64_t(output_y) + out_height;
+        if (needed_width == 0 || needed_height == 0 || needed_width > 16384 || needed_height > 16384) {
+            record_skip(placeholder_failed);
+            return;
+        }
         std::shared_ptr<GuideTransport> transport;
-        ComPtr<ID3D12Resource> placeholder;
         {
             std::scoped_lock lock(s.mutex);
             auto found = s.features.find(handle);
@@ -768,22 +844,10 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
                 auto created = std::make_shared<GuideTransport>(api);
                 if (SUCCEEDED(created->initialize(device.Get(), queue.Get()))) stored.transport = std::move(created);
             }
-            const std::uint64_t needed_width = std::uint64_t(output_x) + out_width;
-            const std::uint64_t needed_height = std::uint64_t(output_y) + out_height;
-            if (stored.transport && needed_width <= 16384 && needed_height <= 16384 &&
-                (!stored.output_placeholder || stored.output_placeholder->GetDesc().Width < needed_width ||
-                    stored.output_placeholder->GetDesc().Height < needed_height))
-                stored.output_placeholder = output_placeholder(device.Get(),
-                    static_cast<std::uint32_t>(needed_width), static_cast<std::uint32_t>(needed_height));
             transport = stored.transport;
-            placeholder = stored.output_placeholder;
         }
         if (!transport) {
             record_skip(transport_failed);
-            return;
-        }
-        if (!placeholder) {
-            record_skip(placeholder_failed);
             return;
         }
         GuideTransport::Staged staged{};
@@ -802,11 +866,15 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
             return;
         }
         // The same fields the D3D11 ingress publishes, from the same NGX keys.
+        // Pass vulkan_output_extent instead of allocating an unused full-res placeholder texture.
         DlssMotionVectorPublication g{};
         g.stream = reinterpret_cast<std::uintptr_t>(handle);
         g.producer_queue = queue.Get();
         g.verified_producer_device = device.Get();
-        g.output = placeholder.Get();
+        g.output = nullptr;
+        g.vulkan_output_extent = DlssVulkanOutputExtent{
+            static_cast<std::uint32_t>(needed_width),
+            static_cast<std::uint32_t>(needed_height)};
         g.motion_vectors = staged.motion;
         g.depth = staged.depth;
         g.output_width = out_width;
@@ -850,13 +918,142 @@ void capture(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK
 
 thread_local unsigned evaluation_depth = 0;
 thread_local bool evaluation_captured = false;
+thread_local bool evaluation_foveated_handled = false;
+thread_local bool g_foveated_vk_guide_internal_ngx = false;
+
+struct FoveatedVkGuideInternalScope {
+    bool prev{};
+    FoveatedVkGuideInternalScope() noexcept : prev(g_foveated_vk_guide_internal_ngx) { g_foveated_vk_guide_internal_ngx = true; }
+    ~FoveatedVkGuideInternalScope() { g_foveated_vk_guide_internal_ngx = prev; }
+};
 
 struct EvaluationScope {
     EvaluationScope() noexcept {
-        if (evaluation_depth++ == 0) evaluation_captured = false;
+        if (evaluation_depth++ == 0) {
+            evaluation_captured = false;
+            evaluation_foveated_handled = false;
+        }
     }
     ~EvaluationScope() { --evaluation_depth; }
 };
+
+template <std::size_t Slot>
+NVSDK_NGX_Result run_with_foveated_vulkan(
+    VkCommandBuffer buffer,
+    const NVSDK_NGX_Handle* handle,
+    const NVSDK_NGX_Parameter* p,
+    void* callback,
+    Evaluate original_eval) {
+    auto call_original = [&]() { return original_eval(buffer, handle, p, callback); };
+    if (evaluation_foveated_handled || !buffer || !handle || !p) return call_original();
+
+    const std::uint64_t stream_key = reinterpret_cast<std::uintptr_t>(handle);
+    if (evaluation_depth == 1) foveated::note_dlss_stream_eval(stream_key);
+
+    const bool fov_on = foveated::is_enabled();
+    if (!fov_on) return call_original();
+    const auto fapi = foveated::resolve_api();
+    if (!fapi) return call_original();
+
+    Feature feature{};
+    VulkanSessionBinding binding{};
+    bool is_sr = false;
+    bool recovered_new = false;
+    {
+        auto& s = state();
+        std::scoped_lock lock(s.mutex);
+        auto it = s.features.find(handle);
+        if (it == s.features.end() && (Slot == 0 || Slot == 1) && s.modules[Slot].typed) {
+            const auto rec_type = (Slot == 0) ? NVSDK_NGX_Feature_SuperSampling : NVSDK_NGX_Feature_RayReconstruction;
+            auto recovered = creation_feature(rec_type, const_cast<NVSDK_NGX_Parameter*>(p));
+            if (recovered.width == 0 || recovered.height == 0) {
+                if (const auto* color = image_view(p, NVSDK_NGX_Parameter_Color)) {
+                    recovered.width = color->Width;
+                    recovered.height = color->Height;
+                }
+            }
+            if (recovered.out_width == 0 || recovered.out_height == 0) {
+                if (const auto* output = image_view(p, NVSDK_NGX_Parameter_Output)) {
+                    recovered.out_width = output->Width;
+                    recovered.out_height = output->Height;
+                }
+            }
+            recovered.identity = native_ingress::allocate_handle_key();
+            it = s.features.emplace(handle, std::move(recovered)).first;
+            recovered_new = true;
+        }
+        if (it != s.features.end() &&
+            (it->second.type == NVSDK_NGX_Feature_SuperSampling ||
+             it->second.type == NVSDK_NGX_Feature_RayReconstruction)) {
+            feature = it->second;
+            is_sr = true;
+        }
+        binding = s.api ? s.api->binding : s.session_binding;
+    }
+    if (!is_sr || binding.device == VK_NULL_HANDLE || binding.physical_device == VK_NULL_HANDLE ||
+        binding.instance == VK_NULL_HANDLE) {
+        return call_original();
+    }
+    // Verify this command buffer belongs to the OpenXR Vulkan device.
+    if (*reinterpret_cast<void* const*>(buffer) != *reinterpret_cast<void* const*>(binding.device)) {
+        return call_original();
+    }
+
+    const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+    const auto gipa = loader
+        ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"))
+        : nullptr;
+    const auto gdpa = gipa
+        ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(binding.instance, "vkGetDeviceProcAddr"))
+        : nullptr;
+    if (!gipa || !gdpa) return call_original();
+
+    evaluation_foveated_handled = true;
+
+    foveated::SourceFeatureInfo finfo{};
+    finfo.handle_id = feature.identity;
+    finfo.create_flags = feature.flags;
+    finfo.flags_known = feature.flags_known;
+    finfo.width = feature.width;
+    finfo.height = feature.height;
+    finfo.out_width = feature.out_width;
+    finfo.out_height = feature.out_height;
+    finfo.is_ray_reconstruction = (feature.type == NVSDK_NGX_Feature_RayReconstruction);
+    finfo.luke_detected = false;
+    finfo.eye_hint = foveated::lookup_stream_eye(stream_key);
+    if (recovered_new && fapi->on_vulkan_create) {
+        fapi->on_vulkan_create(&finfo);
+    }
+
+    foveated::VulkanNgxDispatch dispatch{};
+    dispatch.instance = binding.instance;
+    dispatch.physical_device = binding.physical_device;
+    dispatch.device = binding.device;
+    dispatch.vk_get_instance_proc_addr = reinterpret_cast<void*>(gipa);
+    dispatch.vk_get_device_proc_addr = reinterpret_cast<void*>(gdpa);
+    dispatch.create = reinterpret_cast<foveated::VulkanNgxDispatch::CreateFn>(state().modules[Slot].make);
+    dispatch.create1 = reinterpret_cast<foveated::VulkanNgxDispatch::Create1Fn>(state().modules[Slot].make1);
+    dispatch.evaluate = reinterpret_cast<foveated::VulkanNgxDispatch::EvaluateFn>(original_eval);
+    dispatch.release = reinterpret_cast<foveated::VulkanNgxDispatch::ReleaseFn>(state().modules[Slot].retire);
+
+    if (fov_on && fapi->evaluate_vulkan) {
+        int fov_res = NVSDK_NGX_Result_Fail;
+        FoveatedVkGuideInternalScope internal_scope;
+        if (fapi->evaluate_vulkan(buffer, &finfo, p, &dispatch, &fov_res)) {
+            return static_cast<NVSDK_NGX_Result>(fov_res);
+        }
+    }
+
+    int timing_tok = -1;
+    if (fapi->begin_baseline_timing_vulkan) {
+        timing_tok = fapi->begin_baseline_timing_vulkan(buffer, &finfo, p, &dispatch);
+    }
+    const auto res = call_original();
+    if (timing_tok >= 0 && fapi->end_baseline_timing_vulkan) {
+        fapi->end_baseline_timing_vulkan(buffer, timing_tok);
+    }
+    return res;
+}
 
 // The first hooked module in a nested chain that knows the feature copies.
 void capture_once(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* p,
@@ -880,6 +1077,7 @@ void capture_once(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle, const 
 
 template <std::size_t Slot>
 NVSDK_NGX_Result create(VkCommandBuffer buffer, NVSDK_NGX_Feature type, NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    if (g_foveated_vk_guide_internal_ngx) return state().modules[Slot].make(buffer, type, p, out);
     const auto result = state().modules[Slot].make(buffer, type, p, out);
     if (NVSDK_NGX_SUCCEED(result) && out) register_feature(type, p, *out);
     return result;
@@ -888,6 +1086,7 @@ NVSDK_NGX_Result create(VkCommandBuffer buffer, NVSDK_NGX_Feature type, NVSDK_NG
 template <std::size_t Slot>
 NVSDK_NGX_Result create1(VkDevice device, VkCommandBuffer buffer, NVSDK_NGX_Feature type,
     NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    if (g_foveated_vk_guide_internal_ngx) return state().modules[Slot].make1(device, buffer, type, p, out);
     const auto result = state().modules[Slot].make1(device, buffer, type, p, out);
     if (NVSDK_NGX_SUCCEED(result) && out) register_feature(type, p, *out);
     return result;
@@ -896,36 +1095,47 @@ NVSDK_NGX_Result create1(VkDevice device, VkCommandBuffer buffer, NVSDK_NGX_Feat
 template <std::size_t Slot>
 NVSDK_NGX_Result evaluate(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* p, void* callback) {
+    if (g_foveated_vk_guide_internal_ngx) return state().modules[Slot].eval(buffer, handle, p, callback);
     EvaluationScope scope;
     capture_once(buffer, handle, p, Slot);
-    return state().modules[Slot].eval(buffer, handle, p, callback);
+    return run_with_foveated_vulkan<Slot>(buffer, handle, p, callback, state().modules[Slot].eval);
 }
 
 template <std::size_t Slot>
 NVSDK_NGX_Result evaluate_c(VkCommandBuffer buffer, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* p, void* callback) {
+    if (g_foveated_vk_guide_internal_ngx) return state().modules[Slot].eval_c(buffer, handle, p, callback);
     EvaluationScope scope;
     capture_once(buffer, handle, p, Slot);
-    return state().modules[Slot].eval_c(buffer, handle, p, callback);
+    return run_with_foveated_vulkan<Slot>(buffer, handle, p, callback, state().modules[Slot].eval_c);
 }
 
 template <std::size_t Slot>
 NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if (g_foveated_vk_guide_internal_ngx) return state().modules[Slot].retire(handle);
     const auto stream = reinterpret_cast<std::uintptr_t>(handle);
     const auto result = state().modules[Slot].retire(handle);
     if (NVSDK_NGX_SUCCEED(result)) {
         auto& s = state();
         std::shared_ptr<GuideTransport> transport;
         bool known = false;
+        std::uint32_t identity = 0;
         {
             std::scoped_lock lock(s.mutex);
             if (const auto found = s.features.find(handle); found != s.features.end()) {
                 known = true;
+                identity = found->second.identity;
                 transport = std::move(found->second.transport);
                 s.features.erase(found);
             }
         }
         if (known) retire_dlss_motion_vector_stream(stream);
+        foveated::erase_stream_eye(stream);
+        if (identity) {
+            if (const auto fapi = foveated::resolve_api(); fapi && fapi->on_vulkan_release) {
+                fapi->on_vulkan_release(identity);
+            }
+        }
         // Destroyed here only if every copy is published and read; otherwise
         // a game command buffer or a snapshot copy may still use its objects.
         if (transport && !transport->quiescent()) {
@@ -934,6 +1144,45 @@ NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
         }
     }
     return result;
+}
+
+void flush_before_ngx_shutdown() noexcept {
+    try {
+        if (const auto fapi = foveated::resolve_api(); fapi && fapi->shutdown) {
+            FoveatedVkGuideInternalScope internal_scope;
+            fapi->shutdown();
+        }
+        auto& s = state();
+        std::vector<std::uint64_t> streams;
+        {
+            std::scoped_lock lock(s.mutex);
+            streams.reserve(s.features.size());
+            for (auto& [handle, feature] : s.features) {
+                streams.push_back(reinterpret_cast<std::uintptr_t>(handle));
+                if (feature.transport && !feature.transport->quiescent()) {
+                    s.retired.push_back(std::move(feature.transport));
+                }
+            }
+            s.features.clear();
+        }
+        for (const auto stream : streams) {
+            retire_dlss_motion_vector_stream(stream);
+            foveated::erase_stream_eye(stream);
+        }
+    } catch (...) {
+    }
+}
+
+template <std::size_t Slot>
+NVSDK_NGX_Result shutdown_ngx() {
+    flush_before_ngx_shutdown();
+    return state().modules[Slot].shut();
+}
+
+template <std::size_t Slot>
+NVSDK_NGX_Result shutdown1_ngx(VkDevice device, void* arg2, void* arg3, void* arg4) {
+    flush_before_ngx_shutdown();
+    return state().modules[Slot].shut1(device, arg2, arg3, arg4);
 }
 
 template <std::size_t Slot>
@@ -946,6 +1195,8 @@ void install(HMODULE module) noexcept {
         const auto e = GetProcAddress(module, "NVSDK_NGX_VULKAN_EvaluateFeature");
         const auto ec = GetProcAddress(module, "NVSDK_NGX_VULKAN_EvaluateFeature_C");
         const auto r = GetProcAddress(module, "NVSDK_NGX_VULKAN_ReleaseFeature");
+        const auto sh = GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown");
+        const auto sh1 = GetProcAddress(module, "NVSDK_NGX_VULKAN_Shutdown1");
         if (!c || !e || !r) return;
         HMODULE implementation{};
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -958,12 +1209,27 @@ void install(HMODULE module) noexcept {
             m.evaluate_c = safetyhook::create_inline(ec, reinterpret_cast<void*>(&evaluate_c<Slot>), SafetyHookInline::StartDisabled);
         m.release = safetyhook::create_inline(r, reinterpret_cast<void*>(&release<Slot>), SafetyHookInline::StartDisabled);
         if (!m.create || !m.evaluate || !m.release || (c1 && !m.create1) || (separate_c && !m.evaluate_c)) {
+            const std::uint64_t fail_mask =
+                (!m.create ? 1ULL : 0ULL) |
+                ((c1 && !m.create1) ? 2ULL : 0ULL) |
+                (!m.evaluate ? 4ULL : 0ULL) |
+                ((separate_c && !m.evaluate_c) ? 8ULL : 0ULL) |
+                (!m.release ? 16ULL : 0ULL);
+            record_skip(ngx_hook_failed, (static_cast<std::uint64_t>(Slot) << 8U) | fail_mask);
             m.create = {};
             m.create1 = {};
             m.evaluate = {};
             m.evaluate_c = {};
             m.release = {};
             return;
+        }
+        if (sh) {
+            m.shutdown = safetyhook::create_inline(sh, reinterpret_cast<void*>(&shutdown_ngx<Slot>), SafetyHookInline::StartDisabled);
+            if (m.shutdown) m.shut = m.shutdown.original<Shutdown>();
+        }
+        if (sh1) {
+            m.shutdown1 = safetyhook::create_inline(sh1, reinterpret_cast<void*>(&shutdown1_ngx<Slot>), SafetyHookInline::StartDisabled);
+            if (m.shutdown1) m.shut1 = m.shutdown1.original<Shutdown1>();
         }
         m.make = m.create.original<Create>();
         m.make1 = c1 ? m.create1.original<Create1>() : nullptr;
@@ -978,6 +1244,8 @@ void install(HMODULE module) noexcept {
         static_cast<void>(m.evaluate.enable());
         if (separate_c) static_cast<void>(m.evaluate_c.enable());
         static_cast<void>(m.release.enable());
+        if (m.shutdown) static_cast<void>(m.shutdown.enable());
+        if (m.shutdown1) static_cast<void>(m.shutdown1.enable());
     } catch (...) {
     }
 }
@@ -989,38 +1257,66 @@ std::uint64_t installed_modules() noexcept {
 }
 } // namespace
 
+void note_session_binding(const VulkanSessionBinding& binding) noexcept {
+    try {
+        if (luke_vulkan_process() || binding.device == VK_NULL_HANDLE) return;
+        auto& s = state();
+        {
+            std::scoped_lock lock(s.mutex);
+            s.session_binding = binding;
+        }
+        s.session_seen.store(true, std::memory_order_release);
+        if (foveated::is_enabled() || static_cast<bool>(foveated::resolve_api())) poll_guide_capture();
+    } catch (...) {
+    }
+}
+
 void configure_guide_capture(const VulkanSessionBinding& binding, ID3D12Device* device,
     ID3D12CommandQueue* queue, bool enabled) noexcept {
     try {
         // REAL VR's Vulkan titles keep the native ingress; it hooks these exports.
         if (luke_vulkan_process()) return;
+        if (binding.device != VK_NULL_HANDLE) note_session_binding(binding);
         auto& s = state();
         if (!enabled || !device || !queue || binding.device == VK_NULL_HANDLE) {
             s.active.store(false, std::memory_order_release);
             {std::scoped_lock lock(s.mutex);for(auto& [handle,feature]:s.features)if(feature.transport) {
-                s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();
+                s.retired.push_back(std::move(feature.transport));
             }}
             if (s.recorded.exchange(0) != 0)
                 bridge_flight_logger().event(BridgeFlightOperation::vulkan_bridge, 6, 0, installed_modules(), 0);
             return;
         }
         std::shared_ptr<VulkanApi> api;
+        const std::uint64_t now_ms = GetTickCount64();
         {
             std::scoped_lock lock(s.mutex);
-            if (s.api && s.api->binding.device == binding.device) api = s.api;
+            if (s.api && s.api->binding.device == binding.device) {
+                api = s.api;
+            } else if (s.failed_load_device == binding.device && now_ms < s.next_load_retry_ms) {
+                return;
+            }
         }
         if (!api) {
             auto created = std::make_shared<VulkanApi>();
-            if (!created->load(binding)) {
-                record_skip(entry_points);
+            std::uint64_t failure_detail{};
+            if (!created->load(binding, &failure_detail)) {
+                {
+                    std::scoped_lock lock(s.mutex);
+                    s.failed_load_device = binding.device;
+                    s.next_load_retry_ms = GetTickCount64() + 1000ULL;
+                }
+                record_skip(entry_points, failure_detail);
                 return;
             }
             api = std::move(created);
         }
         {
             std::scoped_lock lock(s.mutex);
+            s.failed_load_device = VK_NULL_HANDLE;
+            s.next_load_retry_ms = 0;
             if(s.device.Get()!=device||s.queue.Get()!=queue)for(auto& [handle,feature]:s.features)
-                if(feature.transport){s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();}
+                if(feature.transport){s.retired.push_back(std::move(feature.transport));}
             s.api = api;
             s.device = device;
             s.queue = queue;
@@ -1046,7 +1342,7 @@ void stop_guide_capture(ID3D12CommandQueue* queue) noexcept {
             s.active.store(false, std::memory_order_release);
             s.recorded.store(-1);
             for(auto& [handle,feature]:s.features)if(feature.transport) {
-                s.retired.push_back(std::move(feature.transport));feature.output_placeholder.Reset();
+                s.retired.push_back(std::move(feature.transport));
             }
         }
     } catch (...) {
@@ -1075,8 +1371,12 @@ void poll_guide_capture() noexcept {
     try {
         {auto& s=state();std::scoped_lock lock(s.mutex);
          std::erase_if(s.retired,[](const auto& transport){return transport->quiescent();});}
-        // Only once a bridged Vulkan session asked for it; the hooks then stay.
-        if (!state().configured.load(std::memory_order_acquire) || luke_vulkan_process()) return;
+        // Only once a bridged Vulkan session asked for it (or foveated DLSS is enabled
+        // on an observed Vulkan OpenXR session); the hooks then stay.
+        const bool need_hooks = state().configured.load(std::memory_order_acquire) ||
+            (state().session_seen.load(std::memory_order_acquire) &&
+             (foveated::is_enabled() || static_cast<bool>(foveated::resolve_api())));
+        if (!need_hooks || luke_vulkan_process()) return;
         static std::mutex installing;
         std::scoped_lock lock(installing);
         install<0>(GetModuleHandleW(L"nvngx_dlss.dll"));

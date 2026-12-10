@@ -71,6 +71,8 @@ struct D3D11PublicationTargets {
 [[nodiscard]] HRESULT wait_for_d3d11_publication(
     const D3D11PublicationReceipt& receipt) noexcept;
 
+[[nodiscard]] HRESULT d3d11_adapter_luid(ID3D11Device* device, LUID* luid) noexcept;
+
 // Creates a private D3D12 device and direct queue on the adapter that owns the
 // supplied D3D11 OpenXR device. The caller retains both returned objects.
 [[nodiscard]] HRESULT create_d3d12_device_for_d3d11(
@@ -99,22 +101,41 @@ public:
         std::span<ID3D11Texture2D* const> source_images,
         std::span<ID3D11Texture2D* const> current_destination_images,
         std::span<ID3D11Texture2D* const> synthetic_destination_images,
-        D3D11InteropInitializationStage* failure_stage = nullptr) noexcept;
+        D3D11InteropInitializationStage* failure_stage = nullptr,
+        bool reuse_source_mirror = false) noexcept;
 
     [[nodiscard]] std::span<ID3D12Resource* const> source_images() const noexcept;
     [[nodiscard]] std::span<ID3D12Resource* const>
     current_destination_images() const noexcept;
+
+    // Extend the current publication bank with one idle output. An appended
+    // entry may be removed before it participates in any submission.
+    [[nodiscard]] HRESULT append_current_destination(ID3D11Texture2D* image,
+        Microsoft::WRL::ComPtr<ID3D12Resource>* backing) noexcept;
+    void discard_unsubmitted_current_destination(ID3D11Texture2D* image) noexcept;
     [[nodiscard]] std::span<ID3D12Resource* const>
     synthetic_destination_images() const noexcept;
 
     // Must be called while the application still owns the released source
     // image. Queues D3D11 mip-zero copies and makes the D3D12 queue wait for
-    // them before any history access.
+    // them before any history access. With a shared source mirror, finish
+    // this capture before preparing another index, even if history rejects it.
     [[nodiscard]] HRESULT prepare_capture(std::uint32_t source_index) noexcept;
+
+    // Copy an exact retained endpoint into an existing source slot. This does
+    // not change history or the registered application images; callers keep
+    // the supplied texture alive through finish_capture completion.
+    [[nodiscard]] HRESULT prepare_capture_image(std::uint32_t source_index,
+        ID3D11Texture2D* image) noexcept;
 
     // Marks the shared source safe for the next D3D11 write after the history
     // copy submitted immediately before this call completes on the D3D12 queue.
     [[nodiscard]] HRESULT finish_capture() noexcept;
+
+    // Copies the D3D12-modified shared source mirror back into the application's
+    // D3D11 swapchain image on the GPU (after finish_capture) so passthrough /
+    // real / fallback frames also reflect in-place Post-Tonemap NR edits.
+    [[nodiscard]] HRESULT write_back_source(std::uint32_t source_index) noexcept;
 
     // Makes the D3D12 queue wait for any earlier D3D11 publication copy before
     // the synthesizer can reuse a shared destination.
@@ -153,12 +174,16 @@ public:
 
     // Output already completed on its retained synthesis fence. Reject an
     // incomplete proof; never append a ready signal behind newer native work.
+    // The private endpoint may opt into a direct owned-output receipt. It must
+    // hold acquired output ownership, then transfer the exact receipt to its
+    // image reader leases. Remapped/non-owned outputs retain the D11 copy.
     [[nodiscard]] HRESULT publish_completed(
         std::uint32_t current_destination_index,
         std::optional<std::uint32_t> synthetic_destination_index,
         ID3D12Fence* producer_fence, std::uint64_t producer_value,
         D3D11PublicationReceipt* receipt = nullptr,
-        std::optional<D3D11PublicationTargets> targets = {}) noexcept;
+        std::optional<D3D11PublicationTargets> targets = {},
+        bool owned_completion_receipt = false) noexcept;
 
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept;

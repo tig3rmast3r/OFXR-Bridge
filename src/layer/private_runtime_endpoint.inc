@@ -2,6 +2,9 @@
 // transport functions, not a second public API layer. Per-session Dispatch is
 // cloned: instance discovery and other runtimes retain their original table.
 std::shared_ptr<SessionState> private_chain_owner(XrSwapchain handle) {
+    // Reached from ~SessionState during g_sessions' static teardown (UEVR
+    // exits without xrDestroySession) via the overlay's swapchain destroy.
+    if(!registries_live())return {};
     std::scoped_lock lock(g_state_mutex);
     for(auto& [key,state]:g_sessions)
         if(state->private_runtime && state->private_runtime->owns(handle))return state;
@@ -22,6 +25,11 @@ XrResult XRAPI_CALL private_runtime_end(XrSession session,const XrFrameEndInfo* 
 XrResult XRAPI_CALL private_runtime_create(XrSession session,const XrSwapchainCreateInfo* info,XrSwapchain* handle) {
     const auto state=find_session(session);if(!state)return XR_ERROR_HANDLE_INVALID;
     return state->private_runtime?state->private_runtime->create_swapchain(info,handle):state->dispatch->create_swapchain(session,info,handle);
+}
+XrResult XRAPI_CALL private_overlay_create(XrSession session,const XrSwapchainCreateInfo* info,XrSwapchain* handle) {
+    const auto state=find_session(session);if(!state)return XR_ERROR_HANDLE_INVALID;
+    return state->private_runtime?state->private_runtime->create_optional_swapchain(info,handle):
+        state->dispatch->create_swapchain(session,info,handle);
 }
 XrResult XRAPI_CALL private_runtime_destroy(XrSwapchain handle) {
     const auto state=private_chain_owner(handle);return state?state->private_runtime->destroy_swapchain(handle):XR_ERROR_HANDLE_INVALID;
@@ -64,6 +72,9 @@ XrResult XRAPI_CALL private_runtime_get_proc(XrInstance instance,const char* nam
 // Optional UI must not wait for image readers while holding the UI/game GPU
 // locks. Keep the application's public acquire contract unchanged.
 XrResult XRAPI_CALL private_overlay_get_proc(XrInstance instance,const char* name,PFN_xrVoidFunction* function) {
+    if(name && function && std::strcmp(name,"xrCreateSwapchain")==0){
+        *function=reinterpret_cast<PFN_xrVoidFunction>(private_overlay_create);return XR_SUCCESS;
+    }
     if(name && function && std::strcmp(name,"xrDestroySwapchain")==0){
         *function=reinterpret_cast<PFN_xrVoidFunction>(private_overlay_destroy);return XR_SUCCESS;
     }
@@ -74,17 +85,31 @@ XrResult XRAPI_CALL private_overlay_get_proc(XrInstance instance,const char* nam
 }
 
 HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
-    if(state->afw_only || !comparison_delivery_runtime(*state))return S_FALSE;
+    if((state->afw_only && !state->independent_pacing) || !comparison_delivery_runtime(*state))return S_FALSE;
     // The endpoint owns D3D images. A session still on a non-D3D binding (a
     // Vulkan session the bridge declined, OpenGL) has no device for it: pass
     // the valid runtime session through instead of failing xrCreateSession.
+#if !defined(_WIN64)
+    // 0.2 V576 (extended in v1275 to allow Vulkan): the 32-bit layer bridges
+    // D3D11 and Vulkan (promoted to D3D12). Leave any unbridged non-D3D
+    // session (e.g. OpenGL or a Vulkan session the bridge declined) unbound
+    // and pass through rather than failing xrCreateSession under Independent pacing.
     if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
-        state->graphics_binding!=SessionGraphicsBinding::d3d12)return S_FALSE;
+        state->graphics_binding!=SessionGraphicsBinding::d3d12) {
+        state->independent_pacing=false;
+        return S_FALSE;
+    }
+#endif
+    if(state->graphics_binding!=SessionGraphicsBinding::d3d11 &&
+        state->graphics_binding!=SessionGraphicsBinding::d3d12)return state->independent_pacing?E_NOTIMPL:S_FALSE;
     state->uevr_application=GetModuleHandleW(L"UEVRBackend.dll")!=nullptr;
     auto original=state->dispatch;
     xrfg::PrivateOpenXrRuntime::Options options;
+    options.independent_pacing=state->independent_pacing;
     options.director_enabled=state->menu_enabled && xrfg::embedded::snapshot().desired.pacing_mode!=0;
-    options.clean_bypass=all_image_effects_off();
+    options.clean_bypass=all_image_effects_off(*state);
+    options.share_source_native_sink=true;
+    options.hold_shared_sink_until_end=original->pimax_runtime;
     options.capacity=xrfg::embedded::snapshot().desired.increase_buffer?3:2;
     options.adaptive_buffer=original->steamvr_runtime;
     options.native_frame_contract=original->steamvr_runtime;
@@ -92,6 +117,12 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     options.native_director_only=original->steamvr_runtime;
     options.native_wait_for_prepared=original->steamvr_runtime &&
         xrfg::embedded::snapshot().desired.enabled && requested_ordered_multiframe(xrfg::embedded::snapshot().desired);
+    if(state->independent_pacing) {
+        options.director_enabled=false;options.adaptive_buffer=false;
+        options.capacity=xrfg::kIndependentOutputCredits;
+        options.native_frame_contract=false;options.native_director_only=false;
+        options.native_adaptive_wait_lookahead=false;options.native_wait_for_prepared=false;
+    }
     const auto initial_presentation=xrfg::embedded::snapshot().desired;
     options.native_aer_optical_handoff=state->luke_afw_enabled && initial_presentation.enabled &&
         initial_presentation.ofr && !initial_presentation.hybrid &&
@@ -106,11 +137,28 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
         options.device12=state->d3d12_device.Get();
         options.producer_queue12=runtime_queue(*state);
         options.queue12=state->private_delivery_queue?state->private_delivery_queue.Get():options.producer_queue12;
+        // Session creation binds every private D12 endpoint to this exact
+        // queue. Queue ordering proves runtime reads follow our final copies;
+        // a runtime name must not add a CPU fence round trip to that contract.
+        options.release_on_binding_queue_submit=state->independent_pacing &&
+            state->private_delivery_queue.Get()!=nullptr;
     } else {options.device11=state->d3d11_device.Get();options.context11=state->d3d11_context.Get();}
-    options.d11_release_readiness=options.device11 && state->luke_afw_enabled && original->steamvr_runtime;
+    options.delivery_device11=state->private_delivery_device11.Get();
+    options.delivery_context11=state->private_delivery_context11.Get();
+    options.pipeline_d11_pair_copies=options.device11 && state->independent_pacing && original->steamvr_runtime;
+    options.release_on_d11_binding_submit=options.pipeline_d11_pair_copies &&
+        options.delivery_device11 && options.delivery_context11;
+    options.d11_release_readiness=options.device11 && (state->independent_pacing || (state->luke_afw_enabled && original->steamvr_runtime));
     // Common private admission, independent of pacing. Image storage is
     // unchanged; Legacy/AFW-only bypass installation of this endpoint.
     const std::weak_ptr<SessionState> weak=state;
+    options.late_guided_readiness=[weak] {
+        const auto owner=weak.lock();if(!owner)return false;
+        const auto desired=xrfg::embedded::snapshot().desired;
+        return owner->independent_pacing && owner->graphics_binding==SessionGraphicsBinding::d3d12 &&
+            !owner->luke_afw_enabled && !desired.ofr && desired.rife_model<0 &&
+            desired.frame_generation>=1 && desired.frame_generation<=3;
+    };
     options.physical_period=[weak]() -> std::int64_t {
         if(auto s=weak.lock())if(s->steamvr_delivery)if(auto p=s->steamvr_delivery->cached_display_period())return p->count();
         return 0;
@@ -126,10 +174,15 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
         return {};
     };
     options.trace=[](int stage,std::uint64_t sequence,std::int64_t at,std::int64_t hold) {
+#if defined(XRFG_SOFTWARE_OPTICAL_FIXTURE)
+        if(stage==66)std::fprintf(stderr,"SHIPPING_DROP seq=%llu late_ms=%.4f due=%lld now=%lld\n",sequence,(hold-at)/1e6,at,hold);
+        if(stage==1 || stage==4 || stage==5 || stage==10)
+            std::fprintf(stderr,"SHIPPING_STAGE stage=%d seq=%llu at=%lld\n",stage,sequence,at);
+#endif
         xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
             stage<0?5719:5710+stage,sequence,at,hold);
     };
-    if(original->virtual_desktop_runtime || original->runtime_name.find("Pimax OpenXR")!=std::string::npos) {
+    if(state->independent_pacing || original->virtual_desktop_runtime || original->runtime_name.find("Pimax OpenXR")!=std::string::npos) {
         state->runtime_acceptance=std::make_shared<xrfg::RuntimeAcceptanceRate>();
         const auto rate=state->runtime_acceptance;
         options.accepted_output=[rate](auto at){rate->accepted(at);};

@@ -1,6 +1,7 @@
 #pragma once
 #include "xrfg/osr_source_timing.hpp"
 #include "xrfg/luke_gta_headlock.hpp"
+#include "xrfg/eye_guide_binding.hpp"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -12,6 +13,10 @@
 #include <optional>
 
 namespace xrfg {
+
+struct DlssVulkanOutputExtent {
+    std::uint32_t width{}, height{};
+};
 
 struct DlssMotionVectorPublication {
     std::uint64_t stream{};
@@ -99,13 +104,24 @@ struct DlssMotionVectorPublication {
     // evaluation that publishes this guide. Calibration waits for it.
     bool camera_pending{};
     bool raw_motion_native_span_confirmed{};
-    bool raw_motion_variable_interval{}; // RDR2: verify original field against both exact eye histories
+    bool raw_motion_variable_interval{}; // The field can reference either exact earlier eye.
+    bool motion_interval_native_view_rows{}; // Producer cameras give native view axes for this field.
     // Exact native camera source clock shared by independently observed eye
     // features. Does not replace each feature's NGX production sequence.
     std::uint64_t source_clock_owner{},source_clock_sequence{};
     // Cyberpunk OSR: exact pre-REAL-VR N1 capture, never inferred from N2.
     bool osr_native_cabin_motion{};
     OsrSourceTime source_camera_time{};
+    // Exact Vulkan output geometry for a token-bound guide publication whose
+    // pixels are marked in-place. A D3D12 color resource is absent on this path.
+    std::optional<DlssVulkanOutputExtent> vulkan_output_extent;
+    EyeGuideRenderIdentity eye_render;
+    // Native producer's residual depth-to-colour alignment in guide texels.
+    // Absent keeps the established Luke crop alignment for existing titles.
+    std::optional<std::array<float,2>> osr_depth_alignment;
+    // Exact original N1 displacement already maps the resolved colour grid.
+    // Depth raster jitter must not be added again to colour correspondence.
+    bool raw_motion_color_aligned{};
 };
 
 // A camera attached to a published frame at its submission.
@@ -248,13 +264,31 @@ struct DlssMotionVectorFrame {
     // the part of the vectors that lands on it. MSFS 2024's foveated
     // periphery spreads a few hundred render columns over a whole eye.
     bool raw_motion_native_span_confirmed{};
-    bool raw_motion_variable_interval{}; // RDR2: verify original field against both exact eye histories
+    bool raw_motion_variable_interval{};
+    bool motion_interval_native_view_rows{};
     bool placed{};
+    // Release-time packed-eye join: the upscaler rounded the eye extent to
+    // four texels. Keep the cropped vector rectangle, not a stretched guide.
+    bool alignment_cropped{};
     std::array<float, 4> placed_motion_rect{};
     std::uint64_t source_clock_owner{},source_clock_sequence{};
     bool osr_native_cabin_motion{};
     OsrSourceTime source_camera_time{};
     std::shared_ptr<const DlssSnapshotAllocation> motion_allocation,depth_allocation;
+    EyeGuideRenderIdentity eye_render;
+    std::optional<std::array<float,2>> osr_depth_alignment;
+    bool raw_motion_color_aligned{};
+    // High-resolution foveated inset guide covering a sub-rectangle of this eye
+    // (e.g. MSFS 2024 Quad-Views eye-tracked focus region). Attached only to
+    // resolved view-placed frames, never to stored producer frames or recursively.
+    std::shared_ptr<const DlssMotionVectorFrame> foveated_inset;
+    std::array<float, 4> foveated_inset_output_rect{};
+    std::array<float, 2> foveated_inset_previous_origin{};
+    std::array<float, 2> foveated_inset_previous_extent{};
+    // True when no full-eye periphery DLSS stream exists (e.g. Quad-View DFR
+    // that runs DLSS only on the fovea pass): Hybrid uses foveated_inset inside
+    // foveated_inset_output_rect and pure optical flow outside it.
+    bool foveated_inset_only{};
 };
 
 // The vector and depth rectangles a consumer maps the guide's output onto:
@@ -277,6 +311,22 @@ struct DlssMotionVectorFrame {
         m[2] * sx, m[3] * sy};
 }
 
+// Native colour-aligned vectors retain the jittered raster's sample locations.
+// Move the lookup rectangle, never add that raster phase to a displacement.
+[[nodiscard]] inline std::array<float,4> guide_motion_sample_rect(const DlssMotionVectorFrame& f) noexcept {
+    auto rect=guide_motion_rect(f);
+    if(f.raw_motion_color_aligned && !f.jittered){rect[0]+=f.jitter_x;rect[1]+=f.jitter_y;}
+    return rect;
+}
+[[nodiscard]] inline std::array<float,4> guide_depth_sample_rect(const DlssMotionVectorFrame& f) noexcept {
+    auto rect=guide_depth_rect(f);
+    if(f.raw_motion_color_aligned && !f.jittered && f.motion_width && f.motion_height) {
+        rect[0]+=f.jitter_x*float(f.depth_width)/f.motion_width;
+        rect[1]+=f.jitter_y*float(f.depth_height)/f.motion_height;
+    }
+    return rect;
+}
+
 // The field a DLSS evaluation rendered, from its camera's projection
 // (Streamline's cameraViewToClip): the tangents of its image's edges - left
 // and right where x runs from the image's left edge to its right, up and
@@ -291,7 +341,10 @@ struct DlssViewGeometry {
     std::array<float, 3> position{};
     std::array<float, 3> right{};
 };
-[[nodiscard]] DlssViewGeometry dlss_view_geometry(const DlssMotionVectorFrame& frame) noexcept;
+enum class DlssViewAxes { projection, physical };
+[[nodiscard]] DlssViewGeometry dlss_view_geometry(
+    const DlssMotionVectorFrame& frame,
+    DlssViewAxes axes = DlssViewAxes::projection) noexcept;
 
 // An eye's view in its XR image: the tangents of its field (XrFovf) and its
 // image rectangle.
@@ -329,6 +382,20 @@ struct DlssMotionVectorSet {
     // (report_dlss_eye_order).
     std::shared_ptr<const DlssMotionVectorFrame> alternate;
     int resolved_eye{-1};
+    // Two-slice XR guide sets use logical eye order until the submitted views
+    // establish which physical array slice holds each eye.
+    bool array_guides_in_eye_order{};
+    // Set when resolved from two fixed-foveated DLSS streams sharing a
+    // double-wide (2 * W_eye x H_eye) packed motion buffer (e.g. PureDark
+    // FixedFoveatedUpscaling in Skyrim VR / Fallout 4 VR).
+    bool foveated_packed_match{};
+    // True only when eye identity was proven directly by GPU resource identity,
+    // distinct SBS input offsets, or camera geometry (never by pixel-voting
+    // eye_orders heuristics, which can misfire during fades/loading screens).
+    bool eye_identity_exact{};
+    // Validated UEVR whole-colour extent. Keep the native grids intact for
+    // any N1 composition; apply the XR crop only at consumer placement.
+    std::array<std::uint32_t,2> uevr_aer_image_extent{};
 };
 
 enum class DlssMotionVectorStatus : std::uint32_t {
@@ -344,6 +411,9 @@ enum class DlssMotionVectorStatus : std::uint32_t {
     multi_frame_unsupported,
     native_evaluate_failed,
     native_resizing,
+    // Each eye's guides refresh every other frame (UEVR Alternate Framewarp);
+    // game vectors are deliberately unused and optical flow runs every pair.
+    half_rate_guides,
 };
 
 struct DlssMotionVectorStatistics {
@@ -369,6 +439,15 @@ struct DlssMotionVectorStatistics {
 std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
     const DlssMotionVectorPublication& publication) noexcept;
 void configure_dlss_motion_vector_tracking(bool enabled) noexcept;
+// Scalar observation only: never grants GPU guide admission, retains a
+// snapshot, or synchronizes a producer. Used to verify native eye histories.
+struct DlssMotionVectorIdentity {
+    std::uint64_t stream{},epoch{},serial{},previous{},publication{};
+    bool reset{};
+};
+DlssMotionVectorIdentity peek_dlss_motion_vector_identity(
+    ID3D12CommandQueue*,std::uint32_t width,std::uint32_t height,
+    std::uint64_t preferred_stream=0,std::uint64_t min_publication=0) noexcept;
 // Request after the layer has drained its consumers on disable. Nonblocking:
 // exact unsubmitted/in-flight producer copies and retained GPU readers remain
 // protected. Repeat at a bounded cadence until the final writer receipts finish.
@@ -460,7 +539,8 @@ std::uint64_t dlss_motion_vector_publications() noexcept;
 // camera covers the view, to within a hundredth of its field.
 std::shared_ptr<const DlssMotionVectorFrame> place_guide_in_view(
     const DlssMotionVectorFrame& frame,
-    const DlssEyeView& view) noexcept;
+    const DlssEyeView& view,
+    DlssViewAxes axes = DlssViewAxes::projection) noexcept;
 // Both eyes' guides from evaluations whose cameras are known, for a game
 // whose DLSS outputs are views of their own rather than its eye images -
 // MSFS 2024's foveated rendering, four a frame: per eye a periphery over the
@@ -473,7 +553,8 @@ std::array<std::shared_ptr<const DlssMotionVectorSet>, kDlssMotionVectorEyeCount
 resolve_view_placed_dlss_guides(
     ID3D12CommandQueue* consumer_queue,
     const std::array<DlssEyeView, kDlssMotionVectorEyeCount>& eyes,
-    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at) noexcept;
+    const std::array<std::uint64_t, kDlssMotionVectorEyeCount>& released_at,
+    bool allow_inset_only = false) noexcept;
 // Both eyes' guides from two recent streams whose outputs are each eye's
 // view enlarged: smaller than the view, of its shape to within 1%, at most
 // three times smaller (0.2's V537). Cheeky Foveated DLSS's foveated
@@ -501,6 +582,13 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
 // even-serial closing rule. Selection does not depend on OFXR activation.
 std::shared_ptr<const DlssMotionVectorSet> resolve_luke_alternating_guides(
     ID3D12CommandQueue* consumer_queue) noexcept;
+// Best-effort submitted guide lookup for Post-Tonemap Neural Rendering.
+// Unlike resolve_luke_alternating_guides, tolerates an unsubmitted in-flight
+// latest publication (falling back to previous/previous2/origin history) and
+// multiple active NGX streams, without mutating FG guide statistics.
+std::shared_ptr<const DlssMotionVectorFrame> resolve_latest_submitted_dlss_guide(
+    ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device = nullptr) noexcept;
 // Resolves only the token recovered from Luke's actual source color, using the
 // immutable retained guide's full publication/stream/epoch metadata.
 // The returned frame pins its exact N-1 opposite-eye guide and, when retained,
@@ -510,8 +598,21 @@ std::shared_ptr<const DlssMotionVectorFrame> resolve_luke_guide_token(
     std::uint32_t color_origin_token,
     ID3D12CommandQueue* consumer_queue,
     ID3D12Device* canonical_consumer_device) noexcept;
+std::shared_ptr<const DlssMotionVectorFrame> resolve_luke_guide_render(
+    std::uint64_t stream_id, std::uint64_t epoch, std::uint64_t producer_owner,
+    std::uint64_t original_render, ID3D12CommandQueue* consumer_queue,
+    ID3D12Device* canonical_consumer_device, std::uint32_t producer = 0) noexcept;
+// Direct, unique native producer/owner/render join, without a pixel anchor or
+// assumed relation between the producer's and the game's frame counters.
+std::shared_ptr<const DlssMotionVectorFrame> resolve_luke_guide_eye_metadata(
+    const EyeGuideRenderIdentity&,ID3D12CommandQueue*,ID3D12Device*) noexcept;
+
+// The consumer has accepted this exact RDR2 color and its guide history.
+// Older lookup records can retire while outstanding readers retain their pins.
+void retire_consumed_luke_guides(const DlssMotionVectorFrame& frame) noexcept;
 // Control-only reset preflight. These metadata queries do NOT return a guide,
-// attach old history or authorize AFW generation. Tokens must still be decoded.
+// attach old history or authorize AFW generation. Consumers still require an
+// exact pixel identity or an authenticated native-metadata join.
 struct LukeNativeOriginMetadata {
     std::uint64_t stream{},epoch{},publication{},serial{};
 };

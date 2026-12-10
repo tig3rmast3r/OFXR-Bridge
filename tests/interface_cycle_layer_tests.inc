@@ -70,6 +70,50 @@ void interface_cycle_layer_test() {
     real->info.displayTime=next.predictedDisplayTime;
     check(XR_SUCCEEDED(layer_end_frame(s->handle,&real->info)), "next cycle End");
     check(next_cycle->read(accepted.load(),ofxr,total), "next frame completes independently");
+
+    // UEVR's first eye closes the app's original Wait/Begin ticket and opens
+    // another for the second eye. Physical acceptance can arrive after either End.
+    const auto unavailable=+[](XrInstance,const char*,PFN_xrVoidFunction* out)->XrResult {
+        *out=nullptr;return XR_ERROR_FUNCTION_UNSUPPORTED;
+    };
+    s->fps_overlay=std::make_unique<xrfg::OpenXrFpsOverlay>(s->dispatch->instance,s->handle,0,
+        unavailable,s->dispatch->end_frame,nullptr,nullptr,nullptr,xrfg::autonomous::configuration_path());
+    s->fps_overlay->set_runtime_acceptance_source([](auto)->std::optional<float>{return {};},false,{},true);
+    std::vector<std::shared_ptr<xrfg::InterfaceDeliveryReceipt>> receipts;
+    s->fps_overlay->set_private_delivery_end([&](const auto*,const auto& receipt) {
+        receipts.push_back(receipt);return XR_SUCCESS;
+    });
+    s->uevr_afr=std::make_shared<UevrAfrOsrState>();
+    auto& afr=*s->uevr_afr;
+    afr.layers.emplace_back().type=XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+    check(XR_SUCCEEDED(layer_wait_frame(s->handle,nullptr,&prediction)) &&
+          XR_SUCCEEDED(layer_begin_frame(s->handle,nullptr)), "UEVR first eye owns app ticket");
+    const auto first_eye=s->interface_active_cycle.load();
+    afr.active=true;afr.reconstructed_at=GetTickCount64();afr.application_display_time=prediction.predictedDisplayTime;
+    uevr_afr_insert_frame(*s,afr);
+    const auto second_eye=s->interface_active_cycle.load();
+    check(afr.inserted==1 && first_eye && second_eye && first_eye!=second_eye,
+        "inserted End opens an independent source ticket for the second eye");
+    real->info.displayTime=afr.application_display_time;
+    check(XR_SUCCEEDED(layer_end_frame_impl(s->handle,&real->info)), "UEVR second source submitted");
+    check(receipts.size()==2 && receipts[0] && receipts[1] && !receipts[0]->synthetic && !receipts[1]->synthetic,
+        "each OSR source carries one reference receipt with temporal generation off");
+    const auto entered=xrfg::interface_clock_ns();
+    check(!first_eye->read_minimum_cycle(entered,total) && !second_eye->read_minimum_cycle(entered,total),
+        "private admission alone cannot publish either latency");
+    receipts[0]->discarded();
+    receipts[1]->completed(true,entered,xrfg::interface_clock_ns(),0);
+    check(!first_eye->read_minimum_cycle(entered,total) && second_eye->read(entered,ofxr,total),
+        "only the source whose native End completed contributes a cycle");
+    std::this_thread::sleep_for(std::chrono::milliseconds(260)); // next telemetry publication
+    s->fps_overlay->application_frame(&real->info);
+    const auto timing=xrfg::autonomous::snapshot().runtime.telemetry;
+    check(timing.ofxr_time_valid && timing.cycle_valid && timing.cycle_estimated_valid &&
+        timing.cycle_estimated_source==xrfg::InterfaceSource::native_minimum_cycle_qpc &&
+        timing.stages_valid && timing.generation_time_ms==0 && timing.delivery_time_ms>=0 &&
+        timing.game_fps>0 && timing.generated_fps==0, "OSR latency uses native delivery without a temporal output");
+    s->fps_overlay.reset();s->uevr_afr.reset();
+
     xrfg::autonomous::set_interface_visible(xrfg::autonomous::InterfaceSurface::desktop,false);
     check(XR_SUCCEEDED(layer_wait_frame(s->handle,nullptr,&prediction)) &&
         !s->pending_frames.back().interface_cycle, "hidden UI creates no cycle allocation");

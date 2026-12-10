@@ -6,8 +6,10 @@
 #include <sstream>
 #include <nvsdk_ngx_helpers_vk.h>
 #include "xrfg/luke_motion_format.hpp"
+#include "xrfg/diagnostic_ring_sink.hpp"
 #include "xrfg/native_ingress/streamline1/sl1.h"
 #include <filesystem>
+#include <fstream>
 
 namespace xrfg::native_vulkan {
 namespace {
@@ -410,12 +412,26 @@ void verify_public_family_dispatch(VkDevice device,VkCommandBuffer command,VkCom
     const auto sr_lifetime=hooks().public_lifetimes.at(probe.public_handle);
     require_transport(sr_lifetime->sequence==1&&sr_lifetime->type_known&&sr_lifetime->type==NVSDK_NGX_Feature_SuperSampling,
         "typed Vulkan SR failed exact public family classification");
+    const auto sr_identity=hooks().features.at(recreated).identity;
+    const auto creates=probe.create_calls,releases=probe.release_calls;
+    const auto initial_tracking=dlss_motion_vector_statistics().status!=DlssMotionVectorStatus::disabled;
+    for(const bool enabled:{false,true,false}) {
+        configure_dlss_motion_vector_tracking(enabled);
+        if(!enabled)retire_disabled_dlss_motion_vector_resources();
+        require_transport(NVSDK_NGX_SUCCEED(probe.cached_evaluate(command,recreated,&creation,callback)) &&
+            hooks().features.at(recreated).identity==sr_identity &&
+            hooks().public_lifetimes.at(recreated)==sr_lifetime &&
+            probe.create_calls==creates && probe.release_calls==releases,
+            "Vulkan guide tracking must leave the application's existing NGX feature in place");
+    }
+    configure_dlss_motion_vector_tracking(initial_tracking);
+    const auto sr_sequence=sr_lifetime->sequence;
     hooks().modules[0].typed_implementation=false;
     const auto observed_before=native_ingress::upscaler_observation().evaluations;
     const auto published_before=dlss_motion_vector_statistics().published;
     const auto calls_before=probe.native_calls,public_before=probe.public_calls;
     require_transport(NVSDK_NGX_SUCCEED(probe.cached_evaluate(command,recreated,&creation,callback))&&
-        sr_lifetime->sequence==1&&probe.native_calls==calls_before+1&&probe.public_calls==public_before+1&&
+        sr_lifetime->sequence==sr_sequence&&probe.native_calls==calls_before+1&&probe.public_calls==public_before+1&&
         probe.callback==callback&&native_ingress::upscaler_observation().evaluations==observed_before&&
         dlss_motion_vector_statistics().published==published_before,
         "typed-unavailable public Vulkan call fell back to generic raw capture or changed its original callback");
@@ -844,10 +860,11 @@ struct TransportProbe {
 // overwritten in place by the wrapper before the typed call; its private SR
 // output is then overwritten/copy-backed after that call has returned.
 struct PublicGuideGpuProbe {
-    static constexpr unsigned ow=512,oh=32;
+    unsigned ow=512,oh=32;
     struct Image {VkImage image{};VkImageView view{};VkDeviceMemory memory{};
         NVSDK_NGX_Resource_VK resource{};VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};};
     TransportProbe& hardware;std::array<Image,5> images;VkFormat depth_format;
+    bool hdr{};
     OriginalParameters parameters{nullptr,{}};
     HostBuffer readback;HMODULE streamline{};
     decltype(&sl1::slSetConstants) set_constants{};decltype(&sl1::slEvaluateFeature) evaluate_sl{};
@@ -855,10 +872,28 @@ struct PublicGuideGpuProbe {
     alignas(16) std::array<unsigned char,16> public_storage{},native_storage{};
     const NVSDK_NGX_Handle* public_handle{reinterpret_cast<const NVSDK_NGX_Handle*>(public_storage.data())};
     const NVSDK_NGX_Handle* native_handle{reinterpret_cast<const NVSDK_NGX_Handle*>(native_storage.data())};
-    bool no_child{},reset_before_child{};unsigned native_calls{},public_calls{};std::uint64_t before_publication{};
+    bool no_child{},reset_before_child{},expect_guide{true};
+    bool camera_available{},inside_typed_call{};
+    unsigned render{},native_calls{},public_calls{};std::uint64_t before_publication{};
+    std::uint32_t last_color_token{};
+    ComPtr<ID3D12Resource> pre_rejection_motion,pre_rejection_depth;
     Evaluate saved_native{};bool saved_typed{};
     inline static PublicGuideGpuProbe* current{};
-    explicit PublicGuideGpuProbe(TransportProbe& probe,VkFormat format=VK_FORMAT_D32_SFLOAT):hardware(probe),depth_format(format){}
+    explicit PublicGuideGpuProbe(TransportProbe& probe,VkFormat format=VK_FORMAT_D32_SFLOAT,bool hdr_output=false)
+        :hardware(probe),depth_format(format),hdr(hdr_output){}
+    VkFormat output_format() const {return hdr?VK_FORMAT_R16G16B16A16_SFLOAT:VK_FORMAT_R8G8B8A8_UNORM;}
+    unsigned output_bytes() const {return hdr?8:4;}
+    bool output_pixel_matches(const void* pixel,bool composite) const {
+        if(hdr) {
+            const std::array<uint16_t,4> expected=composite?
+                std::array<uint16_t,4>{0x3000,0x3400,0x3800,0x3c00}:
+                std::array<uint16_t,4>{0x3400,0x3800,0x3a00,0x3c00};
+            return std::memcmp(pixel,expected.data(),sizeof(expected))==0;
+        }
+        const std::array<unsigned char,4> expected=composite?
+            std::array<unsigned char,4>{40,51,63,255}:std::array<unsigned char,4>{37,73,113,255};
+        return std::memcmp(pixel,expected.data(),sizeof(expected))==0;
+    }
     void barrier(Image& image,VkCommandBuffer command,VkImageLayout layout) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.image=image.image;
         b.subresourceRange=image.resource.Resource.ImageViewInfo.SubresourceRange;
@@ -906,6 +941,22 @@ struct PublicGuideGpuProbe {
         return create_original(command,type,p,out);
     }
     static NVSDK_NGX_Result release_original(NVSDK_NGX_Handle*){return NVSDK_NGX_Result_Success;}
+    static rdr2_camera_probe::Sample native_camera_for_test() noexcept {
+        const auto& self=*current;
+        if(!self.camera_available||!self.inside_typed_call)return {};
+        rdr2_camera_probe::Sample camera{};
+        const auto set=[&](unsigned at,float value){std::memcpy(camera.camera.data()+at,&value,sizeof(value));};
+        set(0,1);set(24,-1);set(36,1);set(48,float(self.render));
+        set(96,60);set(100,.1F);set(104,100);set(108,1);
+        camera.owner=42;camera.render=self.render;camera.valid=true;
+        return camera;
+    }
+    static constexpr std::uint64_t test_render_id = (1ULL << 32) | 78;
+    static std::optional<LukeRenderIdentity> selected_render_for_test() noexcept {
+        if (current->inside_typed_call && current->render == 2)
+            return LukeRenderIdentity{43, test_render_id};
+        return {};
+    }
     static NVSDK_NGX_Result native_original(VkCommandBuffer command,const NVSDK_NGX_Handle*,const NVSDK_NGX_Parameter* p,void*) {
         auto& self=*current;++self.native_calls;
         require_transport(get<float>(p,NVSDK_NGX_Parameter_MV_Scale_X)==-9&&get<int>(p,NVSDK_NGX_Parameter_Reset)==1,
@@ -913,14 +964,15 @@ struct PublicGuideGpuProbe {
         void* output_resource{};require_transport(NVSDK_NGX_SUCCEED(p->Get(NVSDK_NGX_Parameter_Output,&output_resource))&&
             static_cast<const NVSDK_NGX_Resource_VK*>(output_resource)->Resource.ImageViewInfo.Image==self.images[4].image,
             "public trial changed the wrapper's private native output");
-        self.clear(4,command,{37.F/255.F,73.F/255.F,113.F/255.F,1});return NVSDK_NGX_Result_Success;
+        self.clear(4,command,self.hdr?std::array<float,4>{.25F,.5F,.75F,1}:
+            std::array<float,4>{37.F/255.F,73.F/255.F,113.F/255.F,1});return NVSDK_NGX_Result_Success;
     }
     static NVSDK_NGX_Result wrapper_original(VkCommandBuffer command,const NVSDK_NGX_Handle*,const NVSDK_NGX_Parameter* p,void* callback) {
         auto& self=*current;++self.public_calls;self.prepared.reset();
         for(const auto& slot:self.hardware.device->slots)if(slot->recording_leases&&slot->surfaces[motion].source.Image==self.images[motion].image)self.prepared=slot;
-        require_transport(self.prepared!=nullptr,"public wrapper did not receive its actual pre-recorded guide slot");
+        require_transport(self.prepared||!self.expect_guide,"public wrapper did not receive its actual pre-recorded guide slot");
         self.clear(motion,command,{7,9,0,0});self.clear(depth,command,{.125F,0,0,0});
-        require_transport(sample_late_public_depth(*self.hardware.device,*self.prepared,command,
+        if(self.prepared)require_transport(sample_late_public_depth(*self.hardware.device,*self.prepared,command,
             queue_family_for(command)),"independent late depth witness recording");
         for(auto& value:self.parameters.floats){if(!strcmp(value.name,NVSDK_NGX_Parameter_MV_Scale_X))value.value=-9;
             if(!strcmp(value.name,NVSDK_NGX_Parameter_Jitter_Offset_X))value.value=5;
@@ -937,15 +989,19 @@ struct PublicGuideGpuProbe {
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require_transport(self.hardware.observed<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(self.hardware.command,&begin),
                 "reuse exact command address for fresh native epoch");}
+        self.inside_typed_call=true;
         const auto result=evaluate<1>(command,self.native_handle,p,callback);
-        if(!self.reset_before_child)require_transport(sample_native_public_color(*self.hardware.device,*self.prepared,command,p,
+        self.inside_typed_call=false;
+        if(self.prepared&&!self.reset_before_child&&!two_frame_capture_images_active())require_transport(sample_native_public_color(*self.hardware.device,*self.prepared,command,p,
             queue_family_for(command)),"actual native output witness before wrapper final copyback");
         require_transport(dlss_motion_vector_publications()==self.before_publication,
             "public guides/output became visible before wrapper final copyback");
         // Integer-byte centers avoid half-way UNORM rounding assumptions.
-        self.clear(4,command,{40.F/255.F,51.F/255.F,63.F/255.F,1});self.barrier(self.images[4],command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        self.clear(4,command,self.hdr?std::array<float,4>{.125F,.25F,.5F,1}:
+            std::array<float,4>{40.F/255.F,51.F/255.F,63.F/255.F,1});
+        self.barrier(self.images[4],command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         self.barrier(self.images[output],command,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageCopy region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.extent={ow,oh,1};
+        VkImageCopy region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.extent={self.ow,self.oh,1};
         hardware_copy(self,command,region);
         self.barrier(self.images[4],command,VK_IMAGE_LAYOUT_GENERAL);self.barrier(self.images[output],command,VK_IMAGE_LAYOUT_GENERAL);
         return result;
@@ -965,8 +1021,8 @@ struct PublicGuideGpuProbe {
             transport_aspects(VK_FORMAT_D32_SFLOAT_S8_UINT,VK_IMAGE_ASPECT_COLOR_BIT,depth,false)==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)&&
             transport_aspects(VK_FORMAT_D32_SFLOAT_S8_UINT,VK_IMAGE_ASPECT_COLOR_BIT,depth,true)==VK_IMAGE_ASPECT_DEPTH_BIT,
             "depth transport must preserve color depth and isolate packed depth/stencil correctly");
-        make(depth,depth_format,16,8);make(output,VK_FORMAT_R8G8B8A8_UNORM,ow,oh);make(4,VK_FORMAT_R8G8B8A8_UNORM,ow,oh);
-        const auto old_bytes=hardware.byte_count;hardware.byte_count=ow*oh*4;readback=hardware.host_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT);hardware.byte_count=old_bytes;
+        make(depth,depth_format,16,8);make(output,output_format(),ow,oh);make(4,output_format(),ow,oh);
+        const auto old_bytes=hardware.byte_count;hardware.byte_count=ow*oh*output_bytes();readback=hardware.host_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT);hardware.byte_count=old_bytes;
         wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);auto root=std::filesystem::path(executable).parent_path();
         for(unsigned i=0;i<7&&!streamline;++i,root=root.parent_path())for(const auto* configuration:{L"Release",L""}) {
             const auto path=root/L"streamline-fixtures"/L"legacy"/configuration/L"sl.interposer.dll";
@@ -1009,10 +1065,11 @@ struct PublicGuideGpuProbe {
         require_transport(hardware.device->owner->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&allocator)),"original guide GPU readback allocator");
         require_transport(hardware.device->owner->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,allocator.Get(),nullptr,IID_PPV_ARGS(&list)),"original guide GPU readback list");
         copy_d12(list.Get(),prepared->diagnostic_late_depth,false);
-        copy_d12(list.Get(),prepared->diagnostic_native_color,false);
+        const bool full_color=!two_frame_capture_images_active();
+        if(full_color)copy_d12(list.Get(),prepared->diagnostic_native_color,false);
         std::array<ComPtr<ID3D12Resource>,4> reads;std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT,4> footprints{};std::array<UINT64,4> sizes{};
         ID3D12Resource* sources[]{frame->motion_vectors.Get(),frame->depth.Get(),prepared->diagnostic_late_depth.texture.Get(),prepared->diagnostic_native_color.texture.Get()};
-        for(unsigned i=0;i<4;++i){const auto desc=sources[i]->GetDesc();hardware.device->owner->GetCopyableFootprints(&desc,0,1,0,&footprints[i],nullptr,nullptr,&sizes[i]);
+        for(unsigned i=0;i<(full_color?4U:3U);++i){const auto desc=sources[i]->GetDesc();hardware.device->owner->GetCopyableFootprints(&desc,0,1,0,&footprints[i],nullptr,nullptr,&sizes[i]);
             D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_READBACK;D3D12_RESOURCE_DESC buffer{};buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
             buffer.Width=sizes[i];buffer.Height=buffer.DepthOrArraySize=buffer.MipLevels=buffer.SampleDesc.Count=1;buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             require_transport(hardware.device->owner->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&reads[i])),"original guide GPU readback");
@@ -1036,11 +1093,11 @@ struct PublicGuideGpuProbe {
                     i?static_cast<const void*>(&expected_depth):expected_motion.data(),4),
                     "protected early guides or independent late depth witness changed");
             }D3D12_RANGE no_write{};reads[i]->Unmap(0,&no_write);}
+        if(!full_color)return;
         void* native_bytes{};D3D12_RANGE native_range{0,SIZE_T(sizes[3])};
         require_transport(reads[3]->Map(0,&native_range,&native_bytes),"native color witness GPU map");
-        const std::array<unsigned char,4> native_color{37,73,113,255};
-        for(unsigned y=0;y<oh;++y)for(unsigned x=0;x<ow;++x)require_transport(!std::memcmp(
-            static_cast<char*>(native_bytes)+footprints[3].Offset+y*footprints[3].Footprint.RowPitch+x*4,native_color.data(),4),
+        for(unsigned y=0;y<oh;++y)for(unsigned x=0;x<ow;++x)require_transport(output_pixel_matches(
+            static_cast<char*>(native_bytes)+footprints[3].Offset+y*footprints[3].Footprint.RowPitch+x*output_bytes(),false),
             "native color witness captured wrapper final color instead of actual private native output");
         D3D12_RANGE native_no_write{};reads[3]->Unmap(0,&native_no_write);
     }
@@ -1092,9 +1149,10 @@ struct PublicGuideGpuProbe {
         D3D12_RANGE no_write{};read->Unmap(0,&no_write);destroy_surface(*hardware.device,decoded);
         std::cout<<"D24 production GPU decoder:128 words, every depth bit, zero/one, changing undefined upper bytes PASS\n";
     }
-    void run(unsigned serial,bool abandoned=false,bool reset_child=false) {
+    void run(unsigned serial,bool abandoned=false,bool reset_child=false,bool publish_guide=true) {
         const auto copyback_pixels_before=tested_native_output_copyback_pixels;
-        no_child=abandoned;reset_before_child=reset_child;reset_parameters();VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        no_child=abandoned;reset_before_child=reset_child;expect_guide=publish_guide;render=serial;
+        reset_parameters();VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         std::array<VkImageLayout,5> original_layouts{};for(unsigned i=0;i<images.size();++i)original_layouts[i]=images[i].layout;
         require_transport(hardware.observed<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(hardware.command,&begin),"begin original public GPU recording");
         clear(color,hardware.command,{.2F,.2F,.2F,1});clear(motion,hardware.command,{.25F,-.5F,0,0});clear(depth,hardware.command,{.75F,0,0,0});
@@ -1119,7 +1177,7 @@ struct PublicGuideGpuProbe {
                 "abandoned original public preparation submitted/published or retained recording");
             for(unsigned r=0;r<role_count;++r)require_transport(prepared->surfaces[r].native_used==original[r],"unsubmitted original preparation did not restore exact native ownership");
             for(unsigned i=0;i<images.size();++i)images[i].layout=original_layouts[i];return;}
-        require_transport(!prepared->complete(),"unsubmitted replacement recording reused retired predecessor fences");
+        if(prepared)require_transport(!prepared->complete(),"unsubmitted replacement recording reused retired predecessor fences");
         barrier(images[output],hardware.command,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);VkBufferImageCopy region{};
         region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={ow,oh,1};
         hardware.observed<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(hardware.command,images[output].image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.buffer,1,&region);
@@ -1135,38 +1193,110 @@ struct PublicGuideGpuProbe {
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&hardware.command;
         require_transport(hardware.observed<PFN_vkQueueSubmit>("vkQueueSubmit")(hardware.native_queue,1,&submit,hardware.finished),"submit original public guide/color transaction");
         require_transport(hardware.raw<PFN_vkWaitForFences>("vkWaitForFences")(hardware.native_device,1,&hardware.finished,VK_TRUE,5000000000ULL),"wait original public GPU transaction");
+        if(hdr&&two_frame_capture_images_active()) {
+            HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            require_transport(event!=nullptr,"create marker capture fence event");
+            const auto armed=prepared->d12_done->SetEventOnCompletion(prepared->d12_value,event);
+            const auto waited=SUCCEEDED(armed)?WaitForSingleObject(event,5000):WAIT_FAILED;
+            CloseHandle(event);
+            require_transport(waited==WAIT_OBJECT_0,"compact marker capture did not retire on the private queue");
+        }
         if(depth_format==VK_FORMAT_D24_UNORM_S8_UINT) {
             void* stencil{};require_transport(hardware.raw<PFN_vkMapMemory>("vkMapMemory")(hardware.native_device,hardware.readback.memory,0,128,0,&stencil),"D24 stencil witness");
             for(unsigned i=0;i<128;++i)require_transport(static_cast<unsigned char*>(stencil)[i]==0xa7,"depth transport modified native stencil");
             hardware.raw<PFN_vkUnmapMemory>("vkUnmapMemory")(hardware.native_device,hardware.readback.memory);
         }
-        require_transport(tested_native_output_copyback_pixels-copyback_pixels_before==kLukeOriginWidth*kLukeOriginHeight,
-            "active AFW native copyback still transfers the full output instead of exact marker pixels");
-        void* bytes{};require_transport(hardware.raw<PFN_vkMapMemory>("vkMapMemory")(hardware.native_device,readback.memory,0,ow*oh*4,0,&bytes),"map final original public Vulkan color");
-        std::uint32_t token{};std::array<float,ow> row{};
-        for(unsigned y=0;y<oh;++y){for(unsigned x=0;x<ow;++x)row[x]=luke_origin_luma(static_cast<const std::byte*>(bytes)+(y*ow+x)*4,DXGI_FORMAT_R8G8B8A8_UNORM);
+        LukeColorOriginPatch marker_layout{};
+        require_transport(luke_color_origin_patch_layout(ow,oh,{},&marker_layout),"public marker layout");
+        require_transport(marker_layout.band_count==1,"fixture expects a single marker band");
+        const auto copied=publish_guide?kLukeOriginWidth*kLukeOriginHeight:0;
+        require_transport(tested_native_output_copyback_pixels-copyback_pixels_before==copied,
+            "active AFW copyback exceeded the marker footprint");
+        void* bytes{};require_transport(hardware.raw<PFN_vkMapMemory>("vkMapMemory")(hardware.native_device,readback.memory,0,ow*oh*output_bytes(),0,&bytes),"map final original public Vulkan color");
+        const auto pixel=[&](unsigned x,unsigned y){return static_cast<const std::byte*>(bytes)+(y*ow+x)*output_bytes();};
+        const auto dxgi=native_vulkan::format(output_format(),output);
+        std::uint32_t token{};std::vector<float> row(ow);
+        for(unsigned y=0;y<oh;++y){for(unsigned x=0;x<ow;++x)row[x]=luke_origin_luma(pixel(x,y),dxgi);
             const auto decoded=decode_luke_origin_row(row);require_transport(!decoded.ambiguous,"final original public color token ambiguous");if(decoded.token){require_transport(!token||token==decoded.token,"final public output contains competing tokens");token=decoded.token;}}
-        const std::array<unsigned char,4> composite{40,51,63,255};
         // Marker-only copyback must preserve every native pixel outside the
         // actual bands, including nonzero row/column offsets and row padding.
-        LukeColorOriginLayout marker_layout{};
-        require_transport(compact_luke_origin_layout(ow,oh,ow,oh,marker_layout),"public marker layout");
         for(unsigned y=0;y<oh;++y)for(unsigned x=0;x<ow;++x) {
             bool marker_pixel=false;
             for(unsigned band=0;band<marker_layout.band_count;++band) {
                 const auto& rect=marker_layout.bands[band];
                 marker_pixel|=x>=rect.x&&x<rect.x+rect.width&&y>=rect.y&&y<rect.y+rect.height;
             }
-            if(!marker_pixel)require_transport(!std::memcmp(static_cast<unsigned char*>(bytes)+(y*ow+x)*4,
-                composite.data(),4),"marker-only copyback overwrote unchanged wrapper composite pixels");
+            if(!marker_pixel)require_transport(output_pixel_matches(pixel(x,y),true),
+                "marker-only copyback overwrote unchanged wrapper composite pixels");
         }
-        const auto* actual=static_cast<unsigned char*>(bytes)+(oh-1)*ow*4;
-        if(serial==1||std::memcmp(actual,composite.data(),4))std::cout<<"Public final GPU RGBA="<<unsigned(actual[0])<<','<<unsigned(actual[1])<<','
-            <<unsigned(actual[2])<<','<<unsigned(actual[3])<<" expected="<<unsigned(composite[0])<<','<<unsigned(composite[1])<<','
-            <<unsigned(composite[2])<<','<<unsigned(composite[3])<<" native-private RGBA=37,73,113,255\n";
-        for(unsigned x=0;x<ow;++x)require_transport(!std::memcmp(static_cast<unsigned char*>(bytes)+((oh-1)*ow+x)*4,composite.data(),4),"final original public color was captured before wrapper post-SR copyback");
-        hardware.raw<PFN_vkUnmapMemory>("vkUnmapMemory")(hardware.native_device,readback.memory);require_transport(token!=0,"final original public output lost physical CRC marker");
-        const auto frame=resolve_luke_guide_token(token,hardware.device->queue.Get(),hardware.device->owner.Get());if(serial==2||serial==5)verify_snapshots(frame,serial);
+        if(publish_guide)for(unsigned band=0;band<marker_layout.band_count;++band) {
+            const auto& rect=marker_layout.bands[band];
+            std::array<float,kLukeOriginWidth> marker_row{};
+            for(unsigned x=0;x<rect.width;++x)marker_row[x]=luke_origin_luma(pixel(rect.x+x,rect.y),dxgi);
+            const auto decoded=decode_luke_origin_row(marker_row);
+            require_transport(token&&decoded.token==token&&!decoded.ambiguous,"native marker copy lost exact guide identity");
+        }
+        for(unsigned x=0;x<ow;++x)require_transport(output_pixel_matches(pixel(x,oh-1),true),
+            "final original public color was captured before wrapper post-SR copyback");
+        hardware.raw<PFN_vkUnmapMemory>("vkUnmapMemory")(hardware.native_device,readback.memory);
+        if(!publish_guide) {
+            require_transport(!token&&dlss_motion_vector_publications()==before_publication,
+                "unqualified native camera published guides or a marker");
+            if(prepared)require_transport(!prepared->complete(),"rejected partial copy released a replayable recording");
+            require_transport(hardware.observed<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(hardware.command,0),
+                "retire raw warmup recording");
+            return;
+        }
+        require_transport(token!=0,"final original public output lost physical CRC marker");
+        last_color_token=token;
+        const auto frame=resolve_luke_guide_token(token,hardware.device->queue.Get(),hardware.device->owner.Get());
+        // A first frame, or the first one after an abandoned recording, has
+        // no previous guide to resolve into a stereo pair.
+        const bool inspect_pair=serial==2||serial==5||(hdr&&serial>=6)||
+            (test_rdr2_camera&&(serial==25||serial==28||serial==29));
+        if(inspect_pair)verify_snapshots(frame,serial);
+        if (serial == 2 && test_vulkan_selected_render) {
+            const auto matched = resolve_luke_guide_render(frame->stream, frame->epoch, 43, test_render_id,
+                hardware.device->queue.Get(), hardware.device->owner.Get(), OFXR_EYE_SOURCE_REAL_VR);
+            require_transport(matched && matched->color_origin_token == token,
+                "Vulkan guide lost its exact original REAL VR render identity");
+        }
+        if (serial == 5 && test_vulkan_selected_render)
+            require_transport(!frame->eye_render.producer,
+                "an unavailable selected render must leave the new guide on its marker path");
+        if(test_rdr2_camera&&inspect_pair)
+            require_transport(frame->source_clock_owner==42&&frame->source_clock_sequence==serial,
+                "native warmup borrowed a different camera or used the Streamline fallback");
+        if(test_rdr2_camera&&serial==25) {
+            require_transport(frame->previous_opposite_guide!=nullptr,"warmup lost the previous exact guide");
+            pre_rejection_motion=frame->previous_opposite_guide->motion_vectors;
+            pre_rejection_depth=frame->previous_opposite_guide->depth;
+        }
+        if(test_rdr2_camera&&serial==28)
+            require_transport(frame->motion_vectors.Get()==pre_rejection_motion.Get()&&
+                frame->depth.Get()==pre_rejection_depth.Get(),
+                "a recoverable camera miss rebuilt the compatible guide snapshots");
+        if(hdr) {
+            const bool diagnostic=diagnostic_ring_enabled.load();
+            const auto& input_mirror=prepared->surfaces[color];
+            const auto& mirror=prepared->surfaces[output];
+            require_transport(!input_mirror.buffer&&!input_mirror.texture&&!input_mirror.imported&&!input_mirror.memory,
+                "guide and output-diagnostic paths allocated an unused input-color mirror");
+            if(inspect_pair)require_transport(frame&&bool(frame->output)==diagnostic,
+                "guide token exposed the wrong HDR color ownership");
+            if(serial<=5||two_frame_capture_images_active())require_transport(!mirror.buffer&&!mirror.texture&&!mirror.imported&&!mirror.memory,
+                "native HDR marker allocated a full output mirror");
+            if(two_frame_capture_images_active()) {
+                const auto& witness=prepared->diagnostic_marker;
+                require_transport(!prepared->diagnostic_native_color.buffer&&witness.texture&&
+                    witness.texture->GetDesc().Width==kLukeOriginWidth&&
+                    witness.texture->GetDesc().Height==marker_layout.band_count*kLukeOriginHeight,
+                    "F8 did not use compact native HDR backing");
+            }
+            if(diagnostic)require_transport(mirror.buffer&&mirror.texture&&mirror.imported&&mirror.memory&&
+                mirror.texture.Get()==frame->output.Get()&&mirror.texture->GetDesc().Format==dxgi&&
+                surface_allocation_bytes(*hardware.device,mirror)>0,"HDR pixel capture did not allocate its mirror on demand");
+        }
         // Real games keep completed command buffers executable for many frames.
         // Their recording leases must not exhaust the bounded transport pool.
         require_transport(prepared->recording_leases!=0,"completed recording lease unexpectedly reset by test");
@@ -1180,8 +1310,157 @@ struct PublicGuideGpuProbe {
         --prepared->pending_callbacks;
         require_transport(hardware.observed<PFN_vkResetCommandBuffer>("vkResetCommandBuffer")(hardware.command,0),"retire exact completed public original recording");
     }
-    void verify(){setup();
+    void resize_output(unsigned width,unsigned height) {
+        // run() proves both native/D12 completion and resets the original
+        // command buffer before old application images are destroyed.
+        for(unsigned role:{unsigned(output),4U}) {
+            auto& image=images[role];
+            hardware.raw<PFN_vkDestroyImageView>("vkDestroyImageView")(hardware.native_device,image.view,nullptr);
+            hardware.cached_image_destroy(hardware.native_device,image.image,nullptr);
+            hardware.raw<PFN_vkFreeMemory>("vkFreeMemory")(hardware.native_device,image.memory,nullptr);image={};
+        }
+        hardware.raw<PFN_vkDestroyBuffer>("vkDestroyBuffer")(hardware.native_device,readback.buffer,nullptr);
+        hardware.raw<PFN_vkFreeMemory>("vkFreeMemory")(hardware.native_device,readback.memory,nullptr);
+        ow=width;oh=height;
+        make(output,VK_FORMAT_R8G8B8A8_UNORM,ow,oh);make(4,VK_FORMAT_R8G8B8A8_UNORM,ow,oh);
+        const auto saved=hardware.byte_count;hardware.byte_count=ow*oh*4;
+        readback=hardware.host_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT);hardware.byte_count=saved;
+        auto& feature=hooks().features[native_handle];feature.out_width=ow;feature.out_height=oh;
+        configure_luke_color_origin_extent(ow,oh);
+    }
+    UINT64 transport_bytes() const {
+        UINT64 bytes{};
+        for(const auto& entry:hardware.device->slots)for(const auto& surface:entry->surfaces)
+            for(auto* resource:{surface.buffer.Get(),surface.texture.Get(),surface.packed_depth.Get()})
+                if(resource){const auto desc=resource->GetDesc();bytes+=hardware.device->owner->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;}
+        return bytes;
+    }
+    void verify_marker_capture() {
+        // The preceding fixture productions explicitly allocate a native
+        // witness. Begin the actual capture with fresh diagnostic backing.
+        for(const auto& entry:hardware.device->slots)if(entry->diagnostic_native_color.buffer) {
+            require_transport(entry->complete(),"native diagnostic backing is still in flight");
+            destroy_surface(*hardware.device,entry->diagnostic_native_color);
+        }
+        wchar_t executable[MAX_PATH]{};
+        GetModuleFileNameW(nullptr,executable,MAX_PATH);
+        const auto folder=std::filesystem::path(executable).parent_path();
+        const auto pid=std::to_string(GetCurrentProcessId());
+        const auto config=folder/("marker-test-"+pid);
+        std::filesystem::create_directories(config);
+        std::ofstream(config/"ofxr_bridge.ini")<<"[diagnostics]\nlogging_enabled=1\n";
+        bridge_flight_logger().initialize(config);
+        // This arms the same image recorder as F8 without synthesizing a key.
+        require_transport(two_frame_capture_request_origin_loss(),"arm native marker image recorder");
+        std::array<std::uint32_t,2> expected{};
+        for(unsigned frame=1;frame<=expected.size();++frame) {
+            run(5+frame);
+            expected[frame-1]=last_color_token;
+            two_frame_capture_mark_afw_evaluation();
+            two_frame_capture_finish_end_frame(frame);
+        }
+        require_transport(!two_frame_capture_images_active(),"native marker capture failed to seal");
+        std::filesystem::path capture;
+        for(const auto& entry:std::filesystem::directory_iterator(folder)) {
+            if(entry.is_directory()&&entry.path().filename().string().starts_with("ofxr-capture-v23286-"+pid+"-")) {
+                capture=entry.path();
+                break;
+            }
+        }
+        require_transport(!capture.empty(),"native marker capture folder not created");
+        const auto finish=GetTickCount64()+5000;
+        while(!std::filesystem::exists(capture/"settings.txt")&&GetTickCount64()<finish)Sleep(10);
+        std::ifstream manifest(capture/"manifest.tsv");
+        constexpr unsigned bytes_per_texel=8;
+        constexpr unsigned row_bytes=kLukeOriginWidth*bytes_per_texel;
+        constexpr unsigned marker_bytes=row_bytes*kLukeOriginHeight;
+        unsigned captures{};
+        for(std::string line;std::getline(manifest,line);) {
+            std::istringstream row(line);
+            std::vector<std::string> fields;
+            for(std::string value;std::getline(row,value,'\t');)fields.push_back(std::move(value));
+            if(fields.size()<26||fields[2]!=kVulkanMarkerCaptureStage)continue;
+            require_transport(captures<expected.size()&&fields[3]=="0"&&fields[12]==std::to_string(kLukeOriginWidth)&&
+                fields[13]==std::to_string(kLukeOriginHeight)&&fields[16]=="10"&&
+                fields[18]==std::to_string(row_bytes)&&fields[20]==std::to_string(marker_bytes),"wrong native HDR witness footprint");
+            std::vector<std::uint16_t> pixels(marker_bytes/sizeof(std::uint16_t));
+            std::ifstream raw(capture/fields[25],std::ios::binary);
+            require_transport(bool(raw.read(reinterpret_cast<char*>(pixels.data()),marker_bytes)),"cannot read captured native FP16 pixels");
+            for(unsigned y=0;y<kLukeOriginHeight;++y)for(unsigned x=0;x<kLukeOriginWidth;++x) {
+                const auto color=luke_origin_white(expected[captures],x)?0x5c00:0;
+                require_transport(pixels[(y*kLukeOriginWidth+x)*4]==color,"F8 HDR pixels differ from stamped native token");
+            }
+            ++captures;
+        }
+        require_transport(captures==expected.size(),"missing native HDR marker capture");
+        bridge_flight_logger().shutdown();
+        std::cout<<"RDR2 F8 native HDR: exact token, "<<marker_bytes<<" bytes per production, no color mirror PASS\n";
+    }
+    void verify(unsigned memory_trial=0){
+        const bool native_warmup=memory_trial==6;
+        if(native_warmup)oh=ow;
+        setup();
+        struct RestoreSelectedRender {
+            decltype(test_vulkan_selected_render) previous;
+            ~RestoreSelectedRender() { test_vulkan_selected_render = previous; }
+        } restore_render{std::exchange(test_vulkan_selected_render,
+            native_warmup ? nullptr : &selected_render_for_test)};
+        struct RestoreDiagnostics {
+            bool previous=diagnostic_ring_enabled.load();
+            ~RestoreDiagnostics(){diagnostic_ring_enabled.store(previous);}
+        } restore_diagnostics;
+        // The resize tests also cover retiring real color mirrors.
+        if(memory_trial&&!hdr&&!native_warmup)diagnostic_ring_enabled.store(true);
         if(depth_format==VK_FORMAT_D24_UNORM_S8_UINT)verify_d24_words();
+        if(native_warmup) {
+            test_rdr2_camera=&native_camera_for_test;
+            resize_output(768,768);
+            const auto cold_bytes=transport_bytes();
+            const auto cold_slots=hardware.device->slots.size();
+            for(unsigned serial=1;serial<=20;++serial)run(serial,false,false,false);
+            require_transport(transport_bytes()==cold_bytes&&hardware.device->slots.size()==cold_slots,
+                "unavailable RAGE camera grew the transport bank");
+            camera_available=true;
+            run(21,false,false,false);
+            require_transport(transport_bytes()==cold_bytes,
+                "first exact camera should qualify without recording guide copies");
+            // Occupy four provisional credits before the wrapper runs. The
+            // valid typed call must still run even when no new copy can begin.
+            std::vector<std::shared_ptr<Slot>> pending;
+            for(unsigned index=0;index<kRdr2ProvisionalSlots;++index) {
+                auto entry=slot(*hardware.device);
+                require_transport(bool(entry),"reserve provisional warmup witness");
+                entry->provisional_rdr2_capture=true;
+                ++entry->pending_callbacks;
+                pending.push_back(std::move(entry));
+            }
+            const auto pending_slots=hardware.device->slots.size(),pending_bytes=transport_bytes();
+            run(22,false,false,false);
+            require_transport(hardware.device->slots.size()==pending_slots&&transport_bytes()==pending_bytes,
+                "a fifth unproven camera capture allocated backing");
+            for(auto& entry:pending)--entry->pending_callbacks;
+            run(23);
+            run(24);
+            run(25);
+            require_transport(native_calls==25&&public_calls==25,"warmup skipped or duplicated an original evaluation");
+            const auto old_token=last_color_token;
+            camera_available=false;
+            run(26,false,false,false);
+            require_transport(prepared && !resolve_luke_guide_token(old_token,hardware.device->queue.Get(),
+                hardware.device->owner.Get()),"camera refusal exposed guides from the rejected epoch");
+            camera_available=true;
+            // The first exact camera after a miss must stamp immediately.
+            run(27);
+            run(28);
+            run(29);
+            // A different shape on the same device must qualify again.
+            resize_output(512,512);camera_available=false;
+            const auto resized_bytes=transport_bytes();
+            run(30,false,false,false);
+            require_transport(transport_bytes()==resized_bytes,"unqualified return resize allocated guide textures");
+            test_rdr2_camera=nullptr;
+            std::cout<<"RDR2 resize warmup: native pass-through, bounded provisional copies, exact camera, motion, depth, and marker PASS\n";
+        } else {
         // The regular transport may already own a completed matching RG16
         // slot (Indiana). Isolate its pool so the cold rollback is genuinely
         // false->true->false on a new production slot, for both game routes.
@@ -1189,6 +1468,79 @@ struct PublicGuideGpuProbe {
         hardware.device->slots.insert(hardware.device->slots.end(),previous_slots.begin(),previous_slots.end());
         run(1);run(2);run(3,true);run(3,false,true);run(4);run(5);
         require_transport(native_calls==5&&public_calls==7,"public transaction duplicated original calls or compacted actual production");
+        if(hdr) {
+            const bool capture_witness=depth_format==VK_FORMAT_D32_SFLOAT;
+            if(capture_witness)verify_marker_capture();
+            diagnostic_ring_enabled.store(true);run(capture_witness?8:6);
+            diagnostic_ring_enabled.store(false);run(capture_witness?9:7);
+            std::cout<<"RDR2 HDR marker: no mirror on native guide path, on-demand mirror for diagnostics, native marker resumes with exact guide tokens PASS\n";
+        } else if(memory_trial) {
+            // The earlier role probe keeps a diagnostic Slot reference for its
+            // own cleanup. Release that test-only owner now: it must not pin a
+            // completed large transport during the return-to-small assertion.
+            hardware.captured=std::make_shared<Slot>();
+            const auto cold_slots=hardware.device->slots.size(),cold_bytes=transport_bytes();
+            if(memory_trial==4) {
+                // Force a completed burst through the production allocator,
+                // then run real publications until its high-water backing is
+                // cold. No synthetic byte counter or separate pool model.
+                SlotShape burst_shape{};
+                for(unsigned role=0;role<role_count;++role)burst_shape[role]=&images[role].resource.Resource.ImageViewInfo;
+                std::vector<std::shared_ptr<Slot>> burst;
+                for(auto& entry:hardware.device->slots){++entry->pending_callbacks;burst.push_back(entry);}
+                for(unsigned n=0;n<6;++n) {
+                    auto entry=slot(*hardware.device,burst_shape);require_transport(bool(entry),"allocate bounded activation burst");
+                    for(unsigned role=0;role<role_count;++role)
+                        require_transport(surface(*hardware.device,entry->surfaces[role],*burst_shape[role],Role(role)),"actual activation burst backing");
+                    ++entry->pending_callbacks;burst.push_back(entry);
+                }
+                const auto burst_bytes=transport_bytes();
+                for(auto& entry:burst)--entry->pending_callbacks;
+                burst.clear();
+                for(unsigned serial=20;serial<150;++serial)run(serial);
+                const auto settled=transport_bytes();
+                std::cout<<"VULKAN_ACTIVATION_MEMORY cold_bytes="<<cold_bytes<<" burst_bytes="<<burst_bytes<<" settled_bytes="<<settled<<std::endl;
+                require_transport(burst_bytes>cold_bytes&&settled<=cold_bytes,
+                    "completed activation burst backing remains at its high-water allocation");
+            }
+            // Exercise the actual selector against each independent ownership
+            // boundary. A different requested shape cannot release these bytes.
+            if(memory_trial==3) {
+            auto protected_slot=prepared;
+            const auto old_image=protected_slot->surfaces[output].texture.Get();
+            auto different=protected_slot->surfaces[output].source;different.Width=768;different.Height=48;
+            SlotShape different_shape{};different_shape[output]=&different;
+            const auto retained=[&] {
+                auto other=slot(*hardware.device,different_shape);
+                require_transport(other&&other!=protected_slot&&protected_slot->surfaces[output].texture.Get()==old_image,
+                    "resize released native transport before its exact recording/readers retired");
+            };
+            ++protected_slot->pending_callbacks;retained();--protected_slot->pending_callbacks;
+            ++protected_slot->final_value;retained();--protected_slot->final_value;
+            ++protected_slot->d12_value;retained();--protected_slot->d12_value;
+            ++protected_slot->recording_leases;retained();--protected_slot->recording_leases;
+            protected_slot.reset();
+            }
+            resize_output(768,48);
+            for(unsigned serial=6;serial<=(memory_trial==1?11U:8U);++serial)run(serial);
+            const auto large_slots=hardware.device->slots.size(),large_bytes=transport_bytes();
+            // A completed incompatible first slot must not create a new full
+            // transport set on EVERY subsequent publication at the same size.
+            std::cout<<"VULKAN_RESIZE_GROWTH cold_slots="<<cold_slots<<" large_slots="<<large_slots
+                <<" cold_bytes="<<cold_bytes<<" large_bytes="<<large_bytes<<std::endl;
+            if(memory_trial==1)require_transport(large_slots<=cold_slots+2,"resize repeatedly allocated incompatible transport slots");
+            resize_output(512,32);
+            for(unsigned serial=12;serial<=14;++serial)run(serial);
+            const auto settled_bytes=transport_bytes();
+            std::cout<<"VULKAN_RESIZE_RETURN settled_bytes="<<settled_bytes<<std::endl;
+            for(const auto& entry:hardware.device->slots)if(entry!=hardware.captured)
+                require_transport(!entry->surfaces[output].texture||entry->surfaces[output].source.Width==512,
+                    "completed large output transport survives return to small resolution");
+            require_transport(settled_bytes<=cold_bytes,"resized transport memory did not return to cold small-resolution allocation");
+            std::cout<<"VULKAN_RESIZE_MEMORY cold_slots="<<cold_slots<<" large_slots="<<large_slots
+                <<" cold_bytes="<<cold_bytes<<" large_bytes="<<large_bytes<<" settled_bytes="<<settled_bytes<<" PASS\n";
+        }
+        }
         if(hardware.debug)for(UINT64 index=0;index<hardware.debug->GetNumStoredMessages();++index) {
             SIZE_T bytes{};hardware.debug->GetMessage(index,nullptr,&bytes);std::vector<unsigned char> storage(bytes);
             auto* message=reinterpret_cast<D3D12_MESSAGE*>(storage.data());
@@ -1204,6 +1556,7 @@ struct PublicGuideGpuProbe {
         configure(&family_create_original,&family_create1_original,&family_public_original,&family_release_original);
         for(const auto& slot:hardware.device->slots)if(slot!=hardware.captured){for(auto& surface:slot->surfaces)destroy_surface(*hardware.device,surface);
             destroy_surface(*hardware.device,slot->diagnostic_late_depth);destroy_surface(*hardware.device,slot->diagnostic_native_color);
+            destroy_surface(*hardware.device,slot->diagnostic_marker);destroy_marker_upload(*hardware.device,*slot);
             hardware.raw<PFN_vkDestroySemaphore>("vkDestroySemaphore")(hardware.native_device,slot->timeline,nullptr);slot->timeline={};}
         std::erase_if(hardware.device->slots,[&](const auto& slot){return slot!=hardware.captured;});prepared.reset();
         for(auto& image:images){hardware.raw<PFN_vkDestroyImageView>("vkDestroyImageView")(hardware.native_device,image.view,nullptr);
@@ -1213,7 +1566,7 @@ struct PublicGuideGpuProbe {
     }
 };
 }
-int run_buffer_transport_test(bool bootstrap) {
+int run_buffer_transport_test(bool bootstrap,unsigned memory_trial) {
     // A failed GPU proof retains resources until process exit instead of
     // destroying possibly submitted external resources or waiting forever.
     try {
@@ -1225,11 +1578,11 @@ int run_buffer_transport_test(bool bootstrap) {
             ~LoaderLifetime(){if(module)FreeLibrary(module);}
         } loader_lifetime;
         if(!loader_lifetime.module)throw TransportSkip("Vulkan loader unavailable");
-        verify_image_entry_contract();for(unsigned variant=0;variant<4;++variant) {
+        verify_image_entry_contract();for(unsigned variant=0;variant<(memory_trial?1U:4U);++variant) {
             const auto role=variant==1?color:variant==2?output:motion;
             auto* probe=new TransportProbe;probe->bootstrap=bootstrap;probe->capture_role=role;probe->rgba_motion=variant==3;
             probe->setup();probe->verify();if(bootstrap&&variant==0)for(auto format:{VK_FORMAT_D32_SFLOAT,VK_FORMAT_D24_UNORM_S8_UINT}) {
-                PublicGuideGpuProbe transaction(*probe,format);transaction.verify();
+                PublicGuideGpuProbe transaction(*probe,format,memory_trial==5);transaction.verify(memory_trial);
             }
             probe->cleanup();delete probe;
             std::cout<<"Native Vulkan exact GPU role="<<role<<" format="<<(variant==3?"RGBA16":role==motion?"RG16":"R11G11B10")

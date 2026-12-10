@@ -1,14 +1,13 @@
-OFXR-BRIDGE - RIFE VULKAN PER AMD RADEON
+OFXR-BRIDGE V962 - TEST RIFE RADEON
 
-Estrarre lo ZIP completo di OFXR-BRIDGE in una cartella scrivibile.
+Inviare ed estrarre questa ZIP completa. Non occorre un secondo installer.
 
 1. Chiudere il gioco e le altre tray OFXR, poi avviare OFXRBridgeTray.exe.
-2. Dal menu della tray aprire RIFE > Check RIFE... e avviare l'installazione
-   se il runtime manca. Per reinstallarlo usare RIFE > Reinstall RIFE...
+2. Dal menu della tray: RIFE -> Reinstall RIFE...
+   Se Check RIFE... propone gia' l'installazione, va bene anche quella finestra.
 3. Selezionare AMD Radeon - Vulkan (experimental), poi Install.
 4. Attendere il completamento nella finestra PowerShell e il risultato della tray.
-5. Ripetere Check RIFE... e verificare che il runtime Vulkan sia pronto.
-6. Selezionare RIFE in Frame generation e iniziare con Quality Medium e 2X.
+5. Selezionare RIFE come generatore; iniziare con modello 4.4, Medium e 2X.
 
 La destinazione e' automatica, per l'utente Windows corrente:
 %LOCALAPPDATA%\ofxr-bridge\RIFE\runtime
@@ -22,10 +21,13 @@ continua con immagini reali e RIFE riprende quando il profilo e' pronto.
 Dopo aver avviato una volta il gioco, RIFE -> Prepare Vulkan for found games...
 permette di prepararlo anche a gioco chiuso.
 
-Per segnalare un problema, attivare il log con F9, riprodurre il problema e
-chiudere il gioco. Aprire Open folder dal menu della tray e cercare il log in
-RuntimeLayer, nella sottocartella della build in uso. Indicare gioco, GPU,
-driver, qualita' e moltiplicatore. Se l'installazione fallisce, allegare anche
-il log indicato dalla tray.
+Per riportare il test: attivare F9 prima di RIFE, attendere la preparazione,
+annotare GPU/driver, gioco, qualita'/moltiplicatore, FPS reali/generati e output.
+Inviare i log Nobody o del gioco provato da:
+%LOCALAPPDATA%\ofxr-bridge\RuntimeLayer\v962
+In caso di installazione fallita, inviare anche il risultato/log indicato dalla
+tray, sotto %LOCALAPPDATA%\ofxr-bridge\RIFE\status. Non ripetere rinominando cartelle.
 
-Il supporto RIFE Vulkan per Radeon e' sperimentale.
+Questa build mantiene il pacing della V955 verificato su Nobody. La prova su
+Radeon serve a verificare installazione, compatibilita', immagini e prestazioni
+sulla GPU e sul driver del tester.

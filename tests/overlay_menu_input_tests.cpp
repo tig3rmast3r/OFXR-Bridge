@@ -35,6 +35,16 @@ LRESULT CALLBACK fixture_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
 }
 RECT desktop_rect(){RECT r{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};r.right=r.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);r.bottom=r.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);return r;}
 bool equal_rect(const RECT& a,const RECT& b){return EqualRect(&a,&b)!=FALSE;}
+RECT unrestricted_clip(){ClipCursor(nullptr);RECT r{};GetClipCursor(&r);return r;}
+RECT expected_window_clip(HWND w,const RECT& bounds){
+    RECT c{};GetClientRect(w,&c);
+    POINT tl{c.left,c.top},br{c.right,c.bottom};
+    ClientToScreen(w,&tl);ClientToScreen(w,&br);
+    RECT r{tl.x,tl.y,br.x,br.y},out{};
+    IntersectRect(&out,&r,&bounds);
+    return out;
+}
+void pump_messages(){MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}}
 std::vector<RAWINPUTDEVICE> registrations() {
     UINT count{};GetRegisteredRawInputDevices(nullptr,&count,sizeof(RAWINPUTDEVICE));
     std::vector<RAWINPUTDEVICE> devices(count);
@@ -135,6 +145,7 @@ void cursor_and_mask() {
     require(!buffered.offsets.contains(0x300000),"PEEK cannot create ownership in real device state");
 }
 void controller_and_imgui() {
+    const RECT unrestricted=unrestricted_clip();
     Window window;
     DirectDevices direct(window.hwnd);
     auto original=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
@@ -188,10 +199,12 @@ void controller_and_imgui() {
         require(ordered_buttons>=2,"ordered event queue preserves press and release between XR frames");
         POINT stable{},after{};GetCursorPos(&stable);require(SetCursorPos(stable.x+35,stable.y+30)!=FALSE,"game recenter reports success");GetCursorPos(&after);
         require(stable.x==after.x&&stable.y==after.y,"game recenter cannot move menu pointer or stable game cursor");
-        RECT desktop=desktop_rect(),actual{};GetClipCursor(&actual);require(equal_rect(actual,desktop),"menu releases cursor confinement");
+        RECT desktop=desktop_rect(),actual{};GetClipCursor(&actual);
+        const RECT confined=expected_window_clip(window.hwnd,unrestricted);
+        require(equal_rect(actual,confined),"menu confines desktop pointer to game window client rect");
         RECT requested{std::max(desktop.left,stable.x-100),std::max(desktop.top,stable.y-100),
             std::min(desktop.right,stable.x+100),std::min(desktop.bottom,stable.y+100)};ClipCursor(&requested);GetClipCursor(&actual);
-        require(equal_rect(actual,desktop),"game clip request deferred while menu open");
+        require(equal_rect(actual,confined),"game clip request deferred while menu open");
         SetCapture(window.hwnd);require(GetCapture()==window.hwnd,"game capture request cannot replace temporary menu capture");
         RAWINPUTDEVICE remove{1,2,RIDEV_REMOVE,nullptr};require(RegisterRawInputDevices(&remove,1,sizeof(remove))!=FALSE,"game raw removal accepted while menu open");
         require(registered_usage(2,window.hwnd),"deferred raw removal keeps menu delivery alive");
@@ -240,7 +253,7 @@ void controller_and_imgui() {
         {
             Window other_window;
             require(!input.poll().open,"actual foreground switch closes menu");GetClipCursor(&actual);
-            require(equal_rect(actual,desktop),"actual focus loss releases saved game clip instead of trapping cursor in other window");
+            require(equal_rect(actual,unrestricted),"actual focus loss releases saved game clip instead of trapping cursor in other window");
         }
     }
     require(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC))==original,"last controller restores the surviving game WndProc");
@@ -351,8 +364,131 @@ void repeated_input_lifecycle() {
     }
     require(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC))==original,"repeated controller lifecycle restores original WndProc");
 }
+WNDPROC external_mod_next{};
+unsigned external_mod_seen{};
+bool external_mod_swallow_app{};
+LRESULT CALLBACK external_mod_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    ++external_mod_seen;
+    if(external_mod_swallow_app&&msg>=WM_APP&&msg<0xC000)return 0;
+    return external_mod_next?CallWindowProcW(external_mod_next,hwnd,msg,wp,lp):DefWindowProcW(hwnd,msg,wp,lp);
+}
+void reframework_wndproc_recovery() {
+    Window window;
+    auto original=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
+    {
+        xrfg::OverlayMenuInput input;
+        require(!input.poll().open,"reframework fixture starts closed");
+        // Case 1: REFramework resets WindowsMessageHook, evicting OFXR from GWLP_WNDPROC.
+        external_mod_next=original;external_mod_seen=0;external_mod_swallow_app=true;
+        SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(external_mod_proc));
+        const auto after_evict=input.poll();
+        require((after_evict.diagnostic_flags&(1ULL<<16))!=0,"poll detects eviction and re-attaches WndProc");
+        const unsigned mod_before=external_mod_seen,game_before=game_key_down;
+        SendMessageW(window.hwnd,WM_KEYDOWN,'A',0);SendMessageW(window.hwnd,WM_KEYUP,'A',0);
+        require(external_mod_seen>mod_before&&game_key_down==game_before+1,"closed menu forwards through both external mod and game after eviction");
+        SendMessageW(window.hwnd,WM_KEYDOWN,VK_F10,0);SendMessageW(window.hwnd,WM_KEYUP,VK_F10,0);
+        require(input.poll().open,"F10 opens menu after WndProc eviction");
+        input.close();require(!input.poll().open,"close after eviction recovery");
+        // Case 2: External mod hooks on top of OFXR (chaining back into OFXR) and swallows WM_APP.
+        external_mod_next=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window.hwnd,GWLP_WNDPROC));
+        SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(external_mod_proc));
+        input.poll();
+        const unsigned mod_chain_before=external_mod_seen,game_chain_before=game_key_down;
+        SendMessageW(window.hwnd,WM_KEYDOWN,'B',0);SendMessageW(window.hwnd,WM_KEYUP,'B',0);
+        require(external_mod_seen>mod_chain_before&&game_key_down==game_chain_before+1,"re-attaching over chaining mod avoids recursion and reaches both mod and game");
+        require(input.set_open(true)&&input.poll().open,"menu opens even when downstream mod would swallow WM_APP");
+        input.close();require(!input.poll().open,"menu closes cleanly over chaining mod");
+    }
+    external_mod_swallow_app=false;
+    SetWindowLongPtrW(window.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(original));
+}
+void gameplay_cursor_confinement() {
+    const RECT unrestricted=unrestricted_clip();
+    Window window;
+    {
+        xrfg::OverlayMenuInput input;
+        require(!input.poll().open,"gameplay confinement fixture starts closed");
+        const RECT client=expected_window_clip(window.hwnd,unrestricted);
+        RECT actual{};GetClipCursor(&actual);
+        require(equal_rect(actual,unrestricted),"cursor starts unrestricted when gameplay confinement is off");
+
+        input.set_confine_cursor(true);
+        input.poll();
+        GetClipCursor(&actual);
+        require(equal_rect(actual,client),"enabling gameplay confinement immediately confines cursor to game window");
+
+        // Game trying to unlock the cursor stays confined to the game window.
+        require(ClipCursor(nullptr)!=FALSE,"game ClipCursor(nullptr) still reports success");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,client),"game ClipCursor(nullptr) cannot release pointer outside game window");
+
+        // Tighter game sub-rect inside client area is preserved; oversized rect clamps to client area.
+        RECT inner{client.left+40,client.top+30,client.right-40,client.bottom-30};
+        require(ClipCursor(&inner)!=FALSE,"game sub-rect clip accepted");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,inner),"tighter game sub-rect inside game window is respected");
+        RECT oversized{unrestricted.left,unrestricted.top,unrestricted.right,unrestricted.bottom};
+        require(ClipCursor(&oversized)!=FALSE,"oversized game clip accepted");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,client),"oversized game clip clamps to game window client rect");
+
+        // Moving the game window updates the confinement rectangle.
+        MoveWindow(window.hwnd,160,200,512,384,FALSE);
+        pump_messages();
+        const RECT moved=expected_window_clip(window.hwnd,unrestricted);
+        GetClipCursor(&actual);
+        require(equal_rect(actual,moved),"moving game window refreshes cursor confinement rect");
+
+        // Opening and closing the menu while gameplay confinement is enabled keeps confinement active,
+        // and disabling confinement inside the menu cleanly releases to the game's last intent on close.
+        require(ClipCursor(nullptr)!=FALSE,"reset game intent to unlocked");
+        require(input.set_open(true)&&input.poll().open,"menu opens while gameplay confinement is active");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,moved),"menu stays confined to moved game window");
+        input.close();
+        require(!input.poll().open,"menu closes back to gameplay confinement");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,moved),"closing menu keeps gameplay confinement active");
+
+        require(input.set_open(true)&&input.poll().open,"menu reopens");
+        input.set_confine_cursor(false);
+        input.close();
+        require(!input.poll().open,"menu closes after disabling gameplay confinement");
+        GetClipCursor(&actual);
+        require(equal_rect(actual,unrestricted),"disabling gameplay confinement in menu releases cursor on close instead of trapping OFXR rect");
+
+        // Re-enable and verify VR dashboard (session focus loss) and OS Alt+Tab release immediately.
+        input.set_confine_cursor(true);
+        input.poll();
+        GetClipCursor(&actual);
+        require(equal_rect(actual,moved),"re-enabling gameplay confinement re-clips to game window");
+        input.set_session_focused(false);
+        GetClipCursor(&actual);
+        require(equal_rect(actual,unrestricted),"VR dashboard / OpenXR focus loss immediately releases confinement");
+        input.set_session_focused(true);
+        input.poll();
+        GetClipCursor(&actual);
+        require(equal_rect(actual,moved),"regaining OpenXR focus re-engages gameplay confinement");
+        {
+            Window other_window;
+            pump_messages();
+            input.poll();
+            GetClipCursor(&actual);
+            require(equal_rect(actual,unrestricted),"OS focus loss releases gameplay confinement");
+        }
+    }
+    RECT after{};GetClipCursor(&after);
+    require(equal_rect(after,unrestricted),"session destruction releases gameplay confinement");
+
+    // Verify autonomous_control INI round-trip for confine_cursor.
+    xrfg::autonomous::Settings s{};
+    require(!s.confine_cursor,"confine_cursor defaults to false");
+    s.confine_cursor=true;
+    const auto parsed=xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(s));
+    require(parsed.confine_cursor,"confine_cursor round-trips through profile serialization");
+}
 }
 int main(){
     const auto root=std::filesystem::temp_directory_path()/(L"ofxr-keybind-input-"+std::to_wstring(GetCurrentProcessId()));
     SetEnvironmentVariableW(L"OFXR_BRIDGE_PROFILE_DIR",root.c_str());
-    try{cursor_and_mask();controller_and_imgui();repeated_input_lifecycle();std::cout<<"Overlay menu input "<<checks<<" checks passed\n";return 0;}catch(const std::exception& e){std::cerr<<"Overlay menu input failure: "<<e.what()<<"\n";return 1;}}
+    try{cursor_and_mask();controller_and_imgui();repeated_input_lifecycle();reframework_wndproc_recovery();gameplay_cursor_confinement();std::cout<<"Overlay menu input "<<checks<<" checks passed\n";return 0;}catch(const std::exception& e){std::cerr<<"Overlay menu input failure: "<<e.what()<<"\n";return 1;}}

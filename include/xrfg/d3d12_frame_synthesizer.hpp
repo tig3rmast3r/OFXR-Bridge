@@ -70,7 +70,7 @@ struct D3D12SynthesisInputs {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         std::uint64_t value{};
     };
-    std::array<Dependency,3> dependencies{}; // A, B (pairs only), XR acquire
+    std::array<Dependency,4> dependencies{}; // A, B, binding acquire, interop reuse
     bool captured{};
     [[nodiscard]] bool ready() const noexcept {
         if (!captured || !dependencies[0].fence || !dependencies[0].value) return false;
@@ -107,6 +107,7 @@ struct D3D12FrameSynthesisTicket {
     // frame - a native DLSS FG pair NGX skipped - so its synthetics show B's
     // camera and go to the runtime with B's pose.
     bool synthetics_in_target_camera{};
+    bool aer_streamed{}; // split AER synthetic receipt may precede current output
     bool aer_retimed{}; // accepted AER output transaction, distinct from provider bypass
     bool held_capture{}; // repeated history sample; valid unchanged peer in AER
     bool used_game_motion{}; // this submitted consumer transaction used exact game guides
@@ -191,6 +192,7 @@ struct D3D12NvidiaOpticalFlowOptions {
     bool ofr{}; // AER reconstruction, using the ordinary optical-flow outputs
     bool ofr_swap{}; // newer logical eye: right by default, left when swapped
     bool rife_async{}; // dedicated producer/consumer queues only; owned FIFO work
+    bool retain_native_outputs{}; // keep DLSS-G output textures warm across Auto multiplier steps
 };
 
 // The fraction submit_pair actually generates at for the one it is given:
@@ -229,6 +231,9 @@ void set_hybrid_depth_search(bool enabled) noexcept;
 // mask. Off by default; off, none of its passes run.
 void set_hybrid_hud_fix(bool enabled) noexcept;
 [[nodiscard]] bool hybrid_hud_fix_enabled() noexcept;
+void set_hybrid_hud_tuning(int strength, int margin) noexcept;
+[[nodiscard]] int hybrid_hud_strength() noexcept;
+[[nodiscard]] int hybrid_hud_margin() noexcept;
 
 struct D3D12ExtraSynthetic {
     std::uint32_t destination_index{};
@@ -264,7 +269,9 @@ public:
         D3D12FrameGenerationMode generation_mode =
             D3D12FrameGenerationMode::ofxr,
         bool allow_luke_guide_device_alias = false,
-        bool defer_flow_resources = false) noexcept;
+        // Keep this engine's GPU waits off sibling projection engines.
+        bool defer_flow_resources = false,
+        bool isolated_submission_queue = false) noexcept;
 
     // Bit-exact transport of one immutable history capture. This does not
     // seed or dispatch any temporal/optical-flow backend. The history lease is
@@ -322,7 +329,24 @@ public:
         D3D12PresentationTransform presentation_transform = {},
         std::optional<D3D12ExtraSynthetic> extra_synthetic = std::nullopt,
         bool allow_synthetic_camera = false,
-        unsigned ofr_fresh_mask = 3) noexcept;
+        unsigned ofr_fresh_mask = 3,
+        // Caller guarantees this current output is not presented. Only raw
+        // single-fresh-eye AER may omit its write; all ownership stays valid.
+        bool current_output_unused = false,
+        bool split_aer_first = false,
+        // Signal S on the existing fence before the immediately queued B copy.
+        // Ordinary Independent optical 2X only; all reuse still waits for B.
+        // Guided 3X may also defer later synthetic draws into the existing
+        // B-copy list. In that opt-in case synthetic_fence_value is S1 only;
+        // fence_value still owns S2/B, input retirement and work-slot reuse.
+        // Flush each eye's tail after every S1 stage of the source is queued.
+        bool separate_synthetic_ready = false,
+        // Same-queue FidelityFX overlap uses only existing, retired work slots
+        // and free destinations, as in 0.2. No additional frame is admitted.
+        bool allow_queued_fidelity_pair = false,
+        // Hybrid 3X only: acquire S2 before flushing its deferred writes,
+        // not before submitting S1. S1 reuse tracks its exact fence.
+        bool defer_extra_reuse = false) noexcept;
 
     // Executes the current output's copy, which submit_pair records but
     // deliberately leaves unsubmitted. The synthetic frame is handed to the
@@ -342,6 +366,16 @@ public:
     // so the wait would park the consumer for a whole display period.
     [[nodiscard]] HRESULT flush_current_copy(
         ID3D12CommandQueue* consumer_queue = nullptr) noexcept;
+    // Queue a GPU-side wait on another synthesizer's fence before flushing a
+    // deferred tail, so Eye 0's S2/B tail cannot preempt Eye 1's S1 on isolated
+    // per-eye queues. Same-fence waits and empty tails are no-ops.
+    [[nodiscard]] HRESULT wait_submission_fence(
+        ID3D12Fence* peer_fence,
+        std::uint64_t peer_value) noexcept;
+    // Discard unsubmitted writes after a deferred acquisition failure, signal
+    // retirement after S1, and disable this engine. Never publish its S2/B.
+    [[nodiscard]] HRESULT discard_current_copy() noexcept;
+
 
     // Relinquishes the retained rolling source against its last GPU-use fence.
     // This is nonblocking and is required before history invalidation.
@@ -370,8 +404,14 @@ public:
     [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> submission_fence(
         const D3D12FrameSynthesisTicket& ticket) noexcept;
 
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Fence> pending_submission_fence(
+        std::uint64_t* value) const noexcept;
+
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept;
+    // Register an additional output without replacing the temporal history.
+    // The caller serializes registration with synthesis and owns the output.
+    [[nodiscard]] HRESULT append_synthetic_destination(ID3D12Resource* image) noexcept;
     // Caller excludes presenter use and new history captures. Keeps XR destinations.
     [[nodiscard]] HRESULT reconfigure(D3D12OpticalFlowBackend backend,
         D3D12NvidiaOpticalFlowOptions options,

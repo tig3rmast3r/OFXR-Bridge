@@ -71,7 +71,6 @@
 - [new] CPU usage meter.
 - [new] Individual game profile selection.
 - [new] Added Red Dead Redemption 2 compatibility.
-- [new] 2 Pass Neural Rendering
 - [changed] Improved benchmarks.
 - [fix] GTA V Enhanced now works correctly.
 - [fix] Improved OSR visuals and compatibility in almost all games.
@@ -81,6 +80,26 @@
 - [fix] Fixed vector-based frame generation in MSFS 2024 with foveated rendering.
 - [fix] Several other minor fixes.
 
+## Nightly V984 (2026/11/12)
+
+- [fix] 3X and 4X frame generation now activate on compatible native OpenXR sessions, including VDXR and Pimax OpenXR.
+- [fix] Compatible Luke Ross OSR/AFW sessions publish every generated frame at 3X and 4X.
+- [fix] Pimax OpenXR delivery no longer queues ready generated frames behind later game rendering.
+- [fix] Small DLSS output-alignment differences no longer reject otherwise matching packed stereo guides.
+- [fix] `status.json` reports the effective frame-generation multiplier, including OSR and fallback.
+
+## Nightly V985 (2026/11/12)
+
+- [fix] RIFE installation retries temporary file locks and provides clearer diagnostics when another program prevents activation.
+
+## Nightly V986 (2026/11/13)
+
+- [fix] Reduced output-buffer VRAM use for native OpenXR OFXR/Hybrid 3X and 4X, including Pimax OpenXR and VDXR, while retaining batch overlap and the existing pacing rules. SteamVR keeps its existing allocation path.
+
+## Nightly V987 (2026/11/13)
+
+- [fix] Neural Rendering accepts padded DLSS output textures, including DetNoir with UEVR.
+
 ## V 0.4.0 (2026/12/01)
 
 - [new] Added support for Pimax OpenXR.
@@ -89,10 +108,25 @@
 - [new] AMD Radeon players can use Hybrid and FSR 3.1 frame generation through OptiScaler in compatible games. RIFE also has experimental Radeon support.
 - [new] Added 4X AER frame generation for smoother motion in supported alternate-eye games.
 - [new] Selected Luke Ross games can now match the headset resolution in SteamVR. This option is experimental.
-- [changed] Unified frame pacing adjusts automatically for smoother play, lower latency and better performance.
-- [changed] Hybrid frame generation runs faster at 3X and 4X, with less ghosting in fast motion and cleaner HUD detail.
+- [changed] Unified frame pacing adjusts automatically for smoother play and lower latency.
+- [changed] Hybrid frame generation shows less ghosting in fast motion and runs faster at 3X and 4X.
 - [changed] 3X and 4X frame generation use less video memory on supported setups.
 - [changed] Simplified frame generation settings and made the in-headset status labels clearer.
 - [fix] Fixed DLSS-G with ReShade in Microsoft Flight Simulator 2024 and made Neural Rendering more reliable when ReShade is active.
 - [fix] Fixed cases where 3X or 4X frame generation would not activate on VDXR.
-- [fix] Restored the F10 menu in REFramework games and fixed a black screen in RE4 VR on VDXR.
+
+## V 0.5.0 (2026/12/10)
+
+- [new] Built-in Fixed and eye-tracked **Foveated rendering** with **Foveated DLSS** and **Foveated Neural Rendering** (cutting DLSS 5 GPU cost by ~65–75%)—usable with any frame generator or with frame generation off.
+- [new] **DLSS 5 Neural Rendering now works in non-DLSS OpenXR games** via the new default **Post-tonemap** stage, with VR-ready **Side by side / Wipe** compare, optional custom Pass 2 settings for `2x NR`, and **HDR exposure** controls.
+- [new] **Auto** adaptive frame-generation multiplier for Independent pacing.
+- [new] **Pacing Priority** (**Low Latency** or **Smooth CPU**) to reduce CPU stutters in multi-threaded games such as MSFS 2024.
+- [new] **HUD fix** strength and edge margin controls for sharper cockpit and daylight HUDs (such as Star Citizen and DCS).
+- [new] **Stock REFramework AFR** full OSR reconstruction support.
+- [new] **Fovea-only DLSS support in Hybrid** for Quad-View / foveated-inset DLSS setups, seamlessly falling back to OpticalFlow around the edges.
+- [new] **Mouse lock to game window** automatically keeps the cursor inside the game while using the F10 menu, with an optional toggle under **Overlay** for gameplay as well.
+- [new] 10-bit and 16-bit HDR OpenXR swapchain support, plus restored 32-bit OpenXR and Vulkan layer support.
+- [changed] **Hybrid** is now the recommended default frame generator (with automatic OpticalFlow fallback and an orange fallback overlay indicator), OpticalFlow defaults to **FidelityFX** at **25%** flow resolution, and `status.json` export is enabled by default.
+- [changed] Clearer **AER Frame Gen** modes (**Stereo only (1X FPS)** and **Stereo + 2X FPS**), active multiplier and per-eye OpenXR resolution shown in the overlay, and UEVR setup warnings in the overlay and tray.
+- [changed] Lower VRAM usage across D3D12, D3D11, Vulkan, OSR, Neural Rendering, and Foveated rendering, with automatic memory release when features are disabled.
+- [fix] Numerous stability, pacing, D3D11/Vulkan, UEVR, Luke Ross, and Neural Rendering fixes (late GPU fence recovery, SteamVR/OpenComposite startup, canted-lens alignment, per-eye guide tracking, and INI persistence).

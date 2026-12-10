@@ -1,6 +1,8 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <array>
+#include <optional>
 
 namespace xrfg {
 // OSR (OFXR Stereo Reconstruction), full reconstruction: OFXR renders the peer
@@ -78,6 +80,12 @@ constexpr std::uint32_t kOsrFullMaxRun = 256;
 // carried a ghost strip on one side, flipping with the eye.
 constexpr float kOsrFullDepthAlignX = 0.36F;
 constexpr float kOsrFullDepthAlignY = 0.0F;
+inline std::array<float,2> osr_full_depth_dejitter(
+    std::array<float,2> window_fraction,std::array<float,2> jitter,
+    const std::optional<std::array<float,2>>& native_alignment={}) noexcept {
+    const auto alignment=native_alignment.value_or(std::array<float,2>{kOsrFullDepthAlignX,kOsrFullDepthAlignY});
+    return {-window_fraction[0]+alignment[0]-jitter[0],-window_fraction[1]+alignment[1]-jitter[1]};
+}
 // A 3x3 depth-texel neighbourhood whose nearest depth exceeds its farthest by
 // this ratio holds a silhouette or thin geometry; there the destination eye's
 // own previous frame, motion compensated, replaces the warped source when it
@@ -168,6 +176,18 @@ inline bool osr_full_history_usable(int effective_mode, std::uint64_t publicatio
     return publication - history_publication <= max_age;
 }
 
+// Full OSR owns colour/depth/camera for each accepted eye. A short missing
+// native production does not invalidate that exact receipt. The pinned AFW
+// provider still requires contiguous A/B/A and must keep its separate prime.
+inline bool osr_full_owned_history_usable(int requested, OsrFullFrameIdentity current,
+    OsrFullFrameIdentity stored, OsrFullFrameIdentity accepted,
+    bool current_camera_valid, bool reset) noexcept {
+    if(reset || !current_camera_valid || !current.stream || !current.epoch ||
+        !stored.stream || !stored.epoch || stored.stream!=accepted.stream ||
+        stored.epoch!=accepted.epoch) return false;
+    return osr_full_history_usable(requested,current.publication,stored.publication,accepted.publication);
+}
+
 // Flags handed to the shaders (OsrFullConstants::flags).
 constexpr std::uint32_t kOsrFullFlagDebug = 1u;
 constexpr std::uint32_t kOsrFullFlagHistory = 2u;
@@ -186,6 +206,10 @@ constexpr std::uint32_t kOsrFullFlagLockedFollows = 64u;
 // which the head turns away from: taken from the previous frame it lagged the
 // head and ghosted (Dead Island 2, 2026-11-02; the UEVR fork, on V766, did not).
 constexpr std::uint32_t kOsrFullFlagWarpKeepsAttached = 128u;
+constexpr std::uint32_t kOsrFullFlagColorAlignedN1 = 262144u;
+constexpr std::uint32_t kOsrFullFlagSubpixelEyeDetail = 524288u;
+constexpr std::uint32_t kOsrFullFlagPreferCurrentMovingSurface = 1048576u;
+constexpr std::uint32_t kOsrFullFlagFoveated = 2097152u;
 
 inline std::uint32_t osr_full_flags(bool debug, bool history, bool history_first = true) noexcept {
     return (debug ? kOsrFullFlagDebug : 0u) | (history ? kOsrFullFlagHistory : 0u) |

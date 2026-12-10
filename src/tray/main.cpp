@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,11 +43,12 @@ constexpr wchar_t kWindowClass[] = L"OFXRBridgeTrayWindow";
 #define XRFG_STRING(x) XRFG_STRING_IMPL(x)
 #define XRFG_WIDE_IMPL(x) L##x
 #define XRFG_WIDE(x) XRFG_WIDE_IMPL(x)
-constexpr wchar_t kApplicationName[] = L"OFXR-BRIDGE 0.3.3 (v" XRFG_WIDE(XRFG_STRING(XRFG_IMPLEMENTATION_VERSION)) L")";
+constexpr wchar_t kApplicationName[] = L"OFXR-BRIDGE 0.5.0 (v" XRFG_WIDE(XRFG_STRING(XRFG_IMPLEMENTATION_VERSION)) L")";
 constexpr wchar_t kCleanupArgument[] = L"--cleanup-manual-arm";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT_PTR kTrayId = 1;
 constexpr UINT_PTR kBenchmarkTimer = 558;
+constexpr UINT_PTR kStatusTimer = 559;
 constexpr UINT_PTR kRifeSetupTimer = 837;
 constexpr int kPauseHotkeyId = 1;
 constexpr UINT kArmPollMilliseconds = 250;
@@ -68,7 +70,6 @@ enum MenuCommand : UINT {
     precompile_rife = 113,
     steamvr_queue_separate = 93,
     steamvr_queue_shared = 94,
-    toggle_benchmark_mode = 96,
     pacing_auto = 97,
     pacing_vdxr = 110,
     pacing_steamvr = 111,
@@ -92,6 +93,11 @@ struct AppState {
     // The Vulkan layer's manifest, registered beside the OpenXR one while
     // Vulkan support is on; empty otherwise.
     std::filesystem::path armed_vulkan_manifest;
+    // Companion Foveated DLSS layer manifest and retry state when staging or
+    // registration hits a transient lock during arming.
+    std::filesystem::path armed_foveated_manifest;
+    bool foveated_arm_retry_pending{};
+    unsigned foveated_arm_retry_attempts{};
     xrfg::implicit_layer::RegistryScope armed_scope{
         xrfg::implicit_layer::RegistryScope::current_user};
     HANDLE arm_signal{};
@@ -108,6 +114,7 @@ struct AppState {
     UINT taskbar_created_message{};
     bool armed{};
     bool status_export_active{};
+    xrfg::standalone::StatusSchedule status_schedule;
     std::wstring crash_debug_status;
     struct RifeOperation {
         HANDLE process{};
@@ -210,9 +217,22 @@ void load_settings(AppState& state) {
     state.settings = xrfg::standalone::parse_settings(text.str());
 }
 
-void save_settings(const AppState& state) {
-    static_cast<void>(xrfg::autonomous::write_configuration_sections(
-        state.settings_path, xrfg::standalone::serialize_settings(state.settings)));
+bool write_tray_settings(AppState& state, const xrfg::standalone::LauncherSettings& candidate) {
+    auto persisted = candidate;
+    persisted.desktop_font_scale = std::clamp(
+        static_cast<int>(GetPrivateProfileIntW(L"tray", L"desktop_font_scale",
+            persisted.desktop_font_scale, state.settings_path.c_str())),
+        85, 150);
+    if (!xrfg::autonomous::write_configuration_sections(
+            state.settings_path, xrfg::standalone::serialize_settings(persisted))) {
+        return false;
+    }
+    state.settings.desktop_font_scale = persisted.desktop_font_scale;
+    return true;
+}
+
+void save_settings(AppState& state) {
+    static_cast<void>(write_tray_settings(state, state.settings));
 }
 
 void show_error(HWND owner, const std::wstring& error) {
@@ -272,6 +292,12 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     return write_text_atomic(destination, configuration, error);
 }
 
+[[nodiscard]] bool stage_foveated_layer_files(
+    const AppState& state,
+    const std::filesystem::path& main_manifest,
+    std::filesystem::path* out_manifest,
+    std::wstring* error_out);
+
 // `x86_manifest` comes back set when the package carries the 32-bit layer
 // (0.2 V576) and it was prepared; its failure is logged, never the arm's.
 [[nodiscard]] bool prepare_runtime_layer(
@@ -279,9 +305,11 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     std::filesystem::path* manifest,
     std::filesystem::path* vulkan_manifest,
     std::filesystem::path* x86_manifest,
+    std::filesystem::path* foveated_manifest,
     std::wstring* error) {
     if (vulkan_manifest) vulkan_manifest->clear();
     if (x86_manifest) x86_manifest->clear();
+    if (foveated_manifest) foveated_manifest->clear();
     try {
         const auto source_dll = state.executable_directory / L"ofxr" /
             L"XR_APILAYER_XRFrameBridge_diagnostic.dll";
@@ -398,6 +426,16 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                 *x86_manifest = generated_x86_manifest;
             }
         }
+        // Companion Foveated DLSS OpenXR layer: always armed alongside OFXR-Bridge
+        // as a zero-overhead passthrough when disabled.
+        if (foveated_manifest) {
+            std::filesystem::path staged_foveated_manifest;
+            std::wstring fov_error;
+            if (stage_foveated_layer_files(
+                    state, generated_manifest, &staged_foveated_manifest, &fov_error)) {
+                *foveated_manifest = std::move(staged_foveated_manifest);
+            }
+        }
         return true;
     } catch (...) {
         if (error) *error = L"Unable to prepare the manual OpenXR layer.";
@@ -425,6 +463,92 @@ void register_x86_manifest(
     std::wstring ignored;
     static_cast<void>(xrfg::implicit_layer::retire_manifest(
         x86_manifest, scope, &ignored, state.registry_subkey));
+}
+
+[[nodiscard]] bool stage_foveated_layer_files(
+    const AppState& state,
+    const std::filesystem::path& main_manifest,
+    std::filesystem::path* out_manifest,
+    std::wstring* error_out) {
+    if (out_manifest) out_manifest->clear();
+    const auto source_foveated_dll = state.executable_directory / L"ofxr" /
+        xrfg::implicit_layer::kFoveatedLayerDllName;
+    if (!std::filesystem::is_regular_file(source_foveated_dll)) {
+        log_lifecycle(state.local_directory, L"foveated-layer",
+            L"Bundled foveated layer is missing: " + source_foveated_dll.wstring());
+        return true;
+    }
+    const auto runtime_foveated_dll =
+        main_manifest.parent_path() / xrfg::implicit_layer::kFoveatedLayerDllName;
+    const auto generated_foveated_manifest =
+        xrfg::implicit_layer::foveated_manifest_for(main_manifest);
+    if (generated_foveated_manifest.empty()) {
+        if (error_out) *error_out = L"Unable to derive foveated manifest path.";
+        log_lifecycle(state.local_directory, L"foveated-layer",
+            L"Unable to derive foveated manifest path.");
+        return false;
+    }
+    std::wstring fov_error;
+    if (!xrfg::standalone::install_runtime_layer_dll(source_foveated_dll, runtime_foveated_dll)) {
+        const auto detail = last_error_message(L"Installing the foveated layer");
+        log_lifecycle(state.local_directory, L"foveated-layer", detail);
+        if (error_out) *error_out = detail;
+        return false;
+    }
+    if (!write_text_atomic(generated_foveated_manifest,
+            xrfg::standalone::build_foveated_layer_manifest(
+                runtime_foveated_dll, kImplementationVersion),
+            &fov_error)) {
+        log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+        if (error_out) *error_out = fov_error;
+        return false;
+    }
+    if (out_manifest) *out_manifest = generated_foveated_manifest;
+    return true;
+}
+
+[[nodiscard]] bool register_foveated_manifest(
+    const AppState& state,
+    const std::filesystem::path& foveated_manifest,
+    xrfg::implicit_layer::RegistryScope scope,
+    std::wstring* error_out = nullptr) {
+    if (foveated_manifest.empty()) return false;
+    std::wstring fov_error;
+    if (xrfg::implicit_layer::register_manifest(
+            foveated_manifest, scope, &fov_error, state.registry_subkey)) {
+        log_lifecycle(state.local_directory, L"foveated-layer");
+        return true;
+    }
+    log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
+    if (error_out) *error_out = fov_error;
+    std::wstring ignored;
+    static_cast<void>(xrfg::implicit_layer::retire_manifest(
+        foveated_manifest, scope, &ignored, state.registry_subkey));
+    return false;
+}
+
+[[nodiscard]] bool stage_and_register_foveated_layer(
+    AppState& state,
+    const std::filesystem::path& main_manifest,
+    xrfg::implicit_layer::RegistryScope scope,
+    std::wstring* error_out) {
+    std::filesystem::path generated_foveated_manifest;
+    if (!stage_foveated_layer_files(state, main_manifest, &generated_foveated_manifest, error_out)) {
+        return false;
+    }
+    if (generated_foveated_manifest.empty()) {
+        state.armed_foveated_manifest.clear();
+        state.foveated_arm_retry_pending = false;
+        state.foveated_arm_retry_attempts = 0;
+        return true;
+    }
+    if (!register_foveated_manifest(state, generated_foveated_manifest, scope, error_out)) {
+        return false;
+    }
+    state.armed_foveated_manifest = generated_foveated_manifest;
+    state.foveated_arm_retry_pending = false;
+    state.foveated_arm_retry_attempts = 0;
+    return true;
 }
 
 [[nodiscard]] bool spawn_cleanup_helper(
@@ -518,6 +642,19 @@ void register_x86_manifest(
                 *error += xrfg::implicit_layer::registry_scope_name(scope);
                 *error += L" (32-bit): ";
                 *error += x86_detail;
+            }
+        }
+        // Companion Foveated DLSS layer's registrations, in the OpenXR key.
+        std::wstring fov_detail;
+        if (!xrfg::implicit_layer::cleanup_owned_registrations(
+                state.local_directory, scope, &fov_detail, state.registry_subkey,
+                xrfg::implicit_layer::kFoveatedManifestPrefix)) {
+            success = false;
+            if (error) {
+                if (!error->empty()) *error += L"\r\n";
+                *error += xrfg::implicit_layer::registry_scope_name(scope);
+                *error += L" (Foveated): ";
+                *error += fov_detail;
             }
         }
     }
@@ -633,6 +770,9 @@ void close_pause_signal(AppState& state) {
     state.armed = false;
     state.armed_manifest.clear();
     state.armed_vulkan_manifest.clear();
+    state.armed_foveated_manifest.clear();
+    state.foveated_arm_retry_pending = false;
+    state.foveated_arm_retry_attempts = 0;
     state.armed_scope = xrfg::implicit_layer::RegistryScope::current_user;
     refresh_tray_icon(state);
     return true;
@@ -649,8 +789,9 @@ void close_pause_signal(AppState& state) {
     std::filesystem::path manifest;
     std::filesystem::path vulkan_manifest;
     std::filesystem::path x86_manifest;
+    std::filesystem::path foveated_manifest;
     const auto scope = xrfg::implicit_layer::preferred_registry_scope();
-    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, error) ||
+    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, &foveated_manifest, error) ||
         !xrfg::implicit_layer::register_manifest(
             manifest, scope, error, state.registry_subkey) ||
         (!vulkan_manifest.empty() &&
@@ -671,6 +812,7 @@ void close_pause_signal(AppState& state) {
                 log_lifecycle(state.local_directory, L"arm-failure-cleanup", cleanup_error);
         }
         if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         if (state.arm_signal) {
             SetEvent(state.arm_signal);
             CloseHandle(state.arm_signal);
@@ -679,10 +821,11 @@ void close_pause_signal(AppState& state) {
         close_pause_signal(state);
         return false;
     }
-    // The 32-bit manifest is registered only once the helper runs, which
-    // retires it with the arm.
+    // The 32-bit and foveated manifests are registered only once the helper
+    // runs, which retires them with the arm.
     if (!spawn_cleanup_helper(state, manifest, scope, error, vulkan_manifest)) {
         if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         std::wstring ignored;
         if (!vulkan_manifest.empty()) {
             static_cast<void>(xrfg::implicit_layer::retire_manifest(
@@ -700,6 +843,20 @@ void close_pause_signal(AppState& state) {
         return false;
     }
     register_x86_manifest(state, x86_manifest, scope);
+    const bool foveated_bundled = std::filesystem::is_regular_file(
+        state.executable_directory / L"ofxr" /
+        xrfg::implicit_layer::kFoveatedLayerDllName);
+    const bool foveated_registered = !foveated_manifest.empty() &&
+        register_foveated_manifest(state, foveated_manifest, scope);
+    if (foveated_registered) {
+        state.armed_foveated_manifest = foveated_manifest;
+        state.foveated_arm_retry_pending = false;
+        state.foveated_arm_retry_attempts = 0;
+    } else if (foveated_bundled) {
+        state.armed_foveated_manifest.clear();
+        state.foveated_arm_retry_pending = true;
+        state.foveated_arm_retry_attempts = 0;
+    }
     state.armed = true;
     register_pause_hotkey(state);
     state.armed_manifest = manifest;
@@ -711,7 +868,7 @@ void close_pause_signal(AppState& state) {
     refresh_tray_icon(state);
     show_balloon(
         state,
-        L"OFXR 0.3.3 armed",
+        L"OFXR 0.5.0 armed",
         L"The bridge will remain enabled for OpenXR applications until you disarm it or exit the tray.");
     return true;
 }
@@ -841,9 +998,10 @@ bool apply_keybinds(AppState& state,const std::array<std::string,xrfg::kKeybindC
     auto updated=state.settings;const auto fields=xrfg::standalone::keybind_settings(updated);
     for(unsigned i=0;i<xrfg::kKeybindCount;++i)*fields[i]=bindings[i];
     if(!xrfg::autonomous::publish_keybinds(xrfg::standalone::runtime_keybinds(updated)))return false;
-    if(!xrfg::autonomous::write_configuration_sections(state.settings_path,xrfg::standalone::serialize_settings(updated))) {
+    if(!write_tray_settings(state, updated)) {
         xrfg::autonomous::publish_keybinds(xrfg::standalone::runtime_keybinds(state.settings));return false;
     }
+    updated.desktop_font_scale = state.settings.desktop_font_scale;
     state.settings=std::move(updated);log_lifecycle(state.local_directory,L"keybinds-changed");return true;
 }
 void change_keybinds(AppState& state) {
@@ -863,9 +1021,7 @@ struct RifeInstallDialog {
     bool vulkan_available{},vulkan_selected{};
 };
 bool rife_vulkan_installation_available(const RifeInstallDialog& state) noexcept {
-    // Keep the public installer disabled while Radeon validation is in progress.
-    constexpr bool released=false;
-    return released && state.vulkan_available;
+    return state.vulkan_available;
 }
 INT_PTR CALLBACK rife_install_dialog_procedure(HWND dialog,UINT message,WPARAM wparam,LPARAM lparam) {
     if(message==WM_INITDIALOG) {
@@ -1046,6 +1202,18 @@ HMENU append_rife_menu(HMENU menu,const AppState& state) {
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(child),L"RIFE");return child;
 }
 
+void append_legacy_pacing_menu(HMENU menu,const AppState& state,bool advanced) {
+    if(!advanced)return;
+    HMENU pacing_menu=CreatePopupMenu();
+    if(pacing_menu) {
+        using xrfg::standalone::RuntimePacing;
+        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::automatic?MF_CHECKED:0),pacing_auto,L"Auto");
+        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::force_vdxr?MF_CHECKED:0),pacing_vdxr,L"Force VDXR");
+        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::force_steamvr?MF_CHECKED:0),pacing_steamvr,L"Force SteamVR");
+        AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(pacing_menu),L"Pacing (restart game)");
+    }
+}
+
 void show_context_menu(AppState& state) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -1058,20 +1226,11 @@ void show_context_menu(AppState& state) {
         toggle_arm, L"Disable");
     AppendMenuW(menu, MF_STRING, configure_keybinds, L"Configure keybinds...");
     append_rife_menu(menu,state);
-    HMENU pacing_menu=CreatePopupMenu();
-    if(pacing_menu) {
-        using xrfg::standalone::RuntimePacing;
-        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::automatic?MF_CHECKED:0),pacing_auto,L"Auto");
-        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::force_vdxr?MF_CHECKED:0),pacing_vdxr,L"Force VDXR");
-        AppendMenuW(pacing_menu,MF_STRING | (state.settings.pacing==RuntimePacing::force_steamvr?MF_CHECKED:0),pacing_steamvr,L"Force SteamVR");
-        AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(pacing_menu),L"Pacing (restart game)");
-    }
+    append_legacy_pacing_menu(menu,state,xrfg::autonomous::snapshot().desired.advanced_mode);
     AppendMenuW(menu,MF_STRING | (state.settings.crash_debug ? MF_CHECKED : MF_UNCHECKED),
         toggle_crash_debug,L"Crash debug (restart game)");
     if(!state.crash_debug_status.empty())
         AppendMenuW(menu,MF_STRING | MF_GRAYED,0,state.crash_debug_status.c_str());
-    AppendMenuW(menu,MF_STRING | (xrfg::autonomous::benchmark_enabled() ? MF_CHECKED : MF_UNCHECKED),
-        toggle_benchmark_mode,L"Enable benchmarks");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, open_logs, L"Open folder");
     AppendMenuW(menu, MF_STRING, show_about, L"About");
@@ -1085,22 +1244,9 @@ void show_context_menu(AppState& state) {
 
 }
 
-[[nodiscard]] bool set_benchmark_preference(const std::filesystem::path& ini, bool enabled, std::wstring* error) {
-    if(!xrfg::autonomous::write_configuration_sections(ini,
-        enabled ? "[benchmark]\nenabled=1\n" : "[benchmark]\nenabled=0\n")) {
-        if(error)*error=L"Could not save benchmark mode in ofxr-bridge.ini.";
-        return false;
-    }
-    if(!enabled) {
-        xrfg::autonomous::stop_benchmark();
-        xrfg::autonomous::tick_benchmark(); // retire the sampler lease immediately
-    }
-    return true;
-}
-
 [[nodiscard]] bool set_pacing_preference(AppState& state,xrfg::standalone::RuntimePacing pacing,std::wstring* error) {
     const auto previous=state.settings.pacing;state.settings.pacing=pacing;
-    if(!xrfg::autonomous::write_configuration_sections(state.settings_path,xrfg::standalone::serialize_settings(state.settings))) {
+    if(!write_tray_settings(state, state.settings)) {
         state.settings.pacing=previous;if(error)*error=L"Could not save Pacing in ofxr-bridge.ini.";return false;
     }
     if(state.armed) {
@@ -1116,7 +1262,7 @@ void show_context_menu(AppState& state) {
 [[nodiscard]] bool set_steamvr_queue_preference(AppState& state, bool separate, std::wstring* error) {
     const bool previous = state.settings.steamvr_separate_queue;
     state.settings.steamvr_separate_queue = separate;
-    if (!xrfg::autonomous::write_configuration_sections(state.settings_path, xrfg::standalone::serialize_settings(state.settings))) {
+    if (!write_tray_settings(state, state.settings)) {
         if (error) *error=L"Could not save ofxr-bridge.ini.";
         state.settings.steamvr_separate_queue = previous;
         return false;
@@ -1172,6 +1318,11 @@ void prepare_crash_debug(AppState& state,const std::filesystem::path& game={}) {
     }
 }
 
+[[nodiscard]] std::int64_t monotonic_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // status.json beside tray.ini (docs/STATUS_JSON.md): the tray's state and the
 // running game as its layer reports it through the control channel, the
 // settings. Written to a temporary file and moved over the old one, so a
@@ -1193,6 +1344,7 @@ void write_status(const AppState& state, bool final = false) {
             now.wMilliseconds);
         inputs.updated = updated;
         const auto current = xrfg::autonomous::snapshot();
+        inputs.configured_multiplier=xrfg::autonomous::generation_multiplier(current.desired);
         if (!final && current.connected && current.runtime.process_id) {
             const auto& runtime = current.runtime;
             const auto& m = runtime.telemetry;
@@ -1213,8 +1365,9 @@ void write_status(const AppState& state, bool final = false) {
             // As the benchmark CSV names it; the control channel carries no
             // runtime name string.
             session.runtime = runtime.vdxr_runtime ? "VDXR" : runtime.steamvr_runtime ? "SteamVR" : "Other";
-            // Luke Ross's R.E.A.L. VR runs at 2X whatever the multiplier asked for.
-            session.multiplier = runtime.luke_detected ? 2U : current.desired.triple_frame_gen ? 3U : 2U;
+            // The layer owns capability fallback and the applied route. OSR,
+            // optical engines, Hybrid, DLSS-G and RIFE can each be 2X/3X/4X.
+            session.multiplier = runtime.frame_multiplier;
             session.deep_pipeline = current.desired.prefer_fps;
             const bool runtime_fresh = runtime.heartbeat_ms && tick >= runtime.heartbeat_ms &&
                 tick - runtime.heartbeat_ms < 2000;
@@ -1322,17 +1475,10 @@ void handle_command(AppState& state, UINT command) {
         std::wstring error;if(!begin_rife_operation(state,false,&error,false,true))show_error(state.window,error);
         break;
     }
-    case toggle_benchmark_mode: {
-        std::wstring error;
-        if(!set_benchmark_preference(state.settings_path,!xrfg::autonomous::benchmark_enabled(),&error))
-            show_error(state.window,error);
-        return;
-    }
     case toggle_crash_debug: {
         const bool previous=state.settings.crash_debug;
         state.settings.crash_debug=!state.settings.crash_debug;
-        if(!xrfg::autonomous::write_configuration_sections(state.settings_path,
-            xrfg::standalone::serialize_settings(state.settings))) {
+        if(!write_tray_settings(state, state.settings)) {
             state.settings.crash_debug=previous;
             state.crash_debug_status=L"Could not save Crash debug preference";
             log_lifecycle(state.local_directory,L"crash-debug",state.crash_debug_status);
@@ -1379,7 +1525,7 @@ void handle_command(AppState& state, UINT command) {
         break;
     case show_about: {
         wchar_t version_label[64]{};
-        swprintf_s(version_label, L"OFXR-BRIDGE 0.3.3 (v%03u)", kImplementationVersion);
+        swprintf_s(version_label, L"OFXR-BRIDGE 0.5.0 (v%03u)", kImplementationVersion);
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
         dialog.hwndParent = state.window;
@@ -1476,6 +1622,26 @@ LRESULT CALLBACK window_procedure(
         return 0;
     case WM_TIMER:
         if(wparam==kRifeSetupTimer){poll_rife_operation(*state);return 0;}
+        if(wparam==kStatusTimer) {
+            const bool exporting=xrfg::autonomous::snapshot().desired.status_json;
+            xrfg::autonomous::set_interface_visible(xrfg::autonomous::InterfaceSurface::status_export,exporting);
+            if(exporting) {
+                state->status_export_active=true;
+                const auto fired_ms=monotonic_ms();
+                write_status(*state);
+                const auto after_ms=monotonic_ms();
+                SetTimer(window,kStatusTimer,state->status_schedule.next_delay(fired_ms,after_ms),nullptr);
+            } else {
+                KillTimer(window,kStatusTimer);
+                state->status_schedule.reset();
+                if(state->status_export_active) {
+                    state->status_export_active=false;
+                    std::error_code ignored;
+                    std::filesystem::remove(state->local_directory/L"status.json",ignored);
+                }
+            }
+            return 0;
+        }
         if(wparam==kBenchmarkTimer) {
             // Desktop controller only; no disk/profile work on the game's frame thread.
             static unsigned remembered_game{};
@@ -1483,6 +1649,22 @@ LRESULT CALLBACK window_procedure(
             const auto now = GetTickCount64();
             if (now >= next_game_check) try {
                 next_game_check = now + 1000;
+                if (state->armed && !state->armed_manifest.empty() &&
+                    state->foveated_arm_retry_pending) {
+                    std::wstring fov_retry_error;
+                    if (stage_and_register_foveated_layer(
+                            *state, state->armed_manifest, state->armed_scope,
+                            &fov_retry_error)) {
+                        log_lifecycle(state->local_directory, L"foveated-layer-recovered");
+                    } else if (++state->foveated_arm_retry_attempts >= 10) {
+                        state->foveated_arm_retry_pending = false;
+                        show_balloon(
+                            *state,
+                            L"OFXR 0.5.0 warning",
+                            L"The foveated companion layer could not be armed. Check tray-lifecycle.log or disable and re-enable OFXR.",
+                            NIIF_WARNING);
+                    }
+                }
                 const auto current = xrfg::autonomous::snapshot();
                 if (!current.connected) remembered_game=0;
                 else if (current.runtime.process_id != remembered_game) {
@@ -1500,12 +1682,18 @@ LRESULT CALLBACK window_procedure(
             } catch (...) {}
             const bool exporting=xrfg::autonomous::snapshot().desired.status_json;
             xrfg::autonomous::set_interface_visible(xrfg::autonomous::InterfaceSurface::status_export,exporting);
-            static ULONGLONG next_status{};
             if(exporting) {
-                state->status_export_active=true;
-                if(now>=next_status){next_status=now+1000;write_status(*state);}
+                if(!state->status_export_active) {
+                    state->status_export_active=true;
+                    const auto started_ms=monotonic_ms();
+                    write_status(*state);
+                    const auto after_ms=monotonic_ms();
+                    SetTimer(window,kStatusTimer,state->status_schedule.start(started_ms,after_ms),nullptr);
+                }
             } else if(state->status_export_active) {
                 state->status_export_active=false;
+                KillTimer(window,kStatusTimer);
+                state->status_schedule.reset();
                 std::error_code ignored;
                 std::filesystem::remove(state->local_directory/L"status.json",ignored);
             }
@@ -1530,7 +1718,7 @@ LRESULT CALLBACK window_procedure(
     case WM_QUERYENDSESSION: {
         std::wstring error;
         if (!disarm_bridge(*state, &error)) {
-            ShutdownBlockReasonCreate(window, L"OFXR 0.3.3 could not disable its OpenXR registrations.");
+            ShutdownBlockReasonCreate(window, L"OFXR 0.5.0 could not disable its OpenXR registrations.");
             return FALSE;
         }
         ShutdownBlockReasonDestroy(window);
@@ -1550,6 +1738,8 @@ LRESULT CALLBACK window_procedure(
     case WM_DESTROY: {
         close_rife_process(*state);
         KillTimer(window,kBenchmarkTimer);
+        KillTimer(window,kStatusTimer);
+        state->status_schedule.reset();
         xrfg::autonomous::stop_benchmark();xrfg::autonomous::tick_benchmark();
         xrfg::autonomous::close_settings_window();
         std::wstring error;
@@ -1602,6 +1792,22 @@ LRESULT CALLBACK window_procedure(
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
                 *error += x86_error;
+            }
+        }
+    }
+    // Companion Foveated DLSS manifest, if this arm created one.
+    const auto foveated_manifest = xrfg::implicit_layer::foveated_manifest_for(manifest);
+    if (xrfg::implicit_layer::owned_registration_path(
+            foveated_manifest, local_directory, xrfg::implicit_layer::kFoveatedManifestPrefix) &&
+        (xrfg::implicit_layer::manifest_registered(foveated_manifest, scope, registry_subkey) ||
+         std::filesystem::exists(foveated_manifest))) {
+        std::wstring fov_error;
+        if (!xrfg::implicit_layer::retire_manifest(
+                foveated_manifest, scope, &fov_error, registry_subkey)) {
+            retired = false;
+            if (error) {
+                if (!error->empty()) *error += L"\r\n";
+                *error += fov_error;
             }
         }
     }
@@ -1724,7 +1930,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.3.3 is already running in the notification area.",
+            L"OFXR 0.5.0 is already running in the notification area.",
             kApplicationName,
             MB_OK | MB_ICONINFORMATION);
         CloseHandle(single_instance);
@@ -1758,7 +1964,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     } catch (...) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.3.3 could not initialize its local configuration.",
+            L"OFXR 0.5.0 could not initialize its local configuration.",
             kApplicationName,
             MB_OK | MB_ICONERROR);
         CloseHandle(single_instance);
@@ -1771,7 +1977,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     if (state.armed_icon == nullptr || state.disarmed_icon == nullptr) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.3.3 could not load its notification icons.",
+            L"OFXR 0.5.0 could not load its notification icons.",
             kApplicationName,
             MB_OK | MB_ICONERROR);
         CloseHandle(single_instance);

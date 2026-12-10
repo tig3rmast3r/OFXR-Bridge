@@ -763,6 +763,8 @@ bool D3D12FsrFrameGenerator::output_is_current(unsigned view) const noexcept {
 void D3D12FsrFrameGenerator::reset() noexcept {
     if (!impl_) return;
     for (auto& eye : impl_->eyes) impl_->destroy_eye(eye);
+    impl_->generated_array.Reset();
+    impl_->generated_array_state = D3D12_RESOURCE_STATE_COMMON;
     report_fsr_frame_generation_status(FsrFrameGenerationStatus::disabled);
 }
 

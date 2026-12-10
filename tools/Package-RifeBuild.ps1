@@ -1,10 +1,11 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=983,
+    [int]$Version=1301,
     [string]$SourceDir,
     [string]$CrtSource,
-    [switch]$StandaloneInstaller
+    [switch]$StandaloneInstaller,
+    [switch]$AllowMissingX86Layer
 )
 $ErrorActionPreference='Stop'
 if(-not $SourceDir){$SourceDir=Split-Path -Parent $PSScriptRoot}
@@ -77,6 +78,7 @@ if($actualOverlay.Count -ne $overlayFiles.Count){throw 'Unlisted files exist in 
 $binaries=[ordered]@{
     'OFXRBridgeTray.exe'='OFXRBridgeTray.exe'
     'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll'='XR_APILAYER_XRFrameBridge_diagnostic.dll'
+    'ofxr/XR_APILAYER_OFXR_foveated.dll'='XR_APILAYER_OFXR_foveated.dll'
     'ofxr/OFXR_vulkan_queue_layer.dll'='OFXR_vulkan_queue_layer.dll'
     'ofxr/nvngx.dll_dlssg.dll'='nvngx.dll_dlssg.dll'
     'ofxr/nvngx.dll_dlssnr.dll'='nvngx.dll_dlssnr.dll'
@@ -87,15 +89,17 @@ $providers=[ordered]@{
     'ofxr_amd_fidelityfx_framegeneration_dx12.dll'='12a5081257ec95b0b53ad51b4a87fb3c03f97fe0bbb59f9496968f8d50ef93a6'
 }
 foreach($name in $binaries.Values){Require-X64 (Join-Path $release $name)}
-# 0.2 V576: the 32-bit layer for 32-bit games, when the build bundled one.
+# 0.2 V576: the 32-bit layer for 32-bit games (required unless -AllowMissingX86Layer).
 $x86Layer=Join-Path $release 'ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll'
 if(Test-Path -LiteralPath $x86Layer){
     $bytes=[IO.File]::ReadAllBytes($x86Layer);$offset=[BitConverter]::ToInt32($bytes,60)
     if([BitConverter]::ToUInt16($bytes,$offset+4) -ne 0x14c){throw 'ofxr_x86 holds a layer that is not 32-bit.'}
     $binaries['ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll']='ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll'
+}elseif(-not $AllowMissingX86Layer){
+    throw 'Missing 32-bit layer (ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll). Build with Build-Autonomous.ps1 (without -SkipX86Layer) before packaging.'
 }
 $versionInfo=[Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $release 'OFXRBridgeTray.exe'))
-if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 3 -or $versionInfo.FileBuildPart -ne 3 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.3.3 build.'}
+if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 5 -or $versionInfo.FileBuildPart -ne 0 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.5.0 build.'}
 foreach($name in $providers.Keys){
     $path=Join-Path (Join-Path $release 'ofxr') $name
     Require-X64 $path
@@ -120,7 +124,7 @@ foreach($item in $lock.msvc_crt.files){
 }
 $crtLicense=Join-Path $SourceDir 'licenses/MSVC_CRT_LICENSE.rtf'
 if((NormalizedHash $crtLicense) -ne '8facd2af82a812f1107b5ef0362b28ff0648ff8d8eb237e888a9b1a0ed21847c'){throw 'The pinned Microsoft redistributable license is missing or modified.'}
-$documents=@('README.md','CHANGELOG.md','docs/TROUBLESHOOTING.md','docs/STATUS_JSON.md','LICENSE','licenses/ATTRIBUTION.md','licenses/MSVC_CRT_LICENSE.rtf','docs/RIFE.md','docs/BUILDING_RIFE.md','docs/V849_NR_CAPTURE.md','docs/V850_MSFS_NR.md','docs/V851_NR_STARTUP.md','docs/V852_NR_COLOUR.md','docs/V862_RIFE_TIMEOUT.md','docs/V863_RIFE_PRECOMPILE.md','docs/V864_RIFE_OVERLAY_UPDATE.md','docs/V865_RIFE_PIPELINE.md','docs/V866_RIFE_OUTPUT_BANKS.md','docs/V867_RIFE_INPUT_TIMING.md','docs/V868_RIFE_FRACTION_BATCH.md','docs/V886_D11_FG_CAPTURE.md','docs/V890_OSR_VISIBLE_WARP.md','docs/V891_OSR_DISOCCLUSION_DEPTH.md','docs/OSR_HISTORY.md','docs/V892_BENCHMARK_MEMORY.md','docs/V893_UI_AND_INVENTORY.md','docs/V894_UEVR_PANEL_LIFETIME.md','docs/V895_UEVR_AUXILIARY_BUDGET.md','docs/V896_SHARED_UI_ATLAS.md','docs/V897_AUTOMATIC_UI_BUDGET.md','docs/V898_BENCHMARK_RECONFIGURE.md','docs/V899_RIFE_READINESS_RECOVERY.md','docs/V900_CPU_METER.md','docs/V901_PROJECTION_CONTINUITY.md','docs/V902_OSR_PREVIOUS_BASE.md','docs/V903_OSR_V889_ONLY.md','docs/V904_OSR_CURRENT_MOTION.md','docs/V905_OSR_INTERLEAVED_GATE.md','docs/V906_OSR_CURRENT_SCREEN_MOTION.md','docs/V907_OSR_TRUSTED_EDGE_MOTION.md','docs/V908_LUKE_RIFE_ASYNC.md','docs/V909_GTA_LUKE_LAYOUT.md','docs/V910_OSR_NATIVE_ADJACENT.md','docs/V911_OSR_ADJACENT_HEAD_MOTION.md','docs/V912_GTA_OSR.md','docs/V913_GTA_ORIGIN_RGB_COST.md','docs/V914_BASIC_DEFAULTS.md','docs/V915_HFW_LUKE_LAYOUT.md','docs/V916_RIFE_PRECOMPILE_PROGRESS.md','docs/V917_HFW_PRIVATE_CLOCK.md','docs/V918_LUKE_MARKER_RECOVERY.md','docs/V919_GTA_CABIN_HISTORY.md','docs/V920_OSR_EYE_CANVAS.md','docs/V921_BENCHMARK_STABILITY.md','docs/V922_BASIC_FLOW_TESTS.md','docs/V923_OFR_TRIAL.md','docs/V924_AER_FRAMEGEN.md','docs/V925_AER_CONTINUITY.md','docs/V926_RDR2_LUKE_VULKAN.md','docs/V927_GTA_RUNTIME_DISCOVERY.md','docs/V928_CYBERPUNK_OSR_MOTION.md','docs/V929_RDR2_OSR_MOTION.md','docs/RDR2_MOTION_TIMING_TRIAL.md','docs/RDR2_EDGE_CAMERA_PHASE_TRIAL.md','scripts/Set-CrashDebug.ps1','docs/V927_AER_COST.md','docs/V928_AER_GUIDES.md','docs/V929_AER_NATIVE_TIMING.md','docs/V930_SWITCH_RECOVERY.md','docs/V960_NIGHTLY_ALIGNMENT.md','docs/V961_RIFE_NATIVE_PACING.md','docs/V962_RADEON_INTEGRATION.md','docs/V963_LUKE_AER_GUIDES.md','docs/V964_PRIVATE_LUKE_DLSSG.md','docs/V963_GUIDE_PUBLICATION_PRESSURE.md','docs/V965_NIGHTLY_ALIGNMENT.md','docs/V966_LUKE_GUIDE_OWNERSHIP.md','docs/V967_LUKE_OWNED_GUIDES.md','docs/V968_RIFE_AER_PACING.md','docs/V969_STATIC_PROJECTION.md','docs/V970_AER_STATIC_PROJECTION.md','docs/V971_AER_METER.md','docs/V972_AER_UI_PRIORITY.md','docs/V973_LUKE_EXECUTION_AND_DISCOVERY.md','docs/V974_AER_TOKEN_FIT.md','docs/V975_DLSSG_OUTPUT_CAPABILITY.md','docs/V976_AER_OPTICAL_HANDOFF.md','docs/V977_GLOBAL_FRAMEGEN_OFF.md','docs/V978_MARKER_AND_EYE_CANVAS.md','docs/V979_AER_DYNAMIC_CLIPPING.md','docs/V980_VULKAN_AER_MARKERS.md','docs/V981_RDR2_AER_HISTORY.md','docs/V982_HYBRID_OCCLUSION.md')
+$documents=@('docs/NIGHTLY_RELEASE_v1026.md','docs/NIGHTLY_RELEASE_v1017.md','docs/NIGHTLY_RELEASE_v1002.md','docs/NIGHTLY_RELEASE_v1001.md','docs/NIGHTLY_RELEASE_v1000.md','docs/NIGHTLY_RELEASE_v998.md','OptiScaler.ini','docs/NIGHTLY_RELEASE_v994.md','docs/V994_RADEON_ROUTES.md','docs/V993_RESHADE_MENU.md','docs/R1006_RESHADE_DXGI_COMPAT.md','docs/R1005_OSR_GAP_STABILITY.md','docs/R1002_OSR_ADMISSION.md','docs/R1003_OSR_RELEASE_CAPTURE.md','docs/R1001_OPTISCALER_MOTION.md','docs/R1000_OPTISCALER.md','README.md','CHANGELOG.md','docs/TROUBLESHOOTING.md','docs/FOVEATED.md','docs/NEURAL_RENDERING.md','docs/GAMES_AND_MODS.md','docs/BUILDING.md','docs/STATUS_JSON.md','LICENSE','licenses/ATTRIBUTION.md','licenses/MSVC_CRT_LICENSE.rtf','docs/RIFE.md','docs/BUILDING_RIFE.md','docs/V849_NR_CAPTURE.md','docs/V850_MSFS_NR.md','docs/V851_NR_STARTUP.md','docs/V852_NR_COLOUR.md','docs/V862_RIFE_TIMEOUT.md','docs/V863_RIFE_PRECOMPILE.md','docs/V864_RIFE_OVERLAY_UPDATE.md','docs/V865_RIFE_PIPELINE.md','docs/V866_RIFE_OUTPUT_BANKS.md','docs/V867_RIFE_INPUT_TIMING.md','docs/V868_RIFE_FRACTION_BATCH.md','docs/V886_D11_FG_CAPTURE.md','docs/V890_OSR_VISIBLE_WARP.md','docs/V891_OSR_DISOCCLUSION_DEPTH.md','docs/OSR_HISTORY.md','docs/V892_BENCHMARK_MEMORY.md','docs/V893_UI_AND_INVENTORY.md','docs/V894_UEVR_PANEL_LIFETIME.md','docs/V895_UEVR_AUXILIARY_BUDGET.md','docs/V896_SHARED_UI_ATLAS.md','docs/V897_AUTOMATIC_UI_BUDGET.md','docs/V898_BENCHMARK_RECONFIGURE.md','docs/V899_RIFE_READINESS_RECOVERY.md','docs/V900_CPU_METER.md','docs/V901_PROJECTION_CONTINUITY.md','docs/V902_OSR_PREVIOUS_BASE.md','docs/V903_OSR_V889_ONLY.md','docs/V904_OSR_CURRENT_MOTION.md','docs/V905_OSR_INTERLEAVED_GATE.md','docs/V906_OSR_CURRENT_SCREEN_MOTION.md','docs/V907_OSR_TRUSTED_EDGE_MOTION.md','docs/V908_LUKE_RIFE_ASYNC.md','docs/V909_GTA_LUKE_LAYOUT.md','docs/V910_OSR_NATIVE_ADJACENT.md','docs/V911_OSR_ADJACENT_HEAD_MOTION.md','docs/V912_GTA_OSR.md','docs/V913_GTA_ORIGIN_RGB_COST.md','docs/V914_BASIC_DEFAULTS.md','docs/V915_HFW_LUKE_LAYOUT.md','docs/V916_RIFE_PRECOMPILE_PROGRESS.md','docs/V917_HFW_PRIVATE_CLOCK.md','docs/V918_LUKE_MARKER_RECOVERY.md','docs/V919_GTA_CABIN_HISTORY.md','docs/V920_OSR_EYE_CANVAS.md','docs/V921_BENCHMARK_STABILITY.md','docs/V922_BASIC_FLOW_TESTS.md','docs/V923_OFR_TRIAL.md','docs/V924_AER_FRAMEGEN.md','docs/V925_AER_CONTINUITY.md','docs/V926_RDR2_LUKE_VULKAN.md','docs/V927_GTA_RUNTIME_DISCOVERY.md','docs/V928_CYBERPUNK_OSR_MOTION.md','docs/V929_RDR2_OSR_MOTION.md','docs/RDR2_MOTION_TIMING_TRIAL.md','docs/RDR2_EDGE_CAMERA_PHASE_TRIAL.md','scripts/Set-CrashDebug.ps1','docs/V927_AER_COST.md','docs/V928_AER_GUIDES.md','docs/V929_AER_NATIVE_TIMING.md','docs/V930_SWITCH_RECOVERY.md','docs/V960_NIGHTLY_ALIGNMENT.md','docs/V961_RIFE_NATIVE_PACING.md','docs/V962_RADEON_INTEGRATION.md','docs/V963_LUKE_AER_GUIDES.md','docs/V964_PRIVATE_LUKE_DLSSG.md','docs/V963_GUIDE_PUBLICATION_PRESSURE.md','docs/V965_NIGHTLY_ALIGNMENT.md','docs/V966_LUKE_GUIDE_OWNERSHIP.md','docs/V967_LUKE_OWNED_GUIDES.md','docs/V968_RIFE_AER_PACING.md','docs/V969_STATIC_PROJECTION.md','docs/V970_AER_STATIC_PROJECTION.md','docs/V971_AER_METER.md','docs/V972_AER_UI_PRIORITY.md','docs/V973_LUKE_EXECUTION_AND_DISCOVERY.md','docs/V974_AER_TOKEN_FIT.md','docs/V975_DLSSG_OUTPUT_CAPABILITY.md','docs/V976_AER_OPTICAL_HANDOFF.md','docs/V977_GLOBAL_FRAMEGEN_OFF.md','docs/V978_MARKER_AND_EYE_CANVAS.md','docs/V979_AER_DYNAMIC_CLIPPING.md','docs/V980_VULKAN_AER_MARKERS.md','docs/V981_RDR2_AER_HISTORY.md','docs/V982_HYBRID_OCCLUSION.md','docs/V984_NATIVE_MULTIFRAME.md','docs/V984_VDXR_MULTIFRAME.md','docs/V985_VDXR_OSR_MULTIFRAME.md','docs/NATIVE_MULTIFRAME_STATUS_TRIAL.md','docs/V985_RIFE_INSTALLER.md','docs/V986_NATIVE_MULTIFRAME_VRAM.md','docs/V987_NR_OUTPUT_PADDING.md')
 foreach($optional in @('CREDITS.md','THIRD_PARTY.md')){if(Test-Path -LiteralPath (Join-Path $SourceDir $optional)){$documents+=$optional}}
 $licenseRoot=Join-Path $SourceDir 'licenses'
 foreach($file in Get-ChildItem -LiteralPath $licenseRoot -Recurse -File){$documents+='licenses/'+$file.FullName.Substring($licenseRoot.Length+1).Replace('\','/')}
@@ -131,7 +135,7 @@ $documents+='LEGGIMI-RADEON.txt'
 if($StandaloneInstaller){$tools+=@('tools/Install-RifeVulkan.ps1','Install-RIFE-Vulkan.cmd')}
 $documents+='docs/RIFE_VULKAN.md'
 foreach($relative in $documents+$tools){if(-not (Test-Path -LiteralPath (Join-Path $SourceDir $relative))){throw "Missing distribution source file: $relative"}}
-$name='OFXR-BRIDGE-0.3.3-v'+$Version
+$name='OFXR-BRIDGE-0.5.0-v'+$Version
 $stage=Join-Path $OutDir $name
 $archive=Join-Path $OutDir ($name+'.zip')
 if((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)){throw 'Existing package is preserved. Choose another empty output directory.'}
@@ -175,7 +179,10 @@ $files=@(Get-ChildItem -LiteralPath $stage -Recurse -File|Sort-Object FullName)
 $hashes=[ordered]@{}
 foreach($file in $files){
     $relative=$file.FullName.Substring($stage.Length+1).Replace('\','/')
-    if($file.Extension -in @('.ini','.pdb','.log','.csv','.whl','.pkl','.onnx','.engine','.pyc') -or $file.Name -eq 'nvngx_dlssnr.dll'){throw "Forbidden runtime/cache/model payload: $relative"}
+    # Only the reviewed stock-OptiScaler sample is distributable. Personal game
+    # settings and every other INI remain excluded from the public package.
+    $privateIni=$file.Extension -eq '.ini' -and $relative -cne 'OptiScaler.ini'
+    if($privateIni -or $file.Extension -in @('.pdb','.log','.csv','.whl','.pkl','.onnx','.engine','.pyc') -or $file.Name -eq 'nvngx_dlssnr.dll'){throw "Forbidden runtime/cache/model payload: $relative"}
     $hashes[$relative]=Hash $file.FullName
 }
 $lines=@($hashes.Keys|ForEach-Object{$hashes[$_]+'  '+$_})
@@ -211,4 +218,4 @@ if($StandaloneInstaller){
     & $buildPython $installerBuilder --package $stage --output $installerOutput
     if($LASTEXITCODE -ne 0){throw 'Standalone installer build failed; the sealed main package was preserved.'}
     Write-Host 'Integrated and standalone Radeon installers were built from the same staged payload.'
-}else{Write-Host 'One complete OFXR ZIP; install NVIDIA RIFE from the tray. Radeon installation remains disabled while testing continues.'}
+}else{Write-Host 'One complete OFXR ZIP; install RIFE from the tray. Radeon Vulkan is available for testing when its payload is packaged.'}

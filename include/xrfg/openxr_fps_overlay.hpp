@@ -34,17 +34,21 @@ public:
     // GPU fence wait, and every runtime image-wait timeout remains zero.
     void application_frame(const XrFrameEndInfo* info) noexcept;
     void set_afw_active(bool active) noexcept;
+    void record_eye_identity(EyeIdentitySource source) noexcept;
     void set_delivery_source(SteamVrDelivery* delivery) noexcept;
     // Installed only for the known SteamVR native-handle budget. Other runtimes
     // retain direct, separate UI surfaces. A busy inventory defers admission.
     using NativeSwapchainCount=std::function<std::optional<unsigned>()>;
     void set_native_swapchain_count_source(NativeSwapchainCount source);
     void set_runtime_acceptance_source(std::function<std::optional<float>(std::int64_t)> source, bool direct=false,
-        std::function<DeliveryCadenceBatch(std::int64_t)> cadence={}) noexcept;
+        std::function<DeliveryCadenceBatch(std::int64_t)> cadence={},bool native_confirmation=false) noexcept;
     using ObservedEndFrame=std::function<XrResult(const XrFrameEndInfo*,const std::shared_ptr<InterfaceDeliveryReceipt>&)>;
     struct PreparedEndFrame { XrResult result{XR_SUCCESS}; ObservedEndFrame submit; };
     using PrepareEndFrame=std::function<PreparedEndFrame()>;
     void set_private_delivery_end(ObservedEndFrame,PrepareEndFrame prepare={});
+    // Private D12 Independent delivery: optional direct UI construction runs
+    // off the application frame thread; only a finished owner is published.
+    void set_async_surface_creation(bool enabled) noexcept;
     void set_unique_content_only(bool enabled) noexcept;
     void set_luke_scene_measurement(bool enabled) noexcept;
     [[nodiscard]] XrResult end_frame(const XrFrameEndInfo* info, bool synthetic, bool new_content = true,

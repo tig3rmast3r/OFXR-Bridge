@@ -104,6 +104,7 @@ struct D3D12SwapchainHistory::Impl {
         D3D12HistoryCaptureTicket ticket{};
         std::uint64_t capture_fence_value{};
         std::uint64_t active_lease_serial{};
+        unsigned source_pins{};
         ComPtr<ID3D12Fence> consumer_fence;
         std::uint64_t consumer_fence_value{};
         bool valid{};
@@ -116,8 +117,9 @@ struct D3D12SwapchainHistory::Impl {
     HANDLE fence_event{};
     HANDLE busy_event{};
     HANDLE busy_timer{};
-    std::array<HistorySlot, D3D12SwapchainHistory::kSlotCount> slots;
+    std::vector<HistorySlot> slots;
     D3D12_RESOURCE_DESC history_description{};
+    UINT16 source_mip_levels{1};
     D3D12_RESOURCE_STATES release_state{};
     std::uint64_t next_serial{1};
     std::uint64_t next_fence_value{1};
@@ -188,7 +190,15 @@ struct D3D12SwapchainHistory::Impl {
         // DRED reports this stable name if a device removal stops inside the bridge's
         // history copy, distinguishing it from game, NGX and synthesis work.
         slot.capture_list->SetName(L"OFXR History Capture");
-        slot.ram_gpu.initialize(device.Get(),queue.Get(),BridgeFlightOperation::gpu_history);
+        auto& logger=bridge_flight_logger();
+        const bool disk_gpu=logger.gpu_instrumentation_enabled();
+        slot.ram_gpu.initialize(device.Get(),queue.Get(),BridgeFlightOperation::gpu_history,disk_gpu);
+        if(disk_gpu) {
+            LARGE_INTEGER frequency{},counter{};
+            if(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&counter))
+                logger.event(BridgeFlightOperation::gpu_history,4,
+                    frequency.QuadPart,counter.QuadPart,logger.microseconds_for_counter(counter.QuadPart));
+        }
         result = slot.capture_list->Close();
         if (FAILED(result) && failure_stage != nullptr) {
             *failure_stage =
@@ -202,7 +212,9 @@ struct D3D12SwapchainHistory::Impl {
         ID3D12CommandQueue* input_queue,
         std::span<ID3D12Resource* const> inputs,
         D3D12_RESOURCE_STATES input_release_state,
-        D3D12HistoryInitializationStage* failure_stage) {
+        D3D12HistoryInitializationStage* failure_stage,unsigned slot_count) {
+        if(slot_count<3 || slot_count>32)return E_INVALIDARG;
+        slots.resize(slot_count);
         if (failure_stage != nullptr) {
             *failure_stage = D3D12HistoryInitializationStage::complete;
         }
@@ -256,9 +268,19 @@ struct D3D12SwapchainHistory::Impl {
         queue = input_queue;
         release_state = input_release_state;
 
+        source_mip_levels = source_description.MipLevels;
         history_description = source_description;
+        // Synthesis and publication only consume mip 0; drop unused lower mips
+        // (~33% VRAM) so history and 1-mip generation destinations stay aligned.
+        if (history_description.SampleDesc.Count == 1) {
+            history_description.MipLevels = 1;
+        }
+        // History slots are copy destinations and SRV shader inputs only; strip
+        // RT/UAV/DENY_SRV flags to avoid unneeded metadata/compression tables.
         history_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            history_description.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+            history_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
         // Enumeration validates the source contract; it is not permission to
         // reserve three full-resolution generation snapshots while FG is off.
         // Each slot gets backing and commands only on its first real capture.
@@ -377,7 +399,7 @@ struct D3D12SwapchainHistory::Impl {
     [[nodiscard]] HRESULT wait_for_busy_slot(
         HistorySlot& slot,
         std::uint32_t limit_us) noexcept {
-        if (slot.active_lease_serial != 0 || limit_us == 0) {
+        if (slot.active_lease_serial != 0 || slot.source_pins || limit_us == 0) {
             return HRESULT_FROM_WIN32(ERROR_BUSY);
         }
         if (busy_event == nullptr) {
@@ -415,7 +437,7 @@ struct D3D12SwapchainHistory::Impl {
     }
 
     [[nodiscard]] HRESULT prepare_slot_for_capture(HistorySlot& slot) noexcept {
-        if (slot.active_lease_serial != 0) {
+        if (slot.active_lease_serial != 0 || slot.source_pins) {
             return HRESULT_FROM_WIN32(ERROR_BUSY);
         }
         if (slot.consumer_fence_value != 0) {
@@ -488,6 +510,45 @@ struct D3D12SwapchainHistory::Impl {
             return E_FAIL;
         }
 
+        // Expanded Independent history keeps the ordinary three-image temporal
+        // window, but grows only when existing backing is still owned. Never
+        // overwrite the latest two captures: consumers may acquire them later.
+        if (slots.size() > kSlotCount) {
+            const auto recent = [&](const HistorySlot& candidate) {
+                return candidate.valid && candidate.ticket.serial < next_serial &&
+                    next_serial - candidate.ticket.serial <= 2;
+            };
+            // A burst slot must stay cold for 120 captures before retirement.
+            // No waits here, and no release unless both exact fences completed.
+            for (unsigned i = kSlotCount; i < slots.size(); ++i) {
+                auto& candidate = slots[i];
+                if (!candidate.resource || recent(candidate) ||
+                    next_serial - candidate.ticket.serial < 120) continue;
+                const auto status = prepare_slot_for_capture(candidate);
+                if (status == S_OK) candidate = {};
+                else if (status != HRESULT_FROM_WIN32(ERROR_BUSY)) return status;
+            }
+            unsigned selected = static_cast<unsigned>(slots.size());
+            // Prefer allocated backing, then grow. Low indices compact the
+            // working set again once a burst's leases and GPU work retire.
+            for (unsigned pass = 0; pass < 2 && selected == slots.size(); ++pass) {
+                for (unsigned i = 0; i < slots.size(); ++i) {
+                    auto& candidate = slots[i];
+                    if (recent(candidate) || bool(candidate.resource) != (pass == 0)) continue;
+                    const auto status = prepare_slot_for_capture(candidate);
+                    if (status == S_OK) { selected = i; break; }
+                    if (status != HRESULT_FROM_WIN32(ERROR_BUSY)) return status;
+                }
+            }
+            if (selected == slots.size()) {
+                // At capacity retain the existing bounded-wait/fail-open path,
+                // targeting the oldest capture rather than a temporal neighbour.
+                selected = 0;
+                for (unsigned i = 1; i < slots.size(); ++i)
+                    if (slots[i].ticket.serial < slots[selected].ticket.serial) selected = i;
+            }
+            next_slot = selected;
+        }
         HistorySlot& slot = slots[next_slot];
         HRESULT result = prepare_slot_for_capture(slot);
         if (result == HRESULT_FROM_WIN32(ERROR_BUSY) && wait && wait->limit_us) {
@@ -534,7 +595,22 @@ struct D3D12SwapchainHistory::Impl {
             static_cast<UINT>(before_copy.size()),
             before_copy.data());
         dred_marker(slot.capture_list.Get(), "OFXR history copy");
-        slot.capture_list->CopyResource(slot.resource.Get(), source);
+        if (source_mip_levels == history_description.MipLevels) {
+            slot.capture_list->CopyResource(slot.resource.Get(), source);
+        } else {
+            const UINT slices = std::max<UINT>(1U, history_description.DepthOrArraySize);
+            for (UINT slice = 0; slice < slices; ++slice) {
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = slot.resource.Get();
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = slice;
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = source;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.SubresourceIndex = slice * source_mip_levels;
+                slot.capture_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+        }
 
         const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
             transition_barrier(source, D3D12_RESOURCE_STATE_COPY_SOURCE, release_state),
@@ -594,7 +670,7 @@ struct D3D12SwapchainHistory::Impl {
         pending_ticket = {};
         has_pending_capture = false;
         ++next_serial;
-        next_slot = (next_slot + 1U) % D3D12SwapchainHistory::kSlotCount;
+        next_slot = (next_slot + 1U) % static_cast<unsigned>(slots.size());
         return S_OK;
     }
 
@@ -714,7 +790,7 @@ struct D3D12SwapchainHistory::Impl {
             return HRESULT_FROM_WIN32(ERROR_IO_INCOMPLETE);
         }
         for (const HistorySlot& slot : slots) {
-            if (slot.active_lease_serial != 0) {
+            if (slot.active_lease_serial != 0 || slot.source_pins) {
                 return HRESULT_FROM_WIN32(ERROR_BUSY);
             }
         }
@@ -780,12 +856,26 @@ D3D12SwapchainHistory::~D3D12SwapchainHistory() {
     }
 }
 
+HRESULT D3D12SwapchainHistory::pin_capture(const D3D12HistoryCaptureTicket& ticket) noexcept {
+    std::scoped_lock lock(mutex_);
+    if(!impl_ || ticket.slot>=impl_->slots.size())return E_INVALIDARG;
+    auto& slot=impl_->slots[ticket.slot];
+    if(!slot.valid || !impl_->matching_ticket(slot.ticket,ticket))return HRESULT_FROM_WIN32(ERROR_BUSY);
+    ++slot.source_pins;return S_OK;
+}
+void D3D12SwapchainHistory::unpin_capture(const D3D12HistoryCaptureTicket& ticket) noexcept {
+    std::scoped_lock lock(mutex_);
+    if(!impl_ || ticket.slot>=impl_->slots.size())return;
+    auto& slot=impl_->slots[ticket.slot];
+    if(slot.source_pins && impl_->matching_ticket(slot.ticket,ticket))--slot.source_pins;
+}
+
 HRESULT D3D12SwapchainHistory::initialize(
     ID3D12Device* device,
     ID3D12CommandQueue* queue,
     std::span<ID3D12Resource* const> source_images,
     D3D12_RESOURCE_STATES release_state,
-    D3D12HistoryInitializationStage* failure_stage) noexcept {
+    D3D12HistoryInitializationStage* failure_stage,unsigned slot_count) noexcept {
     try {
         std::scoped_lock lock(mutex_);
         if (impl_ != nullptr) {
@@ -793,7 +883,7 @@ HRESULT D3D12SwapchainHistory::initialize(
         }
         auto candidate = std::make_unique<Impl>();
         const HRESULT result = candidate->initialize(
-            device, queue, source_images, release_state, failure_stage);
+            device, queue, source_images, release_state, failure_stage,slot_count);
         if (FAILED(result)) {
             return result;
         }

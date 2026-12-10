@@ -3,11 +3,13 @@
 #include <atomic>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include "xrfg/delivery_cadence.hpp"
 #include "xrfg/aer_framegen_evidence.hpp"
+#include "xrfg/eye_guide_binding.hpp"
 
 namespace xrfg {
 // QPC nanoseconds on Windows. Display-time conversion uses this same domain.
@@ -20,14 +22,16 @@ std::int64_t interface_qpc_ns(std::int64_t ticks) noexcept;
 struct InterfaceDeliveryReceipt {
     const bool synthetic;
     const bool mixed_reference;
+    const bool aer_midpoint;
     // F8-only identity, frozen before private submission. No timing policy.
     std::uint64_t capture_cycle{},capture_owner{},capture_serial{};
     std::uint32_t capture_generated_index{};
     std::atomic<bool> synthetic_confirmed{false};
-    std::atomic<int> outcome{0}; // 0 pending, 1 nonempty native success, -1 failure/empty
+    std::atomic<int> outcome{0}; // 0 pending, 1 native success, -1 failure/empty, -2 expired
     std::int64_t entered_ns{},returned_ns{},display_ns{},prepared_ns{};
-    explicit InterfaceDeliveryReceipt(bool generated,bool mixed=false) noexcept
-        :synthetic(generated),mixed_reference(mixed) {}
+    explicit InterfaceDeliveryReceipt(bool generated, bool mixed=false, bool midpoint=false) noexcept
+        :synthetic(generated),mixed_reference(mixed),aer_midpoint(midpoint) {}
+    void discarded() noexcept {outcome.store(-2,std::memory_order_release);}
     void completed(bool success,std::int64_t entered,std::int64_t returned,
                    std::int64_t display,std::int64_t prepared=0) noexcept {
         entered_ns=entered;returned_ns=returned;display_ns=display;prepared_ns=prepared;
@@ -36,6 +40,7 @@ struct InterfaceDeliveryReceipt {
 };
 struct InterfaceNativeTiming {
     std::int64_t entered_ns{},returned_ns{},display_ns{};
+    bool mixed_reference{};
 };
 
 // One app Wait/Begin/End ticket. It travels with the retained real, rather
@@ -68,7 +73,7 @@ class InterfaceCycle {
             if(!first || receipt->entered_ns<first->entered_ns)first=receipt.get();
         }
         if(!first || !native_valid_)return false;
-        out={first->entered_ns,first->returned_ns,first->display_ns};return true;
+        out={first->entered_ns,first->returned_ns,first->display_ns,first->mixed_reference};return true;
     }
 public:
     const std::int64_t started_ns;
@@ -148,6 +153,10 @@ public:
                 const auto& r=native_[i];
                 if(!r->synthetic || r->mixed_reference || r->outcome.load(std::memory_order_acquire)!=1 ||
                     !r->synthetic_confirmed.load(std::memory_order_acquire))continue;
+                // AER 4X can have a fully generated midpoint between two
+                // mixed references in the same source cycle. Latency ends at
+                // the first mixed reference, so that midpoint is outside it.
+                if(real.mixed_reference && r->aer_midpoint && r->entered_ns>real.entered_ns)continue;
                 if(r->entered_ns<started_ns || r->entered_ns>=real.entered_ns ||
                     outputs==synthetic_entries.size())return false;
                 synthetic_entries[outputs++]=r->entered_ns;
@@ -191,9 +200,9 @@ public:
     // Wall-clock partition at the source End handoff, not GPU kernel durations.
     // Production requires an observed, source-associated engine origin. Missing
     // origins do not invalidate the independent generation/delivery intervals.
-    // Native generation/preparation ends
-    // only after the first confirmed synthetic's existing preparation fence
-    // and copy have completed. Delivery owns the remainder to the real target.
+    // Native preparation ends when the first confirmed synthetic is eligible
+    // for final delivery. A native binding that consumes queued GPU writes can
+    // accept the handoff before the copy fence completes.
     // No synthetic means zero OFXR generation, including the disabled baseline.
     bool stages(std::int64_t source_end,std::int64_t accepted,float estimated,
                 float& game,float& generation,float& delivery) const noexcept {
@@ -207,6 +216,9 @@ public:
             bool has_synthetic{};
             for(std::size_t i=0;i<native_count_;++i) {
                 const auto& r=native_[i];if(!r->synthetic && !r->mixed_reference)continue;
+                const auto outcome=r->outcome.load(std::memory_order_acquire);
+                if(outcome==-2 || (outcome==1 && real.mixed_reference && r->aer_midpoint &&
+                    r->entered_ns>real.entered_ns))continue;
                 has_synthetic=true;
                 if(r->outcome.load(std::memory_order_acquire)!=1 ||
                    !r->synthetic_confirmed.load(std::memory_order_acquire) ||
@@ -259,6 +271,7 @@ struct InterfaceFrameStamp {
     std::shared_ptr<AerFramegenEvidence> aer_evidence;
     unsigned aer_delivery{}; // release pattern, not pixel-freshness proof
     bool aer_mixed{};
+    bool aer_generated_pair{}; // complete temporal stereo pair; AER evidence,not a half-real output
     std::int64_t aer_history_started_ns{};
     void mark_aer_mixed() noexcept {
         aer_mixed=true;
@@ -278,6 +291,9 @@ struct InterfaceTelemetry {
     bool aer_eye_equivalents{};
     bool gpu_valid{}, delay_valid{}, presentation_valid{}, cpu_valid{};
     bool ofxr_time_valid{}, cycle_valid{};
+    // Use the alignment padding before InterfaceSource in the shared control layout.
+    bool aer_all_mixed{};
+    EyeIdentitySource eye_identity_source{};
     InterfaceSource gpu_source{}, delay_source{}, presentation_source{}, cpu_source{}, display_source{}, output_source{};
     InterfaceSource ofxr_time_source{}, cycle_source{};
     float cycle_estimated_ms{};
@@ -286,6 +302,7 @@ struct InterfaceTelemetry {
     float game_time_ms{},generation_time_ms{},delivery_time_ms{};
     bool stages_valid{},game_time_valid{};
 };
+static_assert(offsetof(InterfaceTelemetry, gpu_source) == offsetof(InterfaceTelemetry, cycle_valid) + 4);
 
 // Caller serializes access. Fixed storage; only the first successful real
 // submission contributes. Failed attempts do not consume identity, and delayed

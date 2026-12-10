@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 
@@ -265,6 +266,11 @@ LauncherSettings parse_settings(std::string_view text) {
                     settings.overlay_position = parse_overlay_position(lower_ascii(value));
                 } else if (key == "overlay_enabled") {
                     settings.overlay_enabled = value == "1" || lower_ascii(value) == "true";
+                } else if (key == "desktop_font_scale") {
+                    char* end = nullptr;
+                    const long percent = std::strtol(value.c_str(), &end, 10);
+                    if (end && end != value.c_str() && *end == '\0')
+                        settings.desktop_font_scale = std::clamp(static_cast<int>(percent), 85, 150);
                 } else if (key == "crash_debug") {
                     settings.crash_debug = value == "1" || lower_ascii(value) == "true";
                 } else if (key == "diagnostics") {
@@ -327,6 +333,7 @@ std::string serialize_settings(const LauncherSettings& settings) {
            "\r\ndiagnostics=" + (settings.diagnostics ? "1" : "0") +
            "\r\noverlay_position=" + overlay_position_name(settings.overlay_position) +
            "\r\noverlay_enabled=" + (settings.overlay_enabled ? "1" : "0") +
+           "\r\ndesktop_font_scale=" + std::to_string(std::clamp(settings.desktop_font_scale, 85, 150)) +
            "\r\npause_hotkey=" + settings.pause_hotkey +
            "\r\nframegen_hotkey=" + settings.pause_hotkey +
            "\r\ninterface_hotkey=" + settings.interface_hotkey +
@@ -370,7 +377,8 @@ namespace {
 // The 0.2 format (schema 1) plus latency_ms. Fields may be added within a
 // schema; none changes meaning or disappears without a new number.
 std::string build_status_json(const StatusInputs& inputs) {
-    const std::uint32_t configured = inputs.settings.triple_frame_gen ? 3U : 2U;
+    const std::uint32_t configured = inputs.configured_multiplier>=2 && inputs.configured_multiplier<=4
+        ? inputs.configured_multiplier : inputs.settings.triple_frame_gen ? 3U : 2U;
     const bool session = inputs.session_present;
     const StatusSession& running = inputs.session;
     std::string json = "{\n";
@@ -585,7 +593,7 @@ std::string build_vulkan_layer_manifest(
            "    \"api_version\": \"1.3.296\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.3.3 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
            std::to_string(implementation_version) +
            "): serialises Vulkan queue submissions while the bridge is armed\",\n"
            "    \"functions\": {\n"
@@ -613,10 +621,31 @@ std::string build_implicit_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.3.3 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
            std::to_string(implementation_version) +
            ") manual persistent implicit layer\",\n"
            "    \"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"\n"
+           "  }\n"
+           "}\n";
+}
+
+std::string build_foveated_layer_manifest(
+    const std::filesystem::path& layer_dll,
+    std::uint32_t implementation_version) {
+    const std::string escaped_path = escape_json(wide_to_utf8(
+        std::filesystem::absolute(layer_dll).lexically_normal().native()));
+    return "{\n"
+           "  \"file_format_version\": \"1.0.0\",\n"
+           "  \"api_layer\": {\n"
+           "    \"name\": \"XR_APILAYER_OFXR_foveated\",\n"
+           "    \"library_path\": \"" + escaped_path + "\",\n"
+           "    \"api_version\": \"1.0\",\n"
+           "    \"implementation_version\": \"" +
+           std::to_string(implementation_version) + "\",\n"
+           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           std::to_string(implementation_version) +
+           ") companion foveated DLSS layer\",\n"
+           "    \"disable_environment\": \"OFXR_DISABLE_FOVEATED_LAYER\"\n"
            "  }\n"
            "}\n";
 }
@@ -665,6 +694,7 @@ std::string build_runtime_ini(
     bool flush_each_event) {
     const auto desired = autonomous::sanitize(controls);
     LauncherSettings settings = launcher;
+    if(desired.independent_pacing)settings.pacing=RuntimePacing::automatic;
     // Hybrid runs on its own engine, never the OFXR one.
     const int engine = desired.frame_generation == 3 ? desired.hybrid_backend : desired.backend;
     settings.backend = engine == 0 ? FlowBackend::fidelity_fx : FlowBackend::nvidia;
@@ -707,6 +737,8 @@ std::string build_runtime_ini(
     const auto route = engine == 3 ? "djules" : engine == 2 ? "new" : "legacy";
     const auto first_section = result.find("\r\n\r\n[diagnostics]");
     result.insert(first_section,
+        "\r\nAdvancedMode=" + std::to_string(desired.advanced_mode) +
+        "\r\nindependent_pacing=" + std::to_string(desired.independent_pacing) +
         "\r\nenabled=" + std::string(desired.enabled ? "1" : "0") +
         "\r\nnvidia_route=" + route+"\r\nrife_multiplier="+std::to_string(multiplier)+"\r\nrife_model="+std::to_string(desired.frame_generation==4?desired.rife_model:-1)+"\r\nrife_resolution="+std::to_string(desired.rife_resolution));
     result += "\r\n[experimental]\r\nluke_afw_mode=" + std::to_string(desired.afw_mode) +
@@ -737,6 +769,34 @@ std::filesystem::path runtime_version_directory(
     return local_directory / L"RuntimeLayer" / (L"v" + version);
 }
 
+[[nodiscard]] bool is_transient_copy_lock(DWORD error) noexcept {
+    return error == ERROR_SHARING_VIOLATION ||
+           error == ERROR_ACCESS_DENIED ||
+           error == ERROR_LOCK_VIOLATION;
+}
+
+[[nodiscard]] bool copy_with_transient_retries(
+    const std::filesystem::path& source,
+    const std::filesystem::path& destination,
+    DWORD* out_error) noexcept {
+    constexpr int kMaxAttempts = 5;
+    constexpr DWORD kRetryDelayMs = 60;
+    DWORD last_error = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (CopyFileW(source.c_str(), destination.c_str(), FALSE)) {
+            if (out_error) *out_error = ERROR_SUCCESS;
+            return true;
+        }
+        last_error = GetLastError();
+        if (!is_transient_copy_lock(last_error) || attempt + 1 >= kMaxAttempts) {
+            break;
+        }
+        Sleep(kRetryDelayMs);
+    }
+    if (out_error) *out_error = last_error;
+    return false;
+}
+
 bool install_runtime_layer_dll(
     const std::filesystem::path& source,
     const std::filesystem::path& destination) noexcept {
@@ -746,12 +806,16 @@ bool install_runtime_layer_dll(
         if (files_identical(source, destination)) {
             return true;
         }
-        if (CopyFileW(source.c_str(), destination.c_str(), FALSE)) {
+        DWORD copy_error = ERROR_SUCCESS;
+        if (copy_with_transient_retries(source, destination, &copy_error)) {
             return true;
         }
-        const DWORD copy_error = GetLastError();
-        if (copy_error != ERROR_SHARING_VIOLATION &&
-            copy_error != ERROR_USER_MAPPED_FILE) {
+        const bool destination_exists =
+            GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (!destination_exists ||
+            (copy_error != ERROR_SHARING_VIOLATION &&
+             copy_error != ERROR_USER_MAPPED_FILE)) {
+            SetLastError(copy_error);
             return false;
         }
         // Windows renames a loaded DLL but will not overwrite it. Whoever has
@@ -761,7 +825,11 @@ bool install_runtime_layer_dll(
         if (!MoveFileExW(destination.c_str(), aside.c_str(), 0)) {
             return false;
         }
-        return CopyFileW(source.c_str(), destination.c_str(), FALSE) != FALSE;
+        if (!copy_with_transient_retries(source, destination, &copy_error)) {
+            SetLastError(copy_error);
+            return false;
+        }
+        return true;
     } catch (...) {
         return false;
     }

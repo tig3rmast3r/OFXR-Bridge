@@ -103,6 +103,8 @@ void ownership() {
     const std::filesystem::path root = L"C:\\Users\\Test\\OFXR Bridge";
     const auto valid = root / L"RuntimeLayer\\v065\\XR_APILAYER_OFXRBridge_manual-32292-11205031.json";
     require(xrfg::implicit_layer::owned_registration_path(valid, root), "reported v065 value accepted");
+    require(xrfg::implicit_layer::owned_registration_path(root / L"RuntimeLayer/R1000/XR_APILAYER_OFXRBridge_manual-1-2.json",root), "Radeon lane owned manifest");
+    require(!xrfg::implicit_layer::owned_registration_path(root / L"RuntimeLayer/R1000-extra/XR_APILAYER_OFXRBridge_manual-1-2.json",root), "malformed Radeon lane refused");
     for (const auto& bad : {
         root / L"RuntimeLayer\\v065\\XR_APILAYER_OFXRBridge_manual-abc.json",
         root / L"RuntimeLayer\\v065\\XR_APILAYER_OFXRBridge_manual-1-2-3.json",
@@ -240,10 +242,6 @@ void experimental_preferences() {
         AppState restarted;restarted.settings_path=test.state.settings_path;load_settings(restarted);
         require(restarted.settings.pacing==mode,"global pacing survives tray restart");
     }
-    for(bool enabled:{true,false}) {
-        require(set_benchmark_preference(test.state.settings_path,enabled,&error),"benchmark switch saved globally");
-        require(GetPrivateProfileIntW(L"benchmark",L"enabled",-1,test.state.settings_path.c_str())==int(enabled),"benchmark canonical value");
-    }
     require(xrfg::autonomous::snapshot().revision==revision,"tray choices do not reconfigure live game");
     require(xrfg::standalone::serialize_settings(test.state.settings).find("afw_only=")==std::string::npos,"AFW Only is not a tray preference");
     test.state.settings_path=test.state.local_directory;
@@ -278,6 +276,17 @@ void queue_preference() {
     require(!set_steamvr_queue_preference(test.state, true, &error) && !test.state.settings.steamvr_separate_queue,
         "failed persistence rolls back the selection");
 }
+void pacing_menu_policy() {
+    AppState state;state.settings.pacing=xrfg::standalone::RuntimePacing::force_vdxr;
+    auto menu=CreatePopupMenu();require(menu!=nullptr,"pacing menu fixture");
+    append_legacy_pacing_menu(menu,state,false);
+    require(GetMenuItemCount(menu)==0,"Basic tray hides Auto/VDXR/SteamVR entirely");
+    append_legacy_pacing_menu(menu,state,true);auto pacing=GetSubMenu(menu,0);
+    require(GetMenuItemCount(menu)==1 && pacing && GetMenuItemCount(pacing)==3,"Advanced tray retains all legacy runtime choices");
+    require(GetMenuState(pacing,pacing_vdxr,MF_BYCOMMAND)&MF_CHECKED,"Advanced restores stored runtime selection");
+    require(state.settings.pacing==xrfg::standalone::RuntimePacing::force_vdxr,"hiding menu preserves saved launcher preference");
+    DestroyMenu(menu);
+}
 #include "tray_keybind_tests.inc"
 #include "tray_rife_setup_tests.inc"
 } // namespace
@@ -301,6 +310,7 @@ int main(int argc,char** argv) {
         runtime_stop_and_watchdog();
         integrity_scope_policy();
         queue_preference();
+        pacing_menu_policy();
         experimental_preferences();
         std::cout << "V074 dual-hive registry recovery and production tray lifecycle checks passed\n";
         return 0;

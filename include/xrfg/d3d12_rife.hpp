@@ -1,5 +1,6 @@
 #pragma once
 #include "xrfg/d3d12_frame_synthesizer.hpp"
+#include "xrfg/rife_compile_progress.hpp"
 
 namespace xrfg {
 struct RifeMemoryStatus {
@@ -15,6 +16,7 @@ struct RifeExecutionStatus {
     bool active{}, optimizing{}, tensorrt{};
     unsigned error{}; // 0 none, 1 timeout, 2 unavailable, 3 other optimization failure
     bool vulkan{};
+    RifeCompileProgress compile{};
 };
 // CPU-only cached worker receipts, independent of logging and memory sampling.
 RifeExecutionStatus rife_execution_status() noexcept;

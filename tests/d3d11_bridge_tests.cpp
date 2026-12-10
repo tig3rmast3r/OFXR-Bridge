@@ -229,6 +229,53 @@ void test_direct(const Devices& devices) {
     expect(!bytes.empty() && bytes[0] == 0, "direct: an unreleased image is untouched");
 }
 
+void test_direct_skip_runtime_copy(const Devices& devices) {
+    std::array<ComPtr<ID3D12Resource>, 2> runtime;
+    for (auto& image : runtime) {
+        image = create_runtime_image(devices.d3d12.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, false, 2);
+    }
+    expect(runtime[0] && runtime[1], "skip copy: runtime images created");
+    std::vector<ID3D12Resource*> images{runtime[0].Get(), runtime[1].Get()};
+
+    xrfg::D3D11BridgeSwapchain bridge;
+    xrfg::D3D11BridgeSwapchainDescription requested{};
+    requested.requested_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.requested_sample_count = 1;
+    std::uint32_t stage = 0;
+    const HRESULT init = bridge.initialize(
+        devices.d3d11.Get(), devices.context.Get(), devices.d3d12.Get(),
+        devices.queue.Get(), images, requested, &stage);
+    expect(SUCCEEDED(init), "skip copy: bridge initialised");
+    if (FAILED(init)) {
+        std::cerr << "  stage " << stage << " hr 0x" << std::hex << init << std::dec << '\n';
+        return;
+    }
+
+    std::vector<std::uint8_t> pixels(8 * 8 * 4, 0);
+    for (std::size_t index = 0; index < pixels.size(); index += 4) {
+        pixels[index] = 180;
+        pixels[index + 3] = 255;
+    }
+    expect(SUCCEEDED(bridge.before_write(1)), "skip copy: before_write");
+    devices.context->UpdateSubresource(
+        bridge.d3d11_images()[1], 0, nullptr, pixels.data(), 8 * 4, 0);
+    expect(SUCCEEDED(bridge.release(1, false)), "skip copy: release(copy=false)");
+    expect(SUCCEEDED(bridge.mark_read(1)), "skip copy: mark_read");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "skip copy: idle after release");
+
+    std::vector<std::uint8_t> bytes;
+    UINT pitch = 0;
+    expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 1");
+    expect(!bytes.empty() && bytes[0] == 0,
+        "skip copy: runtime image remains untouched when copy_to_runtime=false");
+
+    expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "skip copy: idle after explicit copy");
+    expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
+    expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
+        "skip copy: explicit copy_to_runtime copies painted pixel to runtime image");
+}
+
 // Cyberpunk 2077 asks for four mip levels on its colour swapchains, and
 // D3D11 refused to open the first build's shared texture for it.
 void test_mipmapped(const Devices& devices) {
@@ -432,6 +479,7 @@ int main() {
         return 77;
     }
     test_direct(devices);
+    test_direct_skip_runtime_copy(devices);
     test_mipmapped(devices);
     test_depth(devices);
     test_packed_depth(devices);

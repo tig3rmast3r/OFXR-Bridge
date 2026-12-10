@@ -4,14 +4,17 @@
 #include "xrfg/d3d12_native_dlssg.hpp"
 #include "xrfg/fsr_guide_geometry.hpp"
 #include "xrfg/luke_aer_guide_geometry.hpp"
+#include "xrfg/uevr_aer_guide_geometry.hpp"
 #include "xrfg/d3d12_guide_composer.hpp"
 #include "xrfg/d3d12_guide_ownership.hpp"
+#include "xrfg/half_rate_guide_cadence.hpp"
 #include "xrfg/fsr_frame_generation.hpp"
 #include "xrfg/gpu_flight_diagnostics.hpp"
 #include "xrfg/two_frame_capture.hpp"
 #include "d3d12_fsr_frame_generator.hpp"
 #include "xrfg/d3d12_ram_timing.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
+#include "xrfg/foveated_bridge.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -26,20 +29,34 @@
 #include "cinema_flatten_vertex_shader.hpp"
 #include "cinema_flatten_pixel_shader.hpp"
 #include "hybrid_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_foveated_synthesize_midpoint_pixel_shader.hpp"
 #include "hybrid_pack_flow_input_shader.hpp"
 #include "hybrid_nvidia_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader.hpp"
 #include "depth_splat_clear_shader.hpp"
 #include "depth_splat_build_shader.hpp"
 #include "still_mask_build_shader.hpp"
 #include "still_mask_dilate_shader.hpp"
+#include "still_mask_coarse_shader.hpp"
+#include "still_mask_global_shader.hpp"
 #include "eye_order_clear_shader.hpp"
 #include "eye_order_measure_shader.hpp"
 #include "hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp"
 #include "hybrid_nvidia_fast_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader.hpp"
 #include "hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp"
 #include "nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
 #include "nvidia_fast_synthesize_midpoint_pixel_shader.hpp"
 #include "nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_pack_flow_input_shader.hpp"
+#include "hybrid_nvidia_pack_luma_input_shader.hpp"
 #include "nvidia_pack_flow_input_shader.hpp"
 #include "nvidia_pack_luma_input_shader.hpp"
 #include "nvidia_synthesize_midpoint_pixel_shader.hpp"
@@ -148,18 +165,22 @@ struct NvidiaInputScaleRatio {
 }
 // t8 the game's depth and t9 the depth splat, Hybrid's depth search; t10 the
 // still mask, its HUD fix, every image slice's at half resolution; t11 where
-// the depth is in its texture.
-constexpr UINT kSrvDescriptorCount = 12;
+// the depth is in its texture plus optional foveated inset geometry; t12/t13
+// the optional eye-tracked foveated inset motion vectors and depth; t14 the
+// precomputed 1-bit per-texel silhouette-graze mask (R8_UINT).
+constexpr UINT kSrvDescriptorCount = 15;
+constexpr UINT kDepthRegionFloatsPerEye = 32U;
 constexpr UINT kUavDescriptorCount = 3;
 constexpr UINT kDescriptorBlockSize =
     kSrvDescriptorCount + kUavDescriptorCount;
-// The depth splat's UAV table (u0 the splat, u1/u2 null) after the eye
-// blocks: its pass must not overwrite a block's pack UAVs that the pair's
-// earlier commands still read when they execute.
+// One depth splat UAV table per eye (u0 the eye's splat slices, u1 the eye's
+// graze mask slices, u2 null).
+// Keep these after the eye blocks, whose pack UAVs are still used on the GPU.
 constexpr UINT kSplatDescriptorBase =
     kDescriptorBlockSize * kMaxReprojectionViews;
 // The still mask's likewise.
-constexpr UINT kStillMaskDescriptorBase = kSplatDescriptorBase + kUavDescriptorCount;
+constexpr UINT kStillMaskDescriptorBase =
+    kSplatDescriptorBase + kUavDescriptorCount * kMaxReprojectionViews;
 // 0.2 V546: a block for the eye-order measurement, whose t10 is the other
 // stream's vectors and u0 the verdict.
 constexpr UINT kEyeOrderDescriptorBase = kStillMaskDescriptorBase + kUavDescriptorCount;
@@ -167,12 +188,19 @@ constexpr UINT kDescriptorCount = kEyeOrderDescriptorBase + kDescriptorBlockSize
 // The measurement's verdict words (frame_synthesis.hlsl, MeasureEyeOrder):
 // pixels compared, pixels for the assigned stream, for the other.
 constexpr UINT kEyeOrderVerdictBytes = 16;
-// SynthesisFlags bit 5: an eye's splat is bound; bits 27-28 the output.
+// SynthesisFlags bit 5: an eye's splat is bound; bits 25-26: synthetic output
+// count (1..3); bits 27-28: the output;
+// bit 29: eye has a foveated inset at t12/t13 + t11[16..95];
+// bit 30: t9 DepthSplat carries inset slices in its upper half;
+// bit 31: BuildDepthSplat/ClearDepthSplat is dispatching the inset slices.
 constexpr UINT kDepthSplatFlag = 32U;
+constexpr UINT kDepthSplatOutputsShift = 25U;
+constexpr UINT kDepthSplatOutputsMask = 3U << kDepthSplatOutputsShift;
 constexpr UINT kDepthSplatOutputShift = 27U;
 constexpr UINT kDepthSplatOutputMask = 3U << kDepthSplatOutputShift;
-// A splat slice per eye and synthetic output, to 4X.
-constexpr UINT kDepthSplatOutputs = 3U;
+constexpr UINT kFoveatedInsetFlag = 1U << 29U;
+constexpr UINT kDepthSplatInsetFlag = 1U << 30U;
+constexpr UINT kDepthSplatInsetPassFlag = 1U << 31U;
 // Hybrid's depth search, live for every synthesizer's next pair. On by
 // default, as the setting (0.2 V532's switch was off).
 std::atomic<bool> g_hybrid_depth_search{true};
@@ -183,10 +211,14 @@ std::atomic<bool> g_hybrid_depth_search{true};
 // parity, bit 25 of the mask passes' flags.
 constexpr UINT kHudFixFlag = 8U;
 constexpr UINT kStillMaskFlag = 64U;
-constexpr UINT kStillMaskSlicesPerImageSlice = 4U;
+// Six R8_UINT half-res slices per image slice: 0 raw built, 1 dilated,
+// 2/3 age ping-pong, 4 raw moving-HUD delta, 5 dilated moving-HUD delta.
+constexpr UINT kStillMaskSlicesPerImageSlice = 6U;
 constexpr UINT kStillMaskParityShift = 25U;
 // Off by default, as 0.2's switch; live for every synthesizer's next pair.
 std::atomic<bool> g_hybrid_hud_fix{false};
+std::atomic<int> g_hybrid_hud_strength{50};
+std::atomic<int> g_hybrid_hud_margin{1};
 constexpr UINT kNvidiaTimestampCount = 5;
 constexpr UINT kNvidiaTimestampPackBegin = 0;
 constexpr UINT kNvidiaTimestampPackEnd = 1;
@@ -341,6 +373,12 @@ static_assert(kGhostSquareGuideRect.height == 1672U);
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
             return resource_format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
                    resource_format == view_format;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return resource_format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                   resource_format == view_format;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return resource_format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
+                   resource_format == view_format;
         default:
             return false;
     }
@@ -375,6 +413,9 @@ static_assert(kGhostSquareGuideRect.height == 1672U);
     case DXGI_FORMAT_R16G16_SNORM:
     case DXGI_FORMAT_R16G16_UNORM:
     case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
         return format;
     case DXGI_FORMAT_R16G16_TYPELESS:
         return DXGI_FORMAT_R16G16_FLOAT;
@@ -593,6 +634,31 @@ static_assert(kSynthesisConstantCount + 2U <= 64U);
     return view_count == array_size && view_index < array_size
         ? static_cast<UINT>(view_index)
         : std::numeric_limits<UINT>::max();
+}
+
+[[nodiscard]] std::shared_ptr<const DlssMotionVectorSet> guides_in_slice_order(
+    std::shared_ptr<const DlssMotionVectorSet> guides,
+    std::span<const D3D12ReprojectionView> views) noexcept {
+    if (!guides || !guides->array_guides_in_eye_order) return guides;
+    if (views.size() != 2) return {};
+
+    std::array<UINT, 2> eyes{};
+    std::array<UINT, 2> slices{};
+    for (UINT i = 0; i < eyes.size(); ++i) {
+        eyes[i] = views[i].logical_eye == std::numeric_limits<UINT>::max() ? i : views[i].logical_eye;
+        slices[i] = resolved_array_slice(views[i], i, views.size(), 2);
+        if (eyes[i] >= 2 || slices[i] >= 2) return {};
+    }
+    if (eyes[0] == eyes[1] || slices[0] == slices[1]) return {};
+    if (eyes[0] == slices[0]) return guides;
+    try {
+        auto reordered = std::make_shared<DlssMotionVectorSet>(*guides);
+        std::swap(reordered->eyes[0], reordered->eyes[1]);
+        reordered->array_guides_in_eye_order = false;
+        return reordered;
+    } catch (...) {
+        return {};
+    }
 }
 
 [[nodiscard]] UINT resolved_fsr_guide_eye(
@@ -978,10 +1044,9 @@ struct D3D12FrameSynthesizer::Impl {
         // Each eye's depth rectangle, read at t11: four floats an eye.
         ComPtr<ID3D12Resource> depth_regions;
         float* depth_regions_mapped{};
-        // Hybrid's depth search: the midpoint splat (0.2 V555).
-        ComPtr<ID3D12Resource> depth_splat;
-        UINT depth_splat_width{}, depth_splat_height{};
-        D3D12_RESOURCE_STATES depth_splat_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        std::array<std::array<float, 4>, kMaxReprojectionViews> fovea_uv_bounds{};
+        std::array<bool, kMaxReprojectionViews> fovea_uv_valid{};
+        std::array<int, kMaxReprojectionViews> fovea_physical_eye{};
         D3D12RamTiming<5> ram_gpu;
         UINT64 ram_source_identity{}, ram_source_serial{};
         bool ram_pair{};
@@ -1013,6 +1078,14 @@ struct D3D12FrameSynthesizer::Impl {
         UINT timing_query_base{};
         bool timing_pending{};
         bool timing_cached{};
+        bool aer_streamed{},aer_early_copy{};
+        bool separate_synthetic_ready{};
+        bool optical_first_split{}; // later draws share the existing B-copy list
+        // Existing captured images are already retained through the full fence.
+        // Keep explicit CPU references for exceptional deferred-tail cleanup.
+        std::array<ComPtr<ID3D12Resource>,2> cancel_history;
+        std::uint64_t aer_first_fence{};
+        bool omit_current_write{}; // per-recorded transaction, including RIFE fallback
     };
 
     struct RollingSource {
@@ -1077,6 +1150,7 @@ struct D3D12FrameSynthesizer::Impl {
     // Session transport queue survives method changes. An asynchronous RIFE
     // eye owns a private submission queue, never the next method's transport.
     ComPtr<ID3D12CommandQueue> input_queue;
+    bool isolated_submission_queue{};
     std::shared_ptr<D3D12SwapchainHistory> history;
     std::vector<Destination> current_destinations;
     std::vector<Destination> synthetic_destinations;
@@ -1098,15 +1172,35 @@ struct D3D12FrameSynthesizer::Impl {
     ComPtr<ID3D12Resource> cinema_flat_color;
     ComPtr<ID3D12DescriptorHeap> cinema_flat_rtv_heap;
     ComPtr<ID3D12PipelineState> hybrid_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_depth_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_foveated_graphics_pipeline;
     ComPtr<ID3D12PipelineState> hybrid_pack_pipeline;
     // Hybrid with NVIDIA's flow, chosen as the NVIDIA pipelines below are.
     ComPtr<ID3D12PipelineState> hybrid_nvidia_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_depth_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_foveated_graphics_pipeline;
     ComPtr<ID3D12PipelineState> hybrid_nvidia_bidirectional_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_bidirectional_depth_graphics_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_bidirectional_foveated_graphics_pipeline;
     // The last recorded pair composed NVIDIA's flow with the game's vectors.
     bool hybrid_guides_used{};
     ComPtr<ID3D12PipelineState> depth_splat_clear_pipeline;
     ComPtr<ID3D12PipelineState> depth_splat_build_pipeline;
     std::array<std::atomic<std::uint64_t>, kMaxReprojectionViews> depth_splat_recorded{};
+    // Hybrid's depth search: one midpoint splat (0.2 V555) and precomputed
+    // 1-bit silhouette-graze mask (R8_UINT) shared across work slots on the
+    // single FIFO synthesis queue (like still_mask), cutting 3x scratch to 1x.
+    ComPtr<ID3D12Resource> depth_splat;
+    UINT depth_splat_width{}, depth_splat_height{}, depth_splat_slices{};
+    D3D12_RESOURCE_STATES depth_splat_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> graze_mask;
+    UINT graze_mask_width{}, graze_mask_height{}, graze_mask_slices{};
+    D3D12_RESOURCE_STATES graze_mask_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    struct RetiredSplatResource {
+        ComPtr<ID3D12Resource> resource;
+        std::uint64_t fence_value{};
+    };
+    std::vector<RetiredSplatResource> retired_splat_resources;
     // 0.2 V546: the eye-order measurement and its verdict, copied into the
     // slot's eye_order_readback.
     ComPtr<ID3D12PipelineState> eye_order_clear_pipeline;
@@ -1114,6 +1208,8 @@ struct D3D12FrameSynthesizer::Impl {
     ComPtr<ID3D12Resource> eye_order_verdict;
     ComPtr<ID3D12PipelineState> still_mask_build_pipeline;
     ComPtr<ID3D12PipelineState> still_mask_dilate_pipeline;
+    ComPtr<ID3D12PipelineState> still_mask_coarse_pipeline;
+    ComPtr<ID3D12PipelineState> still_mask_global_pipeline;
     int still_mask_supported{-1};
     std::atomic<std::uint64_t> still_mask_recorded{};
     // The still mask itself, one for the synthesizer rather than per slot: a
@@ -1126,6 +1222,8 @@ struct D3D12FrameSynthesizer::Impl {
     UINT still_mask_parity{};
     ComPtr<ID3D12PipelineState> nvidia_pack_pipeline;
     ComPtr<ID3D12PipelineState> nvidia_luma_pack_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_pack_pipeline;
+    ComPtr<ID3D12PipelineState> hybrid_nvidia_luma_pack_pipeline;
     DXGI_FORMAT nvidia_input_format{DXGI_FORMAT_B8G8R8A8_UNORM};
     ComPtr<ID3D12PipelineState> nvidia_graphics_pipeline;
     ComPtr<ID3D12PipelineState> nvidia_bidirectional_graphics_pipeline;
@@ -1138,19 +1236,25 @@ struct D3D12FrameSynthesizer::Impl {
     NV_OF_D3D12_API_FUNCTION_LIST nvidia_api{};
     std::array<NvOFHandle, kMaxReprojectionViews> nvidia_contexts{};
     ComPtr<ID3D12Fence> fence;
-    // Carries the runtime's acquire guarantee from the queue it knows about
-    // onto the one it does not. Kept apart from `fence` so it cannot disturb
-    // the submission values the rest of the pipeline tracks against that one.
-    ComPtr<ID3D12Fence> acquire_fence;
-    std::uint64_t next_acquire_fence_value{1};
+    // Each upstream queue owns its own monotonic timeline. Two queues must
+    // never Signal the same fence: reverse execution can rewind its value.
+    struct AcquireTimeline {
+        ComPtr<ID3D12CommandQueue> producer;
+        ComPtr<ID3D12Fence> fence;
+        std::uint64_t next{1};
+    };
+    std::array<AcquireTimeline,2> acquire_timelines;
+    ComPtr<ID3D12Fence> drain_fence; // signalled only by our own queue at teardown
     [[nodiscard]] D3D12SynthesisInputs submission_inputs(const RollingSource& first,
         const RollingSource* second=nullptr) const noexcept {
         D3D12SynthesisInputs result;
         result.captured=true;
         result.dependencies[0]={first.producer_fence,first.ticket.fence_value};
         if(second) result.dependencies[1]={second->producer_fence,second->ticket.fence_value};
-        if(next_acquire_fence_value>1)
-            result.dependencies[2]={acquire_fence,next_acquire_fence_value-1};
+        for(std::size_t i=0;i<acquire_timelines.size();++i) {
+            const auto& proof=acquire_timelines[i];
+            if(proof.next>1)result.dependencies[2+i]={proof.fence,proof.next-1};
+        }
         return result;
     }
 
@@ -1278,13 +1382,12 @@ struct D3D12FrameSynthesizer::Impl {
         // Signal a fresh value rather than waiting on the tracked one. A
         // deferred current copy that was never flushed has already reserved
         // last_submitted_fence_value, and nothing will ever signal it, so
-        // waiting there would hang instead of draining. The acquire fence is
-        // used because its values are not part of that bookkeeping.
-        if (!copy_resources_retired && queue != nullptr && acquire_fence != nullptr &&
+        // waiting there would hang instead of draining. A private drain fence
+        // cannot overwrite any upstream queue's acquire timeline.
+        if (!copy_resources_retired && queue != nullptr && drain_fence != nullptr &&
             fence_event != nullptr) {
-            const std::uint64_t drain = next_acquire_fence_value++;
-            if (SUCCEEDED(queue->Signal(acquire_fence.Get(), drain))) {
-                static_cast<void>(wait_for_fence(acquire_fence.Get(), drain));
+            if (SUCCEEDED(queue->Signal(drain_fence.Get(), 1))) {
+                static_cast<void>(wait_for_fence(drain_fence.Get(), 1));
             }
         }
         if (ffx_context_created) {
@@ -1378,8 +1481,20 @@ struct D3D12FrameSynthesizer::Impl {
         D3D12_ROOT_SIGNATURE_DESC root_description{};
         root_description.NumParameters = static_cast<UINT>(parameters.size());
         root_description.pParameters = parameters.data();
-        root_description.NumStaticSamplers = 0;
-        root_description.pStaticSamplers = nullptr;
+        // Restore 0.2's hardware colour filtering for Hybrid. A static
+        // sampler needs neither a sampler heap nor another root DWORD.
+        D3D12_STATIC_SAMPLER_DESC linear_clamp{};
+        linear_clamp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        linear_clamp.AddressU = linear_clamp.AddressV = linear_clamp.AddressW =
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        linear_clamp.MaxAnisotropy = 1;
+        linear_clamp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        linear_clamp.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        linear_clamp.MinLOD = linear_clamp.MaxLOD = 0;
+        linear_clamp.ShaderRegister = 0;
+        linear_clamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        root_description.NumStaticSamplers = 1;
+        root_description.pStaticSamplers = &linear_clamp;
         root_description.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
         ComPtr<ID3DBlob> serialized;
@@ -1481,6 +1596,18 @@ struct D3D12FrameSynthesizer::Impl {
             sizeof(g_xrfg_nvidia_pack_luma_input_shader)};
         result = device->CreateComputePipelineState(&compute_description,
             IID_PPV_ARGS(nvidia_luma_pack_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+
+        compute_description.CS = {g_xrfg_hybrid_nvidia_pack_flow_input_shader,
+            sizeof(g_xrfg_hybrid_nvidia_pack_flow_input_shader)};
+        result = device->CreateComputePipelineState(&compute_description,
+            IID_PPV_ARGS(hybrid_nvidia_pack_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+
+        compute_description.CS = {g_xrfg_hybrid_nvidia_pack_luma_input_shader,
+            sizeof(g_xrfg_hybrid_nvidia_pack_luma_input_shader)};
+        result = device->CreateComputePipelineState(&compute_description,
+            IID_PPV_ARGS(hybrid_nvidia_luma_pack_pipeline.GetAddressOf()));
         if (FAILED(result)) return result;
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_description{};
@@ -1659,11 +1786,33 @@ struct D3D12FrameSynthesizer::Impl {
             result = device->CreateComputePipelineState(&still_description,
                 IID_PPV_ARGS(still_mask_dilate_pipeline.GetAddressOf()));
             if (FAILED(result)) return result;
+            still_description.CS = {g_xrfg_still_mask_coarse_shader,
+                sizeof(g_xrfg_still_mask_coarse_shader)};
+            result = device->CreateComputePipelineState(&still_description,
+                IID_PPV_ARGS(still_mask_coarse_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            still_description.CS = {g_xrfg_still_mask_global_shader,
+                sizeof(g_xrfg_still_mask_global_shader)};
+            result = device->CreateComputePipelineState(&still_description,
+                IID_PPV_ARGS(still_mask_global_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
             graphics_description.PS = {
                 g_xrfg_hybrid_synthesize_midpoint_pixel_shader,
                 sizeof(g_xrfg_hybrid_synthesize_midpoint_pixel_shader)};
             result = device->CreateGraphicsPipelineState(&graphics_description,
                 IID_PPV_ARGS(hybrid_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            graphics_description.PS = {
+                g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader,
+                sizeof(g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader)};
+            result = device->CreateGraphicsPipelineState(&graphics_description,
+                IID_PPV_ARGS(hybrid_depth_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            graphics_description.PS = {
+                g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader,
+                sizeof(g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader)};
+            result = device->CreateGraphicsPipelineState(&graphics_description,
+                IID_PPV_ARGS(hybrid_foveated_graphics_pipeline.GetAddressOf()));
             if (FAILED(result)) return result;
         }
         graphics_description.PS = {
@@ -1709,12 +1858,44 @@ struct D3D12FrameSynthesizer::Impl {
             IID_PPV_ARGS(hybrid_nvidia_graphics_pipeline.GetAddressOf()));
         if (FAILED(result)) return result;
         graphics_description.PS = fast
+            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader)}
+            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader)};
+        result = device->CreateGraphicsPipelineState(&graphics_description,
+            IID_PPV_ARGS(hybrid_nvidia_depth_graphics_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+        graphics_description.PS = fast
+            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader)}
+            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader)};
+        result = device->CreateGraphicsPipelineState(&graphics_description,
+            IID_PPV_ARGS(hybrid_nvidia_foveated_graphics_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+        graphics_description.PS = fast
             ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader,
                   sizeof(g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader)}
             : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader,
                   sizeof(g_xrfg_hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader)};
-        return device->CreateGraphicsPipelineState(&graphics_description,
+        result = device->CreateGraphicsPipelineState(&graphics_description,
             IID_PPV_ARGS(hybrid_nvidia_bidirectional_graphics_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+        graphics_description.PS = fast
+            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader)}
+            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader)};
+        result = device->CreateGraphicsPipelineState(&graphics_description,
+            IID_PPV_ARGS(hybrid_nvidia_bidirectional_depth_graphics_pipeline.GetAddressOf()));
+        if (FAILED(result)) return result;
+        graphics_description.PS = fast
+            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader)}
+            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader,
+                  sizeof(g_xrfg_hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader)};
+        return device->CreateGraphicsPipelineState(&graphics_description,
+            IID_PPV_ARGS(hybrid_nvidia_bidirectional_foveated_graphics_pipeline.GetAddressOf()));
     }
 
     [[nodiscard]] HRESULT create_fidelityfx_resources(UINT node_mask) {
@@ -2508,18 +2689,29 @@ struct D3D12FrameSynthesizer::Impl {
                 null_region.Format = DXGI_FORMAT_R32_TYPELESS;
                 null_region.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                 null_region.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                null_region.Buffer.NumElements = 4;
+                null_region.Buffer.NumElements = kDepthRegionFloatsPerEye;
                 null_region.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                 device->CreateShaderResourceView(nullptr, &null_region,
                     offset_cpu_handle(cpu_start, block * kDescriptorBlockSize + 11U, descriptor_increment));
+                null_array.Format = DXGI_FORMAT_R16G16_FLOAT;
+                device->CreateShaderResourceView(nullptr, &null_array,
+                    offset_cpu_handle(cpu_start, block * kDescriptorBlockSize + 12U, descriptor_increment));
+                null_array.Format = DXGI_FORMAT_R32_FLOAT;
+                device->CreateShaderResourceView(nullptr, &null_array,
+                    offset_cpu_handle(cpu_start, block * kDescriptorBlockSize + 13U, descriptor_increment));
+                null_array.Format = DXGI_FORMAT_R8_UINT;
+                device->CreateShaderResourceView(nullptr, &null_array,
+                    offset_cpu_handle(cpu_start, block * kDescriptorBlockSize + 14U, descriptor_increment));
             }
             D3D12_UNORDERED_ACCESS_VIEW_DESC null_splat{};
-            null_splat.Format = DXGI_FORMAT_R32_UINT;
             null_splat.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-            null_splat.Texture2DArray.ArraySize = kMaxReprojectionViews * kDepthSplatOutputs;
-            for (UINT index = 0; index < kUavDescriptorCount; ++index)
+            null_splat.Texture2DArray.ArraySize = 1;
+            for (UINT index = 0; index < kMaxReprojectionViews * kUavDescriptorCount; ++index) {
+                null_splat.Format = (index % kUavDescriptorCount) == 1U
+                    ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
                 device->CreateUnorderedAccessView(nullptr, nullptr, &null_splat,
                     offset_cpu_handle(cpu_start, kSplatDescriptorBase + index, descriptor_increment));
+            }
             null_splat.Format = DXGI_FORMAT_R8_UINT;
             for (UINT index = 0; index < kUavDescriptorCount; ++index)
                 device->CreateUnorderedAccessView(nullptr, nullptr, &null_splat,
@@ -2606,7 +2798,8 @@ struct D3D12FrameSynthesizer::Impl {
         bool enable_nvidia_gpu_timing,
         D3D12FrameGenerationMode input_generation_mode,
         bool input_allow_luke_guide_device_alias,
-        bool defer_flow_resources = false) {
+        bool defer_flow_resources = false,
+        bool isolate_submission_queue = false) {
         // Initialization-only F9 diagnostics. Preserve every validation rule;
         // the public HRESULT alone cannot identify a failed transport contract.
         const auto invalid_argument=[&](std::uint32_t stage,std::size_t index=0,
@@ -2808,19 +3001,20 @@ struct D3D12FrameSynthesizer::Impl {
 
         device = input_device;
         this->input_queue = input_queue;
+        isolated_submission_queue = isolate_submission_queue;
         queue = input_queue;
-        if (input_nvidia_options.rife_model >= 0 && input_nvidia_options.rife_async && !defer_flow_resources) {
-            // Each asynchronous eye owns its GPU submission order. Sharing the
-            // session queue lets another eye enqueue a future acquire/history
-            // wait ahead of this eye's completion signal, while the runtime
-            // queue already waits for that completion before the future signal.
-            // Keep the existing cross-queue producer/consumer fences, but never
-            // allow another worker's future dependency to block this worker.
+        if (isolated_submission_queue ||
+            (input_nvidia_options.rife_model >= 0 && input_nvidia_options.rife_async && !defer_flow_resources)) {
+            // A session queue serializes pack/copy for sibling projection
+            // resources behind each other's OFA or producer-fence waits.
+            // Independent owns exact input/output receipts: give each engine
+            // its own order, preserving every producer/consumer dependency.
+            // RIFE also requires this to avoid future-acquire cycles.
             const auto queue_description = input_queue->GetDesc();
             queue.Reset();
             result = device->CreateCommandQueue(&queue_description, IID_PPV_ARGS(&queue));
             if (FAILED(result)) return result;
-            queue->SetName(L"OFXR asynchronous RIFE eye");
+            queue->SetName(isolated_submission_queue ? L"OFXR independent projection synthesis" : L"OFXR asynchronous RIFE eye");
         }
         history = std::move(input_history);
         image_description = description;
@@ -2852,7 +3046,7 @@ struct D3D12FrameSynthesizer::Impl {
         result = device->CreateFence(
             0,
             D3D12_FENCE_FLAG_NONE,
-            IID_PPV_ARGS(acquire_fence.GetAddressOf()));
+            IID_PPV_ARGS(drain_fence.GetAddressOf()));
         if (FAILED(result)) {
             return result;
         }
@@ -2892,6 +3086,7 @@ struct D3D12FrameSynthesizer::Impl {
             result = native_dlss->initialize(device.Get(), queue.Get(), image_description, view_format,
                 nvidia_options.native_scale,allow_luke_guide_device_alias && nvidia_options.ofr);
             if (FAILED(result)) return result;
+            native_dlss->set_retain_outputs(nvidia_options.retain_native_outputs);
         }
         if (generation_mode == D3D12FrameGenerationMode::fsr3) {
             for (auto& generator : fsr_frame_generators) {
@@ -3301,11 +3496,34 @@ struct D3D12FrameSynthesizer::Impl {
                 null_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 null_view.Texture2D.MipLevels = 1;
                 for (UINT index = 2; index < kSrvDescriptorCount; ++index) {
-                    null_view.Format = index == 3 || index == 5
-                        ? (backend == D3D12OpticalFlowBackend::nvidia ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT)
-                        : DXGI_FORMAT_R16G16_SINT;
-                    device->CreateShaderResourceView(nullptr, &null_view,
-                        offset_cpu_handle(start, base + index, descriptor_increment));
+                    if (index == 11U) {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC null_region{};
+                        null_region.Format = DXGI_FORMAT_R32_TYPELESS;
+                        null_region.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        null_region.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        null_region.Buffer.NumElements = kDepthRegionFloatsPerEye;
+                        null_region.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                        device->CreateShaderResourceView(nullptr, &null_region,
+                            offset_cpu_handle(start, base + index, descriptor_increment));
+                    } else if (index == 6U || index == 8U || index == 9U || index == 10U ||
+                               index == 12U || index == 13U || index == 14U) {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC null_array{};
+                        null_array.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        null_array.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                        null_array.Texture2DArray.MipLevels = 1;
+                        null_array.Texture2DArray.ArraySize = 1;
+                        null_array.Format = index == 6U || index == 12U ? DXGI_FORMAT_R16G16_FLOAT
+                            : index == 8U || index == 13U ? DXGI_FORMAT_R32_FLOAT
+                            : index == 9U ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R8_UINT;
+                        device->CreateShaderResourceView(nullptr, &null_array,
+                            offset_cpu_handle(start, base + index, descriptor_increment));
+                    } else {
+                        null_view.Format = index == 3 || index == 5
+                            ? (backend == D3D12OpticalFlowBackend::nvidia ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT)
+                            : DXGI_FORMAT_R16G16_SINT;
+                        device->CreateShaderResourceView(nullptr, &null_view,
+                            offset_cpu_handle(start, base + index, descriptor_increment));
+                    }
                 }
                 D3D12_UNORDERED_ACCESS_VIEW_DESC null_uav{};
                 null_uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3338,13 +3556,65 @@ struct D3D12FrameSynthesizer::Impl {
             allow_luke_guide_device_alias);
     }
 
+    [[nodiscard]] bool usable_foveated_inset(const DlssMotionVectorFrame& guide) const noexcept {
+        if (!guide.foveated_inset || !guide.foveated_inset->motion_vectors) return false;
+        const auto& in = *guide.foveated_inset;
+        if (!compatible_game_motion_resource(in, in.motion_vectors.Get())) return false;
+        const D3D12_RESOURCE_DESC desc = in.motion_vectors->GetDesc();
+        if (motion_vector_view_format(desc.Format) == DXGI_FORMAT_UNKNOWN ||
+            desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.MipLevels == 0 || in.motion_slice >= desc.DepthOrArraySize ||
+            in.motion_width == 0 || in.motion_height == 0 ||
+            static_cast<std::uint64_t>(in.motion_x) + in.motion_width > desc.Width ||
+            static_cast<std::uint64_t>(in.motion_y) + in.motion_height > desc.Height) {
+            return false;
+        }
+        const auto& r = guide.foveated_inset_output_rect;
+        const auto& po = guide.foveated_inset_previous_origin;
+        const auto& pe = guide.foveated_inset_previous_extent;
+        return std::isfinite(r[0]) && std::isfinite(r[1]) &&
+            std::isfinite(r[2]) && std::isfinite(r[3]) &&
+            r[2] >= 1.0F && r[3] >= 1.0F &&
+            std::isfinite(po[0]) && std::isfinite(po[1]) &&
+            std::isfinite(pe[0]) && std::isfinite(pe[1]) &&
+            pe[0] >= 1.0F && pe[1] >= 1.0F;
+    }
+
     [[nodiscard]] HRESULT create_game_motion_views(
         WorkSlot& slot,
-        const DlssMotionVectorSet& frames, UINT expected_eyes) noexcept {
+        const DlssMotionVectorSet& frames, UINT expected_eyes,
+        std::span<const D3D12ReprojectionView> views = {}) noexcept {
         if (frames.eye_count == 0 ||
             frames.eye_count != expected_eyes ||
             frames.eye_count > kDlssMotionVectorEyeCount) {
             return E_INVALIDARG;
+        }
+        slot.fovea_uv_valid.fill(false);
+        if (!slot.depth_regions) {
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            heap.CreationNodeMask = 1;
+            heap.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC buffer{};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = kMaxReprojectionViews * kDepthRegionFloatsPerEye * sizeof(float);
+            buffer.Height = 1;
+            buffer.DepthOrArraySize = 1;
+            buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            HRESULT made = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                IID_PPV_ARGS(slot.depth_regions.ReleaseAndGetAddressOf()));
+            if (SUCCEEDED(made)) {
+                made = slot.depth_regions->Map(0, nullptr,
+                    reinterpret_cast<void**>(&slot.depth_regions_mapped));
+            }
+            if (FAILED(made)) {
+                slot.depth_regions.Reset();
+                slot.depth_regions_mapped = nullptr;
+                return made;
+            }
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE start =
             slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
@@ -3395,46 +3665,111 @@ struct D3D12FrameSynthesizer::Impl {
             }
             device->CreateShaderResourceView(depth, &depth_description,
                 offset_cpu_handle(start, eye * kDescriptorBlockSize + 8U, descriptor_increment));
-            // And where it is in that texture, at t11.
+
+            // Pack depth region + optional foveated inset geometry at t11, and
+            // bind optional foveated inset motion (t12) and depth (t13).
+            std::array<float, kDepthRegionFloatsPerEye> meta{};
             if (depth != nullptr) {
-                if (!slot.depth_regions) {
-                    D3D12_HEAP_PROPERTIES heap{};
-                    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-                    heap.CreationNodeMask = 1;
-                    heap.VisibleNodeMask = 1;
-                    D3D12_RESOURCE_DESC buffer{};
-                    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    buffer.Width = kMaxReprojectionViews * 4U * sizeof(float);
-                    buffer.Height = 1;
-                    buffer.DepthOrArraySize = 1;
-                    buffer.MipLevels = 1;
-                    buffer.SampleDesc.Count = 1;
-                    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                    HRESULT made = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                        IID_PPV_ARGS(slot.depth_regions.ReleaseAndGetAddressOf()));
-                    if (SUCCEEDED(made)) {
-                        made = slot.depth_regions->Map(0, nullptr,
-                            reinterpret_cast<void**>(&slot.depth_regions_mapped));
-                    }
-                    if (FAILED(made)) {
-                        slot.depth_regions.Reset();
-                        slot.depth_regions_mapped = nullptr;
-                        return made;
+                const auto region = guide_depth_sample_rect(*frame);
+                std::copy(region.begin(), region.end(), meta.begin());
+            }
+            D3D12_SHADER_RESOURCE_VIEW_DESC inset_mv_desc = description;
+            inset_mv_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+            inset_mv_desc.Texture2DArray.FirstArraySlice = 0;
+            ID3D12Resource* inset_mv_res = nullptr;
+            D3D12_SHADER_RESOURCE_VIEW_DESC inset_depth_desc = description;
+            inset_depth_desc.Format = DXGI_FORMAT_R32_FLOAT;
+            inset_depth_desc.Texture2DArray.FirstArraySlice = 0;
+            ID3D12Resource* inset_depth_res = nullptr;
+            if (usable_foveated_inset(*frame)) {
+                const auto& inset = *frame->foveated_inset;
+                const D3D12_RESOURCE_DESC mv_desc = inset.motion_vectors->GetDesc();
+                inset_mv_res = inset.motion_vectors.Get();
+                inset_mv_desc.Format = motion_vector_view_format(mv_desc.Format);
+                inset_mv_desc.Texture2DArray.FirstArraySlice = inset.motion_slice;
+                const bool has_inset_depth = usable_guide_depth(inset) &&
+                    compatible_game_motion_resource(inset, inset.depth.Get());
+                if (has_inset_depth) {
+                    const D3D12_RESOURCE_DESC d_desc = inset.depth->GetDesc();
+                    inset_depth_res = inset.depth.Get();
+                    inset_depth_desc.Format = depth_view_format(d_desc.Format);
+                    inset_depth_desc.Texture2DArray.FirstArraySlice =
+                        inset.motion_slice < d_desc.DepthOrArraySize ? inset.motion_slice : 0U;
+                }
+                const auto& r = frame->foveated_inset_output_rect;
+                const auto imr = guide_motion_sample_rect(inset);
+                meta[4] = r[0]; meta[5] = r[1]; meta[6] = r[2]; meta[7] = r[3];
+                meta[8] = imr[0]; meta[9] = imr[1]; meta[10] = imr[2]; meta[11] = imr[3];
+                if (has_inset_depth) {
+                    const auto idr = guide_depth_sample_rect(inset);
+                    meta[12] = idr[0]; meta[13] = idr[1]; meta[14] = idr[2]; meta[15] = idr[3];
+                }
+                const float prev_ox = frame->foveated_inset_previous_origin[0];
+                const float prev_oy = frame->foveated_inset_previous_origin[1];
+                const float prev_ow = frame->foveated_inset_previous_extent[0];
+                const float prev_oh = frame->foveated_inset_previous_extent[1];
+                const float jx = inset.jittered ? (inset.jitter_x - inset.previous_jitter_x) : 0.0F;
+                const float jy = inset.jittered ? (inset.jitter_y - inset.previous_jitter_y) : 0.0F;
+                meta[16] = inset.scale_x * prev_ow / imr[2];
+                meta[17] = inset.scale_y * prev_oh / imr[3];
+                meta[18] = (prev_ox - r[0]) + jx;
+                meta[19] = (prev_oy - r[1]) + jy;
+                meta[20] = prev_ow - r[2];
+                meta[21] = prev_oh - r[3];
+                const std::uint32_t inset_flags = 1U | (has_inset_depth ? 2U : 0U) |
+                    (has_inset_depth && inset.depth_inverted ? 4U : 0U) |
+                    (frame->foveated_inset_only ? 8U : 0U);
+                std::memcpy(&meta[22], &inset_flags, sizeof(inset_flags));
+                meta[23] = 0.0F;
+            }
+            if (xrfg::foveated::is_synthesis_enabled()) {
+                int physical_eye = static_cast<int>(eye);
+                if (frames.eye_count == 1U && frames.resolved_eye >= 0) {
+                    physical_eye = frames.resolved_eye;
+                } else if (eye < views.size() &&
+                           views[eye].logical_eye != std::numeric_limits<std::uint32_t>::max()) {
+                    physical_eye = static_cast<int>(views[eye].logical_eye);
+                }
+                float disp[4]{};
+                float feather[2]{};
+                bool elliptical = false;
+                if (xrfg::foveated::query_eye_region_if_loaded(
+                        physical_eye, disp, feather, &elliptical)) {
+                    const float pad_u = (std::max)(feather[0] * 0.5F, 0.04F);
+                    const float pad_v = (std::max)(feather[1] * 0.5F, 0.04F);
+                    const float u0 = std::clamp(disp[0] - pad_u, 0.0F, 1.0F);
+                    const float v0 = std::clamp(disp[1] - pad_v, 0.0F, 1.0F);
+                    const float u1 = std::clamp(disp[2] + pad_u, 0.0F, 1.0F);
+                    const float v1 = std::clamp(disp[3] + pad_v, 0.0F, 1.0F);
+                    meta[24] = u0;
+                    meta[25] = v0;
+                    meta[26] = u1;
+                    meta[27] = v1;
+                    const std::uint32_t fovea_flags = 1U | (elliptical ? 2U : 0U);
+                    std::memcpy(&meta[28], &fovea_flags, sizeof(fovea_flags));
+                    if (eye < kMaxReprojectionViews) {
+                        slot.fovea_uv_bounds[eye] = {u0, v0, u1, v1};
+                        slot.fovea_uv_valid[eye] = true;
+                        slot.fovea_physical_eye[eye] = physical_eye;
                     }
                 }
-                const auto region = guide_depth_rect(*frame);
-                std::memcpy(slot.depth_regions_mapped + eye * 4U, region.data(), sizeof(float) * 4U);
-                D3D12_SHADER_RESOURCE_VIEW_DESC region_view{};
-                region_view.Format = DXGI_FORMAT_R32_TYPELESS;
-                region_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                region_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                region_view.Buffer.FirstElement = eye * 4U;
-                region_view.Buffer.NumElements = 4;
-                region_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                device->CreateShaderResourceView(slot.depth_regions.Get(), &region_view,
-                    offset_cpu_handle(start, eye * kDescriptorBlockSize + 11U, descriptor_increment));
             }
+            device->CreateShaderResourceView(inset_mv_res, &inset_mv_desc,
+                offset_cpu_handle(start, eye * kDescriptorBlockSize + 12U, descriptor_increment));
+            device->CreateShaderResourceView(inset_depth_res, &inset_depth_desc,
+                offset_cpu_handle(start, eye * kDescriptorBlockSize + 13U, descriptor_increment));
+
+            std::memcpy(slot.depth_regions_mapped + eye * kDepthRegionFloatsPerEye,
+                meta.data(), sizeof(meta));
+            D3D12_SHADER_RESOURCE_VIEW_DESC region_view{};
+            region_view.Format = DXGI_FORMAT_R32_TYPELESS;
+            region_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            region_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            region_view.Buffer.FirstElement = eye * kDepthRegionFloatsPerEye;
+            region_view.Buffer.NumElements = kDepthRegionFloatsPerEye;
+            region_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            device->CreateShaderResourceView(slot.depth_regions.Get(), &region_view,
+                offset_cpu_handle(start, eye * kDescriptorBlockSize + 11U, descriptor_increment));
         }
         return S_OK;
     }
@@ -3483,7 +3818,7 @@ struct D3D12FrameSynthesizer::Impl {
         parameters.game_motion_padding = (guide.output_width & 0x7FFFU) |
             ((guide.output_height & 0x7FFFU) << 16U) | (depth ? 0x8000U : 0U) |
             (depth && guide.depth_inverted ? 0x80000000U : 0U);
-        parameters.game_motion_rect = guide_motion_rect(guide);
+        parameters.game_motion_rect = guide_motion_sample_rect(guide);
         parameters.game_motion_scale = {
             guide.scale_x * static_cast<float>(guide.output_width) /
                 parameters.game_motion_rect[2],
@@ -3493,6 +3828,189 @@ struct D3D12FrameSynthesizer::Impl {
             ? std::array<float, 2>{guide.jitter_x - guide.previous_jitter_x,
                                    guide.jitter_y - guide.previous_jitter_y}
             : std::array<float, 2>{};
+        if (usable_foveated_inset(guide)) parameters.synthesis_flags |= kFoveatedInsetFlag;
+        else parameters.synthesis_flags &= ~kFoveatedInsetFlag;
+    }
+
+    // Split a Hybrid draw into non-overlapping periphery strips (running the
+    // lighter non-foveated PSO) and a single expanded inset scissor rect
+    // (running the foveated PSO). When synthetic_camera_turned[output] is true,
+    // project the expanded Frame-B inset box into Camera C via the inverse
+    // quaternion so the split stays active during head rotation too.
+    void draw_hybrid_view_with_foveated_scissor(
+        ID3D12GraphicsCommandList* draw_commands,
+        ID3D12PipelineState*& active_pipeline,
+        ID3D12PipelineState* periph_pipeline,
+        ID3D12PipelineState* fov_pipeline,
+        const DlssMotionVectorFrame* guide,
+        const D3D12ReprojectionView& target_view,
+        UINT output,
+        UINT view_index,
+        const std::array<float, 4>* fovea_uv = nullptr,
+        int fovea_physical_eye = -1) const noexcept {
+        const auto bind_pso = [&](ID3D12PipelineState* pso) noexcept {
+            if (pso && pso != active_pipeline) {
+                draw_commands->SetPipelineState(pso);
+                active_pipeline = pso;
+            }
+        };
+        const UINT tex_w = static_cast<UINT>(image_description.Width);
+        const UINT tex_h = image_description.Height;
+        const D3D12ImageRect eye = resolved_rect(target_view.image_rect, tex_w, tex_h);
+        const D3D12_VIEWPORT viewport{
+            static_cast<float>(eye.offset_x),
+            static_cast<float>(eye.offset_y),
+            static_cast<float>(eye.width),
+            static_cast<float>(eye.height),
+            0.0F,
+            1.0F,
+        };
+        const D3D12_RECT eye_scissor{
+            static_cast<LONG>(eye.offset_x),
+            static_cast<LONG>(eye.offset_y),
+            static_cast<LONG>(eye.offset_x + eye.width),
+            static_cast<LONG>(eye.offset_y + eye.height),
+        };
+        draw_commands->RSSetViewports(1, &viewport);
+
+        const bool has_inset = guide && usable_foveated_inset(*guide);
+        const bool has_fovea_split = !has_inset && fovea_uv != nullptr;
+        if ((!has_inset && !has_fovea_split) || !periph_pipeline || !fov_pipeline || periph_pipeline == fov_pipeline) {
+            bind_pso(has_inset ? fov_pipeline : periph_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+
+        const float ex0 = static_cast<float>(eye.offset_x);
+        const float ey0 = static_cast<float>(eye.offset_y);
+        const float ex1 = static_cast<float>(eye.offset_x + eye.width);
+        const float ey1 = static_cast<float>(eye.offset_y + eye.height);
+        float bx0 = ex0, by0 = ey0, bx1 = ex1, by1 = ey1;
+        if (has_inset) {
+            const float min_dim = static_cast<float>(std::min(eye.width, eye.height));
+            const float margin = std::min(64.0F, min_dim * 0.125F);
+            const auto& r = guide->foveated_inset_output_rect;
+            bx0 = std::clamp(std::floor(r[0] - margin), ex0, ex1);
+            by0 = std::clamp(std::floor(r[1] - margin), ey0, ey1);
+            bx1 = std::clamp(std::ceil(r[0] + r[2] + margin), ex0, ex1);
+            by1 = std::clamp(std::ceil(r[1] + r[3] + margin), ey0, ey1);
+        } else {
+            bx0 = std::clamp(std::floor(ex0 + (*fovea_uv)[0] * static_cast<float>(eye.width)), ex0, ex1);
+            by0 = std::clamp(std::floor(ey0 + (*fovea_uv)[1] * static_cast<float>(eye.height)), ey0, ey1);
+            bx1 = std::clamp(std::ceil(ex0 + (*fovea_uv)[2] * static_cast<float>(eye.width)), ex0, ex1);
+            by1 = std::clamp(std::ceil(ey0 + (*fovea_uv)[3] * static_cast<float>(eye.height)), ey0, ey1);
+        }
+
+        D3D12_RECT fov_scissor = eye_scissor;
+        if (!synthetic_camera_turned[output]) {
+            fov_scissor = D3D12_RECT{
+                static_cast<LONG>(bx0),
+                static_cast<LONG>(by0),
+                static_cast<LONG>(bx1),
+                static_cast<LONG>(by1),
+            };
+        } else {
+            const auto& q = synthetic_camera_rotations[output][std::min(view_index, kMaxReprojectionViews - 1U)];
+            const Quaternion q_fwd{q[0], q[1], q[2], q[3]};
+            const Quaternion q_inv{-q[0], -q[1], -q[2], q[3]};
+            const auto tangents = fov_tangents(target_view.fov);
+            const float tan_w = tangents[1] - tangents[0];
+            const float tan_h = tangents[3] - tangents[2];
+            bool ok = std::fabs(tan_w) > 1.0e-7F && std::fabs(tan_h) > 1.0e-7F &&
+                eye.width > 0 && eye.height > 0;
+            float min_cx = ex1, min_cy = ey1, max_cx = ex0, max_cy = ey0;
+            const float xs[3] = {bx0, 0.5F * (bx0 + bx1), bx1};
+            const float ys[3] = {by0, 0.5F * (by0 + by1), by1};
+            for (int iy = 0; iy < 3 && ok; ++iy) {
+                for (int ix = 0; ix < 3 && ok; ++ix) {
+                    const float uvx = (xs[ix] - ex0 + 0.5F) / static_cast<float>(eye.width);
+                    const float uvy = (ys[iy] - ey0 + 0.5F) / static_cast<float>(eye.height);
+                    const Quaternion ray{
+                        tangents[0] + uvx * tan_w,
+                        tangents[2] + uvy * tan_h,
+                        -1.0F,
+                        0.0F,
+                    };
+                    const Quaternion turned = multiply(multiply(q_inv, ray), q_fwd);
+                    if (turned.z >= -1.0e-5F) {
+                        ok = false;
+                        break;
+                    }
+                    const float inv_z = 1.0F / (-turned.z);
+                    const float cu = (turned.x * inv_z - tangents[0]) / tan_w;
+                    const float cv = (turned.y * inv_z - tangents[2]) / tan_h;
+                    const float cx = ex0 + cu * static_cast<float>(eye.width) - 0.5F;
+                    const float cy = ey0 + cv * static_cast<float>(eye.height) - 0.5F;
+                    min_cx = std::min(min_cx, cx);
+                    min_cy = std::min(min_cy, cy);
+                    max_cx = std::max(max_cx, cx);
+                    max_cy = std::max(max_cy, cy);
+                }
+            }
+            if (ok) {
+                fov_scissor = D3D12_RECT{
+                    static_cast<LONG>(std::clamp(std::floor(min_cx - 2.0F), ex0, ex1)),
+                    static_cast<LONG>(std::clamp(std::floor(min_cy - 2.0F), ey0, ey1)),
+                    static_cast<LONG>(std::clamp(std::ceil(max_cx + 2.0F), ex0, ex1)),
+                    static_cast<LONG>(std::clamp(std::ceil(max_cy + 2.0F), ey0, ey1)),
+                };
+            }
+        }
+
+        const bool has_fov = fov_scissor.left < fov_scissor.right &&
+            fov_scissor.top < fov_scissor.bottom;
+        const bool fov_covers_eye = has_fov &&
+            fov_scissor.left <= eye_scissor.left && fov_scissor.top <= eye_scissor.top &&
+            fov_scissor.right >= eye_scissor.right && fov_scissor.bottom >= eye_scissor.bottom;
+        if (fov_covers_eye) {
+            bind_pso(fov_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+        if (!has_fov) {
+            bind_pso(periph_pipeline);
+            draw_commands->RSSetScissorRects(1, &eye_scissor);
+            draw_commands->DrawInstanced(3, 1, 0, 0);
+            return;
+        }
+
+        const std::array<D3D12_RECT, 4> strips{{
+            {eye_scissor.left, eye_scissor.top, eye_scissor.right, fov_scissor.top},
+            {eye_scissor.left, fov_scissor.bottom, eye_scissor.right, eye_scissor.bottom},
+            {eye_scissor.left, fov_scissor.top, fov_scissor.left, fov_scissor.bottom},
+            {fov_scissor.right, fov_scissor.top, eye_scissor.right, fov_scissor.bottom},
+        }};
+        bind_pso(periph_pipeline);
+        for (const D3D12_RECT& strip : strips) {
+            if (strip.left < strip.right && strip.top < strip.bottom) {
+                draw_commands->RSSetScissorRects(1, &strip);
+                draw_commands->DrawInstanced(3, 1, 0, 0);
+            }
+        }
+        bind_pso(fov_pipeline);
+        draw_commands->RSSetScissorRects(1, &fov_scissor);
+        draw_commands->DrawInstanced(3, 1, 0, 0);
+        draw_commands->RSSetScissorRects(1, &eye_scissor);
+        if (has_fovea_split && bridge_flight_logger().enabled()) {
+            const int log_eye = fovea_physical_eye == 1 ? 1 : 0;
+            static std::array<std::atomic_uint64_t, 2> last_log_ms{};
+            const std::uint64_t now = GetTickCount64();
+            std::uint64_t prev = last_log_ms[log_eye].load(std::memory_order_relaxed);
+            if (now >= prev + 1000ULL &&
+                last_log_ms[log_eye].compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+                const auto u0 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[0] * 1000.0F, 0.0F, 1000.0F));
+                const auto v0 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[1] * 1000.0F, 0.0F, 1000.0F));
+                const auto u1 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[2] * 1000.0F, 0.0F, 1000.0F));
+                const auto v1 = static_cast<std::uint64_t>(std::clamp((*fovea_uv)[3] * 1000.0F, 0.0F, 1000.0F));
+                const std::uint64_t packed_uv = (u0 << 48) | (v0 << 32) | (u1 << 16) | v1;
+                const std::uint64_t fov_w = static_cast<std::uint64_t>(fov_scissor.right - fov_scissor.left);
+                const std::uint64_t fov_h = static_cast<std::uint64_t>(fov_scissor.bottom - fov_scissor.top);
+                bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 872,
+                    static_cast<std::uint64_t>(log_eye), packed_uv, (fov_w << 32) | fov_h);
+            }
+        }
     }
 
     // The guide eye a view's composition reads.
@@ -3508,18 +4026,52 @@ struct D3D12FrameSynthesizer::Impl {
             GetEnvironmentVariableW(L"XRFG_DISABLE_DEPTH_SPLAT", nullptr, 0) == 0;
     }
 
+    // Transition all guide motion textures (peripheral + optional foveated
+    // inset) to/from shader-read state, deduplicating shared resources.
+    void guide_motion_barriers(ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
+        bool to_read) const noexcept {
+        std::array<ID3D12Resource*, kDlssMotionVectorEyeCount * 2U> seen{};
+        UINT seen_count = 0;
+        const auto emit = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES state) {
+            if (!res || state == kShaderReadState) return;
+            for (UINT i = 0; i < seen_count; ++i) if (seen[i] == res) return;
+            if (seen_count < seen.size()) seen[seen_count++] = res;
+            const auto barrier = to_read
+                ? transition_barrier(res, state, kShaderReadState)
+                : transition_barrier(res, kShaderReadState, state);
+            list->ResourceBarrier(1, &barrier);
+        };
+        for (UINT eye = 0; eye < guides.eye_count; ++eye) {
+            const auto& guide = guides.eyes[eye];
+            if (!guide) continue;
+            emit(guide->motion_vectors.Get(), guide->resource_state);
+            if (usable_foveated_inset(*guide)) {
+                emit(guide->foveated_inset->motion_vectors.Get(), guide->foveated_inset->resource_state);
+            }
+        }
+    }
+
     // The guides' depth joins their motion's barriers while the search runs.
     void guide_depth_barriers(ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
         bool to_read) const noexcept {
+        std::array<ID3D12Resource*, kDlssMotionVectorEyeCount * 2U> seen{};
+        UINT seen_count = 0;
+        const auto emit = [&](const DlssMotionVectorFrame& g) {
+            if (!usable_guide_depth(g) || !compatible_game_motion_resource(g, g.depth.Get()) ||
+                g.depth_resource_state == kShaderReadState) return;
+            ID3D12Resource* res = g.depth.Get();
+            for (UINT i = 0; i < seen_count; ++i) if (seen[i] == res) return;
+            if (seen_count < seen.size()) seen[seen_count++] = res;
+            const auto barrier = to_read
+                ? transition_barrier(res, g.depth_resource_state, kShaderReadState)
+                : transition_barrier(res, kShaderReadState, g.depth_resource_state);
+            list->ResourceBarrier(1, &barrier);
+        };
         for (UINT eye = 0; eye < guides.eye_count; ++eye) {
             const auto& guide = guides.eyes[eye];
-            if (!guide || !usable_guide_depth(*guide) || !compatible_game_motion_resource(*guide, guide->depth.Get()) ||
-                guide->depth_resource_state == kShaderReadState ||
-                (eye != 0 && guides.eyes[0] && guide->depth.Get() == guides.eyes[0]->depth.Get())) continue;
-            const auto barrier = to_read
-                ? transition_barrier(guide->depth.Get(), guide->depth_resource_state, kShaderReadState)
-                : transition_barrier(guide->depth.Get(), kShaderReadState, guide->depth_resource_state);
-            list->ResourceBarrier(1, &barrier);
+            if (!guide) continue;
+            emit(*guide);
+            if (usable_foveated_inset(*guide)) emit(*guide->foveated_inset);
         }
     }
 
@@ -3528,18 +4080,69 @@ struct D3D12FrameSynthesizer::Impl {
     // on `list` before the pair's draws, which find it at t9 of the eye's
     // block, a slice per synthetic output. The guides' vectors and depth are
     // readable. Per eye the flags its draws carry, 0 where there is none.
+    void drain_retired_splat_resources() noexcept {
+        if (retired_splat_resources.empty() || !fence) return;
+        const auto completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            retired_splat_resources.clear();
+            return;
+        }
+        std::erase_if(retired_splat_resources, [&](const RetiredSplatResource& item) {
+            return item.fence_value <= completed;
+        });
+    }
+
+    void retire_splat_resource(ComPtr<ID3D12Resource>& resource) noexcept {
+        if (!resource) return;
+        const auto completed = fence ? fence->GetCompletedValue() : last_submitted_fence_value;
+        if (completed != UINT64_MAX && completed < last_submitted_fence_value) {
+            try {
+                retired_splat_resources.push_back({std::move(resource), last_submitted_fence_value});
+                return;
+            } catch (...) {}
+        }
+        resource.Reset();
+    }
+
+    void release_depth_splat_if_disabled() noexcept {
+        drain_retired_splat_resources();
+        if (depth_search_requested()) return;
+        if (depth_splat) {
+            retire_splat_resource(depth_splat);
+            depth_splat_width = depth_splat_height = depth_splat_slices = 0;
+            depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        if (graze_mask) {
+            retire_splat_resource(graze_mask);
+            graze_mask_width = graze_mask_height = graze_mask_slices = 0;
+            graze_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+    }
+
     [[nodiscard]] std::array<UINT, kMaxReprojectionViews> record_depth_splat(
         WorkSlot& slot, ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
         const SynthesisParameters& draw_parameters,
         std::span<const D3D12ReprojectionView> target_views) noexcept {
+        drain_retired_splat_resources();
         std::array<UINT, kMaxReprojectionViews> flags{};
         if (!depth_splat_clear_pipeline || !depth_splat_build_pipeline) return flags;
         struct EyeSplat {
             SynthesisParameters parameters{};
-            UINT columns{}, rows{};
+            UINT columns{}, rows{}, first_slice{}, slices{};
+            UINT graze_first_slice{}, graze_slices{};
+            bool has_inset{};
+            bool inset_only{};
+            UINT inset_columns{}, inset_rows{};
         };
         std::array<EyeSplat, kMaxReprojectionViews> eyes{};
         std::array<bool, kMaxReprojectionViews> built{};
+        const UINT outputs = synthetic_output_count();
+        // One slice per synthetic output plus one extra slice at t = 0 (Frame A)
+        // so Hybrid can tell geometrically when a background pixel's A-endpoint
+        // was occluded by a nearer surface in Frame A (trailing disocclusion).
+        const UINT slices_per_eye = outputs + 1U;
+        UINT slice_count = 0;
+        UINT graze_slice_count = 0;
         UINT width = 0, height = 0;
         for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
             const UINT slice = resolved_array_slice(target_views[view_index], view_index,
@@ -3564,18 +4167,43 @@ struct D3D12FrameSynthesizer::Impl {
                 grid_width > 16384.0F || grid_height > 16384.0F) continue;
             splat.columns = static_cast<UINT>(std::ceil(grid_width)) + 1U;
             splat.rows = static_cast<UINT>(std::ceil(grid_height)) + 1U;
-            width = std::max(width, splat.columns);
-            height = std::max(height, splat.rows);
+            splat.first_slice = slice_count;
+            splat.slices = slices_per_eye;
+            splat.graze_first_slice = graze_slice_count;
+            splat.graze_slices = 1U;
+            // If this eye also carries a foveated inset with depth, allocate a
+            // second bank of slices at the inset's native grid resolution.
+            if (usable_foveated_inset(guide) && usable_guide_depth(*guide.foveated_inset) &&
+                compatible_game_motion_resource(*guide.foveated_inset, guide.foveated_inset->depth.Get())) {
+                const auto idr = guide_depth_rect(*guide.foveated_inset);
+                const auto imr = guide_motion_rect(*guide.foveated_inset);
+                const float iw = std::min(idr[2], imr[2]);
+                const float ih = std::min(idr[3], imr[3]);
+                if (iw >= 1.0F && ih >= 1.0F && iw <= 16384.0F && ih <= 16384.0F) {
+                    splat.has_inset = true;
+                    splat.inset_only = guide.foveated_inset_only;
+                    splat.inset_columns = static_cast<UINT>(std::ceil(iw)) + 1U;
+                    splat.inset_rows = static_cast<UINT>(std::ceil(ih)) + 1U;
+                    splat.slices = slices_per_eye * 2U;
+                    splat.graze_slices = 2U;
+                }
+            }
+            if (guide.foveated_inset_only && !splat.has_inset) continue;
+            slice_count += splat.slices;
+            graze_slice_count += splat.graze_slices;
+            width = std::max(width, std::max(splat.columns, splat.inset_columns));
+            height = std::max(height, std::max(splat.rows, splat.inset_rows));
             built[eye] = true;
         }
-        if (width == 0 || height == 0) return flags;
-        if (!slot.depth_splat || slot.depth_splat_width < width || slot.depth_splat_height < height) {
+        if (slice_count == 0) return flags;
+        if (!depth_splat || depth_splat_width < width ||
+            depth_splat_height < height || depth_splat_slices != slice_count) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
             D3D12_RESOURCE_DESC texture{};
             texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texture.Width = std::max(width, slot.depth_splat_width);
-            texture.Height = std::max(height, slot.depth_splat_height);
-            texture.DepthOrArraySize = static_cast<UINT16>(kMaxReprojectionViews * kDepthSplatOutputs);
+            texture.Width = std::max(width, depth_splat_width);
+            texture.Height = std::max(height, depth_splat_height);
+            texture.DepthOrArraySize = static_cast<UINT16>(slice_count);
             texture.MipLevels = 1;
             texture.Format = DXGI_FORMAT_R32_UINT;
             texture.SampleDesc.Count = 1;
@@ -3586,10 +4214,37 @@ struct D3D12FrameSynthesizer::Impl {
                 return flags;
             }
             splat->SetName(L"OFXR Depth Splat");
-            slot.depth_splat = std::move(splat);
-            slot.depth_splat_width = static_cast<UINT>(texture.Width);
-            slot.depth_splat_height = texture.Height;
-            slot.depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            retire_splat_resource(depth_splat);
+            depth_splat = std::move(splat);
+            depth_splat_width = static_cast<UINT>(texture.Width);
+            depth_splat_height = texture.Height;
+            depth_splat_slices = texture.DepthOrArraySize;
+            depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        if (!graze_mask || graze_mask_width < width ||
+            graze_mask_height < height || graze_mask_slices != graze_slice_count) {
+            const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
+            D3D12_RESOURCE_DESC texture{};
+            texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            texture.Width = std::max(width, graze_mask_width);
+            texture.Height = std::max(height, graze_mask_height);
+            texture.DepthOrArraySize = static_cast<UINT16>(graze_slice_count);
+            texture.MipLevels = 1;
+            texture.Format = DXGI_FORMAT_R8_UINT;
+            texture.SampleDesc.Count = 1;
+            texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            ComPtr<ID3D12Resource> mask;
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(mask.GetAddressOf())))) {
+                return flags;
+            }
+            mask->SetName(L"OFXR Graze Mask");
+            retire_splat_resource(graze_mask);
+            graze_mask = std::move(mask);
+            graze_mask_width = static_cast<UINT>(texture.Width);
+            graze_mask_height = texture.Height;
+            graze_mask_slices = texture.DepthOrArraySize;
+            graze_mask_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
 
         const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
@@ -3599,82 +4254,156 @@ struct D3D12FrameSynthesizer::Impl {
         eye_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         eye_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         eye_view.Texture2DArray.MipLevels = 1;
-        eye_view.Texture2DArray.ArraySize = kDepthSplatOutputs;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC eye_uav{};
+        eye_uav.Format = DXGI_FORMAT_R32_UINT;
+        eye_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        D3D12_SHADER_RESOURCE_VIEW_DESC graze_view = eye_view;
+        graze_view.Format = DXGI_FORMAT_R8_UINT;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC graze_uav = eye_uav;
+        graze_uav.Format = DXGI_FORMAT_R8_UINT;
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC view = eye_view;
-            view.Texture2DArray.FirstArraySlice = eye * kDepthSplatOutputs;
-            // The draw's t9: this eye's slices, one per output, or nothing.
-            device->CreateShaderResourceView(built[eye] ? slot.depth_splat.Get() : nullptr, &view,
+            // The draw's t9: this eye's slices (one per output plus Frame A,
+            // doubled when a foveated inset depth bank is present), or nothing.
+            auto* resource = built[eye] ? depth_splat.Get() : nullptr;
+            const UINT eye_slices = built[eye] ? eyes[eye].slices : slices_per_eye;
+            eye_view.Texture2DArray.FirstArraySlice = eyes[eye].first_slice;
+            eye_view.Texture2DArray.ArraySize = eye_slices;
+            device->CreateShaderResourceView(resource, &eye_view,
                 offset_cpu_handle(cpu_start, eye * kDescriptorBlockSize + 9U, descriptor_increment));
+            eye_uav.Texture2DArray.FirstArraySlice = eyes[eye].first_slice;
+            eye_uav.Texture2DArray.ArraySize = eye_slices;
+            device->CreateUnorderedAccessView(resource, nullptr, &eye_uav,
+                offset_cpu_handle(cpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount,
+                    descriptor_increment));
+            // The draw's t14 and compute's u1: this eye's precomputed graze mask.
+            auto* graze_resource = built[eye] ? graze_mask.Get() : nullptr;
+            const UINT g_slices = built[eye] ? eyes[eye].graze_slices : 1U;
+            graze_view.Texture2DArray.FirstArraySlice = eyes[eye].graze_first_slice;
+            graze_view.Texture2DArray.ArraySize = g_slices;
+            device->CreateShaderResourceView(graze_resource, &graze_view,
+                offset_cpu_handle(cpu_start, eye * kDescriptorBlockSize + 14U, descriptor_increment));
+            graze_uav.Texture2DArray.FirstArraySlice = eyes[eye].graze_first_slice;
+            graze_uav.Texture2DArray.ArraySize = g_slices;
+            device->CreateUnorderedAccessView(graze_resource, nullptr, &graze_uav,
+                offset_cpu_handle(cpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount + 1U,
+                    descriptor_increment));
         }
-        D3D12_UNORDERED_ACCESS_VIEW_DESC array_view{};
-        array_view.Format = DXGI_FORMAT_R32_UINT;
-        array_view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-        array_view.Texture2DArray.ArraySize = kMaxReprojectionViews * kDepthSplatOutputs;
-        device->CreateUnorderedAccessView(slot.depth_splat.Get(), nullptr, &array_view,
-            offset_cpu_handle(cpu_start, kSplatDescriptorBase, descriptor_increment));
 
         dred_marker(list, "OFXR depth splat begin");
-        if (slot.depth_splat_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            const auto barrier = transition_barrier(slot.depth_splat.Get(),
-                slot.depth_splat_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            list->ResourceBarrier(1, &barrier);
+        std::array<D3D12_RESOURCE_BARRIER, 2> to_uav{};
+        UINT to_uav_count = 0;
+        if (depth_splat_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            to_uav[to_uav_count++] = transition_barrier(depth_splat.Get(),
+                depth_splat_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if (graze_mask_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            to_uav[to_uav_count++] = transition_barrier(graze_mask.Get(),
+                graze_mask_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        if (to_uav_count > 0) {
+            list->ResourceBarrier(to_uav_count, to_uav.data());
         }
         ID3D12DescriptorHeap* heaps[] = {slot.descriptor_heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(root_signature.Get());
-        const UINT outputs = synthetic_output_count();
-        // Each output's pass carries that output's fraction and index, as its
-        // draws will.
-        const auto bind = [&](UINT eye, UINT output) {
+        bool uniform_multi = true;
+        if (outputs > 1U) {
+            for (UINT s = 0; s < outputs; ++s) {
+                const float expected = static_cast<float>(s + 1U) / static_cast<float>(outputs + 1U);
+                if (std::fabs(synthetic_output_fraction(s) - expected) > 1.0e-4F) {
+                    uniform_multi = false;
+                    break;
+                }
+            }
+        }
+        const bool fused_build = (outputs == 1U) || uniform_multi;
+        // Bind constants for fused (all slices in one dispatch) or per-slice build.
+        const auto bind = [&](UINT eye, UINT output, bool inset_pass, bool fused) {
             SynthesisParameters parameters = eyes[eye].parameters;
+            const UINT packed_frac = fused
+                ? (outputs == 1U ? packed_synthesis_fraction(synthetic_output_fraction(0)) : 0U)
+                : packed_synthesis_fraction(output < outputs ? synthetic_output_fraction(output) : 0.0F);
             parameters.synthesis_flags =
-                (parameters.synthesis_flags & 0xFF0000FFU & ~kDepthSplatOutputMask) |
-                packed_synthesis_fraction(synthetic_output_fraction(output)) |
-                (output << kDepthSplatOutputShift);
+                (parameters.synthesis_flags & 0xFF0000FFU &
+                 ~(kDepthSplatOutputsMask | kDepthSplatOutputMask | kDepthSplatInsetPassFlag)) |
+                packed_frac |
+                (outputs << kDepthSplatOutputsShift) |
+                (output << kDepthSplatOutputShift) |
+                (inset_pass ? kDepthSplatInsetPassFlag : 0U);
             list->SetComputeRootDescriptorTable(0,
                 offset_gpu_handle(gpu_start, eye * kDescriptorBlockSize, descriptor_increment));
             list->SetComputeRootDescriptorTable(1,
-                offset_gpu_handle(gpu_start, kSplatDescriptorBase, descriptor_increment));
+                offset_gpu_handle(gpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount,
+                    descriptor_increment));
             list->SetComputeRoot32BitConstants(2, kSynthesisConstantCount, &parameters, 0);
         };
         list->SetPipelineState(depth_splat_clear_pipeline.Get());
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
-            for (UINT output = 0; output < outputs; ++output) {
-                bind(eye, output);
+            if (!eyes[eye].inset_only) {
+                bind(eye, 0U, false, true);
                 list->Dispatch((eyes[eye].columns + 7U) / 8U, (eyes[eye].rows + 7U) / 8U, 1);
+            }
+            if (eyes[eye].has_inset) {
+                bind(eye, 0U, true, true);
+                list->Dispatch((eyes[eye].inset_columns + 7U) / 8U, (eyes[eye].inset_rows + 7U) / 8U, 1);
             }
         }
         D3D12_RESOURCE_BARRIER cleared{};
         cleared.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        cleared.UAV.pResource = slot.depth_splat.Get();
+        cleared.UAV.pResource = depth_splat.Get();
         list->ResourceBarrier(1, &cleared);
         list->SetPipelineState(depth_splat_build_pipeline.Get());
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
-            for (UINT output = 0; output < outputs; ++output) {
-                bind(eye, output);
-                list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+            if (fused_build) {
+                if (!eyes[eye].inset_only) {
+                    bind(eye, 0U, false, true);
+                    list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                }
+                if (eyes[eye].has_inset) {
+                    bind(eye, 0U, true, true);
+                    list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
+                }
+            } else {
+                if (!eyes[eye].inset_only) {
+                    for (UINT output = 0; output < slices_per_eye; ++output) {
+                        bind(eye, output, false, false);
+                        list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
+                    }
+                }
+                if (eyes[eye].has_inset) {
+                    for (UINT output = 0; output < slices_per_eye; ++output) {
+                        bind(eye, output, true, false);
+                        list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
+                    }
+                }
             }
-            flags[eye] = kDepthSplatFlag;
+            flags[eye] = kDepthSplatFlag |
+                (outputs << kDepthSplatOutputsShift) |
+                (eyes[eye].has_inset ? kDepthSplatInsetFlag : 0U);
         }
-        const auto readable = transition_barrier(slot.depth_splat.Get(),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
-        list->ResourceBarrier(1, &readable);
-        slot.depth_splat_state = kShaderReadState;
+        const std::array<D3D12_RESOURCE_BARRIER, 2> readable{
+            transition_barrier(depth_splat.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState),
+            transition_barrier(graze_mask.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState)};
+        list->ResourceBarrier(static_cast<UINT>(readable.size()), readable.data());
+        depth_splat_state = kShaderReadState;
+        graze_mask_state = kShaderReadState;
         dred_marker(list, "OFXR depth splat complete");
         // 867, a synthesizer's first splat for an eye and whenever its grid
-        // or its outputs change: a the eye << 48 | columns << 20 | rows, b
-        // the synthetic outputs splatted.
+        // or its layout changes: a the eye << 48 | columns << 20 | rows,
+        // b the synthetic outputs splatted, c the allocated slice count.
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
             const std::uint64_t a = (static_cast<std::uint64_t>(eye) << 48U) |
                 (static_cast<std::uint64_t>(eyes[eye].columns & 0xFFFFFU) << 20U) |
                 (eyes[eye].rows & 0xFFFFFU);
-            const std::uint64_t key = (a << 2U) | outputs;
+            const std::uint64_t key = (a << 8U) | (outputs << 4U) | depth_splat_slices;
             if (depth_splat_recorded[eye].exchange(key + 1U, std::memory_order_relaxed) == key + 1U) continue;
-            bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 867, a, outputs);
+            bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 867, a,
+                outputs, depth_splat_slices);
         }
         return flags;
     }
@@ -3902,6 +4631,7 @@ struct D3D12FrameSynthesizer::Impl {
         // The harness compares the composition with and without it.
         if (GetEnvironmentVariableW(L"XRFG_DISABLE_STILL_MASK", nullptr, 0) != 0 ||
             !still_mask_build_pipeline || !still_mask_dilate_pipeline ||
+            !still_mask_coarse_pipeline || !still_mask_global_pipeline ||
             target_views.empty() || target_views.size() > kMaxReprojectionViews ||
             image_description.DepthOrArraySize > kMaxReprojectionViews) {
             return hud;
@@ -3931,15 +4661,18 @@ struct D3D12FrameSynthesizer::Impl {
         const UINT height = (image_description.Height + 1U) / 2U;
         const UINT slices = kStillMaskSlicesPerImageSlice * image_description.DepthOrArraySize;
         if (width == 0 || height == 0) return hud;
-        if (!still_mask || still_mask_width < width ||
-            still_mask_height < height || still_mask_slices < slices) {
+        constexpr UINT kStillMaskMipLevels = 5U;
+        const UINT padded_width = std::max(16U, (width + 15U) & ~15U);
+        const UINT padded_height = std::max(16U, (height + 15U) & ~15U);
+        if (!still_mask || still_mask_width < padded_width ||
+            still_mask_height < padded_height || still_mask_slices < slices) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
             D3D12_RESOURCE_DESC texture{};
             texture.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            texture.Width = std::max(width, still_mask_width);
-            texture.Height = std::max(height, still_mask_height);
+            texture.Width = std::max(padded_width, still_mask_width);
+            texture.Height = std::max(padded_height, still_mask_height);
             texture.DepthOrArraySize = static_cast<UINT16>(std::max(slices, still_mask_slices));
-            texture.MipLevels = 1;
+            texture.MipLevels = kStillMaskMipLevels;
             texture.Format = DXGI_FORMAT_R8_UINT;
             texture.SampleDesc.Count = 1;
             texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -3959,12 +4692,13 @@ struct D3D12FrameSynthesizer::Impl {
 
         const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start = slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
         const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start = slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
-        // The whole array in every block: the draw addresses the slice.
+        // The whole array and mip pyramid in every block: the draw reads Mip 0
+        // and the coarse Mip-4 summary via the same t10 SRV.
         D3D12_SHADER_RESOURCE_VIEW_DESC array_view{};
         array_view.Format = DXGI_FORMAT_R8_UINT;
         array_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         array_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        array_view.Texture2DArray.MipLevels = 1;
+        array_view.Texture2DArray.MipLevels = kStillMaskMipLevels;
         array_view.Texture2DArray.ArraySize = still_mask_slices;
         for (UINT block = 0; block < kMaxReprojectionViews; ++block) {
             device->CreateShaderResourceView(still_mask.Get(), &array_view,
@@ -3974,8 +4708,15 @@ struct D3D12FrameSynthesizer::Impl {
         uav.Format = DXGI_FORMAT_R8_UINT;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         uav.Texture2DArray.ArraySize = still_mask_slices;
+        uav.Texture2DArray.MipSlice = 0;
         device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
             offset_cpu_handle(cpu_start, kStillMaskDescriptorBase, descriptor_increment));
+        uav.Texture2DArray.MipSlice = 3;
+        device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
+            offset_cpu_handle(cpu_start, kStillMaskDescriptorBase + 1U, descriptor_increment));
+        uav.Texture2DArray.MipSlice = 4;
+        device->CreateUnorderedAccessView(still_mask.Get(), nullptr, &uav,
+            offset_cpu_handle(cpu_start, kStillMaskDescriptorBase + 2U, descriptor_increment));
 
         dred_marker(list, "OFXR still mask begin");
         if (still_mask_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
@@ -3988,11 +4729,19 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetComputeRootSignature(root_signature.Get());
         const UINT parity = still_mask_parity << kStillMaskParityShift;
         still_mask_parity ^= 1U;
+        const UINT hud_strength = static_cast<UINT>(std::clamp(hybrid_hud_strength(), 0, 100));
+        const UINT hud_margin = static_cast<UINT>(std::clamp(hybrid_hud_margin(), 0, 3));
+        // StillMask compute passes do not read SynthesisFlags bits 8..23
+        // (synthesis_fraction is only read in SynthesizeHybrid / DepthSplat).
+        // Pack strength (bits 8..15), margin (bits 16..17), and valid bit (bit 18).
+        const UINT hud_tuning_bits = ((hud_strength & 0xFFU) << 8U) |
+            ((hud_margin & 0x3U) << 16U) | (1U << 18U);
         // Per view: its image slice and mapping, and its eye's block, whose
         // t6 holds the eye's vectors; the frames are at t0/t1 of every block.
         const auto bind = [&](UINT view_index) {
             SynthesisParameters parameters = draw_parameters;
-            parameters.synthesis_flags |= parity;
+            parameters.synthesis_flags =
+                (parameters.synthesis_flags & ~0x00FFFF00U) | parity | hud_tuning_bits;
             parameters.slice = resolved_array_slice(target_views[view_index], view_index,
                 target_views.size(), image_description.DepthOrArraySize);
             parameters.view_index = view_index;
@@ -4006,16 +4755,52 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetPipelineState(still_mask_build_pipeline.Get());
         for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
             bind(view_index);
-            list->Dispatch((width + 7U) / 8U, (height + 7U) / 8U, 1);
+            const auto& rect = target_views[view_index].image_rect;
+            const UINT rx0 = (rect.width > 0 ? rect.offset_x : 0U) / 2U;
+            const UINT ry0 = (rect.height > 0 ? rect.offset_y : 0U) / 2U;
+            const UINT rx1 = ((rect.width > 0 ? (rect.offset_x + rect.width) : static_cast<UINT>(image_description.Width)) + 1U) / 2U;
+            const UINT ry1 = ((rect.height > 0 ? (rect.offset_y + rect.height) : image_description.Height) + 1U) / 2U;
+            if (rx1 > rx0 && ry1 > ry0) {
+                list->Dispatch((rx1 - rx0 + 7U) / 8U, (ry1 - ry0 + 7U) / 8U, 1);
+            }
         }
         D3D12_RESOURCE_BARRIER built{};
         built.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         built.UAV.pResource = still_mask.Get();
         list->ResourceBarrier(1, &built);
         list->SetPipelineState(still_mask_dilate_pipeline.Get());
+        UINT seen_slices = 0U;
         for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
             bind(view_index);
             list->Dispatch((width + 7U) / 8U, (height + 7U) / 8U, 1);
+        }
+        list->ResourceBarrier(1, &built);
+        list->SetPipelineState(still_mask_coarse_pipeline.Get());
+        const UINT m4_width = (width + 15U) / 16U;
+        const UINT m4_height = (height + 15U) / 16U;
+        seen_slices = 0U;
+        for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
+            bind(view_index);
+            list->Dispatch((m4_width + 7U) / 8U, (m4_height + 7U) / 8U, 1);
+        }
+        list->ResourceBarrier(1, &built);
+        list->SetPipelineState(still_mask_global_pipeline.Get());
+        seen_slices = 0U;
+        for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            if ((seen_slices & (1U << slice)) != 0U) continue;
+            seen_slices |= (1U << slice);
+            bind(view_index);
+            list->Dispatch(1, 1, 1);
         }
         const auto readable = transition_barrier(still_mask.Get(),
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
@@ -4052,6 +4837,8 @@ struct D3D12FrameSynthesizer::Impl {
     // ALLOW_SIMULTANEOUS_ACCESS and copying across on the application's
     // queue - which is what the D3D11 interop path already does.
 
+    static constexpr std::uint64_t kGuidePredecessorMismatch = 16;
+
     [[nodiscard]] std::uint64_t game_motion_pair_failure_code(
         const RollingSource& previous_source,
         const RollingSource& current_source,
@@ -4073,13 +4860,16 @@ struct D3D12FrameSynthesizer::Impl {
             if (a->stream != b->stream) return 13 + 100 * eye;
             if (a->epoch != b->epoch) return 14 + 100 * eye;
             if (a->serial == 0) return 15 + 100 * eye;
-            if (b->previous_serial != a->serial) return 16 + 100 * eye;
+            if (b->previous_serial != a->serial) return kGuidePredecessorMismatch + 100 * eye;
             if (b->serial <= a->serial) return 17 + 100 * eye;
             if (!b->motion_vectors) return 18 + 100 * eye;
             if (!b->producer_queue) return 19 + 100 * eye;
             if (!compatible_game_motion_resource(
                     *b, b->motion_vectors.Get()))
                 return 20 + 100 * eye;
+            if (b->foveated_inset_only &&
+                (!nvidia_options.hybrid || !usable_foveated_inset(*b)))
+                return 21 + 100 * eye;
         }
         return 0;
     }
@@ -4091,6 +4881,31 @@ struct D3D12FrameSynthesizer::Impl {
         return game_motion_pair_failure_code(
             previous_source, current_source, expected_eye_count) == 0;
     }
+
+    // The current source carries the previous source's guide set unchanged:
+    // same stream, epoch and serial for every eye (UEVR AFW's warped frame).
+    [[nodiscard]] static bool game_guides_reused(
+        const RollingSource& previous_source,
+        const RollingSource& current_source) noexcept {
+        const auto& previous_vectors = previous_source.motion_vectors;
+        const auto& current = current_source.motion_vectors;
+        if (!previous_vectors || !current || current->eye_count == 0 ||
+            previous_vectors->eye_count != current->eye_count) return false;
+        for (UINT eye = 0; eye < std::min<UINT>(current->eye_count, kDlssMotionVectorEyeCount); ++eye) {
+            const auto& a = previous_vectors->eyes[eye];
+            const auto& b = current->eyes[eye];
+            if (!a || !b || a->stream != b->stream || a->epoch != b->epoch ||
+                a->serial == 0 || b->serial != a->serial) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static std::uint64_t first_guide_serial(const RollingSource& source) noexcept {
+        return source.motion_vectors && source.motion_vectors->eye_count != 0 &&
+            source.motion_vectors->eyes[0] ? source.motion_vectors->eyes[0]->serial : 0;
+    }
+
+    HalfRateGuideCadence guide_cadence; // record_pair (synthesis worker) only
 
     [[nodiscard]] bool has_complete_game_motion_set(
         const RollingSource& source) const noexcept {
@@ -4126,13 +4941,13 @@ struct D3D12FrameSynthesizer::Impl {
         // must consume the guide receipts directly; the earlier colour fence
         // alone does not cover those later waits. No CPU wait or queue-tail
         // fence is introduced. Composer bridge vectors own their receipts too.
-        std::array<std::pair<ID3D12Fence*,std::uint64_t>,12> waits{};
+        std::array<std::pair<ID3D12Fence*,std::uint64_t>,18> waits{};
         UINT count=0;
         for(const auto* set:{first.motion_vectors.get(),second.motion_vectors.get(),composer}) {
             if(!set)continue;
             for(UINT eye=0;eye<std::min(set->eye_count,kDlssMotionVectorEyeCount);++eye) {
                 const auto& frame=set->eyes[eye];if(!frame)continue;
-                for(const auto* input:{frame.get(),frame->bridge.get()}) {
+                for(const auto* input:{frame.get(),frame->bridge.get(),frame->foveated_inset.get()}) {
                     if(!input || input->producer_queue.Get()==queue.Get())continue;
                     if(!input->producer_fence || !input->producer_fence_value)return DXGI_ERROR_WAS_STILL_DRAWING;
                     auto found=std::find_if(waits.begin(),waits.begin()+count,[&](const auto& entry) {
@@ -4152,9 +4967,20 @@ struct D3D12FrameSynthesizer::Impl {
     }
 
     [[nodiscard]] HRESULT place_aer_source_guides(RollingSource& source) noexcept {
-        if(!nvidia_options.ofr || !allow_luke_guide_device_alias ||
+        if(!nvidia_options.ofr ||
             (generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid) ||
             !source.motion_vectors)return S_OK;
+        const auto extent=source.motion_vectors->uevr_aer_image_extent;
+        if(extent[0] || extent[1]) {
+            if(source.view_count!=1 || extent[0]!=image_description.Width || extent[1]!=image_description.Height)
+                return kD3D12FrameSynthesisStaleGuides;
+            const auto& v=source.views[0];const auto r=resolved_rect(v.image_rect,extent[0],extent[1]);
+            const DlssEyeView view{0,0,0,0,int(r.offset_x),int(r.offset_y),r.width,r.height};
+            auto placed=place_uevr_aer_guides(source.motion_vectors,extent[0],extent[1],view,v.logical_eye);
+            if(!placed)return kD3D12FrameSynthesisStaleGuides;
+            source.motion_vectors=std::move(placed);return S_OK;
+        }
+        if(!allow_luke_guide_device_alias)return S_OK;
         std::array<DlssEyeView,kDlssMotionVectorEyeCount> views{};
         if(source.view_count>views.size())return kD3D12FrameSynthesisStaleGuides;
         for(UINT i=0;i<source.view_count;++i) {
@@ -4261,7 +5087,8 @@ struct D3D12FrameSynthesizer::Impl {
             DXGI_FORMAT_UNKNOWN, guides->eye_count);
         HRESULT result = create_game_motion_views(slot, *guides, std::min<UINT>(
             std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count),
-            kDlssMotionVectorEyeCount));
+            kDlssMotionVectorEyeCount),
+            std::span<const D3D12ReprojectionView>(current_source.views.data(), current_source.view_count));
         if (FAILED(result)) return result;
         // NVIDIA work slots also own a second command list. This route bypasses
         // OFA, but the list was reset with the slot and must still be closed
@@ -4345,7 +5172,7 @@ struct D3D12FrameSynthesizer::Impl {
                 // periphery) maps the fractional part of its vectors under
                 // the image rectangle, so the scale into image pixels is the
                 // camera's.
-                parameters.game_motion_rect = guide_motion_rect(*guide);
+                parameters.game_motion_rect = guide_motion_sample_rect(*guide);
                 // DLSS low-resolution vectors are expressed in render-space pixel
                 // units after applying MV_Scale. Synthesis and pose reprojection
                 // operate in the final output rectangle's pixel space, so convert
@@ -4568,6 +5395,11 @@ struct D3D12FrameSynthesizer::Impl {
         if (guide_failure != 0) {
             report_fsr_frame_generation_status(
                 FsrFrameGenerationStatus::waiting_for_guides);
+            // A skipped DLSS publication leaves no motion for this interval.
+            // Discard the pair and let the worker prime both eyes again.
+            const HRESULT refusal = guide_failure % 100 == kGuidePredecessorMismatch
+                ? kD3D12FrameSynthesisStaleGuides
+                : DXGI_ERROR_WAS_STILL_DRAWING;
             const auto previous_serial = previous_source.motion_vectors &&
                     previous_source.motion_vectors->eye_count != 0 &&
                     previous_source.motion_vectors->eyes[0]
@@ -4580,11 +5412,11 @@ struct D3D12FrameSynthesizer::Impl {
                 : 0;
             bridge_flight_logger().event(
                 BridgeFlightOperation::fsr_recovery,
-                DXGI_ERROR_WAS_STILL_DRAWING,
+                refusal,
                 100 + guide_failure,
                 previous_serial,
                 current_serial);
-            return DXGI_ERROR_WAS_STILL_DRAWING;
+            return refusal;
         }
         if (cinema_projection &&
             (current_source.presentation_transform.view_count !=
@@ -5171,6 +6003,9 @@ struct D3D12FrameSynthesizer::Impl {
             return result;
         }
         slot.rife_result.reset();
+        slot.omit_current_write=false;slot.aer_streamed=slot.aer_early_copy=false;slot.aer_first_fence=0;
+        slot.separate_synthetic_ready=slot.optical_first_split=false;
+        slot.cancel_history={};
         result = slot.current_copy_allocator->Reset();
         if (FAILED(result)) {
             synthesis_enabled = false;
@@ -5454,7 +6289,7 @@ struct D3D12FrameSynthesizer::Impl {
             guides ? guides->eye_count : 0);
         if (guides) {
             const HRESULT views = create_game_motion_views(slot, *guides,
-                static_cast<UINT>(target_views.size()));
+                static_cast<UINT>(target_views.size()), target_views);
             if (FAILED(views)) return views;
             // A double-wide image has one NVIDIA flow for both eyes, but each
             // guide eye reads from a block of its own: give the extra blocks
@@ -5522,8 +6357,11 @@ struct D3D12FrameSynthesizer::Impl {
         slot.command_list->SetComputeRootSignature(root_signature.Get());
         const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start =
             slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
-        slot.command_list->SetPipelineState(nvidia_input_format == DXGI_FORMAT_R8_UNORM
-            ? nvidia_luma_pack_pipeline.Get() : nvidia_pack_pipeline.Get());
+        slot.command_list->SetPipelineState(nvidia_options.hybrid
+            ? (nvidia_input_format == DXGI_FORMAT_R8_UNORM
+                ? hybrid_nvidia_luma_pack_pipeline.Get() : hybrid_nvidia_pack_pipeline.Get())
+            : (nvidia_input_format == DXGI_FORMAT_R8_UNORM
+                ? nvidia_luma_pack_pipeline.Get() : nvidia_pack_pipeline.Get()));
 
         SynthesisParameters parameters{};
         parameters.synthesis_flags = packed_synthesis_fraction(synthetic_fraction) |
@@ -5678,30 +6516,13 @@ struct D3D12FrameSynthesizer::Impl {
         synthesis->SetDescriptorHeaps(1, heaps);
         synthesis->SetGraphicsRootSignature(root_signature.Get());
         if(flat_panel)parameters.synthesis_flags|=128U;
-        synthesis->SetPipelineState(guides
-            ? (nvidia_options.bidirectional
-                   ? hybrid_nvidia_bidirectional_graphics_pipeline.Get()
-                   : hybrid_nvidia_graphics_pipeline.Get())
-            : nvidia_options.bidirectional
-                ? nvidia_bidirectional_graphics_pipeline.Get()
-                : nvidia_graphics_pipeline.Get());
         // The guides' motion is read by the hybrid composition.
-        const auto motion_barriers = [&](bool to_read) {
-            if (!guides) return;
-            for (UINT eye = 0; eye < guides->eye_count; ++eye) {
-                const auto& guide = guides->eyes[eye];
-                if (guide->resource_state == kShaderReadState ||
-                    (eye != 0 && guide->motion_vectors.Get() == guides->eyes[0]->motion_vectors.Get())) {
-                    continue;
-                }
-                const auto barrier = to_read
-                    ? transition_barrier(guide->motion_vectors.Get(), guide->resource_state, kShaderReadState)
-                    : transition_barrier(guide->motion_vectors.Get(), kShaderReadState, guide->resource_state);
-                synthesis->ResourceBarrier(1, &barrier);
-            }
+        const auto motion_barriers = [&](ID3D12GraphicsCommandList* list, bool to_read) {
+            if (guides) guide_motion_barriers(list, *guides, to_read);
         };
-        motion_barriers(true);
+        motion_barriers(synthesis, true);
         // Hybrid's depth search: the guides' depth readable, the splat built.
+        release_depth_splat_if_disabled();
         const bool depth_search = guides && depth_search_requested();
         if (depth_search) guide_depth_barriers(synthesis, *guides, true);
         const auto depth_splat = depth_search
@@ -5715,20 +6536,62 @@ struct D3D12FrameSynthesizer::Impl {
         // 0.2 V546: the eye order of two streams nothing else tells apart.
         const bool eye_order = guides && record_eye_order(slot, synthesis, *guides, parameters,
             previous_resource, current_resource);
-        if (depth_search || eye_order || (hud_fix & kStillMaskFlag) != 0U) synthesis->SetPipelineState(nvidia_options.bidirectional
-            ? hybrid_nvidia_bidirectional_graphics_pipeline.Get() : hybrid_nvidia_graphics_pipeline.Get());
+        static_cast<void>(eye_order);
+        const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
+            [](UINT f) { return f != 0U; });
+        ID3D12PipelineState* const nvidia_optical_only_pipeline = nvidia_options.bidirectional
+            ? nvidia_bidirectional_graphics_pipeline.Get()
+            : nvidia_graphics_pipeline.Get();
+        ID3D12PipelineState* const nvidia_periph_nods_pipeline = guides
+            ? (nvidia_options.bidirectional
+                   ? hybrid_nvidia_bidirectional_graphics_pipeline.Get()
+                   : hybrid_nvidia_graphics_pipeline.Get())
+            : nvidia_optical_only_pipeline;
+        ID3D12PipelineState* const nvidia_periph_depth_pipeline = guides
+            ? (nvidia_options.bidirectional
+                   ? hybrid_nvidia_bidirectional_depth_graphics_pipeline.Get()
+                   : hybrid_nvidia_depth_graphics_pipeline.Get())
+            : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* const nvidia_fov_pipeline = guides
+            ? (nvidia_options.bidirectional
+                   ? hybrid_nvidia_bidirectional_foveated_graphics_pipeline.Get()
+                   : hybrid_nvidia_foveated_graphics_pipeline.Get())
+            : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* const nvidia_initial_pipeline =
+            any_depth_splat ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+        ID3D12PipelineState* active_pipeline = nvidia_initial_pipeline;
+        synthesis->SetPipelineState(active_pipeline);
         dred_marker(synthesis, "OFXR NVIDIA composition draw");
         synthesis->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
+        ID3D12GraphicsCommandList* draw_commands = synthesis;
         const D3D12_CPU_DESCRIPTOR_HANDLE rtv_start =
             rtv_heap->GetCPUDescriptorHandleForHeapStart();
         for (UINT output = 0; output < synthetic_output_count(); ++output) {
+            if (output == 1 && slot.optical_first_split) {
+                // Stream S1 before S2/B on the existing B-copy list, leaving
+                // shared guide/depth textures in their declared state between
+                // independently submitted per-eye S1 stages.
+                motion_barriers(draw_commands, false);
+                if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
+                draw_commands = slot.current_copy_command_list.Get();
+                motion_barriers(draw_commands, true);
+                if (depth_search) guide_depth_barriers(draw_commands, *guides, true);
+                draw_commands->SetDescriptorHeaps(1, heaps);
+                draw_commands->SetGraphicsRootSignature(root_signature.Get());
+                active_pipeline = nvidia_initial_pipeline;
+                draw_commands->SetPipelineState(active_pipeline);
+                draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
             parameters.synthesis_flags = (parameters.synthesis_flags & 0xFFU) |
                 packed_synthesis_fraction(synthetic_output_fraction(output));
-            const UINT first_rtv = output_destination *
-                image_description.DepthOrArraySize;
-            synthetic_target_state(synthesis, output_destination, true);
+            const UINT first_rtv = slot.aer_early_copy ? current_rtv_base+current_destination_index*image_description.DepthOrArraySize
+                : output_destination*image_description.DepthOrArraySize;
+            if(slot.aer_early_copy) {
+                const auto barrier=transition_barrier(current_destination,release_state,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                draw_commands->ResourceBarrier(1,&barrier);
+            } else synthetic_target_state(draw_commands, output_destination, true);
             for (UINT view_index = 0;
                  view_index < static_cast<UINT>(target_views.size());
                  ++view_index) {
@@ -5742,26 +6605,58 @@ struct D3D12FrameSynthesizer::Impl {
                 parameters.previous_mappings = view_mappings;
                 apply_synthetic_camera(parameters, output, view_index);
                 const UINT descriptor_block = guides ? guide_eye(view_index, slice) : slice;
+                const DlssMotionVectorFrame* view_guide = nullptr;
+                ID3D12PipelineState* view_periph_pso = nvidia_periph_nods_pipeline;
+                ID3D12PipelineState* view_center_pso = nvidia_fov_pipeline;
+                const std::array<float, 4>* view_fovea_uv = nullptr;
+                int view_fovea_eye = -1;
                 if (guides) {
                     // As the FidelityFX hybrid.
-                    apply_hybrid_guide_constants(parameters, *guides->eyes[descriptor_block]);
+                    view_guide = guides->eyes[descriptor_block].get();
+                    apply_hybrid_guide_constants(parameters, *view_guide);
+                    const UINT eye_splat = descriptor_block < kMaxReprojectionViews ? depth_splat[descriptor_block] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
-                        ~(kDepthSplatFlag | kDepthSplatOutputMask)) |
-                        (descriptor_block < kMaxReprojectionViews ? depth_splat[descriptor_block] : 0U) |
+                        ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
+                        eye_splat |
                         (output << kDepthSplatOutputShift);
+                    const auto& eye_rect = target_views[view_index].image_rect;
+                    const bool has_inset = usable_foveated_inset(*view_guide);
+                    // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
+                    // keep full Depth Search inside the sharp foveated inset (+ margin)
+                    // while running the lightweight no-depth shader on the 4 outer
+                    // low-res peripheral strips (~85-91% of eye pixels).
+                    const bool high_res_foveated_periph = has_inset &&
+                        static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
+                    const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
+                        descriptor_block < kMaxReprojectionViews && slot.fovea_uv_valid[descriptor_block];
+                    if (view_guide->foveated_inset_only && has_inset) {
+                        // Fovea-only DLSS guides (no peripheral DLSS stream):
+                        // outer 4 strips run pure NVIDIA Optical Flow; center
+                        // scissor rect runs Hybrid with inset guides + depth splat.
+                        view_periph_pso = nvidia_optical_only_pipeline;
+                        view_center_pso = nvidia_fov_pipeline;
+                    } else if (ofxr_foveated_depth_split) {
+                        view_periph_pso = nvidia_periph_nods_pipeline;
+                        view_center_pso = nvidia_periph_depth_pipeline;
+                        view_fovea_uv = &slot.fovea_uv_bounds[descriptor_block];
+                        view_fovea_eye = slot.fovea_physical_eye[descriptor_block];
+                    } else {
+                        view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                            ? nvidia_periph_depth_pipeline : nvidia_periph_nods_pipeline;
+                    }
                 }
                 const D3D12_GPU_DESCRIPTOR_HANDLE block = offset_gpu_handle(
                     gpu_start,
                     descriptor_block * kDescriptorBlockSize,
                     descriptor_increment);
-                synthesis->SetGraphicsRootDescriptorTable(0, block);
-                synthesis->SetGraphicsRootDescriptorTable(
+                draw_commands->SetGraphicsRootDescriptorTable(0, block);
+                draw_commands->SetGraphicsRootDescriptorTable(
                     1,
                     offset_gpu_handle(
                         block,
                         kSrvDescriptorCount,
                         descriptor_increment));
-                synthesis->SetGraphicsRoot32BitConstants(
+                draw_commands->SetGraphicsRoot32BitConstants(
                     2,
                     kSynthesisConstantCount,
                     &parameters,
@@ -5770,20 +6665,28 @@ struct D3D12FrameSynthesizer::Impl {
                     rtv_start,
                     first_rtv + slice,
                     rtv_increment);
-                synthesis->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                set_viewport_and_scissor(
-                    synthesis,
-                    target_views[view_index].image_rect,
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height);
-                synthesis->DrawInstanced(3, 1, 0, 0);
-                clear_synthetic_marker(synthesis, rtv, target_views[view_index],
+                draw_commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                draw_hybrid_view_with_foveated_scissor(
+                    draw_commands,
+                    active_pipeline,
+                    view_periph_pso,
+                    view_center_pso,
+                    view_guide,
+                    target_views[view_index],
+                    output,
+                    view_index,
+                    view_fovea_uv,
+                    view_fovea_eye);
+                clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
-            synthetic_target_state(synthesis, output_destination, false);
+            if(slot.aer_early_copy) {
+                const auto barrier=transition_barrier(current_destination,D3D12_RESOURCE_STATE_RENDER_TARGET,release_state);
+                draw_commands->ResourceBarrier(1,&barrier);
+            } else synthetic_target_state(draw_commands, output_destination, false);
         }
-        motion_barriers(false);
-        if (depth_search) guide_depth_barriers(synthesis, *guides, false);
+        motion_barriers(draw_commands, false);
+        if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
 
         std::array<D3D12_RESOURCE_BARRIER,
                    3U + 4U * kMaxReprojectionViews> before_current_copy{};
@@ -5819,18 +6722,35 @@ struct D3D12FrameSynthesizer::Impl {
             previous_resource,
             kShaderReadState,
             D3D12_RESOURCE_STATE_COMMON);
-        synthesis->ResourceBarrier(
+        draw_commands->ResourceBarrier(
             before_current_copy_count,
             before_current_copy.data());
         if (nvidia_gpu_timing_enabled && nvidia_timestamp_heap) {
             // Last mark of the pair's synthesis, before the current copy
             // that is submitted separately. The span therefore covers
             // exactly the work the synthetic frame is waiting on.
-            synthesis->EndQuery(
+            draw_commands->EndQuery(
                 nvidia_timestamp_heap.Get(),
                 D3D12_QUERY_TYPE_TIMESTAMP,
                 slot.timing_query_base + kSpanEnd);
         }
+        if(slot.aer_early_copy) {
+            // S needs raw previous R1, not current R3. This independent copy
+            // list executes before the current-input GPU wait. Generation
+            // writes R2 straight to B, so S is never touched afterwards.
+            const auto restore=transition_barrier(current_resource,kShaderReadState,D3D12_RESOURCE_STATE_COMMON);
+            synthesis->ResourceBarrier(1,&restore);
+            auto* first=synthetic_destinations[synthetic_destination_index].resource.Get();
+            const std::array<D3D12_RESOURCE_BARRIER,2> before{
+                transition_barrier(previous_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(first,release_state,D3D12_RESOURCE_STATE_COPY_DEST)};
+            slot.current_copy_command_list->ResourceBarrier(2,before.data());
+            slot.current_copy_command_list->CopyResource(first,previous_resource);
+            const std::array<D3D12_RESOURCE_BARRIER,2> after{
+                transition_barrier(previous_resource,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(first,D3D12_RESOURCE_STATE_COPY_DEST,release_state)};
+            slot.current_copy_command_list->ResourceBarrier(2,after.data());
+        } else {
         // The copy's own transitions travel with the copy, so the resources
         // are left in their normal states while it waits to be submitted.
         const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy_states{
@@ -5849,7 +6769,7 @@ struct D3D12FrameSynthesizer::Impl {
         // Recorded here but submitted only after the synthetic frame has gone
         // to the runtime; see flush_current_copy.
         dred_marker(slot.current_copy_command_list.Get(), "OFXR NVIDIA current copy");
-        slot.current_copy_command_list->CopyResource(
+        if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
             current_destination,
             current_resource);
 
@@ -5909,6 +6829,7 @@ struct D3D12FrameSynthesizer::Impl {
         slot.current_copy_command_list->ResourceBarrier(
             static_cast<UINT>(after_current_copy.size()),
             after_current_copy.data());
+        }
         if (nvidia_gpu_timing_enabled) {
             synthesis->EndQuery(
                 nvidia_timestamp_heap.Get(),
@@ -5925,8 +6846,8 @@ struct D3D12FrameSynthesizer::Impl {
         }
         dred_marker(synthesis, "OFXR NVIDIA composition complete");
         slot.ram_gpu.mark(synthesis,3);
-        slot.ram_gpu.mark(slot.current_copy_command_list.Get(),4);
-        slot.ram_gpu.resolve(slot.current_copy_command_list.Get());
+        auto* timing_end=slot.aer_early_copy?synthesis:slot.current_copy_command_list.Get();
+        slot.ram_gpu.mark(timing_end,4);slot.ram_gpu.resolve(timing_end);
         return S_OK;
     }
 
@@ -5964,7 +6885,8 @@ struct D3D12FrameSynthesizer::Impl {
             }
             auto* source=current_source.resource.Get();auto* destination=current_destinations[current_destination_index].resource.Get();
             const std::array before{transition_barrier(source,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE),transition_barrier(destination,release_state,D3D12_RESOURCE_STATE_COPY_DEST)};
-            slot.current_copy_command_list->ResourceBarrier(2,before.data());slot.current_copy_command_list->CopyResource(destination,source);
+            slot.current_copy_command_list->ResourceBarrier(2,before.data());
+            if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(destination,source);
             const std::array after{transition_barrier(source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),transition_barrier(destination,D3D12_RESOURCE_STATE_COPY_DEST,release_state)};
             slot.current_copy_command_list->ResourceBarrier(2,after.data());
             if(slot.rife_fallback_list){
@@ -6079,9 +7001,25 @@ struct D3D12FrameSynthesizer::Impl {
             else slot.eye_order_pending = false; // its list never runs
             return result;
         }
+        // UEVR Alternate Framewarp refreshes each eye's guides every other
+        // frame, so game-vector pairs would alternate with rejected ones and
+        // the accepted vectors span two frames. While that cadence is latched
+        // every pair runs on optical flow (half_rate_guide_cadence.hpp).
+        if (previous_source.motion_vectors && current_source.motion_vectors) {
+            const auto change = guide_cadence.observe(game_guides_reused(previous_source, current_source));
+            if (change != HalfRateGuideCadence::Change::none) {
+                // 1498: half-rate guide cadence, result 1 entered (game
+                // vectors unused) / 0 left, b the current first eye's guide
+                // serial, c the previous one's.
+                bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
+                    change == HalfRateGuideCadence::Change::entered ? 1 : 0, 1498,
+                    first_guide_serial(current_source), first_guide_serial(previous_source));
+            }
+        }
+        const bool half_rate_guides = guide_cadence.latched();
         // The hybrid runs this backend's flow below and composes with the
         // game's vectors as well.
-        const bool hybrid = nvidia_options.hybrid &&
+        const bool hybrid = nvidia_options.hybrid && !half_rate_guides &&
             valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount)) &&
             current_source.motion_vectors &&
             current_source.motion_vectors->eye_count == target_views.size();
@@ -6097,15 +7035,12 @@ struct D3D12FrameSynthesizer::Impl {
             static std::atomic<std::uint64_t> last_code{~0ULL};
             const unsigned n = records.fetch_add(1, std::memory_order_relaxed);
             if (n < 16 || last_code.exchange(code, std::memory_order_relaxed) != code || (n & 255U) == 0) {
-                const auto serial = [](const RollingSource& source) -> std::uint64_t {
-                    return source.motion_vectors && source.motion_vectors->eye_count != 0 &&
-                        source.motion_vectors->eyes[0] ? source.motion_vectors->eyes[0]->serial : 0;
-                };
                 bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
-                    static_cast<std::int64_t>(code), 1496, serial(current_source), serial(previous_source));
+                    static_cast<std::int64_t>(code), 1496, first_guide_serial(current_source),
+                    first_guide_serial(previous_source));
             }
         }
-        if (!hybrid && valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount))) {
+        if (!hybrid && !half_rate_guides && valid_game_motion_pair(previous_source, current_source, std::min<UINT>(std::max<UINT>(image_description.DepthOrArraySize, current_source.view_count), kDlssMotionVectorEyeCount))) {
             const HRESULT result = record_game_motion_pair(slot, previous_source,
                 current_source, target_views, synthetic_destination_index,
                 current_destination_index, debug_marker);
@@ -6115,7 +7050,8 @@ struct D3D12FrameSynthesizer::Impl {
             }
             report_dlss_motion_vector_status(DlssMotionVectorStatus::invalid_input);
         } else if (!hybrid && current_source.motion_vectors) {
-            report_dlss_motion_vector_status(DlssMotionVectorStatus::temporal_mismatch);
+            report_dlss_motion_vector_status(half_rate_guides ? DlssMotionVectorStatus::half_rate_guides :
+                DlssMotionVectorStatus::temporal_mismatch);
         }
         if (backend == D3D12OpticalFlowBackend::nvidia || native_dlss) {
             const bool nvidia_hybrid = hybrid && !native_dlss;
@@ -6141,7 +7077,7 @@ struct D3D12FrameSynthesizer::Impl {
         create_source_views(slot, previous_resource, current_resource, DXGI_FORMAT_UNKNOWN, guides ? guides->eye_count : 0);
         if (guides) {
             const HRESULT views = create_game_motion_views(slot, *guides,
-                static_cast<UINT>(target_views.size()));
+                static_cast<UINT>(target_views.size()), target_views);
             if (FAILED(views)) return views;
             // FidelityFX's flow views exist in the first block only; each
             // eye's block needs them for the hybrid composition.
@@ -6277,24 +7213,14 @@ struct D3D12FrameSynthesizer::Impl {
                 kSrvDescriptorCount,
                 descriptor_increment));
         if(flat_panel)parameters.synthesis_flags|=128U;
-        slot.command_list->SetPipelineState(guides ? hybrid_graphics_pipeline.Get() : graphics_pipeline.Get());
         // The guides' motion is read by the hybrid composition.
+        ID3D12GraphicsCommandList* draw_commands=slot.command_list.Get();
         const auto motion_barriers = [&](bool to_read) {
-            if (!guides) return;
-            for (UINT eye = 0; eye < guides->eye_count; ++eye) {
-                const auto& guide = guides->eyes[eye];
-                if (guide->resource_state == kShaderReadState ||
-                    (eye != 0 && guide->motion_vectors.Get() == guides->eyes[0]->motion_vectors.Get())) {
-                    continue;
-                }
-                const auto barrier = to_read
-                    ? transition_barrier(guide->motion_vectors.Get(), guide->resource_state, kShaderReadState)
-                    : transition_barrier(guide->motion_vectors.Get(), kShaderReadState, guide->resource_state);
-                slot.command_list->ResourceBarrier(1, &barrier);
-            }
+            if (guides) guide_motion_barriers(draw_commands, *guides, to_read);
         };
         motion_barriers(true);
         // Hybrid's depth search: the guides' depth readable, the splat built.
+        release_depth_splat_if_disabled();
         const bool depth_search = guides && depth_search_requested();
         if (depth_search) guide_depth_barriers(slot.command_list.Get(), *guides, true);
         const auto depth_splat = depth_search
@@ -6308,20 +7234,55 @@ struct D3D12FrameSynthesizer::Impl {
         // 0.2 V546: the eye order of two streams nothing else tells apart.
         const bool eye_order = guides && record_eye_order(slot, slot.command_list.Get(), *guides, parameters,
             previous_resource, current_resource);
-        if (depth_search || eye_order || (hud_fix & kStillMaskFlag) != 0U)
-            slot.command_list->SetPipelineState(hybrid_graphics_pipeline.Get());
+        static_cast<void>(eye_order);
+        const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
+            [](UINT f) { return f != 0U; });
+        ID3D12PipelineState* const ffx_optical_only_pipeline = graphics_pipeline.Get();
+        ID3D12PipelineState* const ffx_periph_nods_pipeline = guides
+            ? hybrid_graphics_pipeline.Get()
+            : ffx_optical_only_pipeline;
+        ID3D12PipelineState* const ffx_periph_depth_pipeline = guides
+            ? hybrid_depth_graphics_pipeline.Get()
+            : graphics_pipeline.Get();
+        ID3D12PipelineState* const ffx_fov_pipeline = guides
+            ? hybrid_foveated_graphics_pipeline.Get()
+            : graphics_pipeline.Get();
+        ID3D12PipelineState* const ffx_initial_pipeline =
+            any_depth_splat ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+        ID3D12PipelineState* active_pipeline = ffx_initial_pipeline;
+        slot.command_list->SetPipelineState(active_pipeline);
         slot.command_list->IASetPrimitiveTopology(
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         const D3D12_CPU_DESCRIPTOR_HANDLE rtv_start =
             rtv_heap->GetCPUDescriptorHandleForHeapStart();
         for (UINT output = 0; output < synthetic_output_count(); ++output) {
+            if(output==1 && slot.optical_first_split) {
+                // 0.2 V569 streams S1 before later outputs. Reuse the already
+                // allocated B-copy list for S2/S3 and B: no tail allocator,
+                // command list, image or heap is added.
+                // Other eyes may share a captured guide texture. Leave it in
+                // its declared state between independently submitted stages.
+                motion_barriers(false);
+                if(depth_search)guide_depth_barriers(draw_commands,*guides,false);
+                draw_commands=slot.current_copy_command_list.Get();
+                motion_barriers(true);
+                if(depth_search)guide_depth_barriers(draw_commands,*guides,true);
+                draw_commands->SetDescriptorHeaps(1,heaps);
+                draw_commands->SetGraphicsRootSignature(root_signature.Get());
+                draw_commands->SetGraphicsRootDescriptorTable(0,gpu_start);
+                draw_commands->SetGraphicsRootDescriptorTable(1,
+                    offset_gpu_handle(gpu_start,kSrvDescriptorCount,descriptor_increment));
+                active_pipeline = ffx_initial_pipeline;
+                draw_commands->SetPipelineState(active_pipeline);
+                draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
             parameters.synthesis_flags = (parameters.synthesis_flags & 0xFFU) |
                 packed_synthesis_fraction(synthetic_output_fraction(output));
             const UINT first_rtv = output_destination *
                 image_description.DepthOrArraySize;
-            synthetic_target_state(slot.command_list.Get(), output_destination, true);
+            synthetic_target_state(draw_commands, output_destination, true);
             for (UINT view_index = 0;
                  view_index < static_cast<UINT>(target_views.size());
                  ++view_index) {
@@ -6334,6 +7295,11 @@ struct D3D12FrameSynthesizer::Impl {
                 parameters.view_index = view_index;
                 parameters.previous_mappings = view_mappings;
                 apply_synthetic_camera(parameters, output, view_index);
+                const DlssMotionVectorFrame* view_guide = nullptr;
+                ID3D12PipelineState* view_periph_pso = ffx_periph_nods_pipeline;
+                ID3D12PipelineState* view_center_pso = ffx_fov_pipeline;
+                const std::array<float, 4>* view_fovea_uv = nullptr;
+                int view_fovea_eye = -1;
                 if (guides) {
                     // As record_game_motion_pair, but with the output
                     // rectangle packed 16 bits a value: the flow keeps its
@@ -6341,16 +7307,43 @@ struct D3D12FrameSynthesizer::Impl {
                     const UINT eye = hybrid_guide_eye(*guides, view_index, slice, target_views.size());
                     if (eye >= guides->eye_count) return E_INVALIDARG;
                     const auto& guide = guides->eyes[eye];
+                    view_guide = guide.get();
                     const UINT descriptor_base = eye * kDescriptorBlockSize;
-                    slot.command_list->SetGraphicsRootDescriptorTable(0,
+                    draw_commands->SetGraphicsRootDescriptorTable(0,
                         offset_gpu_handle(gpu_start, descriptor_base, descriptor_increment));
                     apply_hybrid_guide_constants(parameters, *guide);
+                    const UINT eye_splat = eye < kMaxReprojectionViews ? depth_splat[eye] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
-                        ~(kDepthSplatFlag | kDepthSplatOutputMask)) |
-                        (eye < kMaxReprojectionViews ? depth_splat[eye] : 0U) |
+                        ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
+                        eye_splat |
                         (output << kDepthSplatOutputShift);
+                    const auto& eye_rect = target_views[view_index].image_rect;
+                    const bool has_inset = usable_foveated_inset(*guide);
+                    // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
+                    // keep full Depth Search inside the sharp foveated inset (+ margin)
+                    // while running the lightweight no-depth shader on the 4 outer
+                    // low-res peripheral strips (~85-91% of eye pixels).
+                    const bool high_res_foveated_periph = has_inset &&
+                        static_cast<std::uint64_t>(eye_rect.width) * eye_rect.height >= 16000000ULL;
+                    const bool ofxr_foveated_depth_split = !has_inset && eye_splat != 0U &&
+                        eye < kMaxReprojectionViews && slot.fovea_uv_valid[eye];
+                    if (guide->foveated_inset_only && has_inset) {
+                        // Fovea-only DLSS guides (no peripheral DLSS stream):
+                        // outer 4 strips run pure FidelityFX Optical Flow; center
+                        // scissor rect runs Hybrid with inset guides + depth splat.
+                        view_periph_pso = ffx_optical_only_pipeline;
+                        view_center_pso = ffx_fov_pipeline;
+                    } else if (ofxr_foveated_depth_split) {
+                        view_periph_pso = ffx_periph_nods_pipeline;
+                        view_center_pso = ffx_periph_depth_pipeline;
+                        view_fovea_uv = &slot.fovea_uv_bounds[eye];
+                        view_fovea_eye = slot.fovea_physical_eye[eye];
+                    } else {
+                        view_periph_pso = (eye_splat != 0U && !high_res_foveated_periph)
+                            ? ffx_periph_depth_pipeline : ffx_periph_nods_pipeline;
+                    }
                 }
-                slot.command_list->SetGraphicsRoot32BitConstants(
+                draw_commands->SetGraphicsRoot32BitConstants(
                     2,
                     kSynthesisConstantCount,
                     &parameters,
@@ -6359,21 +7352,26 @@ struct D3D12FrameSynthesizer::Impl {
                     rtv_start,
                     first_rtv + slice,
                     rtv_increment);
-                slot.command_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-                set_viewport_and_scissor(
-                    slot.command_list.Get(),
-                    target_views[view_index].image_rect,
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height);
-                slot.command_list->DrawInstanced(3, 1, 0, 0);
-                clear_synthetic_marker(slot.command_list.Get(), rtv, target_views[view_index],
+                draw_commands->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                draw_hybrid_view_with_foveated_scissor(
+                    draw_commands,
+                    active_pipeline,
+                    view_periph_pso,
+                    view_center_pso,
+                    view_guide,
+                    target_views[view_index],
+                    output,
+                    view_index,
+                    view_fovea_uv,
+                    view_fovea_eye);
+                clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
-            synthetic_target_state(slot.command_list.Get(), output_destination, false);
+            synthetic_target_state(draw_commands, output_destination, false);
         }
 
         motion_barriers(false);
-        if (depth_search) guide_depth_barriers(slot.command_list.Get(), *guides, false);
+        if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
         if (guides) *used_game_motion = true;
         const std::array<D3D12_RESOURCE_BARRIER, 1> before_current_copy{
             transition_barrier(
@@ -6381,21 +7379,21 @@ struct D3D12FrameSynthesizer::Impl {
                 kShaderReadState,
                 D3D12_RESOURCE_STATE_COMMON),
         };
-        slot.command_list->ResourceBarrier(
+        draw_commands->ResourceBarrier(
             static_cast<UINT>(before_current_copy.size()),
             before_current_copy.data());
         if (nvidia_gpu_timing_enabled && nvidia_timestamp_heap) {
             // Last mark of the pair's synthesis, before the current copy
             // that is submitted separately. The span therefore covers
             // exactly the work the synthetic frame is waiting on.
-            slot.command_list->EndQuery(
+            draw_commands->EndQuery(
                 nvidia_timestamp_heap.Get(),
                 D3D12_QUERY_TYPE_TIMESTAMP,
                 slot.timing_query_base + kSpanEnd);
             // Only this path records a resolve of its own; the NVIDIA path
             // resolves on its synthesis list. Without one the span marks
             // never reach the readback buffer at all.
-            slot.command_list->ResolveQueryData(
+            draw_commands->ResolveQueryData(
                 nvidia_timestamp_heap.Get(),
                 D3D12_QUERY_TYPE_TIMESTAMP,
                 slot.timing_query_base,
@@ -6422,7 +7420,7 @@ struct D3D12FrameSynthesizer::Impl {
         // Recorded here but submitted only after the synthetic frame has gone
         // to the runtime; see flush_current_copy.
         dred_marker(slot.current_copy_command_list.Get(), "OFXR FidelityFX current copy");
-        slot.current_copy_command_list->CopyResource(
+        if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
             current_destination,
             current_resource);
 
@@ -6512,7 +7510,7 @@ struct D3D12FrameSynthesizer::Impl {
         slot.command_list->ResourceBarrier(
             static_cast<UINT>(before_current_copy.size()),
             before_current_copy.data());
-        slot.command_list->CopyResource(current_destination, source);
+        if(!slot.omit_current_write)slot.command_list->CopyResource(current_destination, source);
         const std::array<D3D12_RESOURCE_BARRIER, 2> before_synthesis{
             transition_barrier(
                 source,
@@ -6681,8 +7679,10 @@ struct D3D12FrameSynthesizer::Impl {
                     86710+dependency_index,reinterpret_cast<std::uintptr_t>(input.fence.Get()),input.value,
                     input.fence?input.fence->GetCompletedValue():0);
                 if(input.fence && input.value && SUCCEEDED(result))result=queue->Wait(input.fence.Get(),input.value);
-                if(diagnostic)diagnostic->marker(queue.Get(),++dependency_index);
+                ++dependency_index;
+                if(diagnostic && dependency_index<=2)diagnostic->marker(queue.Get(),dependency_index);
             }
+            if(diagnostic)diagnostic->marker(queue.Get(),3); // both acquire/reuse proofs
             if(SUCCEEDED(result) && job.pair.pending){
                 result=rife_error.load(std::memory_order_acquire);
                 if(SUCCEEDED(result)){
@@ -6855,12 +7855,20 @@ struct D3D12FrameSynthesizer::Impl {
             pending_copy_slot = slot_index;
             pending_copy_fence_value = value;
         } else {
+            if(slot.separate_synthetic_ready) {
+                const auto synthetic_value=next_fence_value++;
+                const auto signaled=queue->Signal(fence.Get(),synthetic_value);
+                if(FAILED(signaled)) {
+                    synthesis_enabled=false;untracked_source=std::move(*newly_acquired);return signaled;
+                }
+                last_synthetic_fence_value=synthetic_value;
+            }
             ID3D12CommandList* copy_lists[] = {
                 slot.current_copy_command_list.Get()};
             queue->ExecuteCommandLists(1, copy_lists);
             value = next_fence_value;
             ++next_fence_value;
-            last_synthetic_fence_value = value;
+            if(!slot.separate_synthetic_ready)last_synthetic_fence_value = value;
             HRESULT signal_result = queue->Signal(fence.Get(), value);
             if (FAILED(signal_result)) {
                 synthesis_enabled = false;
@@ -6898,7 +7906,39 @@ struct D3D12FrameSynthesizer::Impl {
         const HRESULT result = queue->Signal(fence.Get(), value);
         if (FAILED(result)) {
             synthesis_enabled = false;
-        }
+        } else slot.cancel_history={};
+        return result;
+    }
+
+    // Abandon only an unsubmitted tail. Advance its retirement fence after S1
+    // on the same queue, and disable this engine so unwritten outputs cannot
+    // be reused as valid history or published. Allocator/source ownership still
+    // retires through the existing full fence; no CPU or GPU idle wait is added.
+    [[nodiscard]] HRESULT discard_pending_copy() noexcept {
+        if(pending_copy_slot==kNoPendingCopy)return S_OK;
+        const auto index=pending_copy_slot;
+        const auto value=pending_copy_fence_value;
+        pending_copy_slot=kNoPendingCopy;
+        synthesis_enabled=false;
+        if(index>=work_slots.size())return E_UNEXPECTED;
+        auto& slot=work_slots[index];
+        slot.timing_pending=false;
+        if(!slot.optical_first_split || !slot.cancel_history[0] || !slot.cancel_history[1])return E_UNEXPECTED;
+        // The discarded tail normally restores both history images. Record
+        // only those barriers into its unused allocator/list; never touch S2/B.
+        HRESULT result=slot.current_copy_allocator->Reset();
+        if(SUCCEEDED(result))result=slot.current_copy_command_list->Reset(slot.current_copy_allocator.Get(),nullptr);
+        if(FAILED(result))return result;
+        std::array<D3D12_RESOURCE_BARRIER,2> restore;
+        for(unsigned i=0;i<restore.size();++i)restore[i]=transition_barrier(
+            slot.cancel_history[i].Get(),kShaderReadState,D3D12_RESOURCE_STATE_COMMON);
+        slot.current_copy_command_list->ResourceBarrier(static_cast<UINT>(restore.size()),restore.data());
+        result=slot.current_copy_command_list->Close();
+        if(FAILED(result))return result;
+        ID3D12CommandList* cleanup[]={slot.current_copy_command_list.Get()};
+        queue->ExecuteCommandLists(1,cleanup);
+        result=queue->Signal(fence.Get(),value);
+        if(SUCCEEDED(result))slot.cancel_history={};
         return result;
     }
 
@@ -6932,7 +7972,7 @@ struct D3D12FrameSynthesizer::Impl {
             synthesis_enabled = false;
             return result;
         }
-        result = slot.current_copy_command_list->Close();
+        result = slot.aer_early_copy ? S_OK : slot.current_copy_command_list->Close();
         if (FAILED(result)) {
             synthesis_enabled = false;
             return result;
@@ -7080,12 +8120,21 @@ struct D3D12FrameSynthesizer::Impl {
             pending_copy_slot = slot_index;
             pending_copy_fence_value = completion_value;
         } else {
+            if(slot.separate_synthetic_ready) {
+                const auto synthetic_value=next_fence_value++;
+                const auto signaled=queue->Signal(fence.Get(),synthetic_value);
+                if(FAILED(signaled)) {
+                    synthesis_enabled=false;untracked_source=std::move(*newly_acquired);return signaled;
+                }
+                last_synthetic_fence_value=synthetic_value;
+            }
             ID3D12CommandList* copy_lists[] = {
                 slot.current_copy_command_list.Get()};
-            queue->ExecuteCommandLists(1, copy_lists);
+            if(!slot.aer_early_copy)queue->ExecuteCommandLists(1, copy_lists);
             completion_value = next_fence_value;
             ++next_fence_value;
-            last_synthetic_fence_value = completion_value;
+            if(!slot.separate_synthetic_ready)
+                last_synthetic_fence_value = slot.aer_early_copy?slot.aer_first_fence:completion_value;
             HRESULT signal_result = queue->Signal(fence.Get(), completion_value);
             if (FAILED(signal_result)) {
                 synthesis_enabled = false;
@@ -7305,7 +8354,7 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             return result;
         }
-        next.motion_vectors = std::move(motion_vectors);
+        next.motion_vectors = guides_in_slice_order(std::move(motion_vectors), current_source_views);
         next.presentation_transform = std::move(presentation_transform);
         const auto cancel_next = [this, &next]() noexcept {
             history->cancel_consumer(next.lease);
@@ -7403,9 +8452,10 @@ struct D3D12FrameSynthesizer::Impl {
         float interpolation_fraction,
         D3D12PresentationTransform presentation_transform,
         const std::optional<D3D12ExtraSynthetic>& extra_synthetic,
-        bool allow_synthetic_camera, unsigned ofr_fresh_mask) noexcept {
+        bool allow_synthetic_camera, unsigned ofr_fresh_mask, bool current_output_unused, bool split_aer_first,
+        bool separate_synthetic_ready, bool allow_queued_fidelity_pair, bool defer_extra_reuse) noexcept {
         ofr_paired = ofr_fresh_mask == 3;
-        if(nvidia_options.ofr) {defer_current_copy=false;interpolation_fraction=.5F;}
+        if(nvidia_options.ofr) {defer_current_copy=false;if(!extra_synthetic)interpolation_fraction=.5F;}
         rife_pair={}; // no abandoned pre-submission transaction survives a retry
         synthetic_fraction = usable_synthesis_fraction(interpolation_fraction, false);
         synthetic_camera_turned = {};
@@ -7451,6 +8501,13 @@ struct D3D12FrameSynthesizer::Impl {
             extra_output = extra_synthetic;
             if (!extra_synthetic->target_views.empty()) extra_target_views = extra_synthetic->target_views;
         }
+        // Only a caller which discards this current endpoint may opt in.
+        // Keep transitions, command lists, leases and the original completion
+        // fence: they protect source reuse and async RIFE fallback as well.
+        const bool omit_current_write=current_output_unused && nvidia_options.ofr &&
+            (ofr_fresh_mask==1 || ofr_fresh_mask==2) && !extra_output &&
+            generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid &&
+            !motion_vectors && !debug_marker && !two_frame_capture_images_active();
         const bool repeated_capture =
             previous.active() && current.serial == previous.ticket.serial &&
             current.fence_value == previous.ticket.fence_value &&
@@ -7579,11 +8636,21 @@ struct D3D12FrameSynthesizer::Impl {
         // shared-resource routes flush first and retain the complete-
         // submission fence gate.
         const bool independent_nvidia_pair =
-            backend == D3D12OpticalFlowBackend::nvidia && (!defer_current_copy || nvidia_options.rife_async);
+            backend == D3D12OpticalFlowBackend::nvidia && (!defer_current_copy || nvidia_options.rife_async || separate_synthetic_ready);
         if (independent_nvidia_pair && pending_copy_slot != kNoPendingCopy) {
             return HRESULT_FROM_WIN32(ERROR_BUSY);
         }
-        if (!independent_nvidia_pair) {
+        const bool independent_fidelity_pair=allow_queued_fidelity_pair &&
+            backend==D3D12OpticalFlowBackend::fidelity_fx && (!defer_current_copy || separate_synthetic_ready) &&
+            generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.ofr && !rife && !native_dlss;
+        // 0.2 submits ordered FidelityFX pairs into an available work slot.
+        // The whole-previous-submission CPU gate needlessly serializes those
+        // independent slots. Per-slot, destination and history fences below
+        // still protect every overwrite; all shared GPU work remains ordered
+        // on the same synthesis queue.
+        if (independent_fidelity_pair && pending_copy_slot!=kNoPendingCopy)
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        if (!independent_nvidia_pair && !independent_fidelity_pair) {
             static_cast<void>(flush_pending_copy());
             const HRESULT previous_result = submission_available();
             if (FAILED(previous_result)) {
@@ -7602,7 +8669,14 @@ struct D3D12FrameSynthesizer::Impl {
         }
         ID3D12Resource* const extra_destination = extra_output
             ? synthetic_destinations[extra_output->destination_index].resource.Get() : nullptr;
+        // Only S1 is written by the first list. S2 remains on this queue's
+        // deferred tail, whose owner acquires S2 before submitting its writes.
+        const bool per_output_reuse=defer_extra_reuse && independent_fidelity_pair &&
+            nvidia_options.hybrid && separate_synthetic_ready && defer_current_copy &&
+            extra_output && extra_output->third_destination_index==UINT32_MAX;
+        if(defer_extra_reuse && !per_output_reuse)return E_INVALIDARG;
         for(UINT out=1;out<synthetic_output_count();++out) {
+            if(per_output_reuse)continue;
             result = destination_available(synthetic_destinations[synthetic_output_destination(out,synthetic_destination_index)]);
             if (FAILED(result)) return result;
         }
@@ -7628,6 +8702,7 @@ struct D3D12FrameSynthesizer::Impl {
             if (FAILED(result)) {
                 return result;
             }
+            slot.omit_current_write=omit_current_write;
             result = record_repeated_pair(
                 slot,
                 previous,
@@ -7685,6 +8760,8 @@ struct D3D12FrameSynthesizer::Impl {
                 synthetic_destination_index;
             output_ticket->current_destination_index = current_destination_index;
             output_ticket->held_capture=true;
+            if(slot.omit_current_write)bridge_flight_logger().event(
+                BridgeFlightOperation::presenter_transition,112000,current.serial,1,ofr_fresh_mask);
         output_ticket->aer_retimed=nvidia_options.ofr;
         output_ticket->synthetics_in_target_camera = true;
             return S_OK;
@@ -7695,7 +8772,7 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             return result;
         }
-        next.motion_vectors = std::move(motion_vectors);
+        next.motion_vectors = guides_in_slice_order(std::move(motion_vectors), current_source_views);
         next.presentation_transform = std::move(presentation_transform);
         const auto cancel_next = [this, &next]() noexcept {
             history->cancel_consumer(next.lease);
@@ -7727,6 +8804,19 @@ struct D3D12FrameSynthesizer::Impl {
             cancel_next();
             return result;
         }
+        slot.omit_current_write=omit_current_write;
+        slot.separate_synthetic_ready=separate_synthetic_ready && !defer_current_copy &&
+            generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.ofr &&
+            !rife && !native_dlss && !extra_output;
+        slot.optical_first_split=separate_synthetic_ready && defer_current_copy && extra_output &&
+            (backend==D3D12OpticalFlowBackend::fidelity_fx || backend==D3D12OpticalFlowBackend::nvidia) &&
+            nvidia_options.hybrid &&
+            generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.ofr && !rife && !native_dlss;
+        slot.aer_streamed=split_aer_first && nvidia_options.ofr && ofr_paired &&
+            backend==D3D12OpticalFlowBackend::nvidia && generation_mode==D3D12FrameGenerationMode::ofxr &&
+            !rife && !native_dlss && !nvidia_options.hybrid && !next.motion_vectors && !extra_output &&
+            image_description.DepthOrArraySize==1 && current_source_views.size()==1;
+        slot.aer_early_copy=slot.aer_streamed && current_source_views[0].logical_eye==(nvidia_options.ofr_swap?0U:1U);
         // R22 applies to OFXR vectors, Hybrid and native DLSS-G only.
         // FSR consumes its unchanged release-bound guides; no extra pass there.
         if ((generation_mode != D3D12FrameGenerationMode::fsr3 || nvidia_options.ofr) && next.motion_vectors) {
@@ -7872,7 +8962,7 @@ struct D3D12FrameSynthesizer::Impl {
                 two_frame_capture_guide_contract(c);
             }
         }
-        if(aer_retimed && ofr_paired) {
+        if(aer_retimed && ofr_paired && !slot.aer_early_copy && !extra_output) {
             auto* list=slot.current_copy_command_list.Get();
             auto barrier=transition_barrier(current_destination,release_state,D3D12_RESOURCE_STATE_COPY_DEST);
             list->ResourceBarrier(1,&barrier);
@@ -7880,6 +8970,18 @@ struct D3D12FrameSynthesizer::Impl {
                 {next.views.data(),next.view_count});
             barrier=transition_barrier(current_destination,D3D12_RESOURCE_STATE_COPY_DEST,release_state);
             list->ResourceBarrier(1,&barrier);
+        }
+        if(slot.aer_early_copy) {
+            result=slot.current_copy_command_list->Close();
+            if(SUCCEEDED(result))result=queue->Wait(previous.producer_fence.Get(),previous.ticket.fence_value);
+            if(FAILED(result)){synthesis_enabled=false;cancel_next();return result;}
+            ID3D12CommandList* early[]{slot.current_copy_command_list.Get()};queue->ExecuteCommandLists(1,early);
+            completion_unknown=true;
+            const auto value=next_fence_value++;
+            result=queue->Signal(fence.Get(),value);
+            if(FAILED(result)){synthesis_enabled=false;untracked_source=std::move(next);return result;}
+            slot.aer_first_fence=value;slot.fence_value=value;
+            last_submitted_fence_value=value;
         }
         result = wait_aer_guide_dependencies(previous,next,slot.guide_composer_inputs.get());
         if(FAILED(result)) {
@@ -7911,6 +9013,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
 
         std::uint64_t fence_value = 0;
+        if(per_output_reuse)slot.cancel_history={previous.resource,next.resource};
         result = backend == D3D12OpticalFlowBackend::nvidia && !used_game_motion
                      ? execute_nvidia_and_signal(
                            slot, work_slot_index, &next, &fence_value,
@@ -7932,7 +9035,7 @@ struct D3D12FrameSynthesizer::Impl {
         if (generation_mode == D3D12FrameGenerationMode::fsr3) {
             last_fsr_context_fence_values[active_fsr_domain] = fence_value;
         }
-        if(nvidia_options.ofr) last_synthetic_fence_value=fence_value;
+        if(nvidia_options.ofr && !slot.aer_early_copy) last_synthetic_fence_value=fence_value;
         if (native_dlss) native_dlss->submitted(fence.Get(), fence_value, last_synthetic_fence_value);
         if (!rife && (used_game_motion || hybrid_guides_used) && (!native_dlss || native_pair_generated)) report_dlss_motion_vector_use();
 
@@ -7957,13 +9060,15 @@ struct D3D12FrameSynthesizer::Impl {
         previous = std::move(next);
         fsr_stale_guide_gap = false;
         current_destinations[current_destination_index].fence_value = fence_value;
-        synthetic_destinations[synthetic_destination_index].fence_value = fence_value;
+        synthetic_destinations[synthetic_destination_index].fence_value =
+            per_output_reuse?last_synthetic_fence_value:fence_value;
             for(UINT out=1;out<synthetic_output_count();++out)synthetic_destinations[synthetic_output_destination(out,synthetic_destination_index)].fence_value=fence_value;
         next_work_slot = (work_slot_index + 1U) %
             static_cast<std::uint32_t>(work_slots.size());
 
         if (native_dlss) output_ticket->native_result = native_dlss->last_result();
         if(rife)output_ticket->native_result=slot.rife_result;
+        output_ticket->aer_streamed=slot.aer_streamed;
         output_ticket->aer_retimed=aer_retimed;
         output_ticket->used_game_motion=!rife && (used_game_motion || hybrid_guides_used) &&
             (!native_dlss || native_pair_generated);
@@ -7976,6 +9081,8 @@ struct D3D12FrameSynthesizer::Impl {
         output_ticket->current_destination_index = current_destination_index;
         // A skipped native pair copied B into its outputs.
         output_ticket->synthetics_in_target_camera = generation_mode==D3D12FrameGenerationMode::fsr3 ? fsr_pair_in_target_camera : (!native_dlss || native_pair_generated);
+        if(slot.omit_current_write)bridge_flight_logger().event(
+            BridgeFlightOperation::presenter_transition,112000,current.serial,0,ofr_fresh_mask);
         return S_OK;
     }
 
@@ -8037,6 +9144,7 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             synthesis_enabled = false;
         }
+        retired_splat_resources.clear();
         return result;
     }
 };
@@ -8069,7 +9177,8 @@ HRESULT D3D12FrameSynthesizer::initialize(
     bool enable_nvidia_gpu_timing,
     D3D12FrameGenerationMode generation_mode,
     bool allow_luke_guide_device_alias,
-    bool defer_flow_resources) noexcept {
+    bool defer_flow_resources,
+    bool isolated_submission_queue) noexcept {
     try {
         std::scoped_lock lock(mutex_);
         if (impl_ != nullptr) {
@@ -8091,7 +9200,7 @@ HRESULT D3D12FrameSynthesizer::initialize(
             nvidia_options,
             enable_nvidia_gpu_timing,
             generation_mode,
-            allow_luke_guide_device_alias, defer_flow_resources);
+            allow_luke_guide_device_alias, defer_flow_resources, isolated_submission_queue);
         if (FAILED(result)) {
             return result;
         }
@@ -8103,6 +9212,42 @@ HRESULT D3D12FrameSynthesizer::initialize(
     } catch (...) {
         return E_FAIL;
     }
+}
+
+HRESULT D3D12FrameSynthesizer::append_synthetic_destination(ID3D12Resource* image) noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!impl_ || !image) return E_INVALIDARG;
+        auto& s = *impl_;
+        const auto desc = image->GetDesc();
+        const auto duplicate = [image](const auto& destination) {
+            return destination.resource.Get() == image;
+        };
+        if (!same_adapter(s.device.Get(), image) || !copy_compatible(s.image_description, desc) ||
+            !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+            !compatible_view_format(desc.Format, s.view_format) ||
+            std::any_of(s.current_destinations.begin(), s.current_destinations.end(), duplicate) ||
+            std::any_of(s.synthetic_destinations.begin(), s.synthetic_destinations.end(), duplicate)) {
+            return E_INVALIDARG;
+        }
+        const auto available = s.submission_available();
+        if (FAILED(available)) return available;
+        Impl::Destination destination{};
+        destination.resource = image;
+        s.synthetic_destinations.push_back(std::move(destination));
+        auto previous_heap = std::move(s.rtv_heap);
+        const auto previous_increment = s.rtv_increment;
+        const auto previous_base = s.current_rtv_base;
+        const auto result = s.create_rtv_heap(previous_heap->GetDesc().NodeMask);
+        if (FAILED(result)) {
+            s.rtv_heap = std::move(previous_heap);
+            s.rtv_increment = previous_increment;
+            s.current_rtv_base = previous_base;
+            s.synthetic_destinations.pop_back();
+        }
+        return result;
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
 }
 
 HRESULT D3D12FrameSynthesizer::reconfigure(D3D12OpticalFlowBackend backend,
@@ -8155,6 +9300,7 @@ HRESULT D3D12FrameSynthesizer::replace_resources_locked(D3D12OpticalFlowBackend 
         const auto release_state=impl_->release_state;
         const auto timing=impl_->requested_gpu_timing;
         const auto allow_alias=impl_->allow_luke_guide_device_alias;
+        const auto isolated_queue=impl_->isolated_submission_queue;
         const auto completed_fence=preserve_completed_tickets?impl_->fence:ComPtr<ID3D12Fence>{};
         const auto next_fence=impl_->next_fence_value;
         const auto submitted_fence=impl_->last_submitted_fence_value;
@@ -8174,7 +9320,7 @@ HRESULT D3D12FrameSynthesizer::replace_resources_locked(D3D12OpticalFlowBackend 
         impl_.reset();
         const HRESULT result = candidate->initialize(device.Get(),queue.Get(),
             std::move(history),current,synthetic,view_format,release_state,
-            backend,options,timing,generation_mode,allow_alias,defer_flow);
+            backend,options,timing,generation_mode,allow_alias,defer_flow,isolated_queue);
         // A failed replacement remains explicitly uninitialized. The layer
         // reports the error and presents real frames; never retain a different
         // method's resources or advertise that old method as the new one.
@@ -8209,9 +9355,9 @@ HRESULT D3D12FrameSynthesizer::ensure_flow_resources_locked() {
     // An unavailable provider must not drain the caller's gated capture queue
     // while destroying this unused candidate.
     candidate->copy_resources_retired=true;
-    const auto result=candidate->initialize(impl_->device.Get(),impl_->queue.Get(),impl_->history,
+    const auto result=candidate->initialize(impl_->device.Get(),impl_->input_queue.Get(),impl_->history,
         current,synthetic,impl_->view_format,impl_->release_state,impl_->backend,impl_->nvidia_options,
-        impl_->requested_gpu_timing,impl_->generation_mode,impl_->allow_luke_guide_device_alias,false);
+        impl_->requested_gpu_timing,impl_->generation_mode,impl_->allow_luke_guide_device_alias,false,impl_->isolated_submission_queue);
     bridge_flight_logger().event(BridgeFlightOperation::synthesis_initialize,result,0xAF053700ULL,
         static_cast<std::uint64_t>(impl_->backend),impl_->image_description.DepthOrArraySize);
     if(FAILED(result))return result;
@@ -8286,7 +9432,8 @@ bool D3D12FrameSynthesizer::can_pair_fsr(std::shared_ptr<const DlssMotionVectorS
     std::scoped_lock lock(mutex_);
     if (!impl_ || !impl_->previous.active()) return false;
     Impl::RollingSource next{};
-    next.motion_vectors = std::move(current);
+    next.motion_vectors = guides_in_slice_order(std::move(current),
+        std::span(impl_->previous.views.data(), impl_->previous.view_count));
     const UINT expected_guide_eyes = std::min<UINT>(
         std::max<UINT>(impl_->image_description.DepthOrArraySize,
                        impl_->previous.view_count),
@@ -8322,7 +9469,8 @@ HRESULT D3D12FrameSynthesizer::submit_pair(
     float interpolation_fraction,
     D3D12PresentationTransform presentation_transform,
     std::optional<D3D12ExtraSynthetic> extra_synthetic,
-    bool allow_synthetic_camera, unsigned ofr_fresh_mask) noexcept {
+    bool allow_synthetic_camera, unsigned ofr_fresh_mask, bool current_output_unused, bool split_aer_first,
+    bool separate_synthetic_ready, bool allow_queued_fidelity_pair, bool defer_extra_reuse) noexcept {
     try {
         std::scoped_lock lock(mutex_);
         if (impl_ == nullptr) {
@@ -8346,7 +9494,8 @@ HRESULT D3D12FrameSynthesizer::submit_pair(
             std::move(motion_vectors),
             defer_current_copy,
             interpolation_fraction,
-            std::move(presentation_transform), extra_synthetic, allow_synthetic_camera, ofr_fresh_mask);
+            std::move(presentation_transform), extra_synthetic, allow_synthetic_camera, ofr_fresh_mask,current_output_unused,split_aer_first,
+            separate_synthetic_ready,allow_queued_fidelity_pair,defer_extra_reuse);
     } catch (...) {
         if (ticket != nullptr) {
             *ticket = {};
@@ -8382,6 +9531,30 @@ HRESULT D3D12FrameSynthesizer::flush_current_copy(
     } catch (...) {
         return E_FAIL;
     }
+}
+
+HRESULT D3D12FrameSynthesizer::wait_submission_fence(
+    ID3D12Fence* peer_fence,
+    std::uint64_t peer_value) noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        if (impl_ == nullptr || peer_fence == nullptr || peer_value == 0 ||
+            impl_->queue == nullptr || peer_fence == impl_->fence.Get() ||
+            impl_->pending_copy_slot == Impl::kNoPendingCopy ||
+            !impl_->synthesis_enabled) {
+            return S_OK;
+        }
+        return impl_->queue->Wait(peer_fence, peer_value);
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+HRESULT D3D12FrameSynthesizer::discard_current_copy() noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_?impl_->discard_pending_copy():S_OK;
+    } catch(...) { return E_FAIL; }
 }
 
 HRESULT D3D12FrameSynthesizer::retire_previous() noexcept {
@@ -8442,6 +9615,20 @@ Microsoft::WRL::ComPtr<ID3D12Fence> D3D12FrameSynthesizer::submission_fence(
     } catch(...) { return {}; }
 }
 
+Microsoft::WRL::ComPtr<ID3D12Fence> D3D12FrameSynthesizer::pending_submission_fence(
+    std::uint64_t* value) const noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        if (value) *value = 0;
+        if (!impl_ || !impl_->fence || !impl_->last_submitted_fence_value) return {};
+        if (value) *value = impl_->last_submitted_fence_value;
+        return impl_->fence;
+    } catch (...) {
+        if (value) *value = 0;
+        return {};
+    }
+}
+
 HRESULT D3D12FrameSynthesizer::previous_submission_available() noexcept {
     try {
         std::scoped_lock lock(mutex_);
@@ -8492,7 +9679,7 @@ HRESULT D3D12FrameSynthesizer::synchronize_producer_queue(
             const auto ready=ensure_flow_resources_locked();
             if(FAILED(ready))return ready;
         }
-        if (impl_->queue == nullptr || impl_->acquire_fence == nullptr) {
+        if (impl_->queue == nullptr || impl_->device == nullptr) {
             return E_UNEXPECTED;
         }
         // Same queue on both sides means the acquire already applies; the
@@ -8500,14 +9687,25 @@ HRESULT D3D12FrameSynthesizer::synchronize_producer_queue(
         if (queue == impl_->queue.Get()) {
             return S_FALSE;
         }
-        const std::uint64_t value = impl_->next_acquire_fence_value;
+        auto found=std::find_if(impl_->acquire_timelines.begin(),impl_->acquire_timelines.end(),
+            [&](const auto& proof){return proof.producer.Get()==queue;});
+        if(found==impl_->acquire_timelines.end()) {
+            found=std::find_if(impl_->acquire_timelines.begin(),impl_->acquire_timelines.end(),
+                [](const auto& proof){return !proof.producer;});
+            if(found==impl_->acquire_timelines.end())return E_NOTIMPL;
+            const auto created=impl_->device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(found->fence.GetAddressOf()));
+            if(FAILED(created))return created;
+            found->producer=queue;
+        }
+        if(found->next==UINT64_MAX)return E_UNEXPECTED;
+        const std::uint64_t value = found->next;
         const HRESULT signal_result =
-            queue->Signal(impl_->acquire_fence.Get(), value);
+            queue->Signal(found->fence.Get(), value);
         if (FAILED(signal_result)) {
             return signal_result;
         }
-        ++impl_->next_acquire_fence_value;
-        return impl_->rife && impl_->nvidia_options.rife_async ? S_OK : impl_->queue->Wait(impl_->acquire_fence.Get(), value);
+        ++found->next;
+        return impl_->rife && impl_->nvidia_options.rife_async ? S_OK : impl_->queue->Wait(found->fence.Get(), value);
     } catch (...) {
         return E_FAIL;
     }
@@ -8555,7 +9753,12 @@ void D3D12FrameSynthesizer::report_pending_submission() const noexcept {
         snapshot(49301, impl_->fence.Get(), impl_->last_submitted_fence_value);
         snapshot(49302, impl_->nvidia_fence.Get(), impl_->last_nvidia_fence_value);
         snapshot(49303, impl_->previous.producer_fence.Get(), impl_->previous.ticket.fence_value);
-        snapshot(49304, impl_->acquire_fence.Get(), impl_->next_acquire_fence_value - 1);
+        for(std::size_t i=0;i<impl_->acquire_timelines.size();++i) {
+            const auto& proof=impl_->acquire_timelines[i];
+            snapshot(49304+int(i),proof.fence.Get(),proof.next-1);
+            if(proof.producer)flight.event(BridgeFlightOperation::gpu_fence_snapshot,49314+int(i),
+                reinterpret_cast<std::uintptr_t>(proof.producer.Get()),reinterpret_cast<std::uintptr_t>(proof.fence.Get()),proof.next-1);
+        }
         if (impl_->device) flight.event(BridgeFlightOperation::gpu_device_status,
             impl_->device->GetDeviceRemovedReason(), reinterpret_cast<std::uintptr_t>(impl_->queue.Get()),
             reinterpret_cast<std::uintptr_t>(impl_->device.Get()), 49300);
@@ -8592,6 +9795,24 @@ void set_hybrid_hud_fix(bool enabled) noexcept {
 }
 bool hybrid_hud_fix_enabled() noexcept {
     return g_hybrid_hud_fix.load(std::memory_order_relaxed);
+}
+void set_hybrid_hud_tuning(int strength, int margin) noexcept {
+    const int clamped_strength = std::clamp(strength, 0, 100);
+    const int clamped_margin = std::clamp(margin, 0, 3);
+    const int prev_strength = g_hybrid_hud_strength.exchange(clamped_strength, std::memory_order_relaxed);
+    const int prev_margin = g_hybrid_hud_margin.exchange(clamped_margin, std::memory_order_relaxed);
+    if (prev_strength != clamped_strength || prev_margin != clamped_margin) {
+        bridge_flight_logger().event(
+            BridgeFlightOperation::embedded_configuration, 871,
+            2U | (static_cast<std::uint64_t>(clamped_strength) << 8U) |
+                (static_cast<std::uint64_t>(clamped_margin) << 16U));
+    }
+}
+int hybrid_hud_strength() noexcept {
+    return g_hybrid_hud_strength.load(std::memory_order_relaxed);
+}
+int hybrid_hud_margin() noexcept {
+    return g_hybrid_hud_margin.load(std::memory_order_relaxed);
 }
 
 }  // namespace xrfg

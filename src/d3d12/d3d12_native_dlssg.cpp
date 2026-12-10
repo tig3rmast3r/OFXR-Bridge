@@ -564,6 +564,24 @@ void remember_frames(ID3D12Device *d, std::uint32_t frames,bool isolated=false) 
     }
     ngx_frames.push_back({adapter, frames,isolated});
 }
+void clamp_remembered_frames(ID3D12Device *d, std::uint32_t max_frames) noexcept {
+    if (!d) return;
+    {
+        std::scoped_lock lock(direct_mutex);
+        for (auto &item : direct_devices) {
+            if (item.device.Get() == d && item.frames > max_frames) {
+                item.frames = max_frames;
+            }
+        }
+    }
+    const LUID adapter = d->GetAdapterLuid();
+    std::scoped_lock lock(ngx_mutex);
+    for (auto &e : ngx_frames) {
+        if (same_adapter(e.adapter, adapter) && e.frames > max_frames) {
+            e.frames = max_frames;
+        }
+    }
+}
 } // namespace
 
 struct D3D12NativeDlssG::Impl {
@@ -620,6 +638,7 @@ struct D3D12NativeDlssG::Impl {
     std::vector<RetiredFeature> retired_features;
     std::array<EyeHistory, 2> eyes;
     bool shared_stereo{true};
+    bool retain_outputs{};
     UINT seam{kSeam};
     // The feature's resolution, in percent of each eye's, and how the
     // composed frame restores detail when that is below 100.
@@ -647,7 +666,7 @@ struct D3D12NativeDlssG::Impl {
     UINT recorded_slot{kSlots};
     ComPtr<ID3D12GraphicsCommandList> capture_list;
     bool diagnostic_decisions{}, capture_only{}, test_output{}, reseed_every_pair{};
-    bool direct_route{}, recover_requested{}, recovery_attempted{},isolated{};
+    bool direct_route{}, recover_requested{}, recovery_attempted{},isolated{},allow_luke_guide_alias{};
     FILE *decision_log{};
     Skip skip{Skip::none};
     std::shared_ptr<D3D12NativeFrameResult> last_result;
@@ -735,7 +754,28 @@ struct D3D12NativeDlssG::Impl {
                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                IID_PPV_ARGS(&out));
     }
+    void clear_cached_refs(ID3D12Resource *resource) noexcept {
+        if (!resource) return;
+        for (auto &slot_blocks : blocks) {
+            for (auto &block : slot_blocks) {
+                for (auto &entry : block.resources) {
+                    if (entry.Get() == resource) entry.Reset();
+                }
+            }
+        }
+        for (auto &slot_targets : targets) {
+            for (auto &target : slot_targets) {
+                if (target.image.Get() == resource) target.image.Reset();
+            }
+        }
+    }
     void release_feature(Feature &f) noexcept {
+        clear_cached_refs(f.color.Get());
+        clear_cached_refs(f.motion.Get());
+        clear_cached_refs(f.depth.Get());
+        clear_cached_refs(f.seed_color.Get());
+        for (auto &g : f.generated) clear_cached_refs(g.Get());
+        for (auto &d : f.disable) clear_cached_refs(d.Get());
         release_owned_feature(f.handle,f.direct);
         if (f.params && !f.owned_params) {
             NVSDK_NGX_D3D12_DestroyParameters(f.params);
@@ -820,8 +860,20 @@ struct D3D12NativeDlssG::Impl {
         }
         return S_OK;
     }
-    // The second generated image exists only once 3X asks for it.
+    // Extra generated images exist only while 3X/4X asks for them; dropping
+    // back to 2X retires excess outputs on the current GPU fence.
     HRESULT ensure_outputs(Feature &f, UINT count) {
+        if (count < f.outputs && !retain_outputs) {
+            Feature excess{};
+            for (UINT i = count; i < f.outputs; ++i) {
+                clear_cached_refs(f.generated[i].Get());
+                clear_cached_refs(f.disable[i].Get());
+                excess.generated[i] = std::move(f.generated[i]);
+                excess.disable[i] = std::move(f.disable[i]);
+            }
+            retired_features.push_back({std::move(excess), {}, 0, true});
+            f.outputs = count;
+        }
         for (; f.outputs < count; ++f.outputs) {
             HRESULT hr = texture(color_format, f.generated[f.outputs], false, f.width, f.height);
             if (FAILED(hr)) {
@@ -1149,6 +1201,18 @@ struct D3D12NativeDlssG::Impl {
             unsigned(result), reset, index, e.direct);
         if (NVSDK_NGX_FAILED(result)) {
             if (last_result) last_result->provider_error = unsigned(result);
+            // If a provider advertised multi-frame support (e.g. via global
+            // capability population on a mixed-GPU host or wrapper) yet rejects
+            // count > 1 at evaluation, clamp this adapter back to 2X cleanly.
+            if (!reset && count > 1 &&
+                (result == NVSDK_NGX_Result_FAIL_InvalidParameter ||
+                 result == NVSDK_NGX_Result_FAIL_FeatureNotSupported ||
+                 result == NVSDK_NGX_Result_FAIL_UnsupportedParameter)) {
+                max_outputs = 1;
+                clamp_remembered_frames(device.Get(), 1);
+                report("multi-frame evaluate rejected; clamping to 2X", unsigned(result));
+                return DXGI_ERROR_UNSUPPORTED;
+            }
             // The game's older FG snippet can advertise/create FG yet reject
             // the current SDK's evaluation. Retire only our own feature after
             // its submission fence; never retry on this partially recorded list.
@@ -1191,6 +1255,13 @@ HRESULT D3D12NativeDlssG::initialize(ID3D12Device *device, ID3D12CommandQueue *q
                                      DXGI_FORMAT format, UINT scale,bool isolated_provider) noexcept {
 #ifdef XRFG_NATIVE_DLSSG
     try {
+        // Our FG lists/resources must never borrow the game's NGX allocator:
+        // it may retain a ReShade device and hand proxy heaps to a native list.
+        ComPtr<ID3D12Device> native_device;
+        ComPtr<ID3D12CommandQueue> native_queue;
+        const auto binding=d3d_native::canonical_binding(device,queue,native_device,native_queue);
+        if(FAILED(binding))return binding;
+        device=native_device.Get();queue=native_queue.Get();
         auto p = std::make_unique<Impl>();
         p->device = device;
         p->queue = queue;
@@ -1217,20 +1288,18 @@ HRESULT D3D12NativeDlssG::initialize(ID3D12Device *device, ID3D12CommandQueue *q
         p->near_far_partition = environment(L"XRFG_TEST_NATIVE_DLSSG_NEAR_FAR", p->near_far_partition);
         p->object_separation = environment(L"XRFG_TEST_NATIVE_DLSSG_SEPARATION", p->object_separation);
         p->vectors_dilated = environment(L"XRFG_TEST_NATIVE_DLSSG_DILATED");
-        p->isolated=isolated_provider;
+        // Keep the old Luke guide-allocation permission separate from provider
+        // isolation. A private ordinary feature must not admit opaque aliases.
+        p->allow_luke_guide_alias=isolated_provider;
+        p->isolated=true;
         HRESULT hr=S_OK;
-        if(!isolated_provider) {
-            hr=acquire_ngx(device);
-            if(FAILED(hr))return hr;
-            p->acquired=true;
-        }
-        const std::uint32_t frames = isolated_provider?query_isolated_frames(device):query_generated_frames(device);
-        remember_frames(device, frames,isolated_provider);
+        const std::uint32_t frames=query_isolated_frames(device);
+        remember_frames(device,frames,true);
         if (!frames) {
             return DXGI_ERROR_UNSUPPORTED;
         }
         p->max_outputs = frames;
-        p->direct_route = isolated_provider || uses_direct(device);
+        p->direct_route = true;
         hr = p->pipelines();
         if (FAILED(hr)) {
             return hr;
@@ -1292,6 +1361,13 @@ void D3D12NativeDlssG::reset() noexcept {
             e.serial = 0;
         }
     }
+#endif
+}
+void D3D12NativeDlssG::set_retain_outputs(bool retain) noexcept {
+#ifdef XRFG_NATIVE_DLSSG
+    if (impl_) impl_->retain_outputs = retain;
+#else
+    (void)retain;
 #endif
 }
 void D3D12NativeDlssG::submitted(ID3D12Fence *fence, std::uint64_t value, std::uint64_t decision_value) noexcept {
@@ -1359,6 +1435,18 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
             return E_INVALIDARG;
         }
         auto &p = *impl_;
+        IUnknown* borrowed_list{};
+        ComPtr<ID3D12GraphicsCommandList> native_list;
+        ComPtr<ID3D12Device> reported_device;
+        ComPtr<IUnknown> native_owner,expected_owner;
+        IUnknown* borrowed_owner{};
+        if(!d3d_native::get_borrowed(list,&borrowed_list) ||
+            FAILED(borrowed_list->QueryInterface(IID_PPV_ARGS(&native_list))) ||
+            FAILED(native_list->GetDevice(IID_PPV_ARGS(&reported_device))) ||
+            !d3d_native::get_borrowed(reported_device.Get(),&borrowed_owner) ||
+            FAILED(borrowed_owner->QueryInterface(IID_PPV_ARGS(&native_owner))) ||
+            FAILED(p.device.As(&expected_owner)) || native_owner.Get()!=expected_owner.Get())return E_INVALIDARG;
+        list=native_list.Get();
         p.skip = Skip::none;
         p.poll_retired_features();
         p.poll_decisions();
@@ -1449,15 +1537,17 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
                                     : DXGI_FORMAT_UNKNOWN;
                 const auto df =
                     g->depth ? depth_format(g->depth->GetDesc().Format) : DXGI_FORMAT_UNKNOWN;
-                if (!guide_resource_on_device(p.device.Get(),*g,g->motion_vectors.Get(),p.isolated) ||
-                    !guide_resource_on_device(p.device.Get(),*g,g->depth.Get(),p.isolated))
+                if (!guide_resource_on_device(p.device.Get(),*g,g->motion_vectors.Get(),p.allow_luke_guide_alias) ||
+                    !guide_resource_on_device(p.device.Get(),*g,g->depth.Get(),p.allow_luke_guide_alias))
                     return skip(Skip::guides, 11, i);
                 if (!valid_rect(g->motion_vectors.Get(),g->motion_x,g->motion_y,
                     g->motion_width,g->motion_height,g->motion_slice)) return skip(Skip::guides,12,i);
                 if (!valid_rect(g->depth.Get(),g->depth_x,g->depth_y,g->depth_width,g->depth_height,
                     g->depth && g->depth->GetDesc().DepthOrArraySize==1 ? 0 : g->output_slice))
                     return skip(Skip::guides,13,i);
-                if (mf!=DXGI_FORMAT_R16G16_FLOAT && mf!=DXGI_FORMAT_R32G32_FLOAT)
+                if (mf!=DXGI_FORMAT_R16G16_FLOAT && mf!=DXGI_FORMAT_R16G16_SNORM &&
+                    mf!=DXGI_FORMAT_R32G32_FLOAT && mf!=DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                    mf!=DXGI_FORMAT_R16G16B16A16_SNORM && mf!=DXGI_FORMAT_R32G32B32A32_FLOAT)
                     return skip(Skip::guides,14,i);
                 if (df!=DXGI_FORMAT_R32_FLOAT && df!=DXGI_FORMAT_R16_UNORM &&
                     df!=DXGI_FORMAT_R24_UNORM_X8_TYPELESS && df!=DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
@@ -1747,11 +1837,13 @@ HRESULT D3D12NativeDlssG::record(ID3D12GraphicsCommandList *list, UINT slot, ID3
             snapshot("dlssg_packed_motion", feature.motion.Get(), kRead);
             snapshot("dlssg_packed_depth", feature.depth.Get(), kRead);
             for (UINT output = 0; output < outputs.size(); ++output) {
-                if (FAILED(p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
-                                      eye_params[first], UINT(outputs.size()), output + 1,
-                                      false))) {
+                const HRESULT eval_hr = p.evaluate(list, t, feature, bv[first], *bg->eyes[guide_index(first)],
+                                                   eye_params[first], UINT(outputs.size()), output + 1,
+                                                   false);
+                if (FAILED(eval_hr)) {
                     t.restore();
-                    return skip(Skip::evaluate_failed);
+                    return skip(eval_hr == DXGI_ERROR_UNSUPPORTED ? Skip::multi_frame_unsupported
+                                                                  : Skip::evaluate_failed);
                 }
             }
         }
@@ -1882,6 +1974,10 @@ std::uint32_t native_dlssg_max_generated_frames(ID3D12Device *device,bool isolat
         if (!device) {
             return 0;
         }
+        ComPtr<ID3D12Device> owner;
+        if(FAILED(d3d_native::allocation_owner(device,owner)))return 0;
+        device=owner.Get();
+        isolated_provider=true; // Match creation: no host-core capability/allocator calls.
         const LUID adapter = device->GetAdapterLuid();
         {
             std::scoped_lock lock(ngx_mutex);

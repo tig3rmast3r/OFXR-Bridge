@@ -5,6 +5,7 @@
 // V441 replaces borrowed game-list state/hooks with a caller-private RT list
 // and exact per-image submission receipts. No sequential upload ring is used.
 #include "xrfg/overlay_menu_renderer.hpp"
+#include "xrfg/d3d12_native_binding.hpp"
 #include "xrfg/settings_widgets.hpp"
 #include "xrfg/overlay_menu_input.hpp"
 #include "imgui.h"
@@ -35,8 +36,8 @@ bool compatible_color_format(DXGI_FORMAT requested,DXGI_FORMAT backing) noexcept
 class ImmutableMenuDraw12
 {
     template<class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
-    struct Image { int width{}, height{}; std::vector<unsigned char> rgba; };
-    struct Texture { ComPtr<ID3D12Resource> image, upload; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; };
+    struct Image { int width{}, height{}; std::vector<unsigned char> rgba; ComPtr<ID3D12Resource> gpu_image; };
+    struct Texture { ComPtr<ID3D12Resource> image, upload; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; bool needs_upload{}; };
     struct Draw
     {
         ComPtr<ID3D12Resource> vertices, indices, output;
@@ -56,13 +57,13 @@ class ImmutableMenuDraw12
 
     static ComPtr<IUnknown> Identity(IUnknown* object)
     {
-        // Streamline forwards resource/list methods but can return a proxy device.
-        // Compare native COM identity, not the address of two different wrappers.
-        constexpr GUID nativeGuid{0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1b,0x37,0x37,0x92,0x84,0xff}};
-        ComPtr<IUnknown> native, identity;
-        if (SUCCEEDED(object->QueryInterface(nativeGuid, reinterpret_cast<void**>(native.GetAddressOf()))))
-            object=native.Get();
-        object->QueryInterface(IID_PPV_ARGS(&identity));
+        // Resource/list/fence owners may report a native device while the
+        // renderer holds its ReShade/Streamline proxy. Unwrap only for exact
+        // COM identity comparison; keep all drawing on the original objects.
+        IUnknown* borrowed{};
+        ComPtr<IUnknown> identity;
+        if (d3d_native::get_borrowed(object,&borrowed))
+            borrowed->QueryInterface(IID_PPV_ARGS(&identity));
         return identity;
     }
     bool Owns(ID3D12DeviceChild* child) const
@@ -194,6 +195,7 @@ float4 PS(P p):SV_Target { return p.color*atlas.Sample(sampleAtlas,p.uv); }
     }
 public:
     explicit ImmutableMenuDraw12(ID3D12Device* device) : device_(device) {}
+    bool PreparePipeline(DXGI_FORMAT format) {Draw draw;return Pipeline(format,draw);}
     bool Init()
     {
         if (initialized_) return true;
@@ -262,29 +264,41 @@ public:
         for(const auto& [id,index]:draw->textureIndices)
         {
             const auto found=images_.find(id); if(found==images_.end()) return false;
-            const auto& image=found->second; auto& texture=draw->textures[index];
-            if(!TextureResource(image.width,image.height,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,
-                D3D12_RESOURCE_STATE_COMMON,texture.image)) return false;
-            texture.image->SetName(L"OFXR-BRIDGE V449 immutable menu atlas");
-            const auto td=texture.image->GetDesc(); UINT64 bytes=0;
-            device_->GetCopyableFootprints(&td,0,1,0,&texture.footprint,nullptr,nullptr,&bytes);
-            if(!Buffer(bytes,texture.upload)) return false;
-            void* pixels=nullptr; if(FAILED(texture.upload->Map(0,&empty,&pixels))) return false;
-            for(int row=0;row<image.height;++row)
-                std::memcpy((char*)pixels+texture.footprint.Offset+(size_t)row*texture.footprint.Footprint.RowPitch,
-                            image.rgba.data()+(size_t)row*image.width*4,(size_t)image.width*4);
-            texture.upload->Unmap(0,nullptr);
+            auto& image=found->second; auto& texture=draw->textures[index];
+            if (!image.gpu_image) {
+                if(!TextureResource(image.width,image.height,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COMMON,texture.image)) return false;
+                texture.image->SetName(L"OFXR-BRIDGE V449 immutable menu atlas");
+                const auto td=texture.image->GetDesc(); UINT64 bytes=0;
+                device_->GetCopyableFootprints(&td,0,1,0,&texture.footprint,nullptr,nullptr,&bytes);
+                if(!Buffer(bytes,texture.upload)) return false;
+                void* pixels=nullptr; if(FAILED(texture.upload->Map(0,&empty,&pixels))) return false;
+                for(int row=0;row<image.height;++row)
+                    std::memcpy((char*)pixels+texture.footprint.Offset+(size_t)row*texture.footprint.Footprint.RowPitch,
+                                image.rgba.data()+(size_t)row*image.width*4,(size_t)image.width*4);
+                texture.upload->Unmap(0,nullptr);
+                texture.needs_upload=true;
+            } else {
+                texture.image=image.gpu_image;
+                texture.needs_upload=false;
+            }
             auto cpu=draw->srv->GetCPUDescriptorHandleForHeapStart(); cpu.ptr+=(SIZE_T)index*increment;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{}; srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
             srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2D.MipLevels=1; device_->CreateShaderResourceView(texture.image.Get(),&srv,cpu);
         }
         // All allocations/maps succeed before the first command is recorded.
+        // Publish newly uploaded textures to the cache only once we commit to recording.
+        for (const auto& [id, index] : draw->textureIndices) {
+            auto& texture = draw->textures[index];
+            if (texture.needs_upload) images_[id].gpu_image = texture.image;
+        }
         retained=draw;
         const float transparent[4]{};
         list->ClearRenderTargetView(draw->rtv->GetCPUDescriptorHandleForHeapStart(),transparent,0,nullptr);
         for(auto& texture:draw->textures)
         {
+            if (!texture.needs_upload) continue;
             Barrier(list,texture.image.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
             D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource=texture.upload.Get();
             src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint=texture.footprint;
@@ -416,11 +430,11 @@ struct OverlayMenuRenderer::Impl {
     }
     static bool same_identity(IUnknown* a,IUnknown* b) noexcept {
         if(!a||!b)return false;
-        constexpr GUID nativeGuid{0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1b,0x37,0x37,0x92,0x84,0xff}};
         auto identity=[&](IUnknown* value) {
-            Ptr<IUnknown> native, result;
-            if(SUCCEEDED(value->QueryInterface(nativeGuid,reinterpret_cast<void**>(native.GetAddressOf()))))value=native.Get();
-            value->QueryInterface(IID_PPV_ARGS(&result));return result;
+            IUnknown* borrowed{};Ptr<IUnknown> result;
+            if(d3d_native::get_borrowed(value,&borrowed))
+                borrowed->QueryInterface(IID_PPV_ARGS(&result));
+            return result;
         };
         const auto first=identity(a),second=identity(b);return first&&second&&first.Get()==second.Get();
     }
@@ -440,6 +454,13 @@ OverlayMenuRenderer::~OverlayMenuRenderer() {
         // A failed owner stays bounded to this overlay's <=64 immutable images.
         (void)impl_.release();
     }
+}
+void OverlayMenuRenderer::swap(OverlayMenuRenderer& other) noexcept {impl_.swap(other.impl_);}
+HRESULT OverlayMenuRenderer::prepare_d3d12_pipeline() noexcept {
+    if(!impl_ || !impl_->renderer12)return E_INVALIDARG;
+    std::scoped_lock lock(impl_->mutex);
+    try {return impl_->renderer12->PreparePipeline(impl_->format)?S_OK:E_FAIL;}
+    catch(...) {return E_OUTOFMEMORY;}
 }
 HRESULT OverlayMenuRenderer::initialize(ID3D12Device* device12,ID3D12CommandQueue* queue12,
     ID3D11Device* device11,DXGI_FORMAT format,std::uint32_t image_count,std::uint32_t width,std::uint32_t height) noexcept {

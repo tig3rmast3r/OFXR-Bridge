@@ -1,4 +1,6 @@
 #include <vulkan/vulkan.h>
+#include <windows.h>
+#include <safetyhook.hpp>
 #include "../src/ingress/vulkan_luke_camera.hpp"
 #include <iostream>
 #include <stdexcept>
@@ -104,7 +106,15 @@ void rdr2_packet_tests() {
         }
         require(packet::decode(bytes->data(),bytes->size(),2432,2432,false,c),"normal-Z creation contract rejected");
         require(std::abs(depth(-c.near_z))<1e-5F&&std::abs(depth(-c.far_z)-1)<1e-5F,"native normal-Z planes do not map to0/1");
-        require(!packet::decode(bytes->data(),bytes->size(),2432,2042,true,c),"cropped XR eye ratio substituted for square game projection");
+        require(packet::decode(bytes->data(),bytes->size(),4192,3520,true,c),"non-square native DLSS output rejected");
+        require(std::abs(c.projection[0]-c.projection[5]/(4192.F/3520.F))<1e-5F,"non-square projection did not scale horizontal focal length by DLSS viewport aspect");
+        for(unsigned r=0;r<4;++r)for(unsigned col=0;col<4;++col) {
+            float sum{};for(unsigned k=0;k<4;++k)sum+=c.projection[r*4+k]*c.inverse[k*4+col];
+            require(std::abs(sum-(r==col?1.F:0.F))<1e-4F,"non-square native projection inverse is inconsistent");
+        }
+        require(!packet::decode(bytes->data(),bytes->size(),0,3520,true,c)&&
+            !packet::decode(bytes->data(),bytes->size(),4192,0,true,c)&&
+            !packet::decode(bytes->data(),bytes->size(),4192,500,true,c),"invalid viewport aspect admitted");
         require(!packet::decode(bytes->data(),99,2432,2432,true,c),"truncated camera packet admitted");
         auto bad=*bytes;const float invalid=0;std::memcpy(bad.data()+100,&invalid,4);
         require(!packet::decode(bad.data(),bad.size(),2432,2432,true,c),"invalid native near plane admitted");
@@ -135,8 +145,36 @@ void rdr2_history_tests() {
     middle.reset=true;require(!matches(),"opposite-eye reset joined old camera history");middle.reset=false;
     require(matches(),"restored RDR2 native source receipts failed");
 }
+void safetyhook_unaligned_free_region_tests() {
+    constexpr std::size_t kb = 1024;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2048 * kb, MEM_RESERVE, PAGE_NOACCESS));
+    require(base != nullptr, "reserve 2 MB test window");
+    VirtualFree(base, 0, MEM_RELEASE);
+    // Mimic a DLL whose SizeOfImage is 4 KB-aligned rather than 64 KB-aligned
+    // (such as nvoglv64.dll): the free gap starts at +1028 KB and contains an
+    // allocatable 64 KB-aligned block at +1088 KB.
+    auto* low = VirtualAlloc(base, 1028 * kb, MEM_RESERVE, PAGE_NOACCESS);
+    auto* high = VirtualAlloc(base + 1152 * kb, 896 * kb, MEM_RESERVE, PAGE_NOACCESS);
+    struct Guard {
+        void* a{};
+        void* b{};
+        ~Guard() {
+            if (a) VirtualFree(a, 0, MEM_RELEASE);
+            if (b) VirtualFree(b, 0, MEM_RELEASE);
+        }
+    } guard{low, high};
+    require(low == base && high == base + 1152 * kb, "reserve straddling regions around unaligned free gap");
+    const auto allocator = safetyhook::Allocator::create();
+    const auto allocated = allocator->allocate_near({base + 1024 * kb}, 16, 256 * kb);
+    require(allocated.has_value() && allocated->data() == base + 1088 * kb,
+        "safetyhook::Allocator::allocate_near skipped aligned block inside unaligned free region");
+    std::uint64_t detail{};
+    require(!initialize_guide_commands(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, nullptr, nullptr, &detail) &&
+        detail == 1, "initialize_guide_commands did not report failure detail");
+}
 int main(int argc,char** argv)try {
     if(argc==3&&std::string_view(argv[1])=="native-shader")return native_shader_test(argv[2]);
+    safetyhook_unaligned_free_region_tests();
     shader_layout_tests();
     rdr2_packet_tests();
     rdr2_history_tests();

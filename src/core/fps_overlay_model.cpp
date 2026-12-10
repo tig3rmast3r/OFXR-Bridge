@@ -55,17 +55,21 @@ FpsSnapshot FpsCounter::snapshot(std::int64_t now) const noexcept {
     const auto epoch = now / 100'000'000;
     const auto window_start = std::max(start_ns_, (epoch - 9) * 100'000'000);
     const float seconds = std::max(0.1f, static_cast<float>(now - window_start) * 1e-9f);
+    unsigned outputs{}, mixed{};
     for (const auto& entry : buckets_) {
         if (entry.epoch < 0 || entry.epoch > epoch || entry.epoch < epoch - 9) continue;
         result.submitted_fps += static_cast<float>(entry.output) / seconds;
         result.real_fps += (static_cast<float>(entry.real) + .5F*entry.mixed) / seconds;
         result.generated_fps += (static_cast<float>(entry.generated) + .5F*entry.mixed) / seconds;
-        result.aer_eye_equivalents |= entry.mixed!=0;
+        outputs += entry.output;
+        mixed += entry.mixed;
     }
     // Hysteresis across alternating S/B slots; no green merely because armed,
     // initialized, primed, repeated, or because an attempted S failed.
     result.active = last_synthetic_ns_ >= 0 && now >= last_synthetic_ns_ &&
         now - last_synthetic_ns_ < 500'000'000;
+    result.aer_eye_equivalents = mixed != 0;
+    result.aer_all_mixed = result.active && mixed && mixed == outputs && seconds >= 0.5f;
     return result;
 }
 
@@ -73,6 +77,19 @@ float displayed_rate(float rate, float refresh_hz) noexcept {
     if (!(refresh_hz > 0.0f) || !std::isfinite(rate)) return rate;
     const float band = refresh_hz * 0.02f;
     return rate >= refresh_hz - band && rate <= refresh_hz + band ? refresh_hz : rate;
+}
+
+FpsDisplayRates displayed_fps_rates(FpsDisplayRates measured, float refresh_hz, bool aer_all_mixed) noexcept {
+    // The measurement window can straddle a submission. At steady AER cadence
+    // an admitted output contributes one eye to each rate. Require all three
+    // measurements to be close before presenting the nominal cadence.
+    if (!aer_all_mixed || !std::isfinite(refresh_hz) || refresh_hz <= 0.0f) return measured;
+    const float half = refresh_hz * 0.5f;
+    if (displayed_rate(measured.output, refresh_hz) == refresh_hz &&
+        displayed_rate(measured.real, half) == half &&
+        displayed_rate(measured.generated, half) == half)
+        return {refresh_hz, half, half};
+    return measured;
 }
 
 OverlayPlacement overlay_placement(
@@ -121,7 +138,20 @@ std::array<unsigned, 7> glyph(char c) noexcept {
     case '7': return {31,1,2,4,8,8,8};
     case '8': return {14,17,17,14,17,17,14};
     case '9': return {14,17,17,15,1,1,14};
+    case 'A': return {14,17,17,31,17,17,17};
+    case 'B': return {30,17,17,30,17,17,30};
+    case 'E': return {31,16,16,30,16,16,31};
+    case 'F': return {31,16,16,30,16,16,16};
+    case 'H': return {17,17,17,31,17,17,17};
+    case 'I': return {14,4,4,4,4,4,14};
+    case 'M': return {17,27,21,21,17,17,17};
+    case 'O': return {14,17,17,17,17,17,14};
+    case 'P': return {30,17,17,30,16,16,16};
+    case 'T': return {31,4,4,4,4,4,4};
+    case 'X': return {17,17,10,4,10,17,17};
+    case '+': return {0,4,4,31,4,4,0};
     case '-': return {0,0,0,31,0,0,0};
+    case '%': return {25,25,2,4,8,19,19};
     default: return {};
     }
 }
@@ -136,9 +166,9 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
     };
     // Premultiplied alpha: transparent black outside opaque digit strokes.
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height, 0);
-    const auto status = !snapshot.active ? color(255, 80, 80)
-        : snapshot.afw_active ? color(50, 140, 255)
-                              : color(64, 235, 112);
+    const bool reconstructing = snapshot.afw_active && (snapshot.active || snapshot.real_fps > 0);
+    const auto status = reconstructing ? color(50, 140, 255)
+        : snapshot.active ? color(64, 235, 112) : color(255, 80, 80);
     const unsigned scale = std::min(width / 24, height / 12);
     const float measured = snapshot.delivered_fps;
     const float rate = std::isfinite(measured) ? measured : 0.0f;
@@ -146,17 +176,100 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
     const auto length = static_cast<unsigned>(snapshot.delivered_valid && std::isfinite(measured)
         ? std::snprintf(text, sizeof(text), "%d", static_cast<int>(std::clamp(rate, 0.0f, 999.0f) + 0.5f))
         : std::snprintf(text, sizeof(text), "--"));
-    unsigned x = (width - (length * 6 - 1) * scale) / 2;
-    const unsigned top = (height - 7 * scale) / 2;
-    for (const char* p = text; *p; ++p, x += 6 * scale) {
-        const auto rows = glyph(*p);
-        for (unsigned y = 0; y < 7; ++y) for (unsigned column = 0; column < 5; ++column) {
-            if ((rows[y] & (1u << (4 - column))) == 0) continue;
-            for (unsigned sy = 0; sy < scale; ++sy) for (unsigned sx = 0; sx < scale; ++sx) {
-                const unsigned px = x + column * scale + sx;
-                const unsigned py = top + y * scale + sy;
-                pixels[static_cast<std::size_t>(py) * width + px] = status;
+    const std::string_view source = snapshot.eye_identity_source == EyeIdentitySource::metadata ? "META"
+        : snapshot.eye_identity_source == EyeIdentitySource::pixel_markers ? "PIX"
+        : snapshot.eye_identity_source == EyeIdentitySource::both ? "BOTH" : "";
+    char mult_buf[8]{};
+    std::string_view mult_badge;
+    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 4U) {
+        const int n = snapshot.auto_multiplier_active
+            ? std::snprintf(mult_buf, sizeof(mult_buf), "A%uX", snapshot.frame_multiplier)
+            : std::snprintf(mult_buf, sizeof(mult_buf), "%uX", snapshot.frame_multiplier);
+        if (n > 0) mult_badge = {mult_buf, static_cast<std::size_t>(n)};
+    }
+    char fov_buf[20]{};
+    std::string_view fov_badge;
+    if (snapshot.foveated_active) {
+        const int pct = std::clamp(snapshot.foveated_gain_pct, -99, 199);
+        int n = 0;
+        if (snapshot.foveated_gain_is_fps) {
+            n = mult_badge.empty()
+                ? std::snprintf(fov_buf, sizeof(fov_buf), "%+d%%", pct)
+                : std::snprintf(fov_buf, sizeof(fov_buf), "%s %+d%%", mult_buf, pct);
+        } else {
+            n = mult_badge.empty()
+                ? std::snprintf(fov_buf, sizeof(fov_buf), "F%s%d%%", pct >= 0 ? "-" : "+", std::abs(pct))
+                : std::snprintf(fov_buf, sizeof(fov_buf), "%s F%s%d%%", mult_buf, pct >= 0 ? "-" : "+", std::abs(pct));
+        }
+        if (n > 0) fov_badge = {fov_buf, static_cast<std::size_t>(n)};
+    }
+    char sub_buf[20]{};
+    std::string_view sub_line;
+    if (!fov_badge.empty()) {
+        sub_line = fov_badge;
+    } else if (!mult_badge.empty() && !source.empty()) {
+        const int n = std::snprintf(sub_buf, sizeof(sub_buf), "%s %.*s",
+            mult_buf, static_cast<int>(source.size()), source.data());
+        if (n > 0) sub_line = {sub_buf, static_cast<std::size_t>(n)};
+    } else if (!mult_badge.empty()) {
+        sub_line = mult_badge;
+    } else {
+        sub_line = source;
+    }
+    auto label_scale = sub_line.empty() ? 0u : std::max(1u, scale / 2);
+    while (label_scale > 1u &&
+           (static_cast<unsigned>(sub_line.size()) * 6 - 1) * label_scale + (fov_badge.empty() ? 0u : label_scale * 4) > width) {
+        --label_scale;
+    }
+    const auto main_scale = !sub_line.empty() && height < (7 * scale + 9 * label_scale + 4)
+        ? std::max(1u, (height - 9 * label_scale - 4) / 7) : scale;
+    const auto top = (height - 7 * main_scale - (label_scale ? 8 * label_scale + 2 : 0)) / 2;
+    const auto draw = [&](std::string_view line, unsigned line_top, unsigned size, std::uint32_t ink) {
+        const unsigned line_w = (static_cast<unsigned>(line.size()) * 6 - 1) * size;
+        unsigned x = line_w < width ? (width - line_w) / 2 : 0;
+        for (const auto letter : line) {
+            const auto rows = glyph(letter);
+            for (unsigned y = 0; y < 7; ++y) for (unsigned column = 0; column < 5; ++column) {
+                if ((rows[y] & (1u << (4 - column))) == 0) continue;
+                for (unsigned sy = 0; sy < size; ++sy) for (unsigned sx = 0; sx < size; ++sx) {
+                    const unsigned px = x + column * size + sx;
+                    const unsigned py = line_top + y * size + sy;
+                    if (px < width && py < height)
+                        pixels[static_cast<std::size_t>(py) * width + px] = ink;
+                }
             }
+            x += 6 * size;
+        }
+    };
+    draw({text, length}, top, main_scale, status);
+    if (label_scale) {
+        const unsigned sub_top = top + 7 * main_scale + std::max(2u, label_scale);
+        if (!fov_badge.empty()) {
+            // Standout dark-tinted badge pill behind the foveated gain text.
+            const unsigned badge_w = (static_cast<unsigned>(fov_badge.size()) * 6 - 1) * label_scale + label_scale * 4;
+            const unsigned badge_h = 7 * label_scale + label_scale * 2;
+            const unsigned bx0 = badge_w < width ? (width - badge_w) / 2 : 0;
+            const unsigned bx1 = std::min(width, bx0 + badge_w);
+            const unsigned by0 = sub_top > label_scale ? sub_top - label_scale : 0;
+            const unsigned by1 = std::min(height, by0 + badge_h);
+            const auto pill_bg = [bgra](unsigned r, unsigned g, unsigned b, unsigned a) {
+                const unsigned pr = (r * a + 127) / 255;
+                const unsigned pg = (g * a + 127) / 255;
+                const unsigned pb = (b * a + 127) / 255;
+                return (a << 24) | (bgra ? pb | (pg << 8) | (pr << 16) : pr | (pg << 8) | (pb << 16));
+            };
+            const bool positive = snapshot.foveated_gain_pct >= 0;
+            const std::uint32_t bg = positive ? pill_bg(12, 46, 54, 224) : pill_bg(64, 44, 14, 224);
+            const std::uint32_t edge = positive ? color(80, 245, 255) : color(255, 192, 72);
+            for (unsigned py = by0; py < by1; ++py) {
+                for (unsigned px = bx0; px < bx1; ++px) {
+                    const bool border = py == by0 || py + 1 == by1 || px == bx0 || px + 1 == bx1;
+                    pixels[static_cast<std::size_t>(py) * width + px] = border ? edge : bg;
+                }
+            }
+            draw(fov_badge, sub_top, label_scale, positive ? color(110, 255, 200) : color(255, 205, 96));
+        } else {
+            draw(sub_line, sub_top, label_scale, color(255, 255, 255));
         }
     }
     return pixels;

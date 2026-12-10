@@ -6,7 +6,9 @@
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/luke_color_origin.hpp"
 #include "xrfg/luke_origin_demand.hpp"
+#include "xrfg/luke_render_identity.hpp"
 #include "xrfg/luke_vulkan_scope.hpp"
+#include "xrfg/eye_frame_metadata.h"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/ngx_feature_metadata.hpp"
 #include "xrfg/ngx_evaluation_boundary.hpp"
@@ -14,6 +16,8 @@
 #include "xrfg/native_ingress/streamline_camera.hpp"
 #include "xrfg/native_ingress/Rdr2CameraPacket.h"
 #include "xrfg/two_frame_capture.hpp"
+#include "xrfg/foveated_bridge.hpp"
+#include "xrfg/foveated_math.hpp"
 #include "vulkan_device_request.hpp"
 #include "vulkan_luke_camera.hpp"
 #include "rdr2_native_camera_probe.hpp"
@@ -45,7 +49,16 @@ struct D24Decoder {
 enum Role{color,motion,depth,output,role_count};
 #if defined(XRFG_NATIVE_INGRESS_TESTS)
 std::uint64_t tested_native_output_copyback_pixels{};
+rdr2_camera_probe::Sample (*test_rdr2_camera)() noexcept{};
+std::optional<LukeRenderIdentity> (*test_vulkan_selected_render)() noexcept{};
 #endif
+struct GuideImageShape {
+    uint32_t width{},height{};
+    VkFormat format{};
+    bool operator==(const GuideImageShape&) const = default;
+};
+using Rdr2GuideShape=std::array<GuideImageShape,3>;
+constexpr unsigned kRdr2ProvisionalSlots=4;
 struct Surface {
     ComPtr<ID3D12Resource> buffer,texture;
     ComPtr<ID3D12Resource> packed_depth;
@@ -64,12 +77,19 @@ struct Slot {
     bool diagnostic_late_depth_before{};
     Surface diagnostic_native_color;
     bool diagnostic_native_color_before{};
+    Surface diagnostic_marker;
+    bool diagnostic_marker_before{};
+    std::uint64_t diagnostic_marker_generation{};
+    ComPtr<ID3D12CommandAllocator> marker_capture_allocator;
+    ComPtr<ID3D12GraphicsCommandList> marker_capture_list;
     ComPtr<ID3D12Fence> fence,d12_done;VkSemaphore timeline{};
     VkBuffer marker_upload{};VkDeviceMemory marker_memory{};void* marker_pixels{};
     std::uint64_t value{},final_value{},d12_value{};
     unsigned pending_callbacks{},submitted_phases{},recording_leases{};
+    std::uint64_t last_reservation{};
     std::shared_ptr<RecordingReceipt> current_recording;
     bool current_recording_leased{};
+    bool provisional_rdr2_capture{};
     std::array<bool,role_count> native_before{};
     std::array<ComPtr<ID3D12CommandAllocator>,2> allocators;
     std::array<ComPtr<ID3D12GraphicsCommandList>,2> lists;
@@ -100,6 +120,7 @@ struct Device {
     bool native_alive{true};
     bool owner_active{true};
     bool production_submitted{};
+    std::uint64_t reservations{};
 };
 struct RecordingLease {
     std::shared_ptr<Device> device;std::shared_ptr<Slot> slot;
@@ -107,11 +128,14 @@ struct RecordingLease {
     std::array<bool,role_count> original_before{};
     bool diagnostic_before{};
     bool native_color_before{};
+    bool marker_before{};
+    std::uint64_t marker_generation{};
     ~RecordingLease(){std::scoped_lock lock(device->mutex);
         if(original_receipt&&original_receipt->disposition==RecordingDisposition::abandoned&&!slot->submitted_phases) {
             for(unsigned r=0;r<role_count;++r)slot->surfaces[r].native_used=original_before[r];
             slot->diagnostic_late_depth.native_used=diagnostic_before;
             slot->diagnostic_native_color.native_used=native_color_before;
+            if(slot->diagnostic_marker_generation==marker_generation)slot->diagnostic_marker.native_used=marker_before;
         }
         if(slot->current_recording==original_receipt)slot->current_recording_leased=false;
         if(slot->recording_leases)--slot->recording_leases;}
@@ -128,6 +152,8 @@ bool retain_transport_recording(const std::shared_ptr<Device>& d,const std::shar
     lease->original_before=s->native_before;
     lease->diagnostic_before=s->diagnostic_late_depth_before;++s->recording_leases;
     lease->native_color_before=s->diagnostic_native_color_before;
+    lease->marker_before=s->diagnostic_marker_before;
+    lease->marker_generation=s->diagnostic_marker_generation;
     return retain_recording(original,std::move(lease));
 }
 struct Feature:NgxFeatureMetadata {VkDevice device{};};
@@ -139,6 +165,9 @@ struct PublicFeatureLifetime {
     bool type_known{};
     std::uint64_t sequence{},failure_epoch{};
     unsigned active_calls{};
+    std::mutex rdr2_warmup_mutex;
+    std::weak_ptr<Device> rdr2_camera_owner;
+    std::optional<Rdr2GuideShape> rdr2_ready_shape;
 };
 constexpr std::uint64_t kVulkanPublicStreamNamespace=std::uint64_t{1}<<62;
 class EvaluationDeviceScope {
@@ -217,8 +246,9 @@ struct Hooks {
 };
 Hooks& hooks(){static auto* h=new Hooks;return *h;}
 struct OriginalPublicCapture;
+bool needs_rdr2_native_camera() noexcept;
 std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
-    VkDevice,VkCommandBuffer,const NVSDK_NGX_Parameter*);
+    VkDevice,VkCommandBuffer,const NVSDK_NGX_Parameter*,PublicFeatureLifetime&);
 class PublicFeatureInvocationScope {
     inline static thread_local PublicFeatureInvocationScope* current_{};
     PublicFeatureInvocationScope* parent_{};
@@ -239,8 +269,15 @@ class PublicFeatureInvocationScope {
             lifetime_->failure_epoch==failure_epoch_&&lifetime_->active_calls==1;
     }
     void reject()noexcept {
+        if(rejected_)return;
         rejected_=true;
-        if(lifetime_)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|lifetime_->identity);
+        if(!lifetime_)return;
+        const auto stream=kVulkanPublicStreamNamespace|lifetime_->identity;
+        // A missing RDR2 guide breaks the exact temporal join. Keep compatible
+        // storage in this live feature so a fresh epoch can reuse completed
+        // slots. Actual feature release and submission failures still retire it.
+        if(needs_rdr2_native_camera())invalidate_dlss_motion_vector_stream_history(stream);
+        else retire_dlss_motion_vector_stream(stream);
     }
 public:
     PublicFeatureInvocationScope(unsigned slot,const NVSDK_NGX_Handle* handle,VkCommandBuffer recording)noexcept {
@@ -282,7 +319,7 @@ public:
         if(!active_)return;preparation_attempted_=true;
         if(rejected_)return;
         try{
-            original_capture_=prepare_original_public_capture(device_,recording_,p);
+            original_capture_=prepare_original_public_capture(device_,recording_,p,*lifetime_);
             sample_camera_at_entry();
         }catch(...){reject();}
     }
@@ -331,14 +368,21 @@ public:
         if(owner->rejected_||!owner->preparation_attempted_||owner->claims_!=1||owner->capture_consumed_){owner->reject();return true;}
         owner->capture_consumed_=true;capture=owner->original_capture_;return true;
     }
+    static void qualify_rdr2_shape(const std::shared_ptr<Device>& device,const Rdr2GuideShape& shape) {
+        auto& lifetime=*current_->lifetime_;
+        std::scoped_lock lock(lifetime.rdr2_warmup_mutex);
+        lifetime.rdr2_camera_owner=device;
+        lifetime.rdr2_ready_shape=shape;
+    }
     static void final_capture(std::function<bool()> completion,const NVSDK_NGX_Handle* handle,std::uint32_t identity) {
         if(current_){current_->final_capture_=std::move(completion);current_->native_handle_=handle;current_->native_identity_=identity;}
     }
-    static bool mark_original(ID3D12GraphicsCommandList* list,ID3D12Resource* resource,
+    static bool mark_original(ID3D12GraphicsCommandList* list,
         const std::shared_ptr<const DlssMotionVectorFrame>& frame,ID3D12Device* device,LukeColorOriginRect rectangle,
         LukeColorOriginRect* written_rectangle=nullptr)noexcept;
     static VkResult copy_original(VkCommandBuffer,const std::shared_ptr<Device>&,const std::shared_ptr<Slot>&,
-        const std::shared_ptr<const DlssMotionVectorFrame>&,uint32_t,const LukeColorOriginRect* rectangle=nullptr,const LukeColorOriginPatch* patch=nullptr)noexcept;
+        const std::shared_ptr<const DlssMotionVectorFrame>&,uint32_t,const LukeColorOriginRect*,
+        const LukeColorOriginPatch*,const LukeColorOriginPatch&,bool&)noexcept;
     static bool refuse_child()noexcept {
         if(!current_)return false;current_->reject();return true;
     }
@@ -396,7 +440,17 @@ void destroy_marker_upload(Device& d,Slot& s) {
     if(s.marker_memory)if(auto fn=api<PFN_vkFreeMemory>(d,"vkFreeMemory"))fn(d.binding.device,s.marker_memory,nullptr);
     s.marker_upload={};s.marker_memory={};s.marker_pixels=nullptr;
 }
+std::uint64_t surface_allocation_bytes(Device& d,const Surface& surface) {
+    std::uint64_t bytes{};if(!d.owner)return bytes;
+    for(auto* resource:{surface.buffer.Get(),surface.texture.Get(),surface.packed_depth.Get()})
+        if(resource){const auto desc=resource->GetDesc();const auto size=d.owner->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+            if(size!=UINT64_MAX)bytes+=size;}
+    return bytes;
+}
 void destroy_surface(Device& d,Surface& s) {
+    if((s.buffer||s.texture)&&(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled()))
+        bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,0,1363,
+            reinterpret_cast<std::uint64_t>(s.texture.Get()),surface_allocation_bytes(d,s));
     if(s.imported)if(auto fn=api<PFN_vkDestroyBuffer>(d,"vkDestroyBuffer"))fn(d.binding.device,s.imported,nullptr);
     if(s.memory)if(auto fn=api<PFN_vkFreeMemory>(d,"vkFreeMemory"))fn(d.binding.device,s.memory,nullptr);
     s={};
@@ -412,6 +466,7 @@ void collect_retired() {
                 for(auto& surface:s->surfaces)destroy_surface(*d,surface);
                 destroy_surface(*d,s->diagnostic_late_depth);
                 destroy_surface(*d,s->diagnostic_native_color);
+                destroy_surface(*d,s->diagnostic_marker);
                 destroy_marker_upload(*d,*s);
                 if(s->timeline)if(auto fn=api<PFN_vkDestroySemaphore>(*d,"vkDestroySemaphore"))fn(d->binding.device,s->timeline,nullptr);
             }
@@ -607,7 +662,11 @@ HRESULT surface(Device& d,Surface& target,const NVSDK_NGX_ImageViewInfo_VK& sour
     if(allocated!=VK_SUCCESS)return failed(8,DXGI_ERROR_UNSUPPORTED,allocated);
     const auto bound=bind(d.binding.device,s.imported,s.memory,0);
     if(bound!=VK_SUCCESS)return failed(9,DXGI_ERROR_UNSUPPORTED,bound);
-    s.source=source;destroy_surface(d,target);target=std::move(s);cleanup.kept=true;return S_OK;
+    s.source=source;destroy_surface(d,target);target=std::move(s);cleanup.kept=true;
+    if(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled())
+        bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,role,1362,
+            (std::uint64_t(source.Width)<<32)|source.Height,surface_allocation_bytes(d,target));
+    return S_OK;
 }
 HRESULT initialize_slot(Device& d,Slot& slot) {
     struct Cleanup{Device& device;Slot& slot;bool kept{};~Cleanup(){
@@ -631,15 +690,55 @@ HRESULT initialize_slot(Device& d,Slot& slot) {
         if(SUCCEEDED(result))result=slot.lists[n]->Close();if(FAILED(result))return result;
     }cleanup.kept=true;return S_OK;
 }
-std::shared_ptr<Slot> slot(Device& d) {
-    // Native copyback, not only the D3D12 work, must retire before reuse.
-    // Completed slots with matching resources may be reset; in-flight slots
-    // remain process-pinned even when an abandoned app buffer never submits.
-    for(const auto& s:d.slots)if(s->complete())return s;
-    if(d.slots.size()>=14)return {};
-    auto s=std::make_shared<Slot>();if(FAILED(initialize_slot(d,*s)))return {};
-    d.slots.push_back(s);return s;
+using SlotShape=std::array<const NVSDK_NGX_ImageViewInfo_VK*,role_count>;
+bool matching_surface(const Surface& surface,const NVSDK_NGX_ImageViewInfo_VK& image) {
+    return !surface.texture || (surface.source.Width==image.Width&&surface.source.Height==image.Height&&surface.source.Format==image.Format);
 }
+bool matching_slot(const Slot& slot,const SlotShape& shape) {
+    for(unsigned role=0;role<role_count;++role)
+        if(shape[role]&&!matching_surface(slot.surfaces[role],*shape[role]))return false;
+    return true;
+}
+void release_slot_surfaces(Device& d,Slot& slot) {
+    for(auto& surface:slot.surfaces)destroy_surface(d,surface);
+    destroy_surface(d,slot.diagnostic_late_depth);destroy_surface(d,slot.diagnostic_native_color);
+    destroy_surface(d,slot.diagnostic_marker);
+    slot.native_before={};slot.diagnostic_late_depth_before=false;slot.diagnostic_native_color_before=false;
+    slot.diagnostic_marker_before=false;
+}
+std::shared_ptr<Slot> slot(Device& d,const SlotShape& shape={}) {
+    ++d.reservations;
+    // Resizing must search for a compatible completed set, rather than take
+    // the first completed (old-size) set and grow again on every publication.
+    // Submitted buffers may remain executable. Preserve their resources until
+    // the original recording leases have also been released/reset.
+    const bool shaped=std::any_of(shape.begin(),shape.end(),[](auto* image){return image!=nullptr;});
+    for(const auto& candidate:d.slots) {
+        if(!shaped||!candidate->complete()||candidate->recording_leases)continue;
+        const bool obsolete=!matching_slot(*candidate,shape);
+        const bool cold=d.reservations-candidate->last_reservation>=120;
+        if(obsolete||cold)release_slot_surfaces(d,*candidate);
+    }
+    // Prefer the fullest matching backing, then the most recently used set.
+    // A partial slot from another capture must not warm a second full set
+    // while an already complete compatible set is available later in the pool.
+    const std::shared_ptr<Slot>* selected{};unsigned selected_backing{};
+    for(const auto& candidate:d.slots) {
+        if(!candidate->complete()||!matching_slot(*candidate,shape))continue;
+        unsigned backing{};for(unsigned role=0;role<role_count;++role)
+            if((!shaped||shape[role])&&candidate->surfaces[role].texture)++backing;
+        if(!selected||backing>selected_backing||(backing==selected_backing&&candidate->last_reservation>(*selected)->last_reservation)) {
+            selected=&candidate;selected_backing=backing;
+        }
+    }
+    if(selected){(*selected)->last_reservation=d.reservations;return *selected;}
+    if(d.slots.size()>=14)return {};
+    auto created=std::make_shared<Slot>();if(FAILED(initialize_slot(d,*created)))return {};
+    created->last_reservation=d.reservations;d.slots.push_back(created);
+    bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,0,1361,d.slots.size(),d.reservations);
+    return created;
+}
+
 VkImageAspectFlags transport_aspects(VkFormat format,VkImageAspectFlags declared,Role role,bool copy_plane) {
     if(role!=depth)return declared;
     // NGX can describe a genuine depth image with a default COLOR range.
@@ -652,11 +751,14 @@ VkImageAspectFlags transport_aspects(VkFormat format,VkImageAspectFlags declared
     }
 }
 bool copy_native(Device& d,Surface& s,VkCommandBuffer cmd,bool to_native,Role role,uint32_t native_family,
-    const LukeColorOriginRect* rectangle=nullptr) {
+    const LukeColorOriginRect* rectangle=nullptr,std::span<const LukeColorOriginRect> marker_bands={}) {
     if(!s.imported)return false;
     if(rectangle&&(!to_native||role!=output||!rectangle->width||!rectangle->height||
         std::uint64_t(rectangle->x)+rectangle->width>s.source.Width||
         std::uint64_t(rectangle->y)+rectangle->height>s.source.Height))return false;
+    if(!marker_bands.empty()&&(to_native||role!=output||marker_bands.size()>8||
+        s.footprint.Footprint.Width!=kLukeOriginWidth||
+        s.footprint.Footprint.Height!=marker_bands.size()*kLukeOriginHeight))return false;
     auto barrier=api<PFN_vkCmdPipelineBarrier>(d,"vkCmdPipelineBarrier");
     auto from_image=api<PFN_vkCmdCopyImageToBuffer>(d,"vkCmdCopyImageToBuffer");
     auto to_image=api<PFN_vkCmdCopyBufferToImage>(d,"vkCmdCopyBufferToImage");if(!barrier||!from_image||!to_image)return false;
@@ -671,7 +773,9 @@ bool copy_native(Device& d,Surface& s,VkCommandBuffer cmd,bool to_native,Role ro
     image.subresourceRange.aspectMask=transport_aspects(s.source.Format,image.subresourceRange.aspectMask,role,false);
     image.srcQueueFamilyIndex=image.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     image.oldLayout=layout;image.newLayout=to_native?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    image.srcAccessMask=role==output?VK_ACCESS_SHADER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT;
+    const auto output_access=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
+        VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+    image.srcAccessMask=role==output?output_access:VK_ACCESS_SHADER_READ_BIT;
     image.dstAccessMask=to_native?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_TRANSFER_READ_BIT;
     barrier(cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&image);
     VkBufferImageCopy region{};region.bufferOffset=s.footprint.Offset;
@@ -690,8 +794,20 @@ bool copy_native(Device& d,Surface& s,VkCommandBuffer cmd,bool to_native,Role ro
     if(to_native&&role==output)tested_native_output_copyback_pixels+=std::uint64_t(region.imageExtent.width)*region.imageExtent.height;
 #endif
     if(to_native)to_image(cmd,s.imported,s.source.Image,image.newLayout,1,&region);
-    else from_image(cmd,s.source.Image,image.newLayout,s.imported,1,&region);
-    image.srcAccessMask=image.dstAccessMask;image.dstAccessMask=role==output?VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT;
+    else if(marker_bands.empty())from_image(cmd,s.source.Image,image.newLayout,s.imported,1,&region);
+    else {
+        std::array<VkBufferImageCopy,8> packed{};
+        for(unsigned i=0;i<marker_bands.size();++i) {
+            const auto& band=marker_bands[i];
+            packed[i]=region;
+            packed[i].imageOffset={static_cast<int32_t>(band.x),static_cast<int32_t>(band.y),0};
+            packed[i].imageExtent={band.width,band.height,1};
+            packed[i].bufferOffset+=std::uint64_t(i)*s.footprint.Footprint.RowPitch*band.height;
+        }
+        from_image(cmd,s.source.Image,image.newLayout,s.imported,static_cast<uint32_t>(marker_bands.size()),packed.data());
+    }
+    image.srcAccessMask=image.dstAccessMask;
+    image.dstAccessMask=role==output?output_access:VK_ACCESS_SHADER_READ_BIT;
     std::swap(image.oldLayout,image.newLayout);
     buffer.srcQueueFamilyIndex=native_family;buffer.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
     buffer.srcAccessMask=to_native?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_TRANSFER_WRITE_BIT;buffer.dstAccessMask=0;
@@ -703,10 +819,11 @@ bool copy_native(Device& d,Surface& s,VkCommandBuffer cmd,bool to_native,Role ro
 bool write_native_marker(Device& d,Slot& slot,VkCommandBuffer cmd,const LukeColorOriginPatch& patch) {
     auto barrier=api<PFN_vkCmdPipelineBarrier>(d,"vkCmdPipelineBarrier");
     auto to_image=api<PFN_vkCmdCopyBufferToImage>(d,"vkCmdCopyBufferToImage");if(!barrier||!to_image||!slot.marker_upload)return false;
-    const auto& s=slot.surfaces[output];const auto bytes=pixel_bytes(s.footprint.Footprint.Format);if(!bytes)return false;
-    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};image.image=s.source.Image;
-    image.subresourceRange=s.source.SubresourceRange;
-    image.subresourceRange.aspectMask=transport_aspects(s.source.Format,image.subresourceRange.aspectMask,output,false);
+    const auto& source=slot.surfaces[output].source;
+    const auto bytes=luke_origin_pixel_bytes(format(source.Format,output));if(!bytes)return false;
+    VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};image.image=source.Image;
+    image.subresourceRange=source.SubresourceRange;
+    image.subresourceRange.aspectMask=transport_aspects(source.Format,image.subresourceRange.aspectMask,output,false);
     image.srcQueueFamilyIndex=image.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     image.oldLayout=VK_IMAGE_LAYOUT_GENERAL;image.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     // Luke may finish its output with a copy and consume it with another
@@ -719,14 +836,14 @@ bool write_native_marker(Device& d,Slot& slot,VkCommandBuffer cmd,const LukeColo
     for(unsigned band=0;band<patch.band_count;++band) {
         auto& region=regions[band];const auto& area=patch.bands[band];
         region.bufferOffset=VkDeviceSize(band)*kLukeOriginWidth*kLukeOriginHeight*bytes;
-        region.imageSubresource={s.source.SubresourceRange.aspectMask,s.source.SubresourceRange.baseMipLevel,s.source.SubresourceRange.baseArrayLayer,1};
-        region.imageSubresource.aspectMask=transport_aspects(s.source.Format,region.imageSubresource.aspectMask,output,true);
+        region.imageSubresource={source.SubresourceRange.aspectMask,source.SubresourceRange.baseMipLevel,source.SubresourceRange.baseArrayLayer,1};
+        region.imageSubresource.aspectMask=transport_aspects(source.Format,region.imageSubresource.aspectMask,output,true);
         region.imageOffset={int32_t(area.x),int32_t(area.y),0};region.imageExtent={area.width,area.height,1};
 #if defined(XRFG_NATIVE_INGRESS_TESTS)
         tested_native_output_copyback_pixels+=std::uint64_t(area.width)*area.height;
 #endif
     }
-    to_image(cmd,slot.marker_upload,s.source.Image,image.newLayout,patch.band_count,regions.data());
+    to_image(cmd,slot.marker_upload,source.Image,image.newLayout,patch.band_count,regions.data());
     std::swap(image.oldLayout,image.newLayout);
     image.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;image.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
         VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -799,6 +916,72 @@ void record_native_witness(ID3D12Device* device,ID3D12GraphicsCommandList* list,
     info.capture_serial=frame.publication;info.width=surface.source.Width;info.height=surface.source.Height;
     two_frame_capture_record_ng_x(info,device,list,surface.texture.Get(),D3D12_RESOURCE_STATE_COMMON);
 }
+bool prepare_marker_capture(Device& d,Slot& slot,const NVSDK_NGX_ImageViewInfo_VK& source,
+    const LukeColorOriginPatch& patch,const DlssMotionVectorFrame& frame) noexcept {
+    TwoFrameImageInfo info{};
+    info.stage=kVulkanMarkerCaptureStage;
+    info.stream=frame.stream;
+    info.capture_serial=frame.publication;
+    info.width=kLukeOriginWidth;
+    info.height=patch.band_count*kLukeOriginHeight;
+    const auto prepare=[&]() -> HRESULT {
+        if(!patch.band_count)return E_PENDING;
+        auto& witness=slot.diagnostic_marker;
+        const auto& footprint=witness.footprint.Footprint;
+        if(witness.buffer&&(footprint.Height!=info.height||witness.source.Format!=source.Format)) {
+            destroy_surface(d,witness);
+            slot.diagnostic_marker_before=false;
+            ++slot.diagnostic_marker_generation;
+        }
+        if(!witness.buffer) {
+            auto packed=source;
+            packed.Width=info.width;
+            packed.Height=info.height;
+            const auto result=surface(d,witness,packed,output);
+            if(FAILED(result))return result;
+        }
+        witness.source=source;
+        if(!slot.marker_capture_list) {
+            slot.marker_capture_allocator.Reset();
+            auto result=d.owner->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(slot.marker_capture_allocator.GetAddressOf()));
+            if(FAILED(result))return result;
+            result=d.owner->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,slot.marker_capture_allocator.Get(),
+                nullptr,IID_PPV_ARGS(slot.marker_capture_list.GetAddressOf()));
+            if(FAILED(result))return result;
+        } else {
+            auto result=slot.marker_capture_allocator->Reset();
+            if(SUCCEEDED(result))result=slot.marker_capture_list->Reset(slot.marker_capture_allocator.Get(),nullptr);
+            if(FAILED(result))return result;
+        }
+        auto* list=slot.marker_capture_list.Get();
+        copy_d12(list,witness,false);
+        two_frame_capture_record_ng_x(info,d.owner.Get(),list,witness.texture.Get(),D3D12_RESOURCE_STATE_COMMON);
+        const auto result=list->Close();
+        if(FAILED(result)) {
+            two_frame_capture_abandon_list(list,result);
+            slot.marker_capture_list.Reset();
+        }
+        return result;
+    };
+    try {
+        const auto result=prepare();
+        if(FAILED(result)) {
+            two_frame_capture_note(info,result);
+            return false;
+        }
+        two_frame_capture_timeline("vk_marker_token",frame.color_origin_token,frame.publication,
+            frame.native_production_sequence,frame.stream);
+        for(unsigned i=0;i<patch.band_count;++i) {
+            const auto& band=patch.bands[i];
+            two_frame_capture_timeline("vk_marker_band",i,frame.publication,0,(std::uint64_t(band.x)<<32)|band.y);
+        }
+        return true;
+    } catch(...) {
+        two_frame_capture_note(info,E_FAIL);
+        return false;
+    }
+}
 struct Parameters:NVSDK_NGX_Parameter {
     const NVSDK_NGX_Parameter* base{};Slot* slot{};
     Parameters(const NVSDK_NGX_Parameter* p,Slot* s):base(p),slot(s){}
@@ -865,7 +1048,7 @@ struct OriginalPublicCapture {
     std::shared_ptr<OriginalParameters> parameters;
     DlssMotionVectorPublication camera;
     native_ingress::real_vr_dlss_camera::Camera relative_camera;
-    std::optional<rdr2_camera_probe::Sample> native_camera;
+    std::optional<Rdr2GuideShape> rdr2_shape;
     bool deferred_camera{},camera_seen{},camera_ambiguous{};
     VkCommandBuffer recording{};uint32_t family{UINT32_MAX};
     std::shared_ptr<RecordingReceipt> receipt;
@@ -883,12 +1066,25 @@ bool apply_rdr2_camera(DlssMotionVectorPublication& g,const rdr2_camera_probe::S
     g.source_clock_owner=sample.owner;g.source_clock_sequence=sample.render;
     g.source_camera_time={sample.owner,sample.render,sample.camera_qpc,sample.camera_frequency};
     g.raw_motion_variable_interval=true;
+    g.motion_interval_native_view_rows=true;
     g.camera_data_valid=g.camera_matrices_valid=true;g.protect_snapshot_lifetime=true;return true;
 }
 bool rdr2_camera_process() noexcept {
     static const bool selected=[] {wchar_t path[32768]{};if(!GetModuleFileNameW(nullptr,path,32768))return false;
         const auto* base=std::wcsrchr(path,L'\\');return !_wcsicmp(base?base+1:path,L"RDR2.exe");}();
     return selected;
+}
+bool needs_rdr2_native_camera() noexcept {
+#if defined(XRFG_NATIVE_INGRESS_TESTS)
+    if(test_rdr2_camera)return true;
+#endif
+    return rdr2_camera_process()&&!native_ingress::streamline_camera::hooked();
+}
+rdr2_camera_probe::Sample take_rdr2_camera() noexcept {
+#if defined(XRFG_NATIVE_INGRESS_TESTS)
+    if(test_rdr2_camera)return test_rdr2_camera();
+#endif
+    return rdr2_camera_probe::take();
 }
 void PublicFeatureInvocationScope::sample_camera_at_entry() noexcept {
     if(rdr2_camera_process()&&(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled()))
@@ -939,9 +1135,10 @@ bool PublicFeatureInvocationScope::resolve_camera(const std::shared_ptr<Original
     return true;
 }
 struct Copyback {Device* device{};Surface* surface{};Role role{};uint32_t family{UINT32_MAX};
-    std::function<VkResult(VkCommandBuffer)> guarded;};
+    std::function<VkResult(VkCommandBuffer,bool&)> guarded;
+    bool* marker_capture{};};
 VkResult record_copyback(VkCommandBuffer cmd,void* context) {
-    auto& c=*static_cast<Copyback*>(context);if(c.guarded)return c.guarded(cmd);
+    auto& c=*static_cast<Copyback*>(context);if(c.guarded)return c.guarded(cmd,*c.marker_capture);
     return copy_native(*c.device,*c.surface,cmd,true,c.role,c.family)?VK_SUCCESS:VK_ERROR_INITIALIZATION_FAILED;
 }
 HRESULT begin_d12(Slot& slot,unsigned phase) {
@@ -959,8 +1156,9 @@ Submission submit_d12(Device& d,Slot& s,unsigned phase,std::uint64_t native_read
 struct Work {
     std::shared_ptr<Device> device;std::shared_ptr<Slot> slot;
     std::vector<neural_rendering::SubmissionReceipt> nr_receipts;
-    std::uint64_t stream{},prefix{},ready{};unsigned phase{};
+    std::uint64_t stream{},prefix{},ready{},retired{};unsigned phase{};
     bool delivered{}, exact_publication{};
+    bool marker_capture{};
 };
 void work_submitted(VkQueue,void* opaque) noexcept {
     try {
@@ -970,8 +1168,20 @@ void work_submitted(VkQueue,void* opaque) noexcept {
         const auto submission=submit_d12(d,s,work.phase,work.prefix,work.ready);
         if(submission.executed){++s.submitted_phases;neural_rendering::complete_submission(d.queue.Get(),work.nr_receipts);
             if(d.owner_active&&work.phase==1&&work.exact_publication&&SUCCEEDED(submission.result)){
+                s.provisional_rdr2_capture=false;
                 d.production_submitted=true;ingress_reason(0,reinterpret_cast<std::uint64_t>(d.binding.device));}}
         else {neural_rendering::abandon_submission(work.nr_receipts);retire_dlss_motion_vector_stream(work.stream);}
+        if(work.marker_capture) {
+            // This wait follows the guide submission. Vulkan never waits on
+            // the debug copy, and the slot stays owned through both fences.
+            const auto wait=FAILED(submission.result)?submission.result:d.queue->Wait(s.fence.Get(),work.retired);
+            ID3D12CommandList* lists[]{s.marker_capture_list.Get()};
+            if(SUCCEEDED(wait)) {
+                d.queue->ExecuteCommandLists(1,lists);
+                two_frame_capture_submission(d.queue.Get(),1,lists);
+                d.queue->Signal(s.d12_done.Get(),++s.d12_value);
+            } else two_frame_capture_abandon_list(lists[0],wait);
+        }
     }catch(...) {}
 }
 void work_abandoned(void* opaque) noexcept {
@@ -979,6 +1189,7 @@ void work_abandoned(void* opaque) noexcept {
         auto& work=*static_cast<Work*>(opaque);auto& d=*work.device;auto& s=*work.slot;
         std::scoped_lock lock(d.mutex);if(work.delivered)return;work.delivered=true;
         if(s.pending_callbacks)--s.pending_callbacks;
+        if(work.marker_capture)two_frame_capture_abandon_list(s.marker_capture_list.Get(),E_ABORT);
         // No Wait/Execute was issued for this exact recording. Abandonment is
         // explicit; neither elapsed frames nor a guessed fence cancels work.
         neural_rendering::abandon_submission(work.nr_receipts);
@@ -988,29 +1199,33 @@ void work_abandoned(void* opaque) noexcept {
             for(unsigned role=0;role<role_count;++role)s.surfaces[role].native_used=s.native_before[role];
             s.diagnostic_late_depth.native_used=s.diagnostic_late_depth_before;
             s.diagnostic_native_color.native_used=s.diagnostic_native_color_before;
+            s.diagnostic_marker.native_used=s.diagnostic_marker_before;
         }
     }catch(...) {}
 }
 CommandSplit handoff(const std::shared_ptr<Device>& d,const std::shared_ptr<Slot>& s,
-    unsigned phase,std::uint64_t stream,VkCommandBuffer original,Copyback& copy,bool exact_publication=false,bool game_waits=true) {
+    unsigned phase,std::uint64_t stream,VkCommandBuffer original,Copyback& copy,bool exact_publication=false,
+    bool game_waits=true,bool marker_capture=false) {
     ID3D12CommandList* lists[]{s->lists[phase].Get()};
     const auto closed=s->lists[phase]->Close();if(FAILED(closed)) {
+        if(marker_capture)two_frame_capture_abandon_list(s->marker_capture_list.Get(),closed);
         neural_rendering::abandon_submission(neural_rendering::take_submission_receipts(1,lists));
         retire_dlss_motion_vector_stream(stream);return {};
     }
     auto work=std::make_shared<Work>();work->device=d;work->slot=s;work->phase=phase;work->stream=stream;
     work->exact_publication=exact_publication;
-    work->prefix=++s->value;if(game_waits)work->ready=++s->value;const auto retired=++s->value;s->final_value=retired;
+    work->marker_capture=marker_capture;copy.marker_capture=&work->marker_capture;
+    work->prefix=++s->value;if(game_waits)work->ready=++s->value;work->retired=++s->value;s->final_value=work->retired;
     work->nr_receipts=neural_rendering::take_submission_receipts(1,lists);
     ++s->pending_callbacks;
-    CommandHandoff packet{s->timeline,work->prefix,game_waits?work->ready:work->prefix,retired};
+    CommandHandoff packet{s->timeline,work->prefix,game_waits?work->ready:work->prefix,work->retired};
     packet.submission_context=work;packet.submitted=&work_submitted;packet.abandoned=&work_abandoned;
     const auto result=split(original,packet,record_copyback,&copy);
     if(result.result!=VK_SUCCESS)work_abandoned(work.get());
     return result;
 }
 std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
-    VkDevice device,VkCommandBuffer recording,const NVSDK_NGX_Parameter* p) {
+    VkDevice device,VkCommandBuffer recording,const NVSDK_NGX_Parameter* p,PublicFeatureLifetime& lifetime) {
     const auto fail=[&](unsigned reason,std::uint64_t detail=0)->std::shared_ptr<OriginalPublicCapture> {
         bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,reason,1360,
             reinterpret_cast<std::uint64_t>(recording),detail);return {};
@@ -1023,13 +1238,9 @@ std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
     if(!d||!d->owner||!d->queue)return fail(4);
     auto capture=std::make_shared<OriginalPublicCapture>();capture->device=d;capture->recording=recording;capture->family=family;
     capture->parameters=std::make_shared<OriginalParameters>(p,device);
-    if(!native_ingress::apply_camera(capture->camera,nullptr)) {
-        if(rdr2_camera_process()&&!native_ingress::streamline_camera::hooked()) {
-            // The public wrapper has not selected the native source yet.
-            // Freeze guides now, resolve its exact camera at the typed SR entry.
-            capture->deferred_camera=true;
-        }
-        else {
+    const bool rdr2=needs_rdr2_native_camera();
+    if(rdr2)capture->deferred_camera=true;
+    else if(!native_ingress::apply_camera(capture->camera,nullptr)) {
         const auto camera=native_ingress::streamline_camera::current(true);
         const auto mask=camera.rejection|(!native_ingress::streamline_camera::hooked()?0x1000U:0U);
         if(ingress_reason(3,(std::uint64_t(camera.frame)<<32)|mask)) {
@@ -1037,8 +1248,7 @@ std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
             bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,3,955,
                 (std::uint64_t(bits(camera.near_z))<<32)|bits(camera.far_z),
                 (std::uint64_t(bits(camera.fov))<<32)|camera.viewport);}
-        return fail(5,mask);
-        }
+            return fail(5,mask);
     }
     for(auto r:{motion,depth,output}) {
         const auto& receipt=capture->parameters->images[r];
@@ -1046,28 +1256,51 @@ std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
         const auto needed=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|(r==output?VK_IMAGE_USAGE_TRANSFER_DST_BIT:0);
         if((receipt.allocation.usage&needed)!=needed)return fail(7,(std::uint64_t(r)<<32)|receipt.allocation.usage);
     }
-    std::scoped_lock lock(d->mutex);auto s=slot(*d);if(!s)return fail(8,d->slots.size());
-    // A slot cannot change shape after any copy references it. Preserve the
-    // old pool and allocate another exact slot when public images resize.
-    for(auto r:{motion,depth,output}) {
-        const auto& image=capture->parameters->images[r].resolved.Resource.ImageViewInfo;
-        const auto& target=s->surfaces[r];
-        if(target.texture&&(target.source.Width!=image.Width||target.source.Height!=image.Height||target.source.Format!=image.Format)) {
-            if(d->slots.size()>=14)return fail(9,d->slots.size());s=std::make_shared<Slot>();if(FAILED(initialize_slot(*d,*s)))return fail(10);d->slots.push_back(s);break;
+    SlotShape shape{};for(auto role:{motion,depth,output})shape[role]=&capture->parameters->images[role].resolved.Resource.ImageViewInfo;
+    std::scoped_lock lock(d->mutex);
+    if(!d->owner_active)return {};
+    const auto receipt=recording_receipt(recording);
+    if(!receipt||receipt->disposition!=RecordingDisposition::recording)return fail(12);
+    capture->receipt=receipt;
+    if(rdr2) {
+        capture->rdr2_shape=Rdr2GuideShape{{
+            {shape[motion]->Width,shape[motion]->Height,shape[motion]->Format},
+            {shape[depth]->Width,shape[depth]->Height,shape[depth]->Format},
+            {shape[output]->Width,shape[output]->Height,shape[output]->Format}}};
+        {
+            // The typed child can observe the current RAGE camera without a
+            // guide copy. A new handle, owner or image size qualifies first.
+            std::scoped_lock warmup_lock(lifetime.rdr2_warmup_mutex);
+            if(lifetime.rdr2_camera_owner.lock()!=d||lifetime.rdr2_ready_shape!=capture->rdr2_shape)return capture;
         }
+        const auto pending=std::count_if(d->slots.begin(),d->slots.end(),[](const auto& entry) {
+            return entry->provisional_rdr2_capture&&!entry->complete();
+        });
+        if(pending>=kRdr2ProvisionalSlots)return capture;
+    }
+    auto s=slot(*d,shape);if(!s)return fail(8,d->slots.size());
+    // A preceding neural capture can leave input-color backing in this slot.
+    // Retire it before the new recording takes a lease, after earlier
+    // recordings and both transport fences have released the slot.
+    if (s->surfaces[color].buffer && !s->recording_leases &&
+        !neural_rendering::status().enabled) {
+        destroy_surface(*d,s->surfaces[color]);
     }
     for(auto r:{motion,depth,output}) {
         const auto& image=capture->parameters->images[r].resolved.Resource.ImageViewInfo;auto& target=s->surfaces[r];
-        if(!target.buffer&&FAILED(surface(*d,target,image,r)))return fail(11,r);target.source=image;
+        // Native marker stamps the VkImage directly and needs no output mirror;
+        // fallback paths allocate output_surface lazily only if required.
+        if(r!=output&&!target.buffer&&FAILED(surface(*d,target,image,r)))return fail(11,r);
+        target.source=image;
     }
     s->submitted_phases=0;for(unsigned r=0;r<role_count;++r)s->native_before[r]=s->surfaces[r].native_used;
     s->diagnostic_late_depth_before=s->diagnostic_late_depth.native_used;
     s->diagnostic_native_color_before=s->diagnostic_native_color.native_used;
+    s->diagnostic_marker_before=s->diagnostic_marker.native_used;
     // The original recording lease pins every partially recorded input, also
     // when the wrapper later has no child/fails/reuses the opaque handle.
-    const auto receipt=recording_receipt(recording);
-    if(!receipt||receipt->disposition!=RecordingDisposition::recording||!retain_transport_recording(d,s,recording,receipt))return fail(12);
-    capture->receipt=receipt;
+    if(!retain_transport_recording(d,s,recording,receipt))return fail(12);
+    s->provisional_rdr2_capture=rdr2;
     capture->slot=s;
     if(!copy_native(*d,s->surfaces[motion],native(recording),false,motion,family)||
         !copy_native(*d,s->surfaces[depth],native(recording),false,depth,family))return fail(13);
@@ -1079,11 +1312,11 @@ std::shared_ptr<OriginalPublicCapture> prepare_original_public_capture(
     capture->camera.raw_motion_native_span_confirmed=true;
     return capture;
 }
-bool PublicFeatureInvocationScope::mark_original(ID3D12GraphicsCommandList* list,ID3D12Resource* resource,
+bool PublicFeatureInvocationScope::mark_original(ID3D12GraphicsCommandList* list,
     const std::shared_ptr<const DlssMotionVectorFrame>& frame,ID3D12Device* device,LukeColorOriginRect rectangle,
     LukeColorOriginRect* written_rectangle)noexcept {
     try {
-        auto* owner=current_;if(!owner||!owner->original_capture_||!frame||!resource)return false;
+        auto* owner=current_;if(!owner||!owner->original_capture_||!frame)return false;
         if(recording_epoch(owner->original_capture_->recording)!=owner->original_capture_->receipt->epoch)return false;
         std::scoped_lock lock(hooks().mutex);
         const auto& capture=*owner->original_capture_;
@@ -1093,18 +1326,23 @@ bool PublicFeatureInvocationScope::mark_original(ID3D12GraphicsCommandList* list
             native_feature==hooks().features.end()||native_feature->second.identity!=owner->native_identity_||
             frame->native_production_sequence!=owner->production_sequence_||
             frame->stream!=(kVulkanPublicStreamNamespace|owner->lifetime_->identity)||
-            capture.device->owner.Get()!=device||capture.slot->surfaces[output].texture.Get()!=resource)return false;
+            capture.device->owner.Get()!=device)return false;
         const auto& receipt=capture.parameters->images[output];
-        const auto found=hooks().image_usage.find(receipt.resolved.Resource.ImageViewInfo.Image);
+        const auto image=receipt.resolved.Resource.ImageViewInfo.Image;
+        const auto& surface=capture.slot->surfaces[output];
+        if(surface.source.Image!=image)return false;
+        const auto found=hooks().image_usage.find(image);
         if(found==hooks().image_usage.end()||found->second.creation!=receipt.allocation.creation||found->second.device!=owner->device_)return false;
         if(!list)return true; // Validated; write_native_marker writes it in the continuation.
-        return SUCCEEDED(mark_luke_color_origin(list,resource,frame->color_origin_token,
+        if(!surface.texture||frame->output.Get()!=surface.texture.Get())return false;
+        return SUCCEEDED(mark_luke_color_origin(list,surface.texture.Get(),frame->color_origin_token,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,device,rectangle,DXGI_FORMAT_UNKNOWN,written_rectangle));
     }catch(...){return false;}
 }
 VkResult PublicFeatureInvocationScope::copy_original(VkCommandBuffer command,const std::shared_ptr<Device>& d,
     const std::shared_ptr<Slot>& s,const std::shared_ptr<const DlssMotionVectorFrame>& frame,uint32_t family,
-    const LukeColorOriginRect* rectangle,const LukeColorOriginPatch* patch)noexcept {
+    const LukeColorOriginRect* rectangle,const LukeColorOriginPatch* patch,
+    const LukeColorOriginPatch& capture_patch,bool& marker_capture)noexcept {
     try {
         auto* owner=current_;if(!owner||!owner->original_capture_||!frame)return VK_ERROR_INITIALIZATION_FAILED;
         // This short guard covers the actual final VkImage copyback recording,
@@ -1120,19 +1358,129 @@ VkResult PublicFeatureInvocationScope::copy_original(VkCommandBuffer command,con
             frame->native_production_sequence!=owner->production_sequence_||
             frame->stream!=(kVulkanPublicStreamNamespace|owner->lifetime_->identity)||
             capture.device!=d||capture.slot!=s||capture.family!=family||
+            s->surfaces[output].source.Image!=receipt.resolved.Resource.ImageViewInfo.Image||
             allocation==hooks().image_usage.end()||allocation->second.creation!=receipt.allocation.creation||
             allocation->second.device!=owner->device_)return VK_ERROR_INITIALIZATION_FAILED;
-        if(patch)return write_native_marker(*d,*s,command,*patch)?VK_SUCCESS:VK_ERROR_INITIALIZATION_FAILED;
-        return copy_native(*d,s->surfaces[output],command,true,output,family,rectangle)?VK_SUCCESS:VK_ERROR_INITIALIZATION_FAILED;
+        const bool copied=patch?write_native_marker(*d,*s,command,*patch):
+            copy_native(*d,s->surfaces[output],command,true,output,family,rectangle);
+        if(!copied)return VK_ERROR_INITIALIZATION_FAILED;
+        if(marker_capture&&!copy_native(*d,s->diagnostic_marker,command,false,output,family,nullptr,
+            std::span(capture_patch.bands.data(),capture_patch.band_count))) {
+            two_frame_capture_abandon_list(s->marker_capture_list.Get(),E_FAIL);
+            marker_capture=false;
+        }
+        return VK_SUCCESS;
     }catch(...){return VK_ERROR_INITIALIZATION_FAILED;}
 }
+thread_local bool g_foveated_vk_native_internal_ngx{};
+
+struct FoveatedVkNativeInternalScope {
+    bool prev{};
+    FoveatedVkNativeInternalScope() noexcept : prev(g_foveated_vk_native_internal_ngx) { g_foveated_vk_native_internal_ngx = true; }
+    ~FoveatedVkNativeInternalScope() { g_foveated_vk_native_internal_ngx = prev; }
+};
+
 template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* p,void* callback) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].evaluate(native(original),handle,p,callback);
     VkCommandBuffer recording=original;
     PublicFeatureInvocationScope public_invocation(Index,handle,original);
     public_invocation.prepare(p);
     auto raw=[&]{
-        const auto result=hooks().modules[Index].evaluate(native(recording),handle,p,callback);
+        NVSDK_NGX_Result result{};
+        bool handled_by_foveated=false;
+        if constexpr(Index==0 || Index==1) {
+            if(hooks().modules[Index].typed_implementation && p && handle) {
+                const std::uint64_t stream_key=reinterpret_cast<std::uintptr_t>(handle);
+                foveated::note_dlss_stream_eval(stream_key);
+                const bool fov_on=foveated::is_enabled();
+                if(fov_on) {
+                    if(const auto fapi=foveated::resolve_api()) {
+                        Feature ff{};
+                        VulkanSessionBinding binding{};
+                        PFN_vkGetInstanceProcAddr gipa{};
+                        PFN_vkGetDeviceProcAddr gdpa{};
+                        const VkDevice rec_dev=device_for(recording);
+                        {
+                            std::scoped_lock lk(hooks().mutex);
+                            if(const auto fit=hooks().features.find(handle); fit!=hooks().features.end())ff=fit->second;
+                            const VkDevice lookup_dev=ff.device ? ff.device : rec_dev;
+                            if(const auto oit=hooks().observed_devices.find(lookup_dev); oit!=hooks().observed_devices.end()) {
+                                binding=oit->second;
+                            }
+                            gipa=hooks().gipa;
+                            gdpa=hooks().gdpa;
+                        }
+                        if(!gipa) {
+                            if(const HMODULE loader=GetModuleHandleW(L"vulkan-1.dll")) {
+                                gipa=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader,"vkGetInstanceProcAddr"));
+                            }
+                        }
+                        if(gipa && !gdpa && binding.instance) {
+                            gdpa=reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(binding.instance,"vkGetDeviceProcAddr"));
+                        }
+                        if(binding.device && binding.physical_device && binding.instance && gipa && gdpa) {
+                            foveated::SourceFeatureInfo finfo{};
+                            finfo.handle_id=ff.identity;
+                            finfo.create_flags=ff.flags;
+                            finfo.flags_known=ff.flags_known;
+                            finfo.width=ff.width;
+                            finfo.height=ff.height;
+                            finfo.out_width=ff.out_width;
+                            finfo.out_height=ff.out_height;
+                            finfo.is_ray_reconstruction=(ff.type==NVSDK_NGX_Feature_RayReconstruction || Index==1);
+                            finfo.luke_detected=native_ingress::luke_detected();
+                            finfo.eye_hint=foveated::lookup_stream_eye(stream_key);
+                            if(finfo.luke_detected) {
+                                const auto cam=native_ingress::streamline_camera::current(false);
+                                if(cam.valid) {
+                                    const auto proj=foveated::projection_info_from_matrix(cam.projection);
+                                    finfo.dlss_optical_valid=proj.optical_valid;
+                                    finfo.dlss_optical_u=proj.optical_u;
+                                    finfo.dlss_optical_v=proj.optical_v;
+                                    finfo.dlss_focal_valid=proj.focal_valid;
+                                    finfo.dlss_focal_x=proj.focal_x;
+                                    finfo.dlss_focal_y=proj.focal_y;
+                                }
+                            }
+                            foveated::VulkanNgxDispatch dispatch{};
+                            dispatch.instance=binding.instance;
+                            dispatch.physical_device=binding.physical_device;
+                            dispatch.device=binding.device;
+                            dispatch.vk_get_instance_proc_addr=reinterpret_cast<void*>(gipa);
+                            dispatch.vk_get_device_proc_addr=reinterpret_cast<void*>(gdpa);
+                            dispatch.create=reinterpret_cast<foveated::VulkanNgxDispatch::CreateFn>(hooks().modules[Index].create);
+                            dispatch.create1=reinterpret_cast<foveated::VulkanNgxDispatch::Create1Fn>(hooks().modules[Index].create1);
+                            dispatch.evaluate=reinterpret_cast<foveated::VulkanNgxDispatch::EvaluateFn>(hooks().modules[Index].evaluate);
+                            dispatch.release=reinterpret_cast<foveated::VulkanNgxDispatch::ReleaseFn>(hooks().modules[Index].release);
+                            VkCommandBuffer native_cmd=native(recording);
+                            if(fov_on && fapi->evaluate_vulkan) {
+                                int fov_res=NVSDK_NGX_Result_Fail;
+                                FoveatedVkNativeInternalScope internal_scope;
+                                if(fapi->evaluate_vulkan(native_cmd,&finfo,p,&dispatch,&fov_res)) {
+                                    result=static_cast<NVSDK_NGX_Result>(fov_res);
+                                    handled_by_foveated=true;
+                                }
+                            }
+                            if(!handled_by_foveated) {
+                                int timing_tok=-1;
+                                if(fapi->begin_baseline_timing_vulkan) {
+                                    timing_tok=fapi->begin_baseline_timing_vulkan(native_cmd,&finfo,p,&dispatch);
+                                }
+                                result=hooks().modules[Index].evaluate(native_cmd,handle,p,callback);
+                                if(timing_tok>=0 && fapi->end_baseline_timing_vulkan) {
+                                    fapi->end_baseline_timing_vulkan(native_cmd,timing_tok);
+                                }
+                                handled_by_foveated=true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(!handled_by_foveated) {
+            result=hooks().modules[Index].evaluate(native(recording),handle,p,callback);
+        }
         if constexpr(Index<2)if(hooks().modules[Index].typed_implementation)
             PublicFeatureInvocationScope::native_completed(result);
         return public_invocation.complete(result);
@@ -1226,6 +1574,10 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         if(NVSDK_NGX_SUCCEED(guides->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&original_flags))&&original_flags!=f.flags) {
             PublicFeatureInvocationScope::refuse_child();return raw();}}
     if(!d||!d->owner||!d->queue){ingress_reason(2);return raw();}std::unique_lock lock(d->mutex);
+    if(!d->owner_active){lock.unlock();return raw();}
+    if(!embedded::snapshot().desired.enabled &&
+       (!native_ingress::luke_detected() || embedded::afw_snapshot().desired.mode==0) &&
+       !neural_rendering::status().enabled){lock.unlock();return raw();}
     std::array<const char*,role_count> names{NVSDK_NGX_Parameter_Color,NVSDK_NGX_Parameter_MotionVectors,NVSDK_NGX_Parameter_Depth,NVSDK_NGX_Parameter_Output};
     std::array<ImageReceipt,role_count> receipts{};
     std::array<const NVSDK_NGX_Resource_VK*,role_count> resources{};
@@ -1265,26 +1617,28 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
                     std::bit_cast<std::uint32_t>(supplied),std::bit_cast<std::uint32_t>(g.frame_time_delta_ms));
         }
     }
-    if(original_capture&&rdr2_camera_process()&&!native_ingress::streamline_camera::hooked()) {
+    if(original_capture&&original_capture->rdr2_shape) {
         // This is the original typed DLSS evaluation inside the same public
         // recording: Luke has finished selecting the GPU-matched source.
         // Do not use the previous selection seen before entering its wrapper,
         // or the shader fallback RDR2 does not produce. take() still requires
         // exact owner/render/ring matrix and immutable camera-history identity.
-        const auto sample=rdr2_camera_probe::take();
-        if(!sample.valid) {
-            ingress_reason(16,rdr2_camera_probe::state().refusal.load());
+        const auto sample=take_rdr2_camera();
+        const auto usable=apply_rdr2_camera(g,sample,g.output_width,g.output_height,g.depth_inverted);
+        if(!usable) {
+            const auto refusal=sample.valid?15U:rdr2_camera_probe::state().refusal.load();
+            ingress_reason(16,refusal);
             bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
-                rdr2_camera_probe::state().refusal.load(),1362,public_stream,production_sequence);
+                refusal,1362,public_stream,production_sequence);
+            lock.unlock();
             PublicFeatureInvocationScope::refuse_child();return raw();
         }
-        original_capture->native_camera=sample;
+        // Keep preparation qualified through a missed frame of the same shape.
+        // Qualification applies only to future preparations. The camera of
+        // each actual copied frame is still read at its own typed boundary.
+        PublicFeatureInvocationScope::qualify_rdr2_shape(d,*original_capture->rdr2_shape);
+        if(!original_capture->slot){lock.unlock();return raw();}
         original_capture->deferred_camera=false;
-    }
-    if(original_capture&&original_capture->native_camera) {
-        if(!f.flags_known||!apply_rdr2_camera(g,*original_capture->native_camera,g.output_width,g.output_height,g.depth_inverted)) {
-            ingress_reason(15);return raw();
-        }
         native_ingress::record_native_camera_accepted();
         static std::atomic_uint64_t last{};const auto now=GetTickCount64();auto previous=last.load(std::memory_order_relaxed);
         if((bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled())&&now>=previous+1000&&
@@ -1303,6 +1657,17 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         }
         return raw();
     }
+    if (original_capture && !g.source_clock_owner) {
+        // Read at the typed evaluation of the same public recording, after
+        // REAL VR selected its source and before the wrapper can advance it.
+        const auto selected =
+#if defined(XRFG_NATIVE_INGRESS_TESTS)
+            test_vulkan_selected_render ? test_vulkan_selected_render() :
+#endif
+            query_real_vr_selected_render();
+        if (selected)
+            g.eye_render = {selected->object, selected->render, OFXR_EYE_SOURCE_REAL_VR};
+    }
     for(unsigned r=0;r<role_count;++r) {
         const auto required=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|((r==color||r==output)?VK_IMAGE_USAGE_TRANSFER_DST_BIT:0);
         bool supported{};{std::scoped_lock registry_lock(hooks().mutex);const auto usage=hooks().image_usage.find(resources[r]->Resource.ImageViewInfo.Image);
@@ -1311,7 +1676,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         }
         if(!supported){ingress_reason(5,r);return raw();}
     }
-    auto s=original_capture?original_capture->slot:slot(*d);if(!s){ingress_reason(6);return raw();}
+    SlotShape shape{};for(unsigned role=0;role<role_count;++role)shape[role]=&resources[role]->Resource.ImageViewInfo;
+    auto s=original_capture?original_capture->slot:slot(*d,shape);if(!s){ingress_reason(6);return raw();}
     if(!original_capture){s->submitted_phases=0;
         for(unsigned role=0;role<role_count;++role)s->native_before[role]=s->surfaces[role].native_used;
         s->diagnostic_late_depth_before=s->diagnostic_late_depth.native_used;
@@ -1321,15 +1687,18 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         if(target.texture&&(target.source.Width!=image.Width||target.source.Height!=image.Height||target.source.Format!=image.Format)) {
             if(original_capture){if(r!=color){PublicFeatureInvocationScope::refuse_child();return raw();}
                 destroy_surface(*d,target);continue;}
-            // Reallocation only after both APIs retired. Keep abandoned/in-flight
-            // resources process-pinned; their fences are the recovery boundary.
-            if(d->slots.size()>=14)return raw();
-            auto replacement=std::make_shared<Slot>();if(FAILED(initialize_slot(*d,*replacement)))return raw();
-            d->slots.push_back(replacement);s=replacement;break;
+            return raw(); // slot() must have selected an exact compatible shape
         }
     }
+    const auto nr=neural_rendering::status();const bool pre_nr=nr.enabled&&nr.before_sr;
+    const bool lazy_public_output=original_capture!=nullptr;
     for(unsigned r=0;r<role_count;++r){auto& target=s->surfaces[r];const auto& image=resources[r]->Resource.ImageViewInfo;
-        if(!target.buffer&&FAILED(surface(*d,target,image,static_cast<Role>(r))))return raw();target.source=image;}
+        // The original evaluation still owns its Vulkan input color. An
+        // OFXR mirror is only needed when neural rendering can consume it.
+        const bool defer_color=lazy_public_output&&r==color&&!nr.enabled;
+        const bool defer_output=lazy_public_output&&r==output&&!pre_nr;
+        if(!defer_color&&!defer_output&&!target.buffer&&FAILED(surface(*d,target,image,static_cast<Role>(r))))return raw();
+        target.source=image;}
     g.output=s->surfaces[output].texture.Get();g.motion_vectors=s->surfaces[motion].texture.Get();g.depth=s->surfaces[depth].texture.Get();
     g.resource_state=g.depth_resource_state=g.output_resource_state=D3D12_RESOURCE_STATE_COMMON;
     g.output_x=get<UINT>(guides,NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);g.output_y=get<UINT>(guides,NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
@@ -1342,7 +1711,6 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
     g.motion_height=std::min(g.motion_height,available(motion_info.Height,g.motion_y));
     g.depth_width=std::min(g.depth_width,available(depth_info.Width,g.depth_x));
     g.depth_height=std::min(g.depth_height,available(depth_info.Height,g.depth_y));
-    const auto nr=neural_rendering::status();const bool pre_nr=nr.enabled&&nr.before_sr;
     if(original_capture&&original_capture->deferred_camera&&pre_nr) {
         PublicFeatureInvocationScope::refuse_child();ingress_reason(14,4);return raw();
     }
@@ -1356,7 +1724,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         auto* list=s->lists[0].Get();for(auto role:{motion,depth,color})copy_d12(list,s->surfaces[role],false);
         g.producer_command_list=list;frame=publish_dlss_motion_vectors(g);
         for(auto role:{color,motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        neural_rendering::before_sr(f.identity,list,&shadow,d->queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(g.stream);
+        neural_rendering::before_sr(f.identity,list,&shadow,d->queue.Get(),nr_eye);
         for(auto role:{color,motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         copy_d12(list,s->surfaces[color],true);
         Copyback copy{d.get(),&s->surfaces[color],color,native_family};
@@ -1371,7 +1740,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
     if(NVSDK_NGX_FAILED(result)||!boundary.can_complete())return result;
     // F8 only: capture the actual typed native Output before the wrapper can
     // overwrite/copy/composite it. Keep its transport on the existing lease.
-    const bool native_color_probe=original_capture&&two_frame_capture_active();
+    const bool marker_probe=lazy_public_output&&two_frame_capture_images_active();
+    const bool native_color_probe=original_capture&&two_frame_capture_active()&&!marker_probe;
     HRESULT native_color_result=S_FALSE;
     if(native_color_probe) {
         std::scoped_lock diagnostic_lock(d->mutex);
@@ -1380,7 +1750,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
             reinterpret_cast<std::uint64_t>(s->diagnostic_native_color.source.Image),
             reinterpret_cast<std::uint64_t>(s->surfaces[output].source.Image));
     }
-    auto finish=[d,s,g,frame,pre_nr,nr_enabled=nr.enabled,recording,native_family,p,original_capture,native_color_probe,native_color_result,identity=f.identity,handle]()mutable->bool {
+    auto finish=[d,s,g,frame,pre_nr,nr_enabled=nr.enabled,recording,native_family,p,original_capture,lazy_public_output,
+        marker_probe,native_color_probe,native_color_result,identity=f.identity,handle]()mutable->bool {
         std::unique_lock device_lock(d->mutex,std::defer_lock);
         if(original_capture)device_lock.lock();
         if(original_capture) {
@@ -1413,19 +1784,29 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         }
         // For a public transaction the wrapper has now finished every private
         // color pass/copyback. Only this original output is copied and marked.
-        // With NR and F8 inactive nothing reads this surface except the marker,
-        // so it stays in Vulkan: no output pixels cross and the game's queue
-        // does not wait for D3D12. Guides keep their own producer fence.
+        // With NR inactive, RDR2's manual capture can observe the actual
+        // native stamp without diverting production to the D3D12 mirror.
         LukeColorOriginPatch native_patch{};
-        const auto output_description=s->surfaces[output].texture->GetDesc();
+        auto& output_surface=s->surfaces[output];
+        const auto output_image=output_surface.source;
+        const auto output_format=format(output_image.Format,output);
         const auto generation=embedded::snapshot().desired;
         const auto reconstruction=embedded::afw_snapshot().desired;
         const bool origin_requested=luke_origin_marker_requested(generation.enabled,reconstruction.ofr,
             reconstruction.mode,generation.frame_generation,generation.hybrid,generation.rife_model);
-        const bool native_marker=original_capture&&!nr_enabled&&!depth_probe&&!native_color_probe&&
-            origin_requested&&ensure_marker_upload(*d,*s)&&
-            luke_color_origin_patch_layout(static_cast<UINT>(output_description.Width),output_description.Height,
+        const bool native_candidate=original_capture&&!nr_enabled&&(!depth_probe||marker_probe)&&!native_color_probe;
+        const bool patch_known=(native_candidate||marker_probe)&&
+            g.protect_snapshot_lifetime&&origin_requested&&luke_origin_pixel_bytes(output_format)&&
+            luke_color_origin_patch_layout(output_image.Width,output_image.Height,
                 {g.output_x,g.output_y,g.output_width,g.output_height},&native_patch);
+        const bool native_marker=native_candidate&&patch_known&&ensure_marker_upload(*d,*s);
+        if(native_marker&&lazy_public_output) {
+            g.output=nullptr;
+            g.vulkan_output_extent=DlssVulkanOutputExtent{output_image.Width,output_image.Height};
+        } else {
+            if(!output_surface.buffer&&FAILED(surface(*d,output_surface,output_image,output)))return false;
+            g.output=output_surface.texture.Get();
+        }
         if(((pre_nr||original_capture)&&FAILED(begin_d12(*s,1)))||
             (!native_marker&&!copy_native(*d,s->surfaces[output],native(recording),false,output,native_family)))return false;
         auto* list=s->lists[1].Get();if(!native_marker)copy_d12(list,s->surfaces[output],false);
@@ -1458,20 +1839,21 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
             }
         }
         for(auto role:{motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        d12_barrier(list,s->surfaces[output].texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if(!native_marker)d12_barrier(list,output_surface.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Parameters final_parameters(original_capture?original_capture->parameters.get():p,s.get());
-        if(nr_enabled)neural_rendering::after_sr(identity,list,&final_parameters,d->queue.Get());
+        const int nr_eye=foveated::lookup_stream_eye(g.stream);
+        if(nr_enabled)neural_rendering::after_sr(identity,list,&final_parameters,d->queue.Get(),nr_eye);
         bool marker=true;
         LukeColorOriginRect written_rectangle{};
         if(frame&&g.protect_snapshot_lifetime&&origin_requested) {
-            if(original_capture)marker=PublicFeatureInvocationScope::mark_original(native_marker?nullptr:list,g.output,frame,d->owner.Get(),
+            if(original_capture)marker=PublicFeatureInvocationScope::mark_original(native_marker?nullptr:list,frame,d->owner.Get(),
                 {g.output_x,g.output_y,g.output_width,g.output_height},&written_rectangle);
             else mark_luke_color_origin(list,g.output,frame->color_origin_token,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,d->owner.Get(),
                 {g.output_x,g.output_y,g.output_width,g.output_height});
         }
-        if(native_marker&&frame)luke_color_origin_patch_pixels(native_patch,output_description.Format,
+        if(native_marker&&frame)luke_color_origin_patch_pixels(native_patch,output_format,
             frame->color_origin_token,static_cast<std::byte*>(s->marker_pixels));
-        d12_barrier(list,s->surfaces[output].texture.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        if(!native_marker)d12_barrier(list,output_surface.texture.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         for(auto role:{motion,depth})d12_barrier(list,s->surfaces[role].texture.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         // AFW consumes final XR color, not this native HDR surface. With NR
         // inactive the only modified pixels are the exact written marker bands.
@@ -1480,15 +1862,23 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         if(frame&&(frame->native_production_sequence<=8||frame->native_production_sequence%300==0))
             bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
                 (marker_only?1:0)|(native_marker?2:0)|(origin_requested?4:0),1191,
-                marker_only?std::uint64_t(written_rectangle.width)*written_rectangle.height*pixel_bytes(s->surfaces[output].footprint.Footprint.Format):0,
-                std::uint64_t(s->surfaces[output].source.Width)*s->surfaces[output].source.Height*pixel_bytes(s->surfaces[output].footprint.Footprint.Format));
+                marker_only?std::uint64_t(written_rectangle.width)*written_rectangle.height*pixel_bytes(output_format):0,
+                std::uint64_t(output_image.Width)*output_image.Height*pixel_bytes(output_format));
         if(!native_marker)copy_d12(list,s->surfaces[output],true,marker_only?&written_rectangle:nullptr);
+        const bool capture_marker=marker_probe&&frame&&marker&&g.protect_snapshot_lifetime&&origin_requested&&
+            prepare_marker_capture(*d,*s,output_image,native_patch,*frame);
         Copyback copy{d.get(),&s->surfaces[output],output,native_family};
-        if(original_capture)copy.guarded=[d,s,frame,native_family,marker_only,written_rectangle,native_marker,native_patch](VkCommandBuffer command){
-            return PublicFeatureInvocationScope::copy_original(command,d,s,frame,native_family,marker_only?&written_rectangle:nullptr,native_marker?&native_patch:nullptr);};
+        if(original_capture)copy.guarded=[d,s,frame,native_family,marker_only,written_rectangle,native_marker,native_patch](
+            VkCommandBuffer command,bool& marker_capture){
+            return PublicFeatureInvocationScope::copy_original(command,d,s,frame,native_family,
+                marker_only?&written_rectangle:nullptr,native_marker?&native_patch:nullptr,native_patch,marker_capture);
+        };
         if(device_lock.owns_lock())device_lock.unlock();
-        const auto transferred=handoff(d,s,1,g.stream,recording,copy,frame!=nullptr&&marker,!native_marker);
+        const auto transferred=handoff(d,s,1,g.stream,recording,copy,frame!=nullptr&&marker,!native_marker,capture_marker);
         if(transferred.result!=VK_SUCCESS)ingress_reason(8,static_cast<std::uint64_t>(transferred.result));
+        else if(frame && frame->eye_render.producer)
+            bridge_flight_logger().event(BridgeFlightOperation::eye_frame_metadata,49,
+                frame->eye_render.owner,frame->eye_render.render,frame->color_origin_token);
         return marker&&transferred.result==VK_SUCCESS&&(!original_capture||frame!=nullptr);
     };
     if(original_capture)PublicFeatureInvocationScope::final_capture(std::move(finish),handle,f.identity);
@@ -1512,17 +1902,34 @@ void register_feature(Feature f,NVSDK_NGX_Handle** out,NVSDK_NGX_Result result,b
         }}
     if(previous)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|previous->identity);
     if(replaced)invalidate_dlss_motion_vector_stream_history(reinterpret_cast<std::uintptr_t>(*out));
+    if((f.type==NVSDK_NGX_Feature_SuperSampling || f.type==NVSDK_NGX_Feature_RayReconstruction) && !public_dispatch) {
+        if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_create) {
+            foveated::SourceFeatureInfo finfo{};
+            finfo.handle_id=f.identity;
+            finfo.create_flags=f.flags;
+            finfo.flags_known=f.flags_known;
+            finfo.width=f.width;
+            finfo.height=f.height;
+            finfo.out_width=f.out_width;
+            finfo.out_height=f.out_height;
+            finfo.is_ray_reconstruction=(f.type==NVSDK_NGX_Feature_RayReconstruction);
+            fapi->on_vulkan_create(&finfo);
+        }
+    }
 }
 template<unsigned Index>NVSDK_NGX_Result create1(VkDevice device,VkCommandBuffer cmd,NVSDK_NGX_Feature type,NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].create1(device,native(cmd),type,p,out);
     const auto f=creation_feature(device,type,p);
     const auto result=hooks().modules[Index].create1(device,native(cmd),type,p,out);if(p)register_feature(f,out,result,Index==3);return result;
 }
 template<unsigned Index>NVSDK_NGX_Result create(VkCommandBuffer cmd,NVSDK_NGX_Feature type,NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].create(native(cmd),type,p,out);
     const auto device=device_for(cmd);
     const auto f=creation_feature(device,type,p);
     const auto result=hooks().modules[Index].create(native(cmd),type,p,out);if(p)register_feature(f,out,result,Index==3);return result;
 }
 template<unsigned Index>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
+    if(g_foveated_vk_native_internal_ngx)return hooks().modules[Index].release(handle);
     Feature f{};std::shared_ptr<PublicFeatureLifetime> public_lifetime;
     {std::scoped_lock lock(hooks().mutex);auto it=hooks().features.find(handle);if(it!=hooks().features.end())f=it->second;
         if constexpr(Index==3)if(const auto found=hooks().public_lifetimes.find(handle);found!=hooks().public_lifetimes.end())public_lifetime=found->second;}
@@ -1539,6 +1946,10 @@ template<unsigned Index>NVSDK_NGX_Result release(NVSDK_NGX_Handle* handle) {
             if(f.identity&&!raw_reused)retire_dlss_motion_vector_stream(reinterpret_cast<std::uintptr_t>(handle));}
         if(public_lifetime)retire_dlss_motion_vector_stream(kVulkanPublicStreamNamespace|public_lifetime->identity);
         if(f.identity)neural_rendering::retire_handle(f.identity);
+        if(f.identity&&!raw_reused) {
+            foveated::erase_stream_eye(reinterpret_cast<std::uintptr_t>(handle));
+            if(const auto fapi=foveated::resolve_api(); fapi && fapi->on_vulkan_release)fapi->on_vulkan_release(f.identity);
+        }
     }
     return result;
 }

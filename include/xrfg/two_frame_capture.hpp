@@ -5,8 +5,10 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <cstddef>
 #include <array>
 #include <memory>
+#include <span>
 
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
@@ -26,6 +28,8 @@ void two_frame_capture_mark_afw_evaluation() noexcept;
 [[nodiscard]] bool two_frame_capture_images_active() noexcept;
 // Full F8 only, one native pair per stream and at most two streams.
 [[nodiscard]] bool two_frame_capture_claim_dlssg_pair(std::uint64_t stream) noexcept;
+// One earlier native reference brackets the first reconstructed eye with the next native release.
+[[nodiscard]] bool two_frame_capture_claim_uevr_history() noexcept;
 // At most one original image per application swapchain in a full F8 session.
 [[nodiscard]] bool two_frame_capture_claim_application(std::uint64_t swapchain) noexcept;
 void two_frame_capture_timeline(
@@ -146,6 +150,8 @@ struct TwoFrameGuideContract {
         destination_view_to_clip{}, destination_clip_to_view{},
         camera_world_to_view{}, camera_view_to_world{},
         camera_view_to_clip{}, camera_clip_to_view{};
+    std::array<float,2> osr_source_dejitter{},osr_history_dejitter{};
+    bool osr_motion_color_aligned{};
 };
 
 void two_frame_capture_guide_contract(
@@ -215,6 +221,31 @@ void two_frame_capture_submission(
     ID3D12CommandQueue* queue,
     std::uint32_t count,
     ID3D12CommandList* const* lists) noexcept;
+
+inline constexpr char kVulkanMarkerCaptureStage[] = "vk_color_marker_after_stamp";
+// A diagnostic list that will never be submitted must not leave a pending shot.
+void two_frame_capture_abandon_list(ID3D12CommandList* list,HRESULT status) noexcept;
+
+// The GPU classifier writes these fields in probe order, using 32-bit words.
+inline constexpr unsigned kAerMotionProbeCount = 32 * 18;
+struct TwoFrameAerMotionProbe {
+    std::array<std::int32_t,2> texel;
+    std::array<float,2> current_uv,native_uv,raw_motion,target_native_uv,adjacent_uv,same_eye_uv,errors;
+    std::uint32_t flags;
+};
+static_assert(sizeof(TwoFrameAerMotionProbe)==68);
+struct TwoFrameAerMotionInfo {
+    std::uint64_t publication{},stream{},native_sequence{},swapchain{},release_serial{};
+    std::uint32_t token{},adjacent_token{},same_eye_token{},retained_adjacent_token{},retained_same_eye_token{},eye{},slice{};
+    std::array<float,4> current_rect{},adjacent_rect{},same_eye_rect{};
+    std::array<float,2> motion_size{},scale{},jitter{};
+    unsigned motion_format{};
+    bool history_enabled{},held{};
+};
+struct TwoFrameAerMotionCapture;
+std::shared_ptr<TwoFrameAerMotionCapture> two_frame_capture_begin_aer_motion(const TwoFrameAerMotionInfo&) noexcept;
+void two_frame_capture_finish_aer_motion(const std::shared_ptr<TwoFrameAerMotionCapture>&,HRESULT,
+    const std::array<unsigned,7>& result,std::span<const std::byte> probes={}) noexcept;
 
 // Associates a release-time final-eye image with its xrEndFrame projection.
 void two_frame_capture_annotate_projection(

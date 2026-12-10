@@ -109,7 +109,7 @@ struct Fixture {
         ok(allocator->Reset(), "reset inpaint allocator"); ok(list->Reset(allocator.Get(), nullptr), "reset inpaint list");
         transfers.clear();
         auto mask=texture(DXGI_FORMAT_R32_UINT); upload(color.Get(),pixels.data()); upload(mask.Get(),tags.data());
-        D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,10,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,7,0,0,0}};
+        D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,12,0,0,0},{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,7,0,0,0}};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;params[0].Constants={0,0,sizeof(xrfg::OsrFullConstants)/4};
         for(UINT i=0;i<2;++i){params[i+1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;params[i+1].DescriptorTable={1,&ranges[i]};}
@@ -118,10 +118,12 @@ struct Fixture {
         ComPtr<ID3D12RootSignature> root;ok(device->CreateRootSignature(0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&root)),"inpaint root");
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=root.Get();pd.CS={g_xrfg_osr_full_inpaint_shader,sizeof(g_xrfg_osr_full_inpaint_shader)};
         ComPtr<ID3D12PipelineState> pipeline;ok(device->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pipeline)),"shipping inpaint shader");
-        D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=17;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=19;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ComPtr<ID3D12DescriptorHeap> heap;ok(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)),"inpaint descriptors");
         const auto stride=device->GetDescriptorHandleIncrementSize(hd.Type);auto cpu=heap->GetCPUDescriptorHandleForHeapStart();
-        for(UINT i=0;i<10;++i){D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;d.Format=i==7?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_R32_UINT;
+        for(UINT i=0;i<12;++i){D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            if(i==11){d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;d.Buffer.NumElements=23;}
+            else{d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;d.Texture2D.MipLevels=1;d.Format=i==7?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_R32_UINT;}
             device->CreateShaderResourceView(i==6?mask.Get():i==7?color.Get():nullptr,&d,cpu);cpu.ptr+=stride;}
         for(UINT i=0;i<7;++i){D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;d.Format=i==4?DXGI_FORMAT_R8G8B8A8_UNORM:DXGI_FORMAT_R32_UINT;
             device->CreateUnorderedAccessView(i==4?warp.output():nullptr,nullptr,&d,cpu);cpu.ptr+=stride;}
@@ -130,7 +132,7 @@ struct Fixture {
         transition(warp.output(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         xrfg::OsrFullConstants constants{};constants.depth_width=constants.color_width=width;constants.depth_height=constants.color_height=height;
         list->SetPipelineState(pipeline.Get());list->SetComputeRootSignature(root.Get());ID3D12DescriptorHeap* heaps[]{heap.Get()};list->SetDescriptorHeaps(1,heaps);
-        list->SetComputeRoot32BitConstants(0,sizeof(constants)/4,&constants,0);auto gpu=heap->GetGPUDescriptorHandleForHeapStart();list->SetComputeRootDescriptorTable(1,gpu);gpu.ptr+=10*stride;list->SetComputeRootDescriptorTable(2,gpu);
+        list->SetComputeRoot32BitConstants(0,sizeof(constants)/4,&constants,0);auto gpu=heap->GetGPUDescriptorHandleForHeapStart();list->SetComputeRootDescriptorTable(1,gpu);gpu.ptr+=12*stride;list->SetComputeRootDescriptorTable(2,gpu);
         list->Dispatch((width+7)/8,(height+7)/8,1);
         transition(warp.output(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
         transition(color.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);

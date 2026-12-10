@@ -62,34 +62,12 @@ struct UniqueHandle {
     return result;
 }
 
-[[nodiscard]] HRESULT d3d11_adapter_luid(
-    ID3D11Device* device,
-    LUID* luid) noexcept {
-    if (device == nullptr || luid == nullptr) {
-        return E_POINTER;
-    }
-    ComPtr<IDXGIDevice> dxgi_device;
-    HRESULT result = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
-    if (FAILED(result)) {
-        return result;
-    }
-    ComPtr<IDXGIAdapter> adapter;
-    result = dxgi_device->GetAdapter(adapter.GetAddressOf());
-    if (FAILED(result)) {
-        return result;
-    }
-    DXGI_ADAPTER_DESC description{};
-    result = adapter->GetDesc(&description);
-    if (SUCCEEDED(result)) {
-        *luid = description.AdapterLuid;
-    }
-    return result;
-}
-
 enum class CopyFormatGroup {
     none,
     rgba8,
     bgra8,
+    rgba16f,
+    r10g10b10a2,
 };
 
 [[nodiscard]] CopyFormatGroup copy_format_group(DXGI_FORMAT format) noexcept {
@@ -102,6 +80,12 @@ enum class CopyFormatGroup {
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
             return CopyFormatGroup::bgra8;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return CopyFormatGroup::rgba16f;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return CopyFormatGroup::r10g10b10a2;
         default:
             return CopyFormatGroup::none;
     }
@@ -183,6 +167,28 @@ void copy_mip_zero(
 
 }  // namespace
 
+HRESULT d3d11_adapter_luid(ID3D11Device* device, LUID* luid) noexcept {
+    if (device == nullptr || luid == nullptr) {
+        return E_POINTER;
+    }
+    ComPtr<IDXGIDevice> dxgi_device;
+    HRESULT result = device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()));
+    if (FAILED(result)) {
+        return result;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    result = dxgi_device->GetAdapter(adapter.GetAddressOf());
+    if (FAILED(result)) {
+        return result;
+    }
+    DXGI_ADAPTER_DESC description{};
+    result = adapter->GetDesc(&description);
+    if (SUCCEEDED(result)) {
+        *luid = description.AdapterLuid;
+    }
+    return result;
+}
+
 HRESULT create_d3d12_device_for_d3d11(
     ID3D11Device* d3d11_device,
     ID3D12Device** d3d12_device,
@@ -262,6 +268,7 @@ struct D3D11D3D12SwapchainInterop::Impl {
     std::vector<ComPtr<ID3D11Texture2D>> current_destination_images;
     std::vector<ComPtr<ID3D11Texture2D>> synthetic_destination_images;
     std::vector<SharedImage> shared_sources;
+    bool shared_source_pending{};
     std::vector<SharedImage> shared_current_destinations;
     std::vector<SharedImage> shared_synthetic_destinations;
     std::vector<std::uint64_t> current_d3d11_access;
@@ -276,6 +283,7 @@ struct D3D11D3D12SwapchainInterop::Impl {
     std::uint64_t last_d3d12_access_value{};
     std::uint64_t last_d3d11_access_value{};
     D3D11PublicationSnapshot last_publication{};
+    ComPtr<ID3D12Fence> last_owned_publication_fence;
     bool enabled{};
 
     ~Impl() {
@@ -416,7 +424,8 @@ struct D3D11D3D12SwapchainInterop::Impl {
         std::span<ID3D11Texture2D* const> input_sources,
         std::span<ID3D11Texture2D* const> input_current_destinations,
         std::span<ID3D11Texture2D* const> input_synthetic_destinations,
-        D3D11InteropInitializationStage* failure_stage) {
+        D3D11InteropInitializationStage* failure_stage,
+        bool reuse_source_mirror) {
         if (failure_stage != nullptr) {
             *failure_stage = D3D11InteropInitializationStage::complete;
         }
@@ -544,7 +553,7 @@ struct D3D11D3D12SwapchainInterop::Impl {
         }
 
         result = create_shared_images(
-            source_images.size(),
+            reuse_source_mirror ? 1 : source_images.size(),
             &shared_sources,
             &source_d3d12_views,
             D3D11InteropInitializationStage::source_create_d3d12,
@@ -554,6 +563,11 @@ struct D3D11D3D12SwapchainInterop::Impl {
             failure_stage);
         if (FAILED(result)) {
             return result;
+        }
+        if (reuse_source_mirror) {
+            // History keeps the logical application index even when all
+            // indices read from the same cross-API staging allocation.
+            source_d3d12_views.resize(source_images.size(), shared_sources.front().d3d12.Get());
         }
         result = create_shared_images(
             current_destination_images.size(),
@@ -636,10 +650,18 @@ struct D3D11D3D12SwapchainInterop::Impl {
         return S_OK;
     }
 
-    [[nodiscard]] HRESULT prepare_capture(std::uint32_t source_index) noexcept {
-        if (!enabled || source_index >= source_images.size() ||
-            source_index >= shared_sources.size()) {
+    [[nodiscard]] HRESULT prepare_capture(std::uint32_t source_index,ID3D11Texture2D* exact=nullptr) noexcept {
+        if (!enabled || source_index >= source_images.size()) {
             return E_INVALIDARG;
+        }
+        if (shared_source_pending) {
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        }
+        const bool shared_source = shared_sources.size() < source_images.size();
+        if(exact) {
+            ID3D11Texture2D* images[]{exact};
+            const auto valid=validate_images(d3d11_device.Get(),images,source_description,true);
+            if(FAILED(valid))return valid;
         }
         HRESULT result = S_OK;
         if (last_d3d12_access_value != 0) {
@@ -652,8 +674,8 @@ struct D3D11D3D12SwapchainInterop::Impl {
         }
         copy_mip_zero(
             d3d11_context.Get(),
-            shared_sources[source_index].d3d11.Get(),
-            source_images[source_index].Get(),
+            shared_sources[shared_source ? 0 : source_index].d3d11.Get(),
+            exact?exact:source_images[source_index].Get(),
             source_description.ArraySize,
             source_description.MipLevels,
             1);
@@ -674,6 +696,7 @@ struct D3D11D3D12SwapchainInterop::Impl {
             enabled = false;
             return result;
         }
+        shared_source_pending = shared_source;
         return S_OK;
     }
 
@@ -693,6 +716,40 @@ struct D3D11D3D12SwapchainInterop::Impl {
         }
         last_d3d12_access_value = value;
         last_d3d12_signal_value = value;
+        shared_source_pending = false;
+        return S_OK;
+    }
+
+    [[nodiscard]] HRESULT write_back_source(std::uint32_t source_index) noexcept {
+        if (!enabled || source_index >= source_images.size() || shared_source_pending ||
+            last_d3d12_access_value == 0) {
+            return E_INVALIDARG;
+        }
+        const bool shared_source = shared_sources.size() < source_images.size();
+        HRESULT result = d3d11_context4->Wait(native_fence11.Get(), last_d3d12_access_value);
+        if (FAILED(result)) {
+            enabled = false;
+            return result;
+        }
+        copy_mip_zero(
+            d3d11_context.Get(),
+            source_images[source_index].Get(),
+            shared_sources[shared_source ? 0 : source_index].d3d11.Get(),
+            source_description.ArraySize,
+            1,
+            source_description.MipLevels);
+        std::uint64_t complete_value = 0;
+        result = allocate_fence_value(&complete_value);
+        if (FAILED(result)) {
+            return result;
+        }
+        result = d3d11_context4->Signal(d3d11_fence.Get(), complete_value);
+        if (FAILED(result)) {
+            enabled = false;
+            return result;
+        }
+        d3d11_context4->Flush1(D3D11_CONTEXT_TYPE_ALL, nullptr);
+        last_d3d11_signal_value = complete_value;
         return S_OK;
     }
 
@@ -824,6 +881,7 @@ struct D3D11D3D12SwapchainInterop::Impl {
         current_d3d11_access[current_destination_index] = complete_value;
         if (synthetic_destination_index)
             synthetic_d3d11_access[*synthetic_destination_index] = complete_value;
+        last_owned_publication_fence.Reset();
         last_publication = {
             static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(d3d12_fence.Get())),
             ready_value, complete_value, 0, current_target,
@@ -889,7 +947,8 @@ HRESULT D3D11D3D12SwapchainInterop::initialize(
     std::span<ID3D11Texture2D* const> source_images,
     std::span<ID3D11Texture2D* const> current_destination_images,
     std::span<ID3D11Texture2D* const> synthetic_destination_images,
-    D3D11InteropInitializationStage* failure_stage) noexcept {
+    D3D11InteropInitializationStage* failure_stage,
+    bool reuse_source_mirror) noexcept {
     try {
         std::scoped_lock lock(mutex_);
         if (impl_ != nullptr) {
@@ -904,7 +963,8 @@ HRESULT D3D11D3D12SwapchainInterop::initialize(
             source_images,
             current_destination_images,
             synthetic_destination_images,
-            failure_stage);
+            failure_stage,
+            reuse_source_mirror);
         if (FAILED(result)) {
             return result;
         }
@@ -933,6 +993,55 @@ D3D11D3D12SwapchainInterop::current_destination_images() const noexcept {
         : std::span<ID3D12Resource* const>(impl_->current_d3d12_views);
 }
 
+HRESULT D3D11D3D12SwapchainInterop::append_current_destination(ID3D11Texture2D* image,
+    Microsoft::WRL::ComPtr<ID3D12Resource>* backing) noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        if (!impl_ || !impl_->enabled || !image || !backing) return E_INVALIDARG;
+        auto& s = *impl_;
+        D3D11_TEXTURE2D_DESC desc{};
+        image->GetDesc(&desc);
+        if (desc.Width != s.source_description.Width || desc.Height != s.source_description.Height ||
+            desc.ArraySize != s.source_description.ArraySize || desc.Format != s.source_description.Format ||
+            desc.SampleDesc.Count != s.source_description.SampleDesc.Count ||
+            desc.SampleDesc.Quality != s.source_description.SampleDesc.Quality) return E_INVALIDARG;
+        const auto count = s.current_destination_images.size() + 1;
+        s.current_destination_images.reserve(count);
+        s.shared_current_destinations.reserve(count);
+        s.current_d3d12_views.reserve(count);
+        s.current_d3d11_access.reserve(count);
+        Impl::SharedImage shared;
+        shared.d3d12 = owned_d11_output::backing_for(image, s.d3d12_device.Get());
+        if (shared.d3d12) {
+            shared.d3d11 = image;
+        } else {
+            const auto result = s.create_shared_image(&shared,
+                D3D11InteropInitializationStage::current_create_d3d12,
+                D3D11InteropInitializationStage::current_create_handle,
+                D3D11InteropInitializationStage::current_device1,
+                D3D11InteropInitializationStage::current_open_d3d11, nullptr);
+            if (FAILED(result)) return result;
+        }
+        *backing = shared.d3d12;
+        s.current_destination_images.emplace_back(image);
+        s.current_d3d12_views.push_back(shared.d3d12.Get());
+        s.shared_current_destinations.push_back(std::move(shared));
+        s.current_d3d11_access.emplace_back();
+        return S_OK;
+    } catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+      catch (...) { return E_FAIL; }
+}
+
+void D3D11D3D12SwapchainInterop::discard_unsubmitted_current_destination(ID3D11Texture2D* image) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (!impl_ || impl_->current_destination_images.empty() ||
+        impl_->current_destination_images.back().Get() != image) return;
+    impl_->current_destination_images.pop_back();
+    impl_->current_d3d12_views.pop_back();
+    impl_->shared_current_destinations.pop_back();
+    impl_->current_d3d11_access.pop_back();
+}
+
 std::span<ID3D12Resource* const>
 D3D11D3D12SwapchainInterop::synthetic_destination_images() const noexcept {
     std::scoped_lock lock(mutex_);
@@ -952,10 +1061,30 @@ HRESULT D3D11D3D12SwapchainInterop::prepare_capture(
     }
 }
 
+HRESULT D3D11D3D12SwapchainInterop::prepare_capture_image(
+    std::uint32_t source_index,ID3D11Texture2D* image) noexcept {
+    if(!image)return E_INVALIDARG;
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_?impl_->prepare_capture(source_index,image):E_UNEXPECTED;
+    }catch(...){return E_FAIL;}
+}
+
 HRESULT D3D11D3D12SwapchainInterop::finish_capture() noexcept {
     try {
         std::scoped_lock lock(mutex_);
         return impl_ == nullptr ? E_UNEXPECTED : impl_->finish_capture();
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+HRESULT D3D11D3D12SwapchainInterop::write_back_source(
+    std::uint32_t source_index) noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_ == nullptr ? E_UNEXPECTED
+                                : impl_->write_back_source(source_index);
     } catch (...) {
         return E_FAIL;
     }
@@ -1089,7 +1218,8 @@ HRESULT D3D11D3D12SwapchainInterop::publish_completed(
     std::optional<std::uint32_t> synthetic_destination_index,
     ID3D12Fence* producer_fence, std::uint64_t producer_value,
     D3D11PublicationReceipt* receipt,
-    std::optional<D3D11PublicationTargets> targets) noexcept {
+    std::optional<D3D11PublicationTargets> targets,
+    bool owned_completion_receipt) noexcept {
     if(receipt) *receipt={};
     if(!producer_fence || !producer_value) return E_INVALIDARG;
     const auto completed=producer_fence->GetCompletedValue();
@@ -1098,6 +1228,32 @@ HRESULT D3D11D3D12SwapchainInterop::publish_completed(
     try {
         std::scoped_lock lock(mutex_);
         if(!impl_) return E_UNEXPECTED;
+        // Only the private endpoint caller opts in: its acquired images and
+        // reader leases protect this exact backing through the native copy.
+        // No D11 operation is needed when both selected outputs ARE their D12
+        // views. A D11 Signal here would inherit unrelated game rendering and
+        // then become a false dependency of the next synthesis transaction.
+        const auto current_target=targets?targets->current_index:current_destination_index;
+        const auto synthetic_target=targets?targets->synthetic_index:synthetic_destination_index;
+        if(owned_completion_receipt && receipt && impl_->enabled &&
+            current_target==current_destination_index &&
+            synthetic_target==synthetic_destination_index &&
+            current_target<impl_->current_destination_images.size() &&
+            current_destination_index<impl_->shared_current_destinations.size() &&
+            impl_->current_destination_images[current_target]==impl_->shared_current_destinations[current_destination_index].d3d11 &&
+            (!synthetic_destination_index ||
+             (*synthetic_destination_index<impl_->synthetic_destination_images.size() &&
+              *synthetic_destination_index<impl_->shared_synthetic_destinations.size() &&
+              impl_->synthetic_destination_images[*synthetic_destination_index]==impl_->shared_synthetic_destinations[*synthetic_destination_index].d3d11))) {
+            receipt->fence=producer_fence;receipt->copy_complete_value=producer_value;
+            receipt->current_destination_index=current_target;
+            receipt->private_current_index=current_destination_index;
+            receipt->synthetic_destination_index=synthetic_target.value_or(UINT32_MAX);
+            impl_->last_owned_publication_fence=producer_fence;
+            impl_->last_publication={reinterpret_cast<std::uintptr_t>(producer_fence),producer_value,
+                producer_value,completed,current_target,synthetic_target.value_or(UINT32_MAX)};
+            return S_OK;
+        }
         const auto result=impl_->publish(current_destination_index,synthetic_destination_index,true,targets);
         if(SUCCEEDED(result) && receipt) {
             receipt->fence=impl_->d3d12_fence;
@@ -1146,7 +1302,8 @@ D3D11PublicationSnapshot D3D11D3D12SwapchainInterop::publication_snapshot() cons
         std::scoped_lock lock(mutex_);
         if (impl_ == nullptr || impl_->d3d12_fence == nullptr) return {};
         auto snapshot = impl_->last_publication;
-        snapshot.completed_value = impl_->d3d12_fence->GetCompletedValue();
+        snapshot.completed_value = impl_->last_owned_publication_fence
+            ? impl_->last_owned_publication_fence->GetCompletedValue() : impl_->d3d12_fence->GetCompletedValue();
         return snapshot;
     } catch (...) {
         return {};

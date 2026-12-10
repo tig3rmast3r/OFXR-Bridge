@@ -23,6 +23,7 @@ bool query_luke_context(ID3D12Device**, ID3D12CommandQueue**) noexcept;
 // guides copied in the game's own command buffer, hooking NGX's Vulkan exports
 // only. Published at the bridged release, on the bridge's D3D12 queue.
 void configure_guide_capture(const VulkanSessionBinding&, ID3D12Device*, ID3D12CommandQueue*, bool enabled) noexcept;
+void note_session_binding(const VulkanSessionBinding&) noexcept;
 void stop_guide_capture(ID3D12CommandQueue*) noexcept;
 // After the bridge's release has made the D3D12 queue wait for the game's.
 std::uint64_t guide_capture_cutoff() noexcept;

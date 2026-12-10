@@ -1,5 +1,7 @@
 #include "xrfg/fsr_guide_geometry.hpp"
 #include "xrfg/luke_aer_guide_geometry.hpp"
+#include "xrfg/uevr_aer_guide_geometry.hpp"
+#include "xrfg/uevr_osr.hpp"
 #include "xrfg/luke_execution_owner.hpp"
 #include "xrfg/luke_producer_probe.hpp"
 #include "xrfg/d3d12_history.hpp"
@@ -10,6 +12,7 @@
 #include "xrfg/dlss_motion_vectors.hpp"
 #include "xrfg/luke_color_origin.hpp"
 #include "xrfg/luke_origin_continuity.hpp"
+#include "xrfg/eye_guide_binding.hpp"
 #include "xrfg/d3d12_native_binding.hpp"
 #include "xrfg/d3d12_native_dlssg.hpp"
 // Private test session; no keyboard input or shipping test control.
@@ -17,6 +20,7 @@
 #include "xrfg/d3d12_guide_composer.hpp"
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include "xrfg/d3d12_frame_synthesizer.hpp"
 #include "../src/d3d12/d3d12_fsr_frame_generator.hpp"
 
@@ -241,7 +245,7 @@ public:
     [[nodiscard]] std::uint64_t last_submitted_value() const noexcept { return next_fence_value_ - 1; }
 
     template <typename Recorder>
-    void execute_and_wait(Recorder&& recorder,bool report_submission=true) {
+    void execute_and_wait(Recorder&& recorder,bool report_submission=true,ID3D12CommandQueue* override_queue=nullptr) {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> command_list;
         require_hresult(
@@ -261,11 +265,12 @@ public:
         recorder(command_list.Get());
         require_hresult(command_list->Close(), "ID3D12GraphicsCommandList::Close");
         ID3D12CommandList* command_lists[] = {command_list.Get()};
-        queue_->ExecuteCommandLists(1, command_lists);
-        if(report_submission)xrfg::report_dlss_motion_vector_submission(queue_.Get(),1,command_lists);
+        auto* executing=override_queue?override_queue:queue_.Get();
+        executing->ExecuteCommandLists(1, command_lists);
+        if(report_submission)xrfg::report_dlss_motion_vector_submission(executing,1,command_lists);
 
         const std::uint64_t fence_value = next_fence_value_++;
-        require_hresult(queue_->Signal(fence_.Get(), fence_value), "ID3D12CommandQueue::Signal");
+        require_hresult(executing->Signal(fence_.Get(), fence_value), "ID3D12CommandQueue::Signal");
         wait_for_fence(fence_.Get(), fence_value);
     }
 
@@ -518,7 +523,7 @@ void clear_double_wide_pattern(
 [[nodiscard]] std::vector<std::uint8_t> readback_single_slice(
     D3D12WarpFixture& fixture,
     ID3D12Resource* texture,
-    D3D12_RESOURCE_STATES initial_state) {
+    D3D12_RESOURCE_STATES initial_state,ID3D12CommandQueue* override_queue=nullptr) {
     const D3D12_RESOURCE_DESC description = texture->GetDesc();
     require(
         description.DepthOrArraySize == 1 &&
@@ -558,7 +563,7 @@ void clear_double_wide_pattern(
         const D3D12_RESOURCE_BARRIER restore = transition_barrier(
             texture, D3D12_RESOURCE_STATE_COPY_SOURCE, initial_state);
         command_list->ResourceBarrier(1, &restore);
-    });
+    },false,override_queue);
 
     const UINT width = static_cast<UINT>(description.Width);
     const UINT height = description.Height;
@@ -583,6 +588,193 @@ void clear_double_wide_pattern(
     const D3D12_RANGE no_write{0, 0};
     readback->Unmap(0, &no_write);
     return output;
+}
+
+// Two real UEVR releases can be recorded before the first reconstruction executes.
+// The first record must keep its own source eye, input depth and output guides.
+void test_uevr_osr_inflight(D3D12WarpFixture& fixture) {
+    constexpr UINT extent = 32;
+    constexpr auto state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    const auto texture = [&](DXGI_FORMAT format, const std::array<float, 4>& color) {
+        auto desc = stereo_texture_description(extent, extent);
+        desc.DepthOrArraySize = 1;
+        desc.Format = format;
+        const auto props = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> resource;
+        require_hresult(fixture.device()->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE,
+            &desc, state, nullptr, IID_PPV_ARGS(&resource)), "OSR input texture");
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heap_desc.NumDescriptors = 1;
+        ComPtr<ID3D12DescriptorHeap> heap;
+        require_hresult(fixture.device()->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)), "OSR input RTV");
+        const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
+        fixture.device()->CreateRenderTargetView(resource.Get(), nullptr, rtv);
+        fixture.execute_and_wait([&](auto* list) { list->ClearRenderTargetView(rtv, color.data(), 0, nullptr); });
+        return resource;
+    };
+    auto red = texture(kFormat, {1, 0, 0, 1}), green = texture(kFormat, {0, 1, 0, 1});
+    auto old_blue = texture(kFormat, {0, 0, 1, 1});
+    std::array<ComPtr<ID3D12Resource>, 2> same, peer;
+    std::array<xrfg::DlssMotionVectorFrame, 2> guides{};
+    std::array<xrfg::UevrOsrFrame, 2> frames{};
+    auto motion = texture(DXGI_FORMAT_R16G16_FLOAT, {});
+    for (UINT eye = 0; eye < 2; ++eye) {
+        same[eye] = create_single_slice_texture(fixture, extent, extent);
+        peer[eye] = create_single_slice_texture(fixture, extent, extent);
+        auto& guide = guides[eye];
+        guide.depth = texture(DXGI_FORMAT_R32_FLOAT, {eye ? .25F : .125F, 0, 0, 0});
+        guide.motion_vectors = motion;
+        guide.stream = eye + 1; guide.epoch = 1;
+        guide.publication = eye + 2;
+        guide.depth_width = guide.depth_height = guide.motion_width = guide.motion_height = extent;
+        guide.depth_resource_state = guide.resource_state = state;
+        guide.depth_inverted = true;
+        auto& frame = frames[eye];
+        frame.source_eye = eye; frame.guide = &guide; frame.mode = 1;
+        frame.relocate_same = frame.cameras_valid = true;
+        frame.source_view_to_world = frame.same_view_to_world = frame.destination_view_to_world = xrfg::uevr_identity();
+        frame.source_view_to_clip = frame.destination_view_to_clip = xrfg::uevr_projection_tangents(-1, 1, 1, -1, .1F);
+    }
+    xrfg::UevrOsrRenderer renderer;
+    const auto capture = [&](UINT eye, ID3D12Resource* resource) {
+        return renderer.capture_source(fixture.device(), fixture.queue(), resource, state, eye, &frames[eye].source);
+    };
+    const auto render = [&](UINT eye) {
+        return renderer.render(fixture.device(), fixture.queue(), frames[eye], peer[eye].Get(), state, same[eye].Get(), state);
+    };
+    // Seed the opposite eye exactly as it existed BEFORE its next native copy.
+    require_hresult(capture(1, old_blue.Get()), "previous opposite eye");
+    require_hresult(render(1).result, "serial control");
+    const auto pixel = [](const std::vector<std::uint8_t>& image) {
+        RgbaBytes center{};
+        std::memcpy(center.data(), image.data() + (extent * (extent / 2) + extent / 2) * 4, 4);
+        return center;
+    };
+    require(pixel(readback_single_slice(fixture, same[1].Get(), state)) == RgbaBytes{0, 0, 255, 255},
+        "serial control lost the original opposite eye");
+    require_hresult(capture(0, red.Get()), "first real eye");
+    fixture.execute_and_wait([](auto*) {});
+    ComPtr<ID3D12Fence> gate;
+    require_hresult(fixture.device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)), "queue gate");
+    require_hresult(fixture.queue()->Wait(gate.Get(), 1), "hold both command lists");
+    const auto first = render(0);
+    const auto second_capture = capture(1, green.Get());
+    const auto second = render(1);
+    require_hresult(gate->Signal(1), "run both recorded frames");
+    require_hresult(first.result, "first held render");
+    require_hresult(second_capture, "second held capture");
+    require_hresult(second.result, "second held render");
+    for (UINT eye = 0; eye < 2; ++eye) {
+        const auto expected = eye ? RgbaBytes{0, 255, 0, 255} : RgbaBytes{255, 0, 0, 255};
+        const auto color = pixel(readback_single_slice(fixture, same[eye].Get(), state));
+        std::cout << "held source " << eye << " relocated RGB " << +color[0] << ',' << +color[1] << ',' << +color[2] << '\n';
+        require(color == expected, "relocated eye read another publication's colour");
+        require(pixel(readback_single_slice(fixture, peer[eye].Get(), state)) == expected,
+            "stereo-only missing eye read another publication's colour");
+        const auto& result = eye ? second : first;
+        for (const auto& set : result.guides) {
+            require(set && set->eyes[0], "missing shown-eye guide");
+            const auto bytes = pixel(readback_single_slice(fixture, set->eyes[0]->depth.Get(),
+                set->eyes[0]->depth_resource_state));
+            float depth{};
+            std::memcpy(&depth, bytes.data(), sizeof(depth));
+            require(std::abs(depth - (eye ? .25F : .125F)) < 1e-5F,
+                "depth extraction or shown guide read another publication's bindings");
+        }
+    }
+    // The F8 native reference must be the last successful reconstruction's
+    // input, even if a newer application release has already reused its eye.
+    require(!renderer.previous_native_peer(0, 3).image && !renderer.previous_native_peer(1, 4).image,
+        "diagnostics returned a different eye or an unmatched native publication");
+    require_hresult(capture(0, green.Get()), "recapture without reconstructing the eye");
+    const auto previous = renderer.previous_native_peer(1, 3);
+    require(previous.image && previous.stream == guides[0].stream && previous.publication == 2,
+        "missing exact previous native identity");
+    require(pixel(readback_single_slice(fixture, previous.image, D3D12_RESOURCE_STATE_COMMON)) == RgbaBytes{255, 0, 0, 255},
+        "historical native reference followed a reused incoming eye texture");
+    // A cross-queue producer can recycle its pool independently. A protected
+    // snapshot must remain pinned through this command-list slot's fence.
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> producer;
+    require_hresult(fixture.device()->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&producer)), "independent producer");
+    auto& guide = guides[0];
+    guide.producer_queue = producer;
+    const auto unprotected = render(0);
+    require(FAILED(unprotected.result) && unprotected.reason == 21, "unprotected cross-queue snapshot accepted");
+    guide.motion_retention = std::make_shared<xrfg::DlssSnapshotRetention>();
+    guide.depth_retention = std::make_shared<xrfg::DlssSnapshotRetention>();
+    std::weak_ptr<xrfg::DlssSnapshotRetention> lifetime = guide.depth_retention;
+    require_hresult(fixture.queue()->Wait(gate.Get(), 2), "hold cross-queue snapshot");
+    const auto pinned = render(0);
+    guide.motion_retention.reset();
+    guide.depth_retention.reset();
+    const bool retained_while_queued = !lifetime.expired();
+    require_hresult(gate->Signal(2), "release cross-queue snapshot");
+    require_hresult(pinned.result, "protected cross-queue snapshot refused");
+    require(retained_while_queued, "native depth pool lost its consumer before the GPU read");
+    // All three allocator slots have now retired. Reuse each once.
+    fixture.execute_and_wait([](auto*) {});
+    for (unsigned i = 0; i < 3; ++i) require_hresult(capture(1, green.Get()), "recycle recording slot");
+    require(lifetime.expired(), "retired consumer still pins the native guide pool");
+    renderer.reset_history();
+    require(!renderer.previous_native_peer(1, 3).image, "diagnostics reused native colour across a source reset");
+
+    // The follow decision is made by the game-thread camera policy. The renderer
+    // can use the current vectors only if their previous native source is still
+    // this eye's N-2 history and the other eye supplied the intervening frame.
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        frames[eye].mode = 3;
+        frames[eye].history_motion = true;
+        guides[eye].producer_queue.Reset();
+        guides[eye].stream = eye ? 23 : 17;
+        guides[eye].epoch = eye ? 5 : 3;
+    }
+    const auto check_followed = [&](unsigned eye, std::uint64_t publication, std::uint64_t serial,
+        std::uint64_t previous_serial, bool moving, bool expected_bound, const char* message) {
+        auto& native = guides[eye];
+        native.publication = publication;
+        native.serial = serial;
+        native.previous_serial = previous_serial;
+        frames[eye].followed_vertical_step = moving;
+        require_hresult(capture(eye, eye ? green.Get() : red.Get()), "capture native followed-motion source");
+        const auto result = render(eye);
+        require_hresult(result.result, "render native followed-motion source");
+        require(result.followed_motion_bound == expected_bound, message);
+    };
+    check_followed(0, 100, 70,  69, true,  false, "cold left eye bound current motion");
+    check_followed(1, 101, 190, 189, true,  false, "first right eye borrowed the left eye's native history");
+    check_followed(0, 102, 71,  70, true,  true,  "left eye failed to bind its exact N-2 native history");
+    check_followed(1, 103, 191, 190, true,  true,  "right eye failed to bind its own stream and epoch");
+    check_followed(0, 104, 72,  71, false, false, "stationary pawn enabled followed motion");
+    check_followed(1, 105, 192,  71, true,  false, "previous serial from another eye enabled followed motion");
+    check_followed(0, 106, 73,  72, true,  true,  "stationary frame prevented the next valid jump");
+    check_followed(1, 107, 193, 192, true,  true,  "new native receipt failed to recover the right eye");
+    ++guides[0].epoch;
+    check_followed(0, 108, 74,  73, true,  false, "producer epoch change retained old motion");
+    check_followed(1, 110, 194, 193, true,  false, "missing N-1 peer publication enabled followed motion");
+    check_followed(0, 111, 75,  74, true,  false, "missing N-2 source publication enabled followed motion");
+    check_followed(1, 112, 195, 194, true,  true,  "consecutive native frames did not recover after the gap");
+    guides[0].scale_y = 0;
+    check_followed(0, 113, 76, 75, true, false, "zero vertical motion scale classified a static surface");
+    guides[1].jittered = true;
+    check_followed(1, 114, 196, 195, true, false, "jittered vectors enabled followed motion");
+
+    // One extra native image per full capture, independent of eye count.
+    auto& recorder = xrfg::manager();
+    require(!xrfg::two_frame_capture_claim_uevr_history(), "idle capture claimed native history");
+    for (unsigned session = 0; session < 2; ++session) {
+        recorder.session = std::make_shared<xrfg::Session>();
+        recorder.active_frame = 1;
+        require(xrfg::two_frame_capture_claim_uevr_history(), "first native reference rejected");
+        recorder.active_frame = 2;
+        require(!xrfg::two_frame_capture_claim_uevr_history(), "duplicate native reference accepted");
+        recorder.active_frame = 0;
+        recorder.session.reset();
+    }
+
+
 }
 
 [[nodiscard]] ComPtr<ID3D12Resource> create_depth_source_texture(
@@ -1001,10 +1193,12 @@ void get_copy_layouts(
     std::array<UINT, kEyeCount>* row_counts,
     std::array<UINT64, kEyeCount>* row_sizes,
     UINT64* total_size) {
+    require(description.DepthOrArraySize > 0 && description.DepthOrArraySize <= kEyeCount,
+        "test texture array size is unsupported");
     device->GetCopyableFootprints(
         &description,
         0,
-        kEyeCount,
+        description.DepthOrArraySize,
         0,
         layouts->data(),
         row_counts->data(),
@@ -1042,7 +1236,7 @@ void upload_pattern(
     auto* mapped_bytes = static_cast<std::byte*>(mapped_memory);
     const UINT width = static_cast<UINT>(description.Width);
     const UINT height = description.Height;
-    for (UINT eye = 0; eye < kEyeCount; ++eye) {
+    for (UINT eye = 0; eye < description.DepthOrArraySize; ++eye) {
         require(row_counts[eye] == height, "unexpected upload row count");
         require(
             row_sizes[eye] == static_cast<UINT64>(width) * kBytesPerPixel,
@@ -1069,7 +1263,7 @@ void upload_pattern(
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_COPY_DEST);
         command_list->ResourceBarrier(1, &to_copy_destination);
-        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+        for (UINT eye = 0; eye < description.DepthOrArraySize; ++eye) {
             D3D12_TEXTURE_COPY_LOCATION source{};
             source.pResource = upload.Get();
             source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1256,7 +1450,7 @@ template <typename MotionForPixel>
 [[nodiscard]] StereoPattern readback_pattern(
     D3D12WarpFixture& fixture,
     ID3D12Resource* texture,
-    D3D12_RESOURCE_STATES initial_state) {
+    D3D12_RESOURCE_STATES initial_state,ID3D12CommandQueue* copy_queue=nullptr) {
     require(texture != nullptr, "readback source is null");
     const D3D12_RESOURCE_DESC description = texture->GetDesc();
     require(
@@ -1305,7 +1499,7 @@ template <typename MotionForPixel>
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             initial_state);
         command_list->ResourceBarrier(1, &restore_state);
-    });
+    },copy_queue==nullptr,copy_queue);
 
     StereoPattern result;
     void* mapped_memory = nullptr;
@@ -1644,8 +1838,13 @@ void require_private_resource_shape(
     ID3D12Resource* history_resource) {
     require(source != nullptr && history_resource != nullptr, "cannot compare null resources");
     require(source != history_resource, "history aliases an application swapchain image");
+    auto expected_description = source->GetDesc();
+    expected_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+        expected_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     require(
-        same_description(source->GetDesc(), history_resource->GetDesc()),
+        same_description(expected_description, history_resource->GetDesc()),
         "private history texture description does not match the source");
 
     D3D12_HEAP_PROPERTIES properties{};
@@ -1727,6 +1926,8 @@ private:
 
 class QueueWithReportedDeviceAlias final : public ID3D12CommandQueue {
 public:
+    std::function<void(ID3D12Fence*,UINT64)> after_signal;
+    std::function<void()> after_execute;
     QueueWithReportedDeviceAlias(ID3D12CommandQueue* native, ID3D12Device* reported,
         bool exposes_native = false)
         : native_(native), reported_(reported), exposes_native_(exposes_native) {}
@@ -1759,11 +1960,11 @@ public:
     void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource* d, const D3D12_TILED_RESOURCE_COORDINATE* dc,
         ID3D12Resource* s, const D3D12_TILED_RESOURCE_COORDINATE* sc, const D3D12_TILE_REGION_SIZE* z,
         D3D12_TILE_MAPPING_FLAGS f) override { native_->CopyTileMappings(d, dc, s, sc, z, f); }
-    void STDMETHODCALLTYPE ExecuteCommandLists(UINT n, ID3D12CommandList* const* l) override { native_->ExecuteCommandLists(n, l); }
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT n, ID3D12CommandList* const* l) override { native_->ExecuteCommandLists(n, l);if(after_execute)after_execute(); }
     void STDMETHODCALLTYPE SetMarker(UINT m, const void* d, UINT n) override { native_->SetMarker(m, d, n); }
     void STDMETHODCALLTYPE BeginEvent(UINT m, const void* d, UINT n) override { native_->BeginEvent(m, d, n); }
     void STDMETHODCALLTYPE EndEvent() override { native_->EndEvent(); }
-    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* f, UINT64 v) override { return native_->Signal(f, v); }
+    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* f, UINT64 v) override { const auto hr=native_->Signal(f,v);if(SUCCEEDED(hr)&&after_signal)after_signal(f,v);return hr; }
     HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence* f, UINT64 v) override { return native_->Wait(f, v); }
     HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64* f) override { return native_->GetTimestampFrequency(f); }
     HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64* g, UINT64* c) override { return native_->GetClockCalibration(g, c); }
@@ -2396,6 +2597,69 @@ void test_luke_interleaved_origins(D3D12WarpFixture& fixture, unsigned native_sp
             joined->previous_same_native_camera && joined->previous_same_native_camera->token==n+98 &&
             joined->previous_serial==joined->previous_same_guide->serial,
             "interleaved exact A/B/A camera history was rejected or relabelled");
+        if (shared_source_clock) {
+            const auto metadata = xrfg::resolve_luke_guide_render(frame->stream, frame->epoch,
+                frame->source_clock_owner, frame->source_clock_sequence, fixture.queue(), fixture.device());
+            require(metadata && metadata->publication == joined->publication &&
+                metadata->color_origin_token == joined->color_origin_token &&
+                metadata->previous_opposite_guide == joined->previous_opposite_guide,
+                "native render lookup did not return the CRC-bound GPU publication");
+            require(!xrfg::resolve_luke_guide_render(frame->stream, frame->epoch + 1,
+                    frame->source_clock_owner, frame->source_clock_sequence, fixture.queue(), fixture.device()) &&
+                !xrfg::resolve_luke_guide_render(frame->stream, frame->epoch,
+                    frame->source_clock_owner + 1, frame->source_clock_sequence, fixture.queue(), fixture.device()) &&
+                !xrfg::resolve_luke_guide_render(frame->stream, frame->epoch,
+                    frame->source_clock_owner, frame->source_clock_sequence + 1, fixture.queue(), fixture.device()),
+                "metadata guessed across epoch, owner or eye stream");
+            if (n == 6) {
+                const auto& older = produced[n - 3];
+                const auto retained = xrfg::resolve_luke_guide_render(older->stream, older->epoch,
+                    older->source_clock_owner, older->source_clock_sequence, fixture.queue(), fixture.device());
+                require(retained && retained->publication == older->publication &&
+                    retained->publication != frame->publication, "older eye was relabelled as the latest production");
+                const xrfg::EyeGuideKey key{9, frame->source_clock_owner, frame->stream, frame->epoch, 1};
+                xrfg::EyeGuideBinding binding;
+                binding.observe(key, older->source_clock_sequence, older->source_clock_sequence);
+                binding.observe(key, older->source_clock_sequence, older->source_clock_sequence);
+                require(!binding.accepts(1, 9), "a repeated eye taught a new binding");
+                binding.observe(key, frame->source_clock_sequence, frame->source_clock_sequence);
+                require(binding.accepts(1, 9) && !binding.accepts(1, 10) && !binding.accepts(2, 9),
+                    "two exact anchors did not bind one compositor stream and producer");
+                require(binding.accepts_fresh_render(1, 9, frame->source_clock_sequence + 1) &&
+                    !binding.accepts_fresh_render(1, 9, frame->source_clock_sequence) &&
+                    !binding.accepts_fresh_render(1, 9, frame->source_clock_sequence + 5),
+                    "confirmed source-clock binding must accept 1..4 forward steps and reject stale or jumped renders");
+                binding.observe(key, frame->source_clock_sequence, frame->source_clock_sequence + 1);
+                require(!binding.accepts(1, 9), "a marker disagreement retained the binding");
+                const xrfg::EyeGuideKey shared_key{9, frame->source_clock_owner, frame->stream, frame->epoch, 1, true};
+                xrfg::EyeGuideBinding shared_binding;
+                for (std::uint64_t r = 100; r <= 106; r += 2)
+                    shared_binding.observe(shared_key, r, r - 1);
+                require(shared_binding.confirmed && shared_binding.last_render == 106,
+                    "four advancing shared anchors did not confirm binding");
+                require(shared_binding.accepts_fresh_render(1, 9, 108) &&
+                    shared_binding.accepts_fresh_render(1, 9, 110) &&
+                    !shared_binding.accepts_fresh_render(1, 9, 106) &&
+                    !shared_binding.accepts_fresh_render(1, 9, 105) &&
+                    !shared_binding.accepts_fresh_render(1, 9, 111),
+                    "fresh shared render filter must accept 1..4 forward steps and reject stale or jumped renders");
+                shared_binding.advance(108);
+                require(shared_binding.last_render == 108 &&
+                    !shared_binding.accepts_fresh_render(1, 9, 108) &&
+                    shared_binding.accepts_fresh_render(1, 9, 110),
+                    "advancing shared binding must retire the consumed render ID");
+                const xrfg::RepeatedEyeGuide repeated{9, older->source_clock_sequence, older->stream, older->epoch,
+                    2, older->color_origin_token};
+                require(repeated.find(2, 9, older->source_clock_sequence) == older->color_origin_token &&
+                    !repeated.find(1, 9, older->source_clock_sequence) &&
+                    !repeated.find(2, 10, older->source_clock_sequence) &&
+                    !repeated.find(2, 9, frame->source_clock_sequence),
+                    "the repeat cache accepted a different producer, stream or render");
+                require(xrfg::use_eye_metadata(7, 0, false) && xrfg::use_eye_metadata(7, 7, false) &&
+                    !xrfg::use_eye_metadata(0, 7, false) && !xrfg::use_eye_metadata(7, 8, false) &&
+                    !xrfg::use_eye_metadata(7, 0, true), "metadata and marker fallback priority");
+            }
+        }
         require_readback_matches(fixture,joined->motion_vectors.Get(),make_pattern(static_cast<std::uint8_t>(n*3)),
             "interleaved current MV",joined->resource_state);
         require_readback_matches(fixture,joined->previous_opposite_guide->depth.Get(),make_pattern(static_cast<std::uint8_t>((n-1)*5)),
@@ -4052,16 +4316,19 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     const View left_periphery{-1.25F, 0.95F, 1.05F, -1.25F, -0.03F};
     const View right_periphery{-0.95F, 1.25F, 1.05F, -1.25F, 0.03F};
     const View left_inset{-0.4F, 0.3F, 0.3F, -0.4F, -0.03F}, right_inset{-0.3F, 0.4F, 0.3F, -0.4F, 0.03F};
+    // Shift the eye-tracked inset frustum between frame 1 and frame 2 to verify
+    // previous-frame inset rect capture for gaze-shift motion compensation.
+    const View left_inset_f2{-0.3F, 0.4F, 0.35F, -0.35F, -0.03F}, right_inset_f2{-0.2F, 0.5F, 0.35F, -0.35F, 0.03F};
     const auto eye_view = [](const View& v) {
         return xrfg::DlssEyeView{v.left, v.right, v.up, v.down, 0, 0, 200, 220};
     };
     const std::array<xrfg::DlssEyeView, 2> eyes{eye_view(left_eye), eye_view(right_eye)};
     std::uint64_t release{};
     for (int frame = 0; frame < 2; ++frame) {
-        publish(901, left_inset, false);
+        publish(901, frame == 0 ? left_inset : left_inset_f2, false);
         publish(902, right_periphery, true);
         publish(903, left_periphery, true);
-        release = publish(904, right_inset, false);
+        release = publish(904, frame == 0 ? right_inset : right_inset_f2, false);
     }
     const auto placed = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {release, release});
     require(placed[0] && placed[1] && placed[0]->eyes[0]->stream == 903 &&
@@ -4079,6 +4346,20 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     require(mr == left.placed_motion_rect, "a placed guide's vectors are not its placed rectangle");
     require(placed[0]->eyes[0]->serial == 2 && placed[1]->eyes[0]->serial == 2,
         "the newest evaluation by the release was not taken");
+    // Each eye must also attach its own finer foveated inset stream plus its
+    // previous frame's projected origin/extent for eye-tracking compensation.
+    const auto& right = *placed[1]->eyes[0];
+    require(left.foveated_inset && left.foveated_inset->stream == 901 && left.foveated_inset->serial == 2 &&
+            right.foveated_inset && right.foveated_inset->stream == 904 && right.foveated_inset->serial == 2,
+        "each eye did not attach its own foveated inset guide");
+    const float expected_l_x1 = (-0.4F - (-1.2F)) / 2.1F * 200.0F;
+    const float expected_l_x2 = (-0.3F - (-1.2F)) / 2.1F * 200.0F;
+    const float expected_l_w = 0.7F / 2.1F * 200.0F;
+    require(std::fabs(left.foveated_inset_output_rect[0] - expected_l_x2) < 1e-2F &&
+            std::fabs(left.foveated_inset_output_rect[2] - expected_l_w) < 1e-2F &&
+            std::fabs(left.foveated_inset_previous_origin[0] - expected_l_x1) < 1e-2F &&
+            std::fabs(left.foveated_inset_previous_extent[0] - expected_l_w) < 1e-2F,
+        "foveated inset current/previous projected rects did not match eye-tracked gaze shift");
     {
         // The eye's own image matches no stream by size. The lookup xrEndFrame
         // revisits by camera is tentative: its failure must not replace the
@@ -4105,6 +4386,32 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     const auto inset_only = publish(906, right_inset, false);
     const auto none = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only, inset_only});
     require(!none[0] && !none[1], "an inset that covers no eye was placed");
+    // Hybrid fovea-only fallback: with a valid previous frame for gaze-shift
+    // compensation, allow_inset_only=true places both eyes' insets while FSR
+    // still refuses them and allow_inset_only=false still returns none.
+    publish(905, left_inset_f2, false);
+    const auto inset_only_f2 = publish(906, right_inset_f2, false);
+    const auto none_f2 = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), eyes, {inset_only_f2, inset_only_f2});
+    require(!none_f2[0] && !none_f2[1], "fovea-only insets were placed when allow_inset_only=false");
+    const auto inset_only_placed = xrfg::resolve_view_placed_dlss_guides(
+        fixture.queue(), eyes, {inset_only_f2, inset_only_f2}, true);
+    require(inset_only_placed[0] && inset_only_placed[1] &&
+            inset_only_placed[0]->eyes[0] && inset_only_placed[1]->eyes[0],
+        "fovea-only Hybrid insets were not resolved");
+    const auto& io_left = *inset_only_placed[0]->eyes[0];
+    const auto& io_right = *inset_only_placed[1]->eyes[0];
+    require(io_left.foveated_inset_only && io_right.foveated_inset_only &&
+            io_left.placed && io_right.placed &&
+            io_left.foveated_inset && io_left.foveated_inset->stream == 905 && io_left.foveated_inset->serial == 2 &&
+            io_right.foveated_inset && io_right.foveated_inset->stream == 906 && io_right.foveated_inset->serial == 2,
+        "fovea-only inset frames did not bind per-eye streams and foveated_inset_only flag");
+    require(std::fabs(io_left.foveated_inset_output_rect[0] - expected_l_x2) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_output_rect[2] - expected_l_w) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_origin[0] - expected_l_x1) < 1e-2F &&
+            std::fabs(io_left.foveated_inset_previous_extent[0] - expected_l_w) < 1e-2F,
+        "fovea-only inset current/previous projected rects did not match gaze shift");
+    require(!xrfg::fsr_guide_regions(io_left) && !xrfg::fsr_guide_regions(io_right),
+        "FSR must refuse fovea-only inset guides");
     xrfg::retire_dlss_motion_vector_stream(905);
     xrfg::retire_dlss_motion_vector_stream(906);
     // A symmetric field both peripheries cover alike: the camera further
@@ -4214,6 +4521,71 @@ void test_enlarged_dlss_guides(D3D12WarpFixture& fixture) {
     xrfg::configure_dlss_motion_vector_tracking(false);
     xrfg::retire_disabled_dlss_motion_vector_resources();
     std::cout << "Enlarged guides: peripheries over both eyes, insets refused, release bound, third refused, single refused, input side, stale refused PASS\n";
+}
+
+// DI2/Pimax: DLSS rounds a 3798-wide eye to 3800, while XR packs two
+// unpadded eyes. Small textures exercise the same crop at visible precision.
+void test_aligned_packed_dlss_guides(D3D12WarpFixture& fixture) {
+    xrfg::configure_dlss_motion_vector_tracking(false);
+    xrfg::retire_disabled_dlss_motion_vector_resources();
+    xrfg::configure_dlss_motion_vector_tracking(true);
+    const auto texture = [&](UINT width, UINT height) {
+        auto d = stereo_texture_description(width, height);
+        d.DepthOrArraySize = 1; d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        auto h = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> r;
+        require_hresult(fixture.device()->CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE,
+            &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)), "aligned guide texture");
+        return r;
+    };
+    const auto left = texture(64, 48), right = texture(64, 48), motion = texture(32, 24);
+    const auto publish = [&](unsigned stream, ID3D12Resource* output) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = output; p.motion_vectors = motion.Get();
+            p.output_width = 64; p.output_height = 48; p.motion_width = 32; p.motion_height = 24;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(bool(xrfg::publish_dlss_motion_vectors(p)), "aligned publication");
+        });
+    };
+    publish(931, left.Get()); publish(932, right.Get());
+    const auto resolve = [&](unsigned w, unsigned h) {
+        const auto xr = texture(w, h);
+        return xrfg::resolve_dlss_motion_vectors(xr.Get(), fixture.queue());
+    };
+    for (const auto dimensions : {std::array<unsigned, 2>{62, 48}, {64, 46}, {61, 45}, {63, 47}}) {
+        const auto set = resolve(dimensions[0] * 2, dimensions[1]);
+        require(set && set->eye_count == 2 && set->eyes[0] && set->eyes[1], "aligned pair missing");
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            const auto& f = *set->eyes[eye];
+            const auto rect = xrfg::guide_motion_rect(f);
+            require(f.alignment_cropped && f.placed && f.stream == 931 + eye &&
+                f.output_x == dimensions[0] * eye && f.output_width == dimensions[0] &&
+                f.output_height == dimensions[1] && rect[0] == 0 && rect[1] == 0 &&
+                std::abs(rect[2] - dimensions[0] / 2.F) < .001F &&
+                std::abs(rect[3] - dimensions[1] / 2.F) < .001F,
+                "padded guide stretched, misordered or mapped across the eye seam");
+        }
+    }
+    const auto exact = resolve(128, 48);
+    require(exact && !exact->eyes[0]->placed && !exact->eyes[0]->alignment_cropped,
+        "exact-size guide path changed");
+    require(!resolve(120, 48) && !resolve(124, 44) && !resolve(126, 49) && !resolve(125, 48),
+        "unrelated size or odd packed width admitted as padding");
+    require(!resolve(62, 48), "mono/UI image admitted as a padded stereo pair");
+    publish(932, right.Get()); publish(931, left.Get());
+    const auto reordered = resolve(124, 48);
+    require(reordered && reordered->eyes[0]->stream == 931 && reordered->eyes[1]->stream == 932,
+        "padded eye identity followed current evaluation order");
+    publish(933, right.Get());
+    require(!resolve(124, 48), "ambiguous third padded stream admitted");
+    xrfg::retire_dlss_motion_vector_stream(933);
+    for (int i = 0; i < 10; ++i) publish(931, left.Get());
+    require(!resolve(124, 48), "stale padded companion admitted");
+    xrfg::configure_dlss_motion_vector_tracking(false);
+    xrfg::retire_disabled_dlss_motion_vector_resources();
+    std::cout << "Padded packed guides: crop, eye seam/order, exact control, ambiguity and stale rejection PASS\n";
 }
 
 // Star Citizen: a swapchain per eye, two eye-sized streams, both evaluated
@@ -4384,6 +4756,14 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
             strict_left->eyes[0]->motion_vectors.Get() == left->eyes[0]->motion_vectors.Get() &&
             strict_left->eyes[0]->previous_serial == left->eyes[0]->previous_serial,
         "R22 changed strict FSR guide identity, previous serial or motion snapshot");
+    xrfg::DlssReleasedEyeIdentity hybrid_identity{true, 733, left->eyes[0]->epoch};
+    hybrid_identity.learn_from_order = true;
+    const auto hybrid_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, left_release, right_release, hybrid_identity);
+    require(hybrid_left && hybrid_left->eyes[0] &&
+            hybrid_left->eyes[0]->bridge && hybrid_left->eyes[0]->bridge->serial == 5 &&
+            hybrid_left->eyes[0]->previous_serial == 4,
+        "Hybrid strict-identity shared stream did not retain opposite-eye bridge for guide composition");
     // The default resolver remains the V455 odd/even behavior, including its
     // refusal of this half-updated pair; this is what the FSR route still uses.
     require(!xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0),
@@ -4464,6 +4844,204 @@ void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {
     require(alternating && alternating->eyes[0]->serial + 1 == both_previous,
         "without both_eyes one shared stream no longer gave the left eye the earlier evaluation");
     xrfg::retire_dlss_motion_vector_stream(799);
+
+    // Per-eye double-wide swapchains (each projecting one horizontal half,
+    // both_eyes=true) with two half-width DLSS streams (e.g. OpenComposite
+    // Fallout 4 VR + PureDark DLSS): each swapchain takes only its own eye
+    // placed on its half (eye_count == 1), while a single double-wide
+    // swapchain without both_eyes still receives both eyes (eye_count == 2).
+    const auto half_color = texture(32);
+    const auto publish_half = [&](std::uint64_t stream, UINT motion_x) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = half_color.Get(); p.motion_vectors = motion.Get();
+            p.output_width = 32; p.output_height = 32;
+            p.motion_x = motion_x; p.motion_width = 32; p.motion_height = 32;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "packed half-view publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_half(801, 0);
+    const auto half_release = publish_half(802, 32);
+    const auto half_left = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        0, half_release, half_release, both_eyes);
+    const auto half_right = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(),
+        1, half_release, half_release, both_eyes_right);
+    require(half_left && half_right && half_left->eye_count == 1 && half_right->eye_count == 1 &&
+            half_left->eyes[0] && half_right->eyes[0] &&
+            half_left->eyes[0]->stream == 801 && half_right->eyes[0]->stream == 802 &&
+            half_left->eyes[0]->output_x == 0 && half_left->eyes[0]->output_width == 32 &&
+            half_right->eyes[0]->output_x == 32 && half_right->eyes[0]->output_width == 32 &&
+            half_left->eyes[0]->motion_x == 0 && half_right->eyes[0]->motion_x == 32,
+        "per-eye double-wide swapchain did not select its own half-width DLSS eye");
+    const auto packed_both = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), -1);
+    require(packed_both && packed_both->eye_count == 2 &&
+            packed_both->eyes[0] && packed_both->eyes[1] &&
+            packed_both->eyes[0]->stream == 801 && packed_both->eyes[0]->output_x == 0 &&
+            packed_both->eyes[1]->stream == 802 && packed_both->eyes[1]->output_x == 32,
+        "single double-wide swapchain lost 2-eye packed stereo resolution");
+    xrfg::retire_dlss_motion_vector_stream(801);
+    xrfg::retire_dlss_motion_vector_stream(802);
+
+    // PureDark FixedFoveatedUpscaling (Fallout 4 VR): two foveated DLSS streams
+    // (sX=0.8, sY=0.7, oX=0.02, oY=0.04) reading cropped boxes out of a full
+    // double-wide (2*W_eye x H_eye) DRS motion/depth buffer. Recover the exact
+    // full-eye (R_eye x R_h) motion and depth rects for both per-eye half-view
+    // swapchains and a single double-wide swapchain.
+    const auto make_tex = [&](UINT width, UINT height, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
+        auto desc = stereo_texture_description(width, height);
+        desc.Format = format;
+        desc.DepthOrArraySize = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const auto properties = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> resource;
+        require_hresult(fixture.device()->CreateCommittedResource(&properties,
+            D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&resource)), "foveated packed texture");
+        return resource;
+    };
+    // W_eye=400, H_eye=300 (double-wide 800x300), R_eye=268, R_h=200
+    // sX=0.8 -> out_w=320, mv_w=214; sY=0.7 -> out_h=210, mv_h=140
+    // oX=0.02 -> baseX_L = int((268-214)*0.5 + 268*0.02) = 32
+    //            baseX_R = int(268 + (268-214)*0.5 - 268*0.02) = 289
+    // oY=0.04 -> baseY   = int((200-140)/2 + 200*0.04) = 38
+    const auto fov_xr = make_tex(800, 300);
+    const auto fov_mv = make_tex(800, 300, DXGI_FORMAT_R16G16_FLOAT);
+    const auto fov_depth = make_tex(800, 300, DXGI_FORMAT_R32_FLOAT);
+    const auto fov_out = make_tex(320, 210);
+    const auto publish_fov = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                 UINT ow, UINT oh, ID3D12Resource* out_res,
+                                 ID3D12Resource* mv_res, float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = mv_res; p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = mx; p.depth_y = my; p.depth_width = mw; p.depth_height = mh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "foveated packed publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_fov(811, 32, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_rel = publish_fov(812, 289, 38, 214, 140, 320, 210, fov_out.Get(), fov_mv.Get(), 268.0F, 200.0F);
+    const auto fov_left = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        0, fov_rel, fov_rel, both_eyes);
+    const auto fov_right = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(),
+        1, fov_rel, fov_rel, both_eyes_right);
+    require(fov_left && fov_right && fov_left->eye_count == 1 && fov_right->eye_count == 1 &&
+            fov_left->eyes[0] && fov_right->eyes[0] &&
+            fov_left->eyes[0]->stream == 811 && fov_right->eyes[0]->stream == 812 &&
+            fov_left->eyes[0]->output_x == 0 && fov_left->eyes[0]->output_width == 400 &&
+            fov_left->eyes[0]->output_height == 300 &&
+            fov_right->eyes[0]->output_x == 400 && fov_right->eyes[0]->output_width == 400 &&
+            fov_right->eyes[0]->output_height == 300 &&
+            fov_left->eyes[0]->motion_x == 0 && fov_left->eyes[0]->motion_y == 0 &&
+            fov_left->eyes[0]->motion_width == 268 && fov_left->eyes[0]->motion_height == 200 &&
+            fov_right->eyes[0]->motion_x == 268 && fov_right->eyes[0]->motion_y == 0 &&
+            fov_right->eyes[0]->motion_width == 268 && fov_right->eyes[0]->motion_height == 200 &&
+            fov_left->eyes[0]->depth_x == 0 && fov_left->eyes[0]->depth_y == 0 &&
+            fov_left->eyes[0]->depth_width == 268 && fov_left->eyes[0]->depth_height == 200 &&
+            fov_right->eyes[0]->depth_x == 268 && fov_right->eyes[0]->depth_y == 0 &&
+            fov_right->eyes[0]->depth_width == 268 && fov_right->eyes[0]->depth_height == 200,
+        "foveated packed DRS streams did not recover exact full-eye motion and depth rects");
+    const auto fov_both = xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), -1);
+    require(fov_both && fov_both->eye_count == 2 &&
+            fov_both->eyes[0] && fov_both->eyes[1] &&
+            fov_both->eyes[0]->output_x == 0 && fov_both->eyes[0]->motion_x == 0 &&
+            fov_both->eyes[1]->output_x == 400 && fov_both->eyes[1]->motion_x == 268,
+        "foveated packed DRS streams failed on single double-wide swapchain");
+    xrfg::retire_dlss_motion_vector_stream(811);
+    xrfg::retire_dlss_motion_vector_stream(812);
+    // Negative check: non-double-wide motion texture (e.g. Cheeky periphery pass)
+    // must NOT be expanded by foveated packed DRS recovery.
+    const auto small_mv = make_tex(428, 140, DXGI_FORMAT_R16G16_FLOAT);
+    publish_fov(813, 0, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    const auto small_rel = publish_fov(814, 214, 0, 214, 140, 320, 210, fov_out.Get(), small_mv.Get(), 214.0F, 140.0F);
+    require(!xrfg::resolve_dlss_motion_vectors(fov_xr.Get(), fixture.queue(), 0, small_rel, small_rel, both_eyes),
+        "non-double-wide motion texture falsely matched foveated packed DRS recovery");
+    xrfg::retire_dlss_motion_vector_stream(813);
+    xrfg::retire_dlss_motion_vector_stream(814);
+
+    // Skyrim VR single-eye swapchain (400x300 per eye) + double-wide (800x300)
+    // motion and depth textures, with SkyrimUpscalerVR sX=1.0, sY=0.99, oX=0.02
+    // and pre-expanded full-eye depth (400x300 at 0 and 400). Motion expands to
+    // full DRS (268x200 at 0 and 268) while Skyrim's full-eye depth stays intact.
+    const auto skyrim_eye_xr = make_tex(400, 300);
+    const auto skyrim_out_99 = make_tex(400, 297);
+    const auto publish_skyrim = [&](std::uint64_t stream, UINT mx, UINT my, UINT mw, UINT mh,
+                                    UINT dx, UINT dy, UINT dw, UINT dh,
+                                    UINT ow, UINT oh, ID3D12Resource* out_res,
+                                    float sx, float sy) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            recorded = list;
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = out_res; p.motion_vectors = fov_mv.Get(); p.depth = fov_depth.Get();
+            p.output_width = ow; p.output_height = oh;
+            p.motion_x = mx; p.motion_y = my; p.motion_width = mw; p.motion_height = mh;
+            p.depth_x = dx; p.depth_y = dy; p.depth_width = dw; p.depth_height = dh;
+            p.scale_x = sx; p.scale_y = sy; p.frame_time_delta_ms = 16.6667F;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "skyrim foveated publication failed");
+        }, false);
+        ID3D12CommandList* lists[] = {recorded.Get()};
+        xrfg::report_dlss_motion_vector_submission(fixture.queue(), 1, lists);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    // sX=1.0, sY=0.99, oX=0.02: left mx=5, right mx=263 (268-5), mw=268, mh=198
+    publish_skyrim(815, 5, 1, 268, 198, 0, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_rel = publish_skyrim(816, 263, 1, 268, 198, 400, 0, 400, 300, 400, 297, skyrim_out_99.Get(), 268.0F, 200.0F);
+    const auto sky_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, sky_rel, sky_rel);
+    const auto sky_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, sky_rel, sky_rel);
+    require(sky_left && sky_right && sky_left->eye_count == 1 && sky_right->eye_count == 1 &&
+            sky_left->foveated_packed_match && sky_right->foveated_packed_match &&
+            sky_left->eyes[0] && sky_right->eyes[0] &&
+            sky_left->eyes[0]->stream == 815 && sky_right->eyes[0]->stream == 816 &&
+            sky_left->eyes[0]->output_x == 0 && sky_left->eyes[0]->output_width == 400 &&
+            sky_left->eyes[0]->output_height == 300 &&
+            sky_right->eyes[0]->output_x == 0 && sky_right->eyes[0]->output_width == 400 &&
+            sky_right->eyes[0]->output_height == 300 &&
+            sky_left->eyes[0]->motion_x == 0 && sky_left->eyes[0]->motion_y == 0 &&
+            sky_left->eyes[0]->motion_width == 268 && sky_left->eyes[0]->motion_height == 200 &&
+            sky_right->eyes[0]->motion_x == 268 && sky_right->eyes[0]->motion_y == 0 &&
+            sky_right->eyes[0]->motion_width == 268 && sky_right->eyes[0]->motion_height == 200 &&
+            sky_left->eyes[0]->depth_x == 0 && sky_left->eyes[0]->depth_y == 0 &&
+            sky_left->eyes[0]->depth_width == 400 && sky_left->eyes[0]->depth_height == 300 &&
+            sky_right->eyes[0]->depth_x == 400 && sky_right->eyes[0]->depth_y == 0 &&
+            sky_right->eyes[0]->depth_width == 400 && sky_right->eyes[0]->depth_height == 300,
+        "Skyrim VR single-eye foveated sY=0.99 streams did not preserve full-eye depth and expand DRS motion");
+    // Unknown eye (-1, e.g. UI quad swapchain of same size) must NOT match single-eye foveated.
+    require(!xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), -1),
+        "unknown eye swapchain falsely matched single-eye foveated streams");
+    xrfg::retire_dlss_motion_vector_stream(815);
+    xrfg::retire_dlss_motion_vector_stream(816);
+
+    // Single-eye swapchain with DRS-sized depth (e.g. Fallout 4 VR via SteamVR,
+    // sX=0.8, sY=0.7): both motion and depth expand to full DRS (268x200).
+    publish_skyrim(817, 32, 38, 214, 140, 32, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_rel = publish_skyrim(818, 289, 38, 214, 140, 289, 38, 214, 140, 320, 210, fov_out.Get(), 268.0F, 200.0F);
+    const auto fo4_se_left = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 0, fo4_se_rel, fo4_se_rel);
+    const auto fo4_se_right = xrfg::resolve_dlss_motion_vectors(skyrim_eye_xr.Get(), fixture.queue(), 1, fo4_se_rel, fo4_se_rel);
+    require(fo4_se_left && fo4_se_right && fo4_se_left->eye_count == 1 && fo4_se_right->eye_count == 1 &&
+            fo4_se_left->foveated_packed_match && fo4_se_right->foveated_packed_match &&
+            fo4_se_left->eyes[0]->depth_x == 0 && fo4_se_left->eyes[0]->depth_width == 268 &&
+            fo4_se_left->eyes[0]->depth_height == 200 &&
+            fo4_se_right->eyes[0]->depth_x == 268 && fo4_se_right->eyes[0]->depth_width == 268 &&
+            fo4_se_right->eyes[0]->depth_height == 200,
+        "single-eye swapchain foveated DRS depth did not expand to full DRS eye rect");
+    xrfg::retire_dlss_motion_vector_stream(817);
+    xrfg::retire_dlss_motion_vector_stream(818);
 
     // A CPU publication on another queue is insufficient. Only the actual
     // producer submission attaches the fence to the selected older snapshot.
@@ -4621,6 +5199,83 @@ void test_guide_composer(D3D12WarpFixture& fixture) {
 
 #include "guide_composer_occlusion.inc"
 
+void test_array_stereo_guide_pairing(D3D12WarpFixture& fixture) {
+    const auto texture = [&](UINT width, UINT height, UINT16 slices) {
+        auto desc = stereo_texture_description(width, height);
+        desc.DepthOrArraySize = slices;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        const auto heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> result;
+        require_hresult(fixture.device()->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(result.GetAddressOf())), "create array guide test texture");
+        return result;
+    };
+    const auto left_color = texture(64, 32, 1);
+    const auto right_color = texture(64, 32, 1);
+    const auto motion = texture(32, 16, 1);
+    const auto xr_color = texture(68, 40, 2);
+    constexpr std::uint64_t left = 101;
+    constexpr std::uint64_t right = 202;
+    constexpr std::array<float, 3> left_position{10.0F, 20.0F, 30.0F};
+    constexpr std::array<float, 3> right_position{10.0F, 20.063F, 30.0F};
+    const auto publish = [&](std::uint64_t stream, std::array<float, 3> position, bool camera_valid = true) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            xrfg::DlssMotionVectorPublication publication{
+                stream, stream == left ? left_color.Get() : right_color.Get(), motion.Get(), fixture.queue(),
+                0, 0, 64, 32, 0, 0, 32, 16, 1.0F, 1.0F, 0.0F, 0.0F,
+                D3D12_RESOURCE_STATE_COMMON, false, false, list};
+            publication.camera_data_valid = camera_valid;
+            publication.camera_position = position;
+            publication.camera_right = {0.0F, 1.0F, 0.0F};
+            publication.camera_up = {0.0F, 0.0F, 1.0F};
+            publication.camera_forward = {-1.0F, 0.0F, 0.0F};
+            require(xrfg::publish_dlss_motion_vectors(publication) != nullptr, "publish array guide");
+        });
+    };
+    const auto resolve = [&](std::uint64_t release = 0) {
+        return xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), -1, release);
+    };
+    const auto check_pair = [&](std::uint64_t serial, std::uint64_t release = 0) {
+        const auto pair = resolve(release);
+        require(pair && pair->eye_count == 2 && pair->array_guides_in_eye_order &&
+            pair->eyes[0] && pair->eyes[0]->stream == left && pair->eyes[0]->serial == serial &&
+            pair->eyes[1] && pair->eyes[1]->stream == right && pair->eyes[1]->serial == serial,
+            "two-slice DLSS guides did not follow their cameras and XR release");
+    };
+
+    xrfg::configure_dlss_motion_vector_tracking(true);
+    publish(right, right_position);
+    require(!resolve(), "single eye supplied a stereo guide pair");
+    publish(left, left_position);
+    check_pair(1);
+    publish(left, left_position);
+    publish(right, right_position);
+    check_pair(2);
+    const auto release = xrfg::dlss_motion_vector_publications();
+    publish(right, right_position);
+    publish(right, right_position);
+    check_pair(2, release);
+
+    publish(left, left_position, false);
+    require(!resolve(), "guide without camera identity defeated the optical-flow fallback");
+    publish(left, right_position);
+    require(!resolve(), "coincident cameras were treated as a stereo pair");
+    publish(left, {10.0F, 20.0F, 31.0F});
+    require(!resolve(), "primarily vertical camera separation was treated as stereo");
+    publish(left, {10.0F, std::numeric_limits<float>::infinity(), 30.0F});
+    require(!resolve(), "non-finite camera metadata was treated as stereo");
+
+    publish(left, left_position);
+    publish(right, right_position);
+    publish(303, right_position);
+    require(!resolve(), "three live streams were guessed into a stereo pair");
+    xrfg::retire_dlss_motion_vector_stream(303);
+    for (int i = 0; i < 5; ++i) publish(right, right_position);
+    require(!resolve(), "stale left eye was accepted or replaced by a second right-eye evaluation");
+    xrfg::configure_dlss_motion_vector_tracking(false);
+}
+
 void test_dlss_motion_vector_stereo_stream_pairing(D3D12WarpFixture& fixture) {
     xrfg::configure_dlss_motion_vector_tracking(true);
     constexpr UINT width = 64;
@@ -4662,10 +5317,10 @@ void test_dlss_motion_vector_stereo_stream_pairing(D3D12WarpFixture& fixture) {
             D3D12_RESOURCE_STATE_COMMON;
         verified_publication.snapshot_output = true;
         xrfg::publish_dlss_motion_vectors(verified_publication);
-        xrfg::publish_dlss_motion_vectors({
-            202, shared_output.Get(), motion.Get(), fixture.queue(), 0, 0, width, height,
-            0, 0, width / 2, height / 2, 1.0F, 1.0F, 0.0F, 0.0F,
-            D3D12_RESOURCE_STATE_COMMON, false, false, command_list});
+        verified_publication.stream = 202;
+        verified_publication.camera_position[0] = 1.063F;
+        verified_publication.snapshot_output = false;
+        xrfg::publish_dlss_motion_vectors(verified_publication);
     });
 
     const auto resolved = xrfg::resolve_dlss_motion_vectors(
@@ -4704,17 +5359,19 @@ void test_dlss_motion_vector_stereo_stream_pairing(D3D12WarpFixture& fixture) {
     require(resolved->eyes[0]->output.Get() != left_output.Get(),
         "diagnostic DLSS output was retained by alias instead of snapshot");
 
-    // Publish in the opposite order. Eye assignment must remain tied to the
-    // stable first-seen stream order, not to this frame's evaluation order.
+    // Changing the publication order must preserve the camera-based eye match.
     fixture.execute_and_wait([&](ID3D12GraphicsCommandList* command_list) {
-        xrfg::publish_dlss_motion_vectors({
+        xrfg::DlssMotionVectorPublication publication{
             202, shared_output.Get(), motion.Get(), fixture.queue(), 0, 0, width, height,
             0, 0, width / 2, height / 2, 1.0F, 1.0F, 0.0F, 0.0F,
-            D3D12_RESOURCE_STATE_COMMON, false, false, command_list});
-        xrfg::publish_dlss_motion_vectors({
-            101, shared_output.Get(), motion.Get(), fixture.queue(), 0, 0, width, height,
-            0, 0, width / 2, height / 2, 1.0F, 1.0F, 0.0F, 0.0F,
-            D3D12_RESOURCE_STATE_COMMON, false, false, command_list});
+            D3D12_RESOURCE_STATE_COMMON, false, false, command_list};
+        publication.camera_data_valid = true;
+        publication.camera_right = {1.0F, 0.0F, 0.0F};
+        publication.camera_position = {1.063F, 2.0F, 3.0F};
+        xrfg::publish_dlss_motion_vectors(publication);
+        publication.stream = 101;
+        publication.camera_position[0] = 1.0F;
+        xrfg::publish_dlss_motion_vectors(publication);
     });
     const auto reordered = xrfg::resolve_dlss_motion_vectors(
         xr_output.Get(), fixture.queue());
@@ -5843,6 +6500,68 @@ void test_srgb_synthesis_preserves_brightness(
     }
 }
 
+void test_hdr_swapchain_formats(D3D12WarpFixture& fixture) {
+    constexpr UINT width = 256, height = 128;
+    const auto views = make_reprojection_views();
+    const auto run_case = [&](DXGI_FORMAT storage_format, DXGI_FORMAT view_format, const char* label) {
+        auto a = create_source_texture(fixture, width, height, storage_format);
+        auto b = create_source_texture(fixture, width, height, storage_format);
+        auto real_a = create_source_texture(fixture, width, height, storage_format);
+        auto real_b = create_source_texture(fixture, width, height, storage_format);
+        auto synthetic = create_source_texture(fixture, width, height, storage_format);
+        std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+        std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+        std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+
+        auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+            sources, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+            std::string(label) + ": history init failed");
+        xrfg::D3D12FrameSynthesizer synth;
+        require(operation_succeeded(synth.initialize(fixture.device(), fixture.queue(),
+            history, real, generated, view_format,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, xrfg::D3D12OpticalFlowBackend::fidelity_fx)),
+            std::string(label) + ": synthesizer init failed");
+
+        xrfg::D3D12HistoryCaptureTicket ca{}, cb{};
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require(operation_succeeded(history->capture(0, &ca)) &&
+            operation_succeeded(history->commit(ca)) &&
+            operation_succeeded(synth.submit_prime(ca, views, 0, &prime)),
+            std::string(label) + ": prime failed");
+        require_frame_start_gate(synth, std::string(label) + " prime gate");
+        require(operation_succeeded(history->capture(1, &cb)) &&
+            operation_succeeded(history->commit(cb)) &&
+            operation_succeeded(synth.submit_pair(cb, views, views, 0, 1, &pair)),
+            std::string(label) + ": pair failed");
+        require_hresult(synth.wait_for_idle(), (std::string(label) + " idle drain").c_str());
+        require_hresult(history->invalidate(), (std::string(label) + " history invalidate").c_str());
+    };
+
+    run_case(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_TYPELESS/FLOAT");
+    run_case(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT/FLOAT");
+    run_case(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, "R10G10B10A2_TYPELESS/UNORM");
+
+    // Verify mismatched storage/view format is still rejected with E_INVALIDARG.
+    auto a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_a = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto real_b = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    auto synthetic = create_source_texture(fixture, width, height, DXGI_FORMAT_R16G16B16A16_TYPELESS);
+    std::array<ID3D12Resource*, 2> sources{a.Get(), b.Get()};
+    std::array<ID3D12Resource*, 2> real{real_a.Get(), real_b.Get()};
+    std::array<ID3D12Resource*, 1> generated{synthetic.Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require(operation_succeeded(history->initialize(fixture.device(), fixture.queue(),
+        sources, D3D12_RESOURCE_STATE_RENDER_TARGET)), "mismatch history init failed");
+    xrfg::D3D12FrameSynthesizer mismatch;
+    require(mismatch.initialize(fixture.device(), fixture.queue(), history, real, generated,
+        DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        xrfg::D3D12OpticalFlowBackend::fidelity_fx) == E_INVALIDARG,
+        "mismatched R16G16B16A16_TYPELESS / R8G8B8A8_UNORM was not rejected with E_INVALIDARG");
+    fixture.require_no_debug_errors();
+}
+
 
 static void await_rife_model(xrfg::D3D12FrameSynthesizer& synth,xrfg::D3D12SwapchainHistory& history,
     const ReprojectionViews& views,xrfg::D3D12HistoryCaptureTicket& ca,xrfg::D3D12HistoryCaptureTicket& cb,
@@ -6057,6 +6776,121 @@ void test_rife_multiframe(D3D12WarpFixture& fixture,int model,unsigned factor,bo
 }
 
 #include "rife_vulkan_cold_tests.inc"
+
+// A queued optical-flow wait in one projection resource must not prevent the
+// sibling resource from packing/copying its already-ready source. Use deferred
+// providers so this ownership test needs neither OFA nor a RIFE installation.
+void test_independent_projection_queues(D3D12WarpFixture& fixture) {
+    constexpr UINT width=256,height=128;
+    std::array<ComPtr<ID3D12Resource>,2> input,real,synthetic;
+    std::array<std::shared_ptr<xrfg::D3D12SwapchainHistory>,2> histories;
+    std::array<xrfg::D3D12FrameSynthesizer,2> engines;
+    std::array<xrfg::D3D12HistoryCaptureTicket,2> captures{};
+    std::array<xrfg::D3D12FrameSynthesisTicket,2> tickets{};
+    const auto pixels=translated_motion_pattern(width,height,{0,0});
+    for(unsigned eye=0;eye<2;++eye) {
+        input[eye]=create_source_texture(fixture,width,height);
+        real[eye]=create_source_texture(fixture,width,height);
+        synthetic[eye]=create_source_texture(fixture,width,height);
+        upload_pattern(fixture,input[eye].Get(),pixels);
+        std::array<ID3D12Resource*,1> inputs{input[eye].Get()},reals{real[eye].Get()},outputs{synthetic[eye].Get()};
+        histories[eye]=std::make_shared<xrfg::D3D12SwapchainHistory>();
+        require_hresult(histories[eye]->initialize(fixture.device(),fixture.queue(),inputs,D3D12_RESOURCE_STATE_RENDER_TARGET),"isolated history");
+        require_hresult(engines[eye].initialize(fixture.device(),fixture.queue(),histories[eye],reals,outputs,kFormat,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,xrfg::D3D12OpticalFlowBackend::fidelity_fx,{},false,
+            xrfg::D3D12FrameGenerationMode::ofxr,false,true,true),"isolated engine");
+        require_hresult(histories[eye]->capture(0,&captures[eye]),"isolated capture");
+        require_hresult(histories[eye]->commit(captures[eye]),"isolated commit");
+    }
+    // All input copies predate this gate; only the first engine is held.
+    require_hresult(histories[1]->wait_for_idle(),"isolated sources ready");
+    ComPtr<ID3D12Fence> gate;
+    require_hresult(fixture.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)),"isolated gate");
+    require_hresult(engines[0].submission_queue()->Wait(gate.Get(),1),"hold first projection");
+    std::jthread rescue([gate]{std::this_thread::sleep_for(std::chrono::milliseconds(700));gate->Signal(1);});
+    const auto views=make_reprojection_views();
+    require_hresult(engines[0].submit_copy(captures[0],views,0,&tickets[0]),"held copy");
+    require_hresult(engines[1].submit_copy(captures[1],views,0,&tickets[1]),"sibling copy");
+    const auto sibling=engines[1].wait_for_previous_submission(250);
+    const bool first_pending=engines[0].submission_fence(tickets[0])->GetCompletedValue()<tickets[0].fence_value;
+    require_hresult(gate->Signal(1),"release isolated gate");rescue.join();
+    for(auto& engine:engines)require_hresult(engine.wait_for_previous_submission(3000),"isolated drain");
+    require_hresult(sibling,"sibling projection inherited first projection GPU wait");
+    require(first_pending,"held projection was falsely reported complete");
+    require(engines[0].submission_queue()!=engines[1].submission_queue(),"projection queues alias");
+    for(unsigned eye=0;eye<2;++eye) {
+        require(readback_pattern(fixture,real[eye].Get(),D3D12_RESOURCE_STATE_RENDER_TARGET)==pixels,"isolated pixels");
+        require_hresult(engines[eye].resume_flow_resources(),"isolated lazy provider upgrade");
+        require(engines[eye].submission_queue().Get()!=fixture.queue(),"lazy provider upgrade lost isolation");
+        require_hresult(engines[eye].reconfigure(xrfg::D3D12OpticalFlowBackend::fidelity_fx,{}),"isolated method switch");
+        require(engines[eye].submission_queue().Get()!=fixture.queue(),"method switch lost isolation");
+    }
+    fixture.require_no_debug_errors();
+    std::cout<<"Independent projection queues: held peer, exact pixels, lazy upgrade and reconfigure PASS\n";
+}
+
+// This is a dependency/identity test on tiny real NVIDIA inputs, not a
+// performance benchmark. With B's producer blocked, raw A must already be
+// readable from first S, while second B is still unfinished.
+void test_aer_first_stream(D3D12WarpFixture& fixture) {
+    constexpr UINT width=256,height=128;
+    for(bool swap:{false,true}) {
+        auto a=create_single_slice_texture(fixture,width,height),b=create_single_slice_texture(fixture,width,height);
+        const auto clear=[&](ID3D12Resource* texture,float value) {
+            D3D12_DESCRIPTOR_HEAP_DESC desc{};desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;desc.NumDescriptors=1;
+            ComPtr<ID3D12DescriptorHeap> heap;require_hresult(fixture.device()->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)),"stream clear heap");
+            auto rtv=heap->GetCPUDescriptorHandleForHeapStart();fixture.device()->CreateRenderTargetView(texture,nullptr,rtv);
+            fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list){const float c[]{value,0,0,1};list->ClearRenderTargetView(rtv,c,0,nullptr);});
+        };
+        clear(a.Get(),.2F);clear(b.Get(),.4F);
+        const auto raw=readback_single_slice(fixture,a.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto run=[&](bool stream) {
+            auto real=create_single_slice_texture(fixture,width,height),first=create_single_slice_texture(fixture,width,height);
+            fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list){for(auto* r:{real.Get(),first.Get()}){auto q=transition_barrier(r,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);list->ResourceBarrier(1,&q);}});
+            ID3D12Resource* inputs[]{a.Get(),b.Get()},*reals[]{real.Get()},*firsts[]{first.Get()};
+            auto history=std::make_shared<xrfg::D3D12SwapchainHistory>();
+            require_hresult(history->initialize(fixture.device(),fixture.queue(),inputs,D3D12_RESOURCE_STATE_RENDER_TARGET),"stream history");
+            xrfg::D3D12NvidiaOpticalFlowOptions options;options.ofr=true;options.ofr_swap=swap;
+            xrfg::D3D12FrameSynthesizer synth;
+            require_hresult(synth.initialize(fixture.device(),fixture.queue(),history,reals,firsts,kFormat,D3D12_RESOURCE_STATE_COMMON,
+                xrfg::D3D12OpticalFlowBackend::nvidia,options,false,xrfg::D3D12FrameGenerationMode::ofxr,false,false,true),"stream engine");
+            auto view=make_reprojection_views()[swap?0:1];view.logical_eye=swap?0:1;view.array_slice=0;view.image_rect={0,0,width,height};
+            xrfg::D3D12HistoryCaptureTicket ca{},cb{};xrfg::D3D12FrameSynthesisTicket ticket{};
+            require_hresult(history->capture(0,&ca),"stream capture A");require_hresult(history->commit(ca),"stream commit A");
+            require_hresult(synth.submit_prime(ca,{&view,1},0,&ticket),"stream prime");require_hresult(synth.wait_for_previous_submission(3000),"stream prime done");
+            ComPtr<ID3D12Fence> gate;require_hresult(fixture.device()->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)),"stream gate");
+            if(stream)require_hresult(fixture.queue()->Wait(gate.Get(),1),"hold current source B");
+            std::jthread rescue([gate,stream]{if(stream)std::this_thread::sleep_for(std::chrono::milliseconds(700));gate->Signal(1);});
+            require_hresult(history->capture(1,&cb),"stream capture B");require_hresult(history->commit(cb),"stream commit B");
+            require_hresult(synth.submit_pair(cb,{&view,1},{&view,1},0,0,&ticket,{}, {},false,.5F,{}, {},false,3,false,stream),"stream pair");
+            bool early=false,pending=false;std::vector<std::uint8_t> before;
+            HANDLE ready=CreateEventW(nullptr,FALSE,FALSE,nullptr);require(ready!=nullptr,"stream event");
+            auto fence=synth.submission_fence(ticket);
+            if(stream) {
+                require_hresult(fence->SetEventOnCompletion(ticket.synthetic_fence_value,ready),"stream first receipt");
+                early=WaitForSingleObject(ready,250)==WAIT_OBJECT_0;
+                pending=fence->GetCompletedValue()<ticket.fence_value;
+                if(early && pending) {
+                    ComPtr<ID3D12CommandQueue> reader;D3D12_COMMAND_QUEUE_DESC desc{};desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+                    require_hresult(fixture.device()->CreateCommandQueue(&desc,IID_PPV_ARGS(&reader)),"stream independent native reader");
+                    before=readback_single_slice(fixture,first.Get(),D3D12_RESOURCE_STATE_COMMON,reader.Get());
+                }
+            }
+            require_hresult(gate->Signal(1),"release stream input");rescue.join();
+            require_hresult(synth.wait_for_previous_submission(3000),"stream full drain");CloseHandle(ready);
+            if(stream) {
+                require(ticket.aer_streamed && early && pending,"first AER output waited for the current newer eye");
+                require(before==raw,"early AER source is not the exact previous same-eye image");
+            }
+            require(readback_single_slice(fixture,first.Get(),D3D12_RESOURCE_STATE_COMMON)==raw,"late generation overwrote the already-published first image");
+            return readback_single_slice(fixture,real.Get(),D3D12_RESOURCE_STATE_COMMON);
+        };
+        const auto reference=run(false),streamed=run(true);
+        require(reference==streamed,"streaming changed second AER pixels");
+        std::cout<<"AER_FIRST_STREAM swap="<<swap<<" early/raw-first,blocked-second,independent read and exact legacy second PASS\n";
+    }
+    fixture.require_no_debug_errors();
+}
 
 // Reproduce a foreign eye's future-acquire wait on the session synthesis queue.
 // Its acquire becomes ready only after this eye's output reaches the runtime.
@@ -6282,8 +7116,76 @@ void test_djules_extra_output(D3D12WarpFixture& fixture) {
 #include "guide_device_ownership.inc"
 #include "aer_guide_endpoints.inc"
 #include "rife_switch_lifecycle.inc"
+#include "aer_unused_current_tests.inc"
+
+
+class NgxHostDeviceProbe final:public ReportedDeviceAlias {
+    ComPtr<ID3D12Device> native_;
+public:
+    unsigned heaps{};
+    explicit NgxHostDeviceProbe(ID3D12Device* native):ReportedDeviceAlias(native,true,false,nullptr,xrfg::d3d_native::reshade_unwrapped_guid),native_(native){}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** output) override {
+        const auto result=ReportedDeviceAlias::QueryInterface(iid,output);
+        return result==E_NOINTERFACE?native_->QueryInterface(iid,output):result;
+    }
+    HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* desc,REFIID iid,void** output) override {
+        ++heaps;return native_->CreateDescriptorHeap(desc,iid,output);
+    }
+};
+void test_native_private_context(bool hardware) {
+    D3D12WarpFixture fixture(hardware);
+    const auto before=xrfg::native_dlssg_lifetime_snapshot();
+    if(!hardware) {
+        require(xrfg::native_dlssg_max_generated_frames(fixture.device(),false)==0,"WARP must not advertise private DLSS-G");
+        const auto after=xrfg::native_dlssg_lifetime_snapshot();
+        require(after.shared_initializations==before.shared_initializations,"ordinary DLSS-G still initializes the game NGX context");
+        auto source=create_source_texture(fixture);xrfg::D3D12NativeDlssG rejected;
+        require(FAILED(rejected.initialize(fixture.device(),fixture.queue(),source->GetDesc(),kFormat)),"unsupported private provider must bypass");
+        require(xrfg::native_dlssg_lifetime_snapshot().shared_initializations==before.shared_initializations,"failed private setup fell back to the unsafe game context");
+        std::cout<<"Unsupported ordinary DLSS-G leaves shared NGX context untouched PASS\n";return;
+    }
+#ifdef XRFG_NATIVE_DLSSG
+    ComPtr<NgxHostDeviceProbe> game;game.Attach(new NgxHostDeviceProbe(fixture.device()));
+    const auto folder=std::filesystem::temp_directory_path()/L"ofxr-ngxc-context";std::filesystem::create_directories(folder);
+    const auto dll=std::filesystem::absolute(L"nvngx_dlssg.dll").parent_path();const wchar_t* paths[]{dll.c_str()};
+    NVSDK_NGX_FeatureCommonInfo info{};info.PathListInfo={paths,1};
+    require(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Init_with_ProjectID("2152e8d8-a3d7-4d4c-88a5-37f740f81036",NVSDK_NGX_ENGINE_TYPE_CUSTOM,"OFXR-Bridge",folder.c_str(),game.Get(),&info)),"seed game NGX with device proxy");
+    const auto heap_count=game->heaps;
+    test_native_dlss_packed_stereo(fixture,false);
+    require(xrfg::native_dlssg_lifetime_snapshot().shared_initializations==before.shared_initializations,"native interpolation touched shared NGX init");
+    require(game->heaps==heap_count,"private generation reused the game proxy heap allocator");
+    NVSDK_NGX_Parameter* caps{};require(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps))&&caps,"game NGX context no longer alive");
+    NVSDK_NGX_D3D12_DestroyParameters(caps);fixture.require_no_debug_errors();
+    std::cout<<"Actual NVIDIA packed stereo interpolation with live proxy-initialized game NGX:private context,game allocator untouched PASS\n";
+#endif
+}
+
+#include "independent_optical_ready_gpu.inc"
+#include "independent_fidelity_overlap_gpu.inc"
+#include "independent_streamed_optical_gpu.inc"
 
 int main(int argc, char** argv) {
+    if(argc>1 && std::string_view(argv[1])=="independent-streamed-optical") {
+        try{D3D12WarpFixture fixture;test_independent_streamed_optical(fixture);return 0;}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if(argc>1 && std::string_view(argv[1])=="independent-fidelity-overlap") {
+        try{D3D12WarpFixture fixture;test_independent_fidelity_overlap(fixture);return 0;}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if(argc>1 && std::string_view(argv[1])=="independent-optical-ready") {
+        try{D3D12WarpFixture fixture;test_independent_optical_ready(fixture);return 0;}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if(argc>1 && (std::string_view(argv[1])=="native-context-isolation" || std::string_view(argv[1])=="native-context-nvidia")) {
+        try{test_native_private_context(std::string_view(argv[1])=="native-context-nvidia");return 0;}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
+
+    if(argc>1 && std::string_view(argv[1])=="aer-unused-current") {
+        try{test_aer_unused_current();return 0;}
+        catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
 
     if(argc>1 && std::string_view(argv[1])=="luke-token-owner") {
         try {
@@ -6479,6 +7381,25 @@ int main(int argc, char** argv) {
         try {D3D12WarpFixture fixture;test_guide_composer(fixture);fixture.require_no_debug_errors();return 0;}
         catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     }
+    if (argc > 1 && std::string_view(argv[1]) == "uevr-osr-inflight") {
+        try {
+            D3D12WarpFixture fixture;
+            test_uevr_osr_inflight(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    }
+    if(argc>1&&(std::string_view(argv[1])=="uevr-aer-crop-hybrid" ||
+        std::string_view(argv[1])=="uevr-aer-crop-fsr")) {
+        try {
+            D3D12WarpFixture fixture(true);
+            const bool hybrid=std::string_view(argv[1])=="uevr-aer-crop-hybrid";
+            for(bool n1:{false,true})test_aer_split_eye_guide_endpoints(fixture,hybrid?
+                xrfg::D3D12FrameGenerationMode::ofxr:xrfg::D3D12FrameGenerationMode::fsr3,
+                n1,false,hybrid,false,false,true);
+            fixture.require_no_debug_errors();return 0;
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     if(argc>1&&std::string_view(argv[1])=="aer-guide-fsr") {
         try {
             D3D12WarpFixture fixture(true);
@@ -6487,6 +7408,16 @@ int main(int argc, char** argv) {
         }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
     }
 #ifdef XRFG_NATIVE_DLSSG
+    if(argc>1&&std::string_view(argv[1])=="uevr-aer-crop-native") {
+        try {
+            if(!native_test_has_supported_nvidia_adapter())return 77;
+            D3D12WarpFixture fixture(true);
+            if(!xrfg::native_dlssg_max_generated_frames(fixture.device()))return 77;
+            for(bool n1:{false,true})test_aer_split_eye_guide_endpoints(fixture,
+                xrfg::D3D12FrameGenerationMode::native_dlss,n1,false,false,false,false,true);
+            fixture.require_no_debug_errors();return 0;
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
+    }
     if(argc>1&&std::string_view(argv[1])=="aer-guide-native") {
         try {
             if(!native_test_has_supported_nvidia_adapter())return 77;
@@ -6639,6 +7570,14 @@ int main(int argc, char** argv) {
             for(int model:{2,3,4})test_rife_stereo(fixture,model);
             fixture.require_no_debug_errors();return 0;
         }
+        if(argc>1 && std::string_view(argv[1])=="optical-reprime-memory") {
+            D3D12WarpFixture fixture;test_optical_reprime_memory(fixture);return 0;
+        }
+        if(argc>1 && std::string_view(argv[1])=="adaptive-history") {
+            D3D12WarpFixture fixture;
+            test_adaptive_history_memory(fixture);
+            return 0;
+        }
         if(argc>1 && std::string_view(argv[1])=="memory-lifecycle") {
             D3D12WarpFixture fixture;
             std::cout<<"MEMORY_TEST history begin"<<std::endl;
@@ -6695,6 +7634,12 @@ int main(int argc, char** argv) {
         if(argc>1 && std::string_view(argv[1])=="v474-wait") {
             D3D12WarpFixture fixture;test_v474_bounded_history_wait(fixture);return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "array-stereo-guides") {
+            D3D12WarpFixture fixture;
+            test_array_stereo_guide_pairing(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        }
         if (argc>1 && std::string_view(argv[1])=="stellar-guides") {
             D3D12WarpFixture guides_fixture;
             test_dlss_motion_vector_stereo_stream_pairing(guides_fixture);
@@ -6704,6 +7649,12 @@ int main(int argc, char** argv) {
             test_guide_composer(guides_fixture);
             guides_fixture.require_no_debug_errors();
             std::cout << "Stellar R22 resolver/composer GPU checks passed\n";
+            return 0;
+        }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-depth-slices") {
+            D3D12WarpFixture hybrid_fixture(true);
+            test_hybrid_depth_slices(hybrid_fixture);
+            hybrid_fixture.require_no_debug_errors();
             return 0;
         }
         if (argc>1 && std::string_view(argv[1])=="hybrid") {
@@ -6795,6 +7746,149 @@ int main(int argc, char** argv) {
             test_eye_order_measurement_on_gpu(hud_fixture, true);
             xrfg::set_hybrid_hud_fix(false);
             hud_fixture.require_no_debug_errors();return 0;
+        }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-hud-sc") {
+            D3D12WarpFixture sc_fixture(true);
+            const std::array<std::pair<ScHudScenario, const char*>, 7> scenarios{{
+                {ScHudScenario::textured_thin_bloom, "textured_thin_bloom_4x"},
+                {ScHudScenario::fast_turn_96px, "fast_turn_96px_4x"},
+                {ScHudScenario::dense_ladder, "dense_ladder_4x"},
+                {ScHudScenario::contrast_sweep, "contrast_sweep_4x"},
+                {ScHudScenario::thin_1px_diag_jitter, "thin_1px_diag_jitter_4x"},
+                {ScHudScenario::head_turn_cockpit, "head_turn_cockpit_4x"},
+                {ScHudScenario::textured_no_hud, "textured_no_hud_4x"},
+            }};
+            const bool bench_only = argc > 2 &&
+                (std::string_view(argv[2]) == "bench" || std::string_view(argv[2]) == "profile");
+            const bool profile_split = argc > 2 && std::string_view(argv[2]) == "profile";
+            if (!bench_only) {
+                for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
+                                           xrfg::D3D12OpticalFlowBackend::nvidia}) {
+                    const char* bname = backend == xrfg::D3D12OpticalFlowBackend::nvidia ? "nvidia" : "ffx";
+                    for (const auto& [sc, name] : scenarios) {
+                        xrfg::set_hybrid_hud_fix(false);
+                        const auto off = test_star_citizen_hud_scenario(sc_fixture, sc, backend, false, 3);
+                        xrfg::set_hybrid_hud_fix(true);
+                        const auto on = test_star_citizen_hud_scenario(sc_fixture, sc, backend, false, 3);
+                        std::cout << "SC [" << bname << "] " << name
+                                  << " | OFF hud=" << off.hud_mae << " halo=" << off.halo_mae
+                                  << " wake=" << off.wake_mae << " ghost=" << off.ghost_px << " max=" << off.max_wake_err
+                                  << " | ON hud=" << on.hud_mae << " halo=" << on.halo_mae
+                                  << " wake=" << on.wake_mae << " ghost=" << on.ghost_px << " max=" << on.max_wake_err << '\n';
+                    }
+                    // Also check synthetic camera on head+stick turn cockpit.
+                    xrfg::set_hybrid_hud_fix(false);
+                    const auto off_sc = test_star_citizen_hud_scenario(
+                        sc_fixture, ScHudScenario::head_turn_cockpit, backend, true, 3);
+                    xrfg::set_hybrid_hud_fix(true);
+                    const auto on_sc = test_star_citizen_hud_scenario(
+                        sc_fixture, ScHudScenario::head_turn_cockpit, backend, true, 3);
+                    std::cout << "SC [" << bname << "] head_turn_cockpit_syncam_4x"
+                              << " | OFF hud=" << off_sc.hud_mae << " halo=" << off_sc.halo_mae
+                              << " wake=" << off_sc.wake_mae << " ghost=" << off_sc.ghost_px << " max=" << off_sc.max_wake_err
+                              << " | ON hud=" << on_sc.hud_mae << " halo=" << on_sc.halo_mae
+                              << " wake=" << on_sc.wake_mae << " ghost=" << on_sc.ghost_px << " max=" << on_sc.max_wake_err << '\n';
+                }
+            }
+            for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
+                                       xrfg::D3D12OpticalFlowBackend::nvidia}) {
+                const auto d4_hud = bench_star_citizen_hud_gpu(sc_fixture, backend, true, 3);
+                const auto d4_no = bench_star_citizen_hud_gpu(sc_fixture, backend, false, 3);
+                if (profile_split) {
+                    const auto d2_hud = bench_star_citizen_hud_gpu(sc_fixture, backend, true, 1);
+                    const auto d2_no = bench_star_citizen_hud_gpu(sc_fixture, backend, false, 1);
+                    const auto synth_hud = (d4_hud - d2_hud) / 2;
+                    const auto mask_hud = d2_hud - synth_hud;
+                    const auto synth_no = (d4_no - d2_no) / 2;
+                    const auto mask_no = d2_no - synth_no;
+                    const char* bname = backend == xrfg::D3D12OpticalFlowBackend::nvidia ? "nvidia" : "fidelityfx";
+                    std::cout << "SC SPLIT [" << bname << "] with_hud: mask~" << mask_hud
+                              << "us synth_x3~" << (synth_hud * 3) << "us (" << synth_hud << "us/out)\n"
+                              << "SC SPLIT [" << bname << "] no_hud  : mask~" << mask_no
+                              << "us synth_x3~" << (synth_no * 3) << "us (" << synth_no << "us/out)\n";
+                }
+            }
+            xrfg::set_hybrid_hud_fix(false);
+            sc_fixture.require_no_debug_errors();
+            return 0;
+        }
+        if (argc>1 && std::string_view(argv[1])=="hybrid-hud-tuning") {
+            D3D12WarpFixture tune_fixture(true);
+            const auto backend = xrfg::D3D12OpticalFlowBackend::fidelity_fx;
+            // 1. DCS daylight green HUD (isoluminant over bright clouds): default 50%/Balanced
+            //    must already beat OFF via always-on chroma detection; 85%/Wide must stay strong.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_green, backend, false, 3);
+            std::cout << "DCS daylight green | OFF hud=" << dcs_off.hud_mae << " wake=" << dcs_off.wake_mae << " ghost=" << dcs_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_def.hud_mae << " wake=" << dcs_def.wake_mae << " ghost=" << dcs_def.ghost_px
+                      << " | HIGH(85/Wide) hud=" << dcs_high.hud_mae << " wake=" << dcs_high.wake_mae << " ghost=" << dcs_high.ghost_px << '\n';
+            require(dcs_def.hud_mae < dcs_off.hud_mae * 0.5 && dcs_def.wake_mae < dcs_off.wake_mae * 0.6,
+                "Always-on chroma detection must stabilize daylight green HUD at default 50%/Balanced");
+            require(dcs_high.hud_mae <= dcs_def.hud_mae + 0.5 && dcs_high.wake_mae <= dcs_def.wake_mae + 0.5,
+                "High Strength + Wide margin must keep daylight green HUD clean");
+
+            // 2. DCS daylight cockpit HUD during head + stick turn (always-on cockpit compensation + chroma).
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_cockpit_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_cockpit_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto dcs_cockpit_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_daylight_cockpit_turn, backend, false, 3);
+            std::cout << "DCS daylight cockpit turn | OFF hud=" << dcs_cockpit_off.hud_mae << " wake=" << dcs_cockpit_off.wake_mae
+                      << " | DEF(50/Bal) hud=" << dcs_cockpit_def.hud_mae << " wake=" << dcs_cockpit_def.wake_mae
+                      << " | HIGH(85/Wide) hud=" << dcs_cockpit_high.hud_mae << " wake=" << dcs_cockpit_high.wake_mae << '\n';
+            require(dcs_cockpit_def.hud_mae < dcs_cockpit_off.hud_mae * 0.6,
+                "Always-on cockpit head-turn compensation + chroma must stabilize daylight cockpit HUD");
+
+            // 3. Wide bloom 6 px skirt: Tight (0) -> Balanced (1) -> Max (3) progressively cuts halo/wake ghosts.
+            xrfg::set_hybrid_hud_fix(true);
+            xrfg::set_hybrid_hud_tuning(50, 0);
+            const auto bloom_tight = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto bloom_bal = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(50, 3);
+            const auto bloom_max = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::wide_bloom_6px, backend, false, 3);
+            std::cout << "Wide bloom 6px | Tight halo=" << bloom_tight.halo_mae << " wake=" << bloom_tight.wake_mae << " ghost=" << bloom_tight.ghost_px
+                      << " | Bal halo=" << bloom_bal.halo_mae << " wake=" << bloom_bal.wake_mae << " ghost=" << bloom_bal.ghost_px
+                      << " | Max halo=" << bloom_max.halo_mae << " wake=" << bloom_max.wake_mae << " ghost=" << bloom_max.ghost_px << '\n';
+            require(bloom_max.wake_mae <= bloom_bal.wake_mae && bloom_bal.wake_mae <= bloom_tight.wake_mae,
+                "Edge margin Tight -> Balanced -> Max must reduce wide-bloom wake ghosts");
+
+            // 4. DCS moving green horizon bar (+2 px/frame) over fast-moving clouds (+18 px/frame):
+            //    moving-stroke tracking must preserve the bar and cut wake ghosts vs OFF.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            const auto dcs_move_off = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            xrfg::set_hybrid_hud_fix(true);
+            const auto dcs_move_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::dcs_moving_horizon_bar, backend, false, 3);
+            std::cout << "DCS moving horizon bar (+2px/f over +18px clouds) | OFF hud=" << dcs_move_off.hud_mae
+                      << " wake=" << dcs_move_off.wake_mae << " ghost=" << dcs_move_off.ghost_px
+                      << " | DEF(50/Bal) hud=" << dcs_move_def.hud_mae << " wake=" << dcs_move_def.wake_mae
+                      << " ghost=" << dcs_move_def.ghost_px << '\n';
+            require(dcs_move_def.hud_mae < dcs_move_off.hud_mae * 0.50,
+                "Moving HUD stroke tracking must preserve a moving green horizon bar over fast-moving clouds");
+            require(dcs_move_def.wake_mae < dcs_move_off.wake_mae * 0.85,
+                "Moving HUD stroke exclusion must suppress cloud-dragged ghosts");
+
+            // 5. Textured no-HUD false-positive guard across 50% and 85%.
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            const auto nohud_def = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            xrfg::set_hybrid_hud_tuning(85, 2);
+            const auto nohud_high = test_star_citizen_hud_scenario(tune_fixture, ScHudScenario::textured_no_hud, backend, false, 3);
+            std::cout << "Textured no-HUD | DEF wake=" << nohud_def.wake_mae << " | HIGH(85/Wide) wake=" << nohud_high.wake_mae << '\n';
+            require(nohud_def.wake_mae < 2.0 && nohud_high.wake_mae < 3.0,
+                "High HUD strength must not corrupt moving textured world scenes without a HUD");
+
+            xrfg::set_hybrid_hud_tuning(50, 1);
+            xrfg::set_hybrid_hud_fix(false);
+            tune_fixture.require_no_debug_errors();
+            return 0;
         }
         if (argc>1 && std::string_view(argv[1])=="r19-camera") {
             D3D12WarpFixture camera_fixture(true);
@@ -7015,13 +8109,40 @@ int main(int argc, char** argv) {
             std::cout<<"Packed game vectors: both eyes consumed, opposite motion, output-space scaling and work-slot reuse passed\n";
             return 0;
         }
+        if (argc > 1 && std::string_view(argv[1]) == "hdr-swapchain-formats") {
+            D3D12WarpFixture fixture;
+            test_hdr_swapchain_formats(fixture);
+            std::cout << "D3D12 HDR/10-bit typeless swapchain format tests passed\n";
+            return 0;
+        }
         if (argc > 1 && std::string_view(argv[1]) == "release-bound-guides") {
             D3D12WarpFixture fixture;
             test_release_bound_dlss_guides(fixture);
             test_hybrid_eye_identity_from_order(fixture);
             test_eye_order_measurement_on_gpu(fixture);
             test_view_placed_dlss_guides(fixture);
+            test_hybrid_foveated_inset_sharp_edge(fixture);
             test_enlarged_dlss_guides(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "foveated-inset") {
+            D3D12WarpFixture fixture;
+            test_view_placed_dlss_guides(fixture);
+            test_hybrid_foveated_inset_sharp_edge(fixture);
+            test_hybrid_double_occlusion_and_silhouette_graze(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "hybrid-repro") {
+            D3D12WarpFixture fixture;
+            test_hybrid_skyrim_and_viewmodel_repro(fixture);
+            fixture.require_no_debug_errors();
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "aligned-packed-guides") {
+            D3D12WarpFixture fixture;
+            test_aligned_packed_dlss_guides(fixture);
             fixture.require_no_debug_errors();
             return 0;
         }
@@ -7044,6 +8165,12 @@ int main(int argc, char** argv) {
             test_luke_production_camera_units(fixture);
             fixture.require_no_debug_errors();
             return 0;
+        }
+        if(argc>1&&std::string_view(argv[1])=="aer-first-stream") {
+            D3D12WarpFixture fixture(true);test_aer_first_stream(fixture);return 0;
+        }
+        if(argc>1&&std::string_view(argv[1])=="independent-projection-queues") {
+            D3D12WarpFixture fixture;test_independent_projection_queues(fixture);return 0;
         }
         if(argc>1&&std::string_view(argv[1])=="rdr2-interleaved") {
             D3D12WarpFixture fixture;
