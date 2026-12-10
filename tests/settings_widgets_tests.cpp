@@ -1115,6 +1115,14 @@ void aer_framegen_widgets() {
         require(view.rendered_text.find("OFR")==std::string::npos && view.rendered_text.find("OFR size")==std::string::npos,"Reconstruction no longer contains separate OFR method");
         require(view.rendered_text.find("OSR/AFW off, using AER Frame Gen")!=std::string::npos,
             "desktop and VR explain why reconstruction is disabled");
+        view.activate("/Framewarp_","Setup: Luke Ross");view.draw(true);
+        require(view.rendered_text.find("Legacy AER")!=std::string::npos,
+            "Setup: Luke Ross remains expandable while AER Frame Gen is enabled");
+        view.activate("/Framewarp_","Setup: Luke Ross");view.draw(true);
+        view.activate("/Framewarp_","Setup: UEVR");view.draw(true);
+        require(view.rendered_text.find("Synchronization on Very Late")!=std::string::npos,
+            "Setup: UEVR remains expandable while AER Frame Gen is enabled");
+        view.activate("/Framewarp_","Setup: UEVR");view.draw(true);
         view.choose("Reconstruction",0,"Off","/Framewarp_");
         view.activate("/Framewarp_","Frame Reconstruction only");view.draw();view.draw();
         require(snapshot().desired.afw_mode==3 && snapshot().desired.luke_osr==2 &&

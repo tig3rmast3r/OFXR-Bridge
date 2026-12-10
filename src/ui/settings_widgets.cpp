@@ -482,7 +482,15 @@ constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full qu
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
 constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nModes:\n- Stereo only (1X FPS): fills the missing eye at native FPS (no FPS boost).\n- Stereo + 2X FPS: fills the missing eye and inserts an extra stereo frame to double FPS.\n\nGame (AER):     L | R | L | R\nStereo (1X):    L+gR | gL+R | L+gR | gL+R\nStereo+2X FPS:  L+gR | gL+gR | gL+R | gL+gR\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
+constexpr Help kHelpOfr{"AER Frame Gen",
+    "For alternate-eye games (Luke Ross, UEVR Alternating/AFR, Mutar mods). Generates the missing eye for full stereo.\n\n"
+    "Modes:\n"
+    "- Stereo only (1X FPS): builds the missing eye at native FPS.\n"
+    "- Stereo + 2X FPS: builds full stereo and doubles FPS.\n\n"
+    "Key mod settings:\n"
+    "- Luke Ross: set render mode to Legacy AER and turn off Camera rotation compensation.\n"
+    "- UEVR: set Rendering Method to Alternating / AFR (Synchronization: Very Late). Enable Ghosting Fix for Hybrid / DLSS-G (optional with OpticalFlow).\n"
+    "- Mutar mods: works out of the box (ignore any 'AER input not detected' notice)."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -1093,22 +1101,23 @@ bool framewarp(Panel& p) {
         notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
     ImGui::BeginDisabled(aer);
     int reconstruction=draft.afw_mode==0?0:osr?1:2;
-    if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod)) {
+    if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod,aer)) {
         if(reconstruction==0)draft.afw_mode=0;
         else {draft.luke_osr=reconstruction==1?2:0;if(draft.afw_mode==0)draft.afw_mode=3;}
         changed=true;
     }
-    changed|=toggle_row(p,"Frame Reconstruction only","Frame Reconstruction only",draft.afw_only,kHelpOnly,false,"Restart game");
+    changed|=toggle_row(p,"Frame Reconstruction only","Frame Reconstruction only",draft.afw_only,kHelpOnly,aer,"Restart game");
     if(state.connected && (state.runtime.pacing_mode==kIndependentPacingMode)!=draft.independent_pacing)
         notice(p,Tone::warn,"Restart the game to apply the selected delivery route.");
     if(state.connected && (state.runtime.pacing_mode==kAfwOnlyPacingMode)!=draft.afw_only)
         reason(p,"Frame Reconstruction only change saved. Restart the game to apply it.");
     if(draft.afw_mode!=0 && draft.luke_osr==2) {
         int quality=draft.luke_osr_lower_quality ? 1 : 0;
-        if(segmented(p,"OSR quality","OSR quality",quality,{{"Normal"},{"Faster"}},kHelpOsrQuality)) {
+        if(segmented(p,"OSR quality","OSR quality",quality,{{"Normal"},{"Faster"}},kHelpOsrQuality,aer)) {
             draft.luke_osr_lower_quality=quality!=0;changed=true;
         }
     }
+    ImGui::EndDisabled();
     reconstruction_setup(p,"Setup: Luke Ross",r.luke_detected,{
         "In the mod menu, set the render mode to Legacy AER.",
         "Turn off Camera rotation compensation where offered. With it on, turns in vehicles happen in steps."});
@@ -1126,22 +1135,23 @@ bool framewarp(Panel& p) {
         constexpr const char* afw_modes[]{"Alternate","Previous","Combined"};
         const char* summary=full_osr ? (draft.afw_mode==1 ? "Debug: other eye only" : "") : afw_modes[std::clamp(draft.afw_mode-1,0,2)];
         const bool was_open=draft.luke_advanced;
-        if(disclosure(p,"Advanced",summary,{},&draft.luke_advanced)) {
+        if(disclosure(p,"Advanced",summary,{},aer ? nullptr : &draft.luke_advanced)) {
+            ImGui::BeginDisabled(aer);
             if(full_osr) {
                 bool previous_frame=draft.afw_mode!=1;
-                if(toggle_row(p,"Use previous frame (debug only)","Use previous frame",previous_frame,kHelpPreviousFrame)) {
+                if(toggle_row(p,"Use previous frame (debug only)","Use previous frame",previous_frame,kHelpPreviousFrame,aer)) {
                     draft.afw_mode=previous_frame ? 3 : 1;changed=true;
                 }
                 if(draft.afw_mode==1)notice(p,Tone::warn,"Debugging view: the eye is rebuilt from the other eye alone. Turn this back on for normal play.");
             } else {
                 int selected=std::clamp(draft.afw_mode-1,0,2);
-                if(segmented(p,"Framewarp mode","Framewarp mode",selected,{{"Alternate"},{"Previous"},{"Combined"}},kHelpFramewarp)) {
+                if(segmented(p,"Framewarp mode","Framewarp mode",selected,{{"Alternate"},{"Previous"},{"Combined"}},kHelpFramewarp,aer)) {
                     draft.afw_mode=selected+1;changed=true;
                 }
             }
             if(draft.afw_mode==3 && !full_osr) {
                 int selected=draft.afw_shading_rate==4 ? 1 : 0;
-                if(segmented(p,"AFW shading rate","AFW shading rate",selected,{{"1x1"},{"2x2"}},kHelpShading)) {
+                if(segmented(p,"AFW shading rate","AFW shading rate",selected,{{"1x1"},{"2x2"}},kHelpShading,aer)) {
                     draft.afw_shading_rate=selected==1 ? 4 : 0;changed=true;
                 }
                 if(state.connected && state.runtime.afw_shading_rate>=0 &&
@@ -1151,12 +1161,13 @@ bool framewarp(Panel& p) {
                     reason(p,line);
                 }
             }
-            changed|=toggle_row(p,"Debug framewarp","Debug framewarp",draft.afw_debug,kHelpDebug);
+            changed|=toggle_row(p,"Debug framewarp","Debug framewarp",draft.afw_debug,kHelpDebug,aer);
             if(!full_osr) {
-                if(draft.advanced_mode)changed|=toggle_row(p,"Clear before framewarp","Clear before framewarp",draft.afw_clear_before_warping,{"Clear before framewarp","Clears the output before warping."});
+                if(draft.advanced_mode)changed|=toggle_row(p,"Clear before framewarp","Clear before framewarp",draft.afw_clear_before_warping,{"Clear before framewarp","Clears the output before warping."},aer);
                 changed|=slider(p,"Ignore motion","Ignore motion",draft.afw_ignore_motion_threshold,0,16,"%.2f",kHelpIgnore);
-                changed|=segmented(p,"Depth dilation","Depth dilation",draft.afw_depth_dilate_mode,{{"Off"},{"Horizontal"},{"Square"}},kHelpDilation);
+                changed|=segmented(p,"Depth dilation","Depth dilation",draft.afw_depth_dilate_mode,{{"Off"},{"Horizontal"},{"Square"}},kHelpDilation,aer);
             }
+            ImGui::EndDisabled();
             disclosure_end();
         }
         changed|=was_open!=draft.luke_advanced;
@@ -1168,7 +1179,6 @@ bool framewarp(Panel& p) {
             static_cast<unsigned long long>(state.runtime.afw_projection_frames));
         reason(p,line);
     }
-    ImGui::EndDisabled();
     // Ignore queued navigation activations as well as ordinary disabled input.
     if(aer)return false;
     p.ui.draft=draft;
