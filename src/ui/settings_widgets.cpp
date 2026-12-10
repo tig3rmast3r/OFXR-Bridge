@@ -1008,7 +1008,7 @@ bool generation(Panel& p) {
     }
     if(draft.advanced_mode && disclosure(p,"Advanced",draft.synthetic_camera ? "Pose interpolation on" : "Pose interpolation off")) {
         changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
-            {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR. Eliminates 1/2-1/4 FPS lateral head-movement stepping on SteamVR and reduces trailing-edge black bars during head turns."});
+            {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtimes such as StrandXR). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
         disclosure_end();
     }
     if(dlssg)dlssg_preset_details(p);
