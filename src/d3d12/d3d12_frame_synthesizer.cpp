@@ -1072,6 +1072,11 @@ struct D3D12FrameSynthesizer::Impl {
         // recorded FSR copy has retired.
         ComPtr<ID3D12Resource> hudless_source;
         std::array<NvidiaEyeResources, kMaxReprojectionViews> nvidia_eyes;
+        // One-shot registration fence value from create_nvidia_resources():
+        // waited on before this slot's first pack, then cleared. Subsequent
+        // frames already know this slot's OFA surfaces are idle because
+        // acquire_work_slot() retired slot.fence_value.
+        std::uint64_t nvidia_registration_fence_value{};
         D3D12NvidiaGpuTiming timing_metadata{};
         D3D12NvidiaGpuTiming cached_timing{};
         std::uint64_t fence_value{};
@@ -1259,6 +1264,7 @@ struct D3D12FrameSynthesizer::Impl {
     }
 
     ComPtr<ID3D12Fence> nvidia_fence;
+    std::array<ComPtr<ID3D12Fence>, kMaxReprojectionViews> nvidia_eye_fences;
     ComPtr<ID3D12QueryHeap> nvidia_timestamp_heap;
     // Maps GPU ticks onto QueryPerformanceCounter, sampled once when the
     // heap is created. Without it a timestamp is only a duration; with it
@@ -1338,6 +1344,8 @@ struct D3D12FrameSynthesizer::Impl {
     std::array<std::uint64_t, 2> last_fsr_context_fence_values{};
     std::uint64_t next_nvidia_fence_value{1};
     std::uint64_t last_nvidia_fence_value{};
+    std::array<std::uint64_t, kMaxReprojectionViews> next_nvidia_eye_fence_values{1, 1};
+    std::array<std::uint64_t, kMaxReprojectionViews> last_nvidia_eye_fence_values{};
     std::uint64_t fsr_eye_diagnostic_pair{};
     std::uint64_t fsr_hudless_diagnostic_pair{};
     std::uint64_t nvidia_timestamp_frequency{};
@@ -1397,6 +1405,14 @@ struct D3D12FrameSynthesizer::Impl {
             static_cast<void>(wait_for_fence(
                 nvidia_fence.Get(),
                 last_nvidia_fence_value));
+        }
+        for (UINT eye_index = 1; eye_index < kMaxReprojectionViews; ++eye_index) {
+            if (nvidia_eye_fences[eye_index] != nullptr &&
+                last_nvidia_eye_fence_values[eye_index] != 0) {
+                static_cast<void>(wait_for_fence(
+                    nvidia_eye_fences[eye_index].Get(),
+                    last_nvidia_eye_fence_values[eye_index]));
+            }
         }
         if (nvidia_api.nvOFUnregisterResourceD3D12 != nullptr) {
             for (WorkSlot& slot : work_slots) {
@@ -2151,6 +2167,19 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             return result;
         }
+        nvidia_eye_fences[0] = nvidia_fence;
+        for (UINT eye_index = 1;
+             eye_index < image_description.DepthOrArraySize &&
+             eye_index < kMaxReprojectionViews;
+             ++eye_index) {
+            result = device->CreateFence(
+                0,
+                D3D12_FENCE_FLAG_NONE,
+                IID_PPV_ARGS(nvidia_eye_fences[eye_index].GetAddressOf()));
+            if (FAILED(result)) {
+                return result;
+            }
+        }
 
         flow_width =
             (packed_width + kNvidiaFlowBlockSize - 1U) /
@@ -2337,6 +2366,9 @@ struct D3D12FrameSynthesizer::Impl {
                     }
                 }
             }
+        }
+        for (WorkSlot& slot : work_slots) {
+            slot.nvidia_registration_fence_value = last_nvidia_fence_value;
         }
         return S_OK;
     }
@@ -7977,10 +8009,18 @@ struct D3D12FrameSynthesizer::Impl {
             synthesis_enabled = false;
             return result;
         }
-        result = queue->Wait(nvidia_fence.Get(), last_nvidia_fence_value);
-        if (FAILED(result)) {
-            synthesis_enabled = false;
-            return result;
+        // Each WorkSlot owns its own registered OFA input/flow/cost buffers and
+        // acquire_work_slot() already retired slot.fence_value before reuse, so
+        // packing this slot does not need to wait on a different slot's in-flight
+        // OFA work. Wait only once for initial resource registration.
+        if (slot.nvidia_registration_fence_value != 0) {
+            result = queue->Wait(
+                nvidia_fence.Get(), slot.nvidia_registration_fence_value);
+            if (FAILED(result)) {
+                synthesis_enabled = false;
+                return result;
+            }
+            slot.nvidia_registration_fence_value = 0;
         }
 
         ID3D12CommandList* pack_lists[] = {slot.command_list.Get()};
@@ -8024,6 +8064,9 @@ struct D3D12FrameSynthesizer::Impl {
             }
         }
 
+        const bool split_eye_fences = !nvidia_gpu_timing_enabled &&
+            image_description.DepthOrArraySize > 1;
+        std::array<std::uint64_t, kMaxReprojectionViews> eye_fence_values{};
         std::uint64_t preceding_eye_value = 0;
         std::uint64_t eye0_fence_value = 0;
         for (UINT eye_index = 0;
@@ -8034,7 +8077,10 @@ struct D3D12FrameSynthesizer::Impl {
             input_fence_points[0].fence = fence.Get();
             input_fence_points[0].value = pack_ready_value;
             UINT input_fence_count = 1;
-            if (preceding_eye_value != 0) {
+            // Only serialize Eye 1 behind Eye 0 when per-eye GPU timing markers
+            // are enabled; normal gameplay uses per-eye completion fences so
+            // Eye 1 can start without a cross-queue fence stall on Eye 0.
+            if (!split_eye_fences && preceding_eye_value != 0) {
                 input_fence_points[input_fence_count].fence =
                     nvidia_fence.Get();
                 input_fence_points[input_fence_count].value =
@@ -8049,9 +8095,24 @@ struct D3D12FrameSynthesizer::Impl {
             input.numFencePoints = input_fence_count;
             input.fencePoint = input_fence_points.data();
 
+            const bool use_eye_fence = split_eye_fences && eye_index > 0 &&
+                nvidia_eye_fences[eye_index] != nullptr;
+            ID3D12Fence* const eye_fence = use_eye_fence
+                ? nvidia_eye_fences[eye_index].Get()
+                : nvidia_fence.Get();
+            const std::uint64_t signal_value = use_eye_fence
+                ? next_nvidia_eye_fence_values[eye_index]
+                : next_nvidia_fence_value;
+            if (signal_value == 0 ||
+                signal_value >= std::numeric_limits<std::uint64_t>::max()) {
+                synthesis_enabled = false;
+                untracked_source = std::move(*newly_acquired);
+                return E_FAIL;
+            }
+
             NV_OF_FENCE_POINT output_fence_point{};
-            output_fence_point.fence = nvidia_fence.Get();
-            output_fence_point.value = next_nvidia_fence_value;
+            output_fence_point.fence = eye_fence;
+            output_fence_point.value = signal_value;
             NV_OF_EXECUTE_OUTPUT_PARAMS_D3D12 output{};
             output.outputBuffer = eye.flow_handle;
             output.outputCostBuffer = eye.cost_handle;
@@ -8069,30 +8130,53 @@ struct D3D12FrameSynthesizer::Impl {
                 untracked_source = std::move(*newly_acquired);
                 return result;
             }
-            preceding_eye_value = next_nvidia_fence_value;
-            if (eye_index == 0) {
-                eye0_fence_value = next_nvidia_fence_value;
-                if (nvidia_gpu_timing_enabled) {
-                    result = queue->Wait(
-                        nvidia_fence.Get(), eye0_fence_value);
-                    if (FAILED(result)) {
-                        synthesis_enabled = false;
-                        untracked_source = std::move(*newly_acquired);
-                        return result;
+            eye_fence_values[eye_index] = signal_value;
+            if (use_eye_fence) {
+                last_nvidia_eye_fence_values[eye_index] = signal_value;
+                ++next_nvidia_eye_fence_values[eye_index];
+            } else {
+                preceding_eye_value = signal_value;
+                if (eye_index == 0) {
+                    eye0_fence_value = signal_value;
+                    if (nvidia_gpu_timing_enabled) {
+                        result = queue->Wait(
+                            nvidia_fence.Get(), eye0_fence_value);
+                        if (FAILED(result)) {
+                            synthesis_enabled = false;
+                            untracked_source = std::move(*newly_acquired);
+                            return result;
+                        }
+                        ID3D12CommandList* timing_lists[] = {
+                            slot.timing_marker_command_list.Get()};
+                        queue->ExecuteCommandLists(1, timing_lists);
                     }
-                    ID3D12CommandList* timing_lists[] = {
-                        slot.timing_marker_command_list.Get()};
-                    queue->ExecuteCommandLists(1, timing_lists);
+                }
+                last_nvidia_fence_value = signal_value;
+                ++next_nvidia_fence_value;
+            }
+        }
+        if (split_eye_fences) {
+            for (UINT eye_index = 0;
+                 eye_index < image_description.DepthOrArraySize;
+                 ++eye_index) {
+                ID3D12Fence* const wait_fence =
+                    (eye_index > 0 && nvidia_eye_fences[eye_index] != nullptr)
+                        ? nvidia_eye_fences[eye_index].Get()
+                        : nvidia_fence.Get();
+                result = queue->Wait(wait_fence, eye_fence_values[eye_index]);
+                if (FAILED(result)) {
+                    synthesis_enabled = false;
+                    untracked_source = std::move(*newly_acquired);
+                    return result;
                 }
             }
-            last_nvidia_fence_value = next_nvidia_fence_value;
-            ++next_nvidia_fence_value;
-        }
-        result = queue->Wait(nvidia_fence.Get(), last_nvidia_fence_value);
-        if (FAILED(result)) {
-            synthesis_enabled = false;
-            untracked_source = std::move(*newly_acquired);
-            return result;
+        } else {
+            result = queue->Wait(nvidia_fence.Get(), last_nvidia_fence_value);
+            if (FAILED(result)) {
+                synthesis_enabled = false;
+                untracked_source = std::move(*newly_acquired);
+                return result;
+            }
         }
         ID3D12CommandList* synthesis_lists[] = {
             slot.synthesis_command_list.Get()};
@@ -9138,6 +9222,18 @@ struct D3D12FrameSynthesizer::Impl {
             if (FAILED(result)) {
                 synthesis_enabled = false;
                 return result;
+            }
+            for (UINT eye_index = 1; eye_index < kMaxReprojectionViews; ++eye_index) {
+                if (nvidia_eye_fences[eye_index] != nullptr &&
+                    last_nvidia_eye_fence_values[eye_index] != 0) {
+                    result = wait_for_fence(
+                        nvidia_eye_fences[eye_index].Get(),
+                        last_nvidia_eye_fence_values[eye_index]);
+                    if (FAILED(result)) {
+                        synthesis_enabled = false;
+                        return result;
+                    }
+                }
             }
         }
         result = history->wait_for_idle();
