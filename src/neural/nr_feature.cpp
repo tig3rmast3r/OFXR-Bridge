@@ -136,6 +136,15 @@ struct NrRuntime
     const char* reason = "";
 };
 
+struct NrRetirementToken;
+
+struct NrEvaluateParamSlot
+{
+    NVSDK_NGX_Parameter* params = nullptr;
+    ID3D12GraphicsCommandList* lastList = nullptr;
+    std::shared_ptr<NrRetirementToken> retirement;
+};
+
 // One independent model feature and scratch set per source DLSS handle. The signed feature keeps
 // temporal history in its handle, so sharing one of these between two VR eyes makes every evaluate
 // reproject the other eye's previous image.
@@ -146,11 +155,12 @@ struct NrModelFeature
     // Creation state stays owned by the feature for its complete lifetime.
     NVSDK_NGX_Parameter* params = nullptr;
 
-    // NGX evaluate parameters are mutable call state. Per-handle ownership fixed cross-eye
-    // mutation, but still reused one table while several command lists from the same eye were in
-    // flight. Command-list identity alone is NOT a retirement proof (Reset can use another
-    // allocator). Reuse is protected by the source handle's exact submission receipt and fence.
-    std::unordered_map<ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*> evaluateParams;
+    // NGX evaluate parameters are mutable call state. Pool them by exact
+    // submission retirement token rather than keying forever by raw command-list
+    // pointers (engines like UE5 recycle/reallocate RHI command lists thousands
+    // of times per session). Post-tonemap paths without a retirement token reuse
+    // their fixed per-slot command-list identity.
+    std::vector<NrEvaluateParamSlot> evaluateParams;
 
     ID3D12Resource* output = nullptr;
     bool reset = true;
@@ -545,20 +555,22 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
     // The 100ms limit is a safety watchdog, not an added delay. A failed watchdog latches NR
     // unavailable instead of repeatedly alternating unprocessed/processed frames.
     observation.waited = true;
-    HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    struct ReusableWaitEvent
+    {
+        HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~ReusableWaitEvent() { if (handle != nullptr) CloseHandle(handle); }
+    };
+    thread_local ReusableWaitEvent waitEvent;
+    HANDLE eventHandle = waitEvent.handle;
     if (eventHandle != nullptr)
     {
+        ResetEvent(eventHandle);
         const HRESULT setResult = fence->SetEventOnCompletion(fenceValue, eventHandle);
         if (SUCCEEDED(setResult))
         {
             const DWORD waitResult = WaitForSingleObject(eventHandle, 100);
-            CloseHandle(eventHandle);
             if (waitResult == WAIT_OBJECT_0 && DlssNr::NrFenceRetired(fence->GetCompletedValue(), fenceValue))
                 return observation.admitted = true;
-        }
-        else
-        {
-            CloseHandle(eventHandle);
         }
     }
 
@@ -756,9 +768,30 @@ NVSDK_NGX_Parameter* EvaluateParamsForCommandList(
     if (commandList == nullptr || device == nullptr)
         return nullptr;
 
-    const auto found = nr.evaluateParams.find(commandList);
-    if (found != nr.evaluateParams.end())
-        return found->second;
+    const auto currentToken = CurrentRetirement();
+    if (currentToken != nullptr)
+    {
+        for (auto& slot : nr.evaluateParams)
+        {
+            if (slot.params == nullptr) continue;
+            if (slot.retirement == currentToken)
+                return slot.params;
+            if (TokenRetired(slot.retirement))
+            {
+                slot.lastList = commandList;
+                slot.retirement = currentToken;
+                return slot.params;
+            }
+        }
+    }
+    else
+    {
+        for (auto& slot : nr.evaluateParams)
+        {
+            if (slot.params != nullptr && slot.lastList == commandList)
+                return slot.params;
+        }
+    }
 
     if (!NrNgxCore::IsDx12Inited() && !NrNgxCore::InitDx12(device))
     {
@@ -789,9 +822,9 @@ NVSDK_NGX_Parameter* EvaluateParamsForCommandList(
         return nullptr;
     }
 
-    nr.evaluateParams.emplace(commandList, params);
-    LOG_INFO("OFXR-BRIDGE V449 DLSS-NR acquired params {:X} for command list {:X}",
-             (size_t) params, (size_t) commandList);
+    nr.evaluateParams.push_back({ params, commandList, currentToken });
+    LOG_INFO("OFXR-BRIDGE V449 DLSS-NR acquired params {:X} for command list {:X} (pool {})",
+             (size_t) params, (size_t) commandList, nr.evaluateParams.size());
     return params;
 }
 
@@ -889,10 +922,14 @@ void ParkNrParams(NVSDK_NGX_Parameter*& params)
 
 void ParkNrEvaluateParams(NrModelFeature& nr)
 {
-    for (auto& [unusedCommandList, params] : nr.evaluateParams)
+    for (auto& slot : nr.evaluateParams)
     {
-        (void) unusedCommandList;
-        ParkNrParams(params);
+        if (slot.params == nullptr) continue;
+        NrRetired r;
+        r.params = slot.params;
+        r.retirement = slot.retirement ? std::move(slot.retirement) : CurrentRetirement();
+        slot.params = nullptr;
+        g_nrRetired.push_back(std::move(r));
     }
     nr.evaluateParams.clear();
 }
@@ -2169,7 +2206,6 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             ParkNrResource(nr.colorCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.hdrCopy);
-            ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
             ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
@@ -4328,11 +4364,10 @@ void Shutdown()
 
         if (NrNgxCore::D3D12_DestroyParameters() != nullptr)
         {
-            for (auto& [unusedCommandList, params] : nr.evaluateParams)
+            for (auto& slot : nr.evaluateParams)
             {
-                (void) unusedCommandList;
-                if (params != nullptr)
-                    NrNgxCore::D3D12_DestroyParameters()(params);
+                if (slot.params != nullptr)
+                    NrNgxCore::D3D12_DestroyParameters()(slot.params);
             }
         }
 
