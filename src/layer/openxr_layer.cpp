@@ -8764,10 +8764,15 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         return independent_gpu_jobs(state)+state.independent_source_reservations;
     };
     const auto before=work();
+    bool gpu_budget_blocked=false;
     const auto available=[&] {
+        gpu_budget_blocked=false;
         if(!state.menu_enabled)return true;
         if(!xrfg::independent_source_budget_available(state.independent_sources.size()+state.independent_source_reservations,state.synthesis_busy,
-            state.independent_completions.size(),state.independent_completion_busy))return false;
+            state.independent_completions.size(),state.independent_completion_busy)) {
+            gpu_budget_blocked=true;
+            return false;
+        }
         if(!state.independent_pacing || !state.private_runtime)return true;
         const auto delivery=state.private_runtime->independent_load();
         // The GPU bound above and ready-output bound are separate stages.
@@ -8783,8 +8788,11 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         return xrfg::independent_delivery_budget_available(0,state.independent_outputs.size(),
             delivery.pending,divisor,budget_cushion,delivery.period);
     };
+    std::int64_t delivery_wait_ns=0;
     bool generation_needed=true;
     while(!available() && !state.presenter_stop_requested && XR_SUCCEEDED(state.presenter_failure)) {
+        const bool delivery_only_wait=!gpu_budget_blocked;
+        const auto wait_step_start=delivery_only_wait ? xrfg::interface_clock_ns() : 0LL;
         // The control revision is applied at the next frame boundary. Poll
         // only while full so switching FG off can release this admission even
         // if an outstanding vendor job has stopped making progress.
@@ -8795,6 +8803,9 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
         // GPU/upper progress notifies this condition. Native retirement has a
         // separate mutex; bounded polling also observes it without lock inversion.
         state.presenter_condition.wait_for(lock,std::chrono::milliseconds(state.private_runtime?1:5));
+        if(delivery_only_wait) {
+            delivery_wait_ns+=std::max<std::int64_t>(0,xrfg::interface_clock_ns()-wait_step_start);
+        }
     }
     const auto result=!generation_needed || !state.menu_enabled || state.presenter_demoting?XR_SUCCESS:
         state.presenter_stop_requested?XR_ERROR_SESSION_NOT_RUNNING:state.presenter_failure;
@@ -8804,8 +8815,10 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
     lock.unlock();
     // Retained in the compact F9 sidecar; no GPU readback or additional fence.
     const auto waited_ns = std::max<std::int64_t>(0,xrfg::interface_clock_ns()-entered);
-    if (state.auto_multiplier_active.load(std::memory_order_relaxed))
-        state.auto_frame_pacing_wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
+    // Only count delivery-cap pacing waits as Auto Multiplier headroom; GPU-budget
+    // backpressure waits mean the GPU is overloaded, not waiting on refresh cap.
+    if (delivery_wait_ns > 0 && state.auto_multiplier_active.load(std::memory_order_relaxed))
+        state.auto_frame_pacing_wait_ns.fetch_add(delivery_wait_ns, std::memory_order_relaxed);
     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
         110010,source,(std::uint64_t(before)<<32)|after,waited_ns);
     return result;
