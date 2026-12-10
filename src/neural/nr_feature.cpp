@@ -34,6 +34,7 @@
 
 
 
+#include <deque>
 #include <mutex>
 #include <algorithm>
 #include <atomic>
@@ -393,9 +394,24 @@ struct NrRetirementToken
     unsigned long long fenceValue = 0;
 };
 
+struct NrSubmittedFlight
+{
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    unsigned long long fenceValue = 0;
+    bool mustRetire = false;
+    std::shared_ptr<NrRetirementToken> retirement;
+};
+
 struct NrHandleFlight
 {
+    // Allow up to 2 submitted evaluations in flight per handle (matching Post-tonemap's
+    // multi-slot command ring) so frame N+1 can record without blocking the CPU on frame N's
+    // GPU completion. Feature creation recordings still set mustRetire so creation finishes
+    // on the GPU before the first evaluation.
+    static constexpr std::size_t kMaxInFlightEvaluations = 2;
+
     bool awaitingSubmission = false;
+    bool recordingRequiresRetire = false;
     ID3D12GraphicsCommandList* recordedList = nullptr;
     unsigned long long recording = 0;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -403,6 +419,7 @@ struct NrHandleFlight
     // A retired feature/capture keeps this exact recording's completion even
     // when its native SR handle is destroyed or a later recording replaces it.
     std::shared_ptr<NrRetirementToken> retirement;
+    std::deque<NrSubmittedFlight> submitted;
 };
 
 struct NrQueueFence
@@ -420,7 +437,8 @@ std::unordered_map<ID3D12CommandQueue*, NrQueueFence> g_nrQueueFences;
 std::atomic<unsigned long long> g_nrRetirementSkips { 0 };
 std::atomic<bool> g_nrRetirementSignalFailed { false };
 
-void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* commandList)
+void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* commandList,
+                    bool requireImmediateRetire = false)
 {
     // OFXR-BRIDGE ingress observes actual native queue submissions in every lane.
     if (commandList == nullptr)
@@ -430,8 +448,13 @@ void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* comm
     NrHandleFlight& flight = g_nrFlights[sourceHandleId];
     // Feature creation and codec dispatch belong to one exact recording. The
     // second marker must not replace the first token and strand retired state.
-    if(flight.awaitingSubmission&&flight.recordedList==commandList)return;
+    if(flight.awaitingSubmission&&flight.recordedList==commandList)
+    {
+        flight.recordingRequiresRetire = flight.recordingRequiresRetire || requireImmediateRetire;
+        return;
+    }
     flight.awaitingSubmission = true;
+    flight.recordingRequiresRetire = requireImmediateRetire;
     flight.recordedList = commandList;
     flight.retirement = std::make_shared<NrRetirementToken>();
     flight.recording = g_nrSubmissionLedger.Record(sourceHandleId, commandList,flight.retirement).recording;
@@ -509,11 +532,41 @@ struct NrRetirementObservation
     }
 };
 
+bool PruneRetiredSubmittedFlightsLocked(NrHandleFlight& flight, bool& deviceRemoved)
+{
+    bool pruned = false;
+    while (!flight.submitted.empty())
+    {
+        const auto& front = flight.submitted.front();
+        if (front.fence == nullptr || front.fenceValue == 0)
+        {
+            flight.submitted.pop_front();
+            pruned = true;
+            continue;
+        }
+        const auto completed = front.fence->GetCompletedValue();
+        if (completed == UINT64_MAX)
+        {
+            deviceRemoved = true;
+            return pruned;
+        }
+        if (DlssNr::NrFenceRetired(completed, front.fenceValue))
+        {
+            flight.submitted.pop_front();
+            pruned = true;
+            continue;
+        }
+        break;
+    }
+    return pruned;
+}
+
 bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
 {
     NrRetirementObservation observation(sourceHandleId);
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     unsigned long long fenceValue = 0;
+    bool deviceRemoved = false;
 
     {
         std::lock_guard<std::mutex> lock(g_nrFlightMutex);
@@ -521,7 +574,8 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
         if (found == g_nrFlights.end())
             return observation.admitted = true;
 
-        if (found->second.awaitingSubmission)
+        auto& flight = found->second;
+        if (flight.awaitingSubmission)
         {
             observation.pending = true;
             // A second observation can arrive while feature initialization or
@@ -535,8 +589,40 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
             return false;
         }
 
-        fence = found->second.fence;
-        fenceValue = found->second.fenceValue;
+        PruneRetiredSubmittedFlightsLocked(flight, deviceRemoved);
+        if (!deviceRemoved && !flight.submitted.empty())
+        {
+            // Feature creation recordings (mustRetire) must finish on the GPU before
+            // the first evaluation uses the new vendor feature.
+            const NrSubmittedFlight* target = nullptr;
+            for (auto it = flight.submitted.rbegin(); it != flight.submitted.rend(); ++it)
+            {
+                if (it->mustRetire)
+                {
+                    target = &(*it);
+                    break;
+                }
+            }
+            // Normal evaluations allow up to kMaxInFlightEvaluations = 2 submitted
+            // frames per handle (using pooled NGX parameters and the codec constant ring).
+            // Only retire the oldest in-flight evaluation once the ring is full.
+            if (target == nullptr && flight.submitted.size() >= NrHandleFlight::kMaxInFlightEvaluations)
+            {
+                target = &flight.submitted.front();
+            }
+            if (target != nullptr)
+            {
+                fence = target->fence;
+                fenceValue = target->fenceValue;
+            }
+        }
+    }
+
+    if (deviceRemoved)
+    {
+        g_runtime.failed = true;
+        g_runtime.reason = "NR device was removed while retiring its previous evaluation";
+        return false;
     }
 
     const auto completed = fence == nullptr ? 0 : fence->GetCompletedValue();
@@ -550,10 +636,9 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
     if (fence == nullptr || fenceValue == 0 || DlssNr::NrFenceRetired(completed, fenceValue))
         return observation.admitted = true;
 
-    // Same-eye evaluates are normally about two game frames apart, so the fence is already complete.
-    // Retire the real evaluation before reusing it: bypass/resume was visibly toggling NR.
-    // The 100ms limit is a safety watchdog, not an added delay. A failed watchdog latches NR
-    // unavailable instead of repeatedly alternating unprocessed/processed frames.
+    // Retire the blocking flight before admitting another evaluation: bypass/resume was visibly
+    // toggling NR. The 100ms limit is a safety watchdog, not an added delay. A failed watchdog
+    // latches NR unavailable instead of repeatedly alternating unprocessed/processed frames.
     observation.waited = true;
     struct ReusableWaitEvent
     {
@@ -570,7 +655,16 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
         {
             const DWORD waitResult = WaitForSingleObject(eventHandle, 100);
             if (waitResult == WAIT_OBJECT_0 && DlssNr::NrFenceRetired(fence->GetCompletedValue(), fenceValue))
+            {
+                std::lock_guard<std::mutex> lock(g_nrFlightMutex);
+                const auto found = g_nrFlights.find(sourceHandleId);
+                if (found != g_nrFlights.end())
+                {
+                    bool removedAfterWait = false;
+                    PruneRetiredSubmittedFlightsLocked(found->second, removedAfterWait);
+                }
                 return observation.admitted = true;
+            }
         }
     }
 
@@ -1563,7 +1657,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     g_runtime.setContract(second.params, workWidth, workHeight, workWidth, workHeight,
                           createFlags, hdr ? 1 : 0, 0);
     SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0, second.builtGlobalTone);
-    MarkNrRecorded(sourceHandleId, submissionList);
+    MarkNrRecorded(sourceHandleId, submissionList, /*requireImmediateRetire=*/true);
     second.feature = g_runtime.create(snippet->wstring().c_str(), NrApplicationDataPath().c_str(),
         device, cmdList, second.params, workWidth, workHeight,
         (int)second.builtPreset, second.builtIntensity,
@@ -1869,11 +1963,24 @@ void CompleteCommandListSubmission(ID3D12CommandQueue* queue,
         found->second.recordedList = nullptr;
         found->second.fence = queueFence.fence;
         found->second.fenceValue = fenceValue;
+        const bool mustRetire = found->second.recordingRequiresRetire;
+        found->second.recordingRequiresRetire = false;
         if (found->second.retirement)
         {
             found->second.retirement->awaitingSubmission = false;
             found->second.retirement->fence = queueFence.fence;
             found->second.retirement->fenceValue = fenceValue;
+        }
+        found->second.submitted.push_back(NrSubmittedFlight{
+            queueFence.fence, fenceValue, mustRetire, found->second.retirement
+        });
+        while (found->second.submitted.size() > NrHandleFlight::kMaxInFlightEvaluations + 2)
+        {
+            const auto& front = found->second.submitted.front();
+            if (front.fence && front.fenceValue != 0 &&
+                !DlssNr::NrFenceRetired(front.fence->GetCompletedValue(), front.fenceValue))
+                break;
+            found->second.submitted.pop_front();
         }
         if (NrFlightTrace::RecordingEnabled()) {
             wchar_t label[220] {};
@@ -2278,7 +2385,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
                               isHdrBuffer ? 1 : 0, uiCorrection);
         SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
-        MarkNrRecorded(sourceHandleId, submissionList.Get());
+        MarkNrRecorded(sourceHandleId, submissionList.Get(), /*requireImmediateRetire=*/true);
         nr.feature = g_runtime.create(
             snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
             cmdList, nr.params, workWidth, workHeight,
@@ -3059,7 +3166,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
                               isHdrBuffer ? 1 : 0, uiCorrection);
         SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
-        MarkNrRecorded(sourceHandleId, submissionList.Get());
+        MarkNrRecorded(sourceHandleId, submissionList.Get(), /*requireImmediateRetire=*/true);
         nr.feature = g_runtime.create(
             snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
             cmdList, nr.params, workWidth, workHeight,
@@ -4322,6 +4429,11 @@ void Shutdown()
         {
             (void) handle;
             pending.push_back(flight.retirement);
+            for (const auto& entry : flight.submitted)
+            {
+                if (entry.retirement)
+                    pending.push_back(entry.retirement);
+            }
         }
     }
     if (!std::all_of(pending.begin(), pending.end(), TokenRetired) ||
