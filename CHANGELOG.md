@@ -115,18 +115,18 @@
 - [fix] Fixed DLSS-G with ReShade in Microsoft Flight Simulator 2024 and made Neural Rendering more reliable when ReShade is active.
 - [fix] Fixed cases where 3X or 4X frame generation would not activate on VDXR.
 
-## V 0.5.0 (Unreleased)
+## V 0.5.0 (2026/12/10)
 
-- [new] Built-in **Foveated rendering** with Fixed and Dynamic (eye-tracked) **Foveated DLSS** across DirectX 12, DirectX 11, Vulkan, and OptiScaler (including Ray Reconstruction), **Foveated Neural Rendering** (cutting DLSS 5 GPU cost by ~65–75%), and **Foveated Hybrid / OSR**—usable even with frame generation off.
+- [new] Built-in Fixed and eye-tracked **Foveated rendering** with **Foveated DLSS** and **Foveated Neural Rendering** (cutting DLSS 5 GPU cost by ~65–75%)—usable with any frame generator or with frame generation off.
 - [new] **DLSS 5 Neural Rendering now works in non-DLSS OpenXR games** via the new default **Post-tonemap** stage, with VR-ready **Side by side / Wipe** compare, optional custom Pass 2 settings for `2x NR`, and **HDR exposure** controls.
 - [new] **Auto** adaptive frame-generation multiplier for Independent pacing.
 - [new] **Pacing Priority** (**Low Latency** or **Smooth CPU**) to reduce CPU stutters in multi-threaded games such as MSFS 2024.
 - [new] **HUD fix** strength and edge margin controls for sharper cockpit and daylight HUDs (such as Star Citizen and DCS).
 - [new] **Stock REFramework AFR** full OSR reconstruction support.
-- [new] **Confine mouse to game window** option under Overlay to prevent accidental desktop clicks.
+- [new] **Fovea-only DLSS support in Hybrid** for Quad-View / foveated-inset DLSS setups, seamlessly falling back to OpticalFlow around the edges.
+- [new] **Mouse lock to game window** automatically keeps the cursor inside the game while using the F10 menu, with an optional toggle under **Overlay** for gameplay as well.
 - [new] 10-bit and 16-bit HDR OpenXR swapchain support, plus restored 32-bit OpenXR and Vulkan layer support.
-- [changed] **Hybrid** is now the recommended default frame generator (with automatic OpticalFlow fallback and an orange fallback overlay indicator), and OpticalFlow defaults to **FidelityFX** at **25%** flow resolution.
-- [changed] Clearer **AER Frame Gen** modes (**Stereo only (1X FPS)** and **Stereo + 2X FPS**), active multiplier and per-eye OpenXR resolution shown in the overlay, and `status.json` export enabled by default.
-- [changed] Added UEVR setup warnings in the overlay and tray when UEVR settings need adjustment.
+- [changed] **Hybrid** is now the recommended default frame generator (with automatic OpticalFlow fallback and an orange fallback overlay indicator), OpticalFlow defaults to **FidelityFX** at **25%** flow resolution, and `status.json` export is enabled by default.
+- [changed] Clearer **AER Frame Gen** modes (**Stereo only (1X FPS)** and **Stereo + 2X FPS**), active multiplier and per-eye OpenXR resolution shown in the overlay, and UEVR setup warnings in the overlay and tray.
 - [changed] Lower VRAM usage across D3D12, D3D11, Vulkan, OSR, Neural Rendering, and Foveated rendering, with automatic memory release when features are disabled.
-- [fix] Numerous stability, pacing, D3D11/Vulkan, UEVR, Luke Ross, and Neural Rendering fixes (late GPU fence recovery, SteamVR/OpenComposite startup, canted-lens alignment, and INI persistence).
+- [fix] Numerous stability, pacing, D3D11/Vulkan, UEVR, Luke Ross, and Neural Rendering fixes (late GPU fence recovery, SteamVR/OpenComposite startup, canted-lens alignment, per-eye guide tracking, and INI persistence).

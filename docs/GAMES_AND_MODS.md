@@ -158,6 +158,9 @@ For REFramework games running in **stereo**, use ordinary OFXR frame generation.
 Stock REFramework games running in **AFR** also support **OSR** reconstruction
 with DLSS enabled.
 
+For **Resident Evil 9 (RE9)**, use the builds from
+[djules75/REFramework](https://github.com/djules75/REFramework/releases).
+
 For MUTAR's **AER** modes, turn off the mod's interpolation, warp and other AER
 reconstruction fixes so that it supplies plain AER. Then enable **AER framegen**
 under **Frame generation** in OFXR and choose your generator. Aim to reach the headset's
