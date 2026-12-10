@@ -1044,6 +1044,7 @@ struct D3D12FrameSynthesizer::Impl {
         // Each eye's depth rectangle, read at t11: four floats an eye.
         ComPtr<ID3D12Resource> depth_regions;
         float* depth_regions_mapped{};
+        bool has_splat_descriptors{};
         std::array<std::array<float, 4>, kMaxReprojectionViews> fovea_uv_bounds{};
         std::array<bool, kMaxReprojectionViews> fovea_uv_valid{};
         std::array<int, kMaxReprojectionViews> fovea_physical_eye{};
@@ -4136,9 +4137,9 @@ struct D3D12FrameSynthesizer::Impl {
         resource.Reset();
     }
 
-    void release_depth_splat_if_disabled() noexcept {
+    void release_depth_splat_if_disabled(bool enabled) noexcept {
         drain_retired_splat_resources();
-        if (depth_search_requested()) return;
+        if (enabled) return;
         if (depth_splat) {
             retire_splat_resource(depth_splat);
             depth_splat_width = depth_splat_height = depth_splat_slices = 0;
@@ -4151,13 +4152,48 @@ struct D3D12FrameSynthesizer::Impl {
         }
     }
 
+    // Overwrite stale depth_splat (t9/u0) and graze_mask (t14/u1) descriptors
+    // in an idle WorkSlot's shader-visible heap whenever depth splat is skipped
+    // or disabled, so no draw binds descriptors referencing retired resources.
+    void clear_depth_splat_descriptors(WorkSlot& slot) noexcept {
+        if (!slot.has_splat_descriptors || !slot.descriptor_heap) return;
+        const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start =
+            slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC null_array{};
+        null_array.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        null_array.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        null_array.Texture2DArray.MipLevels = 1;
+        null_array.Texture2DArray.ArraySize = 1;
+        for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
+            null_array.Format = DXGI_FORMAT_R32_UINT;
+            device->CreateShaderResourceView(nullptr, &null_array,
+                offset_cpu_handle(cpu_start, eye * kDescriptorBlockSize + 9U, descriptor_increment));
+            null_array.Format = DXGI_FORMAT_R8_UINT;
+            device->CreateShaderResourceView(nullptr, &null_array,
+                offset_cpu_handle(cpu_start, eye * kDescriptorBlockSize + 14U, descriptor_increment));
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC null_splat{};
+        null_splat.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        null_splat.Texture2DArray.ArraySize = 1;
+        for (UINT index = 0; index < kMaxReprojectionViews * kUavDescriptorCount; ++index) {
+            null_splat.Format = (index % kUavDescriptorCount) == 1U
+                ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R32_UINT;
+            device->CreateUnorderedAccessView(nullptr, nullptr, &null_splat,
+                offset_cpu_handle(cpu_start, kSplatDescriptorBase + index, descriptor_increment));
+        }
+        slot.has_splat_descriptors = false;
+    }
+
     [[nodiscard]] std::array<UINT, kMaxReprojectionViews> record_depth_splat(
         WorkSlot& slot, ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
         const SynthesisParameters& draw_parameters,
         std::span<const D3D12ReprojectionView> target_views) noexcept {
         drain_retired_splat_resources();
         std::array<UINT, kMaxReprojectionViews> flags{};
-        if (!depth_splat_clear_pipeline || !depth_splat_build_pipeline) return flags;
+        if (!depth_splat_clear_pipeline || !depth_splat_build_pipeline) {
+            clear_depth_splat_descriptors(slot);
+            return flags;
+        }
         struct EyeSplat {
             SynthesisParameters parameters{};
             UINT columns{}, rows{}, first_slice{}, slices{};
@@ -4227,7 +4263,10 @@ struct D3D12FrameSynthesizer::Impl {
             height = std::max(height, std::max(splat.rows, splat.inset_rows));
             built[eye] = true;
         }
-        if (slice_count == 0) return flags;
+        if (slice_count == 0) {
+            clear_depth_splat_descriptors(slot);
+            return flags;
+        }
         if (!depth_splat || depth_splat_width < width ||
             depth_splat_height < height || depth_splat_slices != slice_count) {
             const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
@@ -4243,6 +4282,7 @@ struct D3D12FrameSynthesizer::Impl {
             ComPtr<ID3D12Resource> splat;
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(splat.GetAddressOf())))) {
+                clear_depth_splat_descriptors(slot);
                 return flags;
             }
             splat->SetName(L"OFXR Depth Splat");
@@ -4268,6 +4308,7 @@ struct D3D12FrameSynthesizer::Impl {
             ComPtr<ID3D12Resource> mask;
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(mask.GetAddressOf())))) {
+                clear_depth_splat_descriptors(slot);
                 return flags;
             }
             mask->SetName(L"OFXR Graze Mask");
@@ -4320,6 +4361,7 @@ struct D3D12FrameSynthesizer::Impl {
                 offset_cpu_handle(cpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount + 1U,
                     descriptor_increment));
         }
+        slot.has_splat_descriptors = true;
 
         dred_marker(list, "OFXR depth splat begin");
         std::array<D3D12_RESOURCE_BARRIER, 2> to_uav{};
@@ -6553,10 +6595,14 @@ struct D3D12FrameSynthesizer::Impl {
             if (guides) guide_motion_barriers(list, *guides, to_read);
         };
         motion_barriers(synthesis, true);
-        // Hybrid's depth search: the guides' depth readable, the splat built.
-        release_depth_splat_if_disabled();
-        const bool depth_search = guides && depth_search_requested();
-        if (depth_search) guide_depth_barriers(synthesis, *guides, true);
+        // Hybrid's depth search: keep guide depth in shader-read state whenever
+        // guides are bound (no-depth-search shaders still read GameDepth), and
+        // clear any stale splat/graze descriptors on this idle slot when off.
+        const bool depth_search_on = depth_search_requested();
+        release_depth_splat_if_disabled(depth_search_on);
+        const bool depth_search = guides && depth_search_on;
+        if (guides) guide_depth_barriers(synthesis, *guides, true);
+        if (!depth_search) clear_depth_splat_descriptors(slot);
         const auto depth_splat = depth_search
             ? record_depth_splat(slot, synthesis, *guides, parameters, target_views)
             : std::array<UINT, kMaxReprojectionViews>{};
@@ -6605,10 +6651,10 @@ struct D3D12FrameSynthesizer::Impl {
                 // shared guide/depth textures in their declared state between
                 // independently submitted per-eye S1 stages.
                 motion_barriers(draw_commands, false);
-                if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
+                if (guides) guide_depth_barriers(draw_commands, *guides, false);
                 draw_commands = slot.current_copy_command_list.Get();
                 motion_barriers(draw_commands, true);
-                if (depth_search) guide_depth_barriers(draw_commands, *guides, true);
+                if (guides) guide_depth_barriers(draw_commands, *guides, true);
                 draw_commands->SetDescriptorHeaps(1, heaps);
                 draw_commands->SetGraphicsRootSignature(root_signature.Get());
                 active_pipeline = nvidia_initial_pipeline;
@@ -6718,7 +6764,7 @@ struct D3D12FrameSynthesizer::Impl {
             } else synthetic_target_state(draw_commands, output_destination, false);
         }
         motion_barriers(draw_commands, false);
-        if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
+        if (guides) guide_depth_barriers(draw_commands, *guides, false);
 
         std::array<D3D12_RESOURCE_BARRIER,
                    3U + 4U * kMaxReprojectionViews> before_current_copy{};
@@ -7251,10 +7297,14 @@ struct D3D12FrameSynthesizer::Impl {
             if (guides) guide_motion_barriers(draw_commands, *guides, to_read);
         };
         motion_barriers(true);
-        // Hybrid's depth search: the guides' depth readable, the splat built.
-        release_depth_splat_if_disabled();
-        const bool depth_search = guides && depth_search_requested();
-        if (depth_search) guide_depth_barriers(slot.command_list.Get(), *guides, true);
+        // Hybrid's depth search: keep guide depth in shader-read state whenever
+        // guides are bound (no-depth-search shaders still read GameDepth), and
+        // clear any stale splat/graze descriptors on this idle slot when off.
+        const bool depth_search_on = depth_search_requested();
+        release_depth_splat_if_disabled(depth_search_on);
+        const bool depth_search = guides && depth_search_on;
+        if (guides) guide_depth_barriers(slot.command_list.Get(), *guides, true);
+        if (!depth_search) clear_depth_splat_descriptors(slot);
         const auto depth_splat = depth_search
             ? record_depth_splat(slot, slot.command_list.Get(), *guides, parameters, target_views)
             : std::array<UINT, kMaxReprojectionViews>{};
@@ -7296,10 +7346,10 @@ struct D3D12FrameSynthesizer::Impl {
                 // Other eyes may share a captured guide texture. Leave it in
                 // its declared state between independently submitted stages.
                 motion_barriers(false);
-                if(depth_search)guide_depth_barriers(draw_commands,*guides,false);
+                if(guides)guide_depth_barriers(draw_commands,*guides,false);
                 draw_commands=slot.current_copy_command_list.Get();
                 motion_barriers(true);
-                if(depth_search)guide_depth_barriers(draw_commands,*guides,true);
+                if(guides)guide_depth_barriers(draw_commands,*guides,true);
                 draw_commands->SetDescriptorHeaps(1,heaps);
                 draw_commands->SetGraphicsRootSignature(root_signature.Get());
                 draw_commands->SetGraphicsRootDescriptorTable(0,gpu_start);
@@ -7403,7 +7453,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
 
         motion_barriers(false);
-        if (depth_search) guide_depth_barriers(draw_commands, *guides, false);
+        if (guides) guide_depth_barriers(draw_commands, *guides, false);
         if (guides) *used_game_motion = true;
         const std::array<D3D12_RESOURCE_BARRIER, 1> before_current_copy{
             transition_barrier(

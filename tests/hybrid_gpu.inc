@@ -590,12 +590,65 @@ void test_hybrid_depth_slices(D3D12WarpFixture& fixture) {
                 require(max_trail_err <= 2, "trailing disoccluded wake ghosted low-contrast foreground");
                 require(max_lead_err <= 2, "leading covered background used wrong parity displacement");
             }
+            // Live Thin Object Fix toggle (ON -> OFF -> ON) across all WorkSlots
+            // with non-pixel-shader-resource guide depth: verifies stale t9/t14/u0/u1
+            // descriptors are nulled when depth_splat/graze_mask retire and guide depth
+            // barriers still bracket pixel-shader depth reads while depth search is off.
+            auto gd_non_ps = create_and_upload_game_depth_field(
+                fixture, width, height, [&](UINT, UINT x, UINT y) {
+                    return in_fg(x, y) ? 0.020F : 0.002F;
+                });
+            fixture.execute_and_wait([&](ID3D12GraphicsCommandList* cmd) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = gd_non_ps.Get();
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                cmd->ResourceBarrier(1, &b);
+            });
+            const auto make_toggle_guides = [&](std::uint64_t serial) {
+                auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+                set->eye_count = 1;
+                auto frame = std::make_shared<xrfg::DlssMotionVectorFrame>();
+                frame->stream = 701; frame->epoch = 1; frame->serial = serial; frame->previous_serial = serial - 1;
+                frame->motion_vectors = gm_res; frame->depth = gd_non_ps; frame->producer_queue = fixture.queue();
+                frame->output_width = frame->motion_width = frame->depth_width = width;
+                frame->output_height = frame->motion_height = frame->depth_height = height;
+                frame->depth_inverted = true;
+                frame->resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                frame->depth_resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                set->eyes[0] = frame;
+                return set;
+            };
+            std::uint64_t toggle_serial = 3;
+            const auto submit_toggle_pair = [&](bool wait_each) {
+                xrfg::D3D12HistoryCaptureTicket c_next{};
+                const UINT src_idx = static_cast<UINT>(toggle_serial & 1U);
+                require(operation_succeeded(history->capture(src_idx, &c_next)) &&
+                        operation_succeeded(history->commit(c_next)), "toggle capture failed");
+                xrfg::D3D12FrameSynthesisTicket t_pair{};
+                require(operation_succeeded(synthesizer.submit_pair(c_next, views, views,
+                    static_cast<UINT>(toggle_serial & 1U), 0, &t_pair,
+                    std::nullopt, make_toggle_guides(toggle_serial++), false, 0.50F)),
+                    "toggle pair failed");
+                if (wait_each) fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+            };
+            // Populate all 3 WorkSlots with live depth_splat/graze_mask descriptors.
+            for (int i = 0; i < 3; ++i) submit_toggle_pair(true);
+            // Toggle OFF live and rotate through all 3 WorkSlots (forces retirement + nulling).
+            xrfg::set_hybrid_depth_search(false);
+            for (int i = 0; i < 4; ++i) submit_toggle_pair(true);
+            // Toggle back ON live and verify clean reallocation + rebinding.
+            xrfg::set_hybrid_depth_search(true);
+            for (int i = 0; i < 2; ++i) submit_toggle_pair(true);
             require(operation_succeeded(synthesizer.wait_for_idle()), "orbit drain failed");
             require(operation_succeeded(history->invalidate()), "orbit invalidate failed");
         }
     }
     log.shutdown();
-    std::cout << "Hybrid depth splat: exact outputs+1 slices, sparse right eye, NaN wake rescue, orbiting wakes and distinct output times PASS\n";
+    std::cout << "Hybrid depth splat: exact outputs+1 slices, sparse right eye, NaN wake rescue, orbiting wakes, live ON/OFF/ON toggle and distinct output times PASS\n";
 }
 
 // 0.2 V559-V573: Hybrid's HUD fix. A translucent HUD over a flat world, whose
