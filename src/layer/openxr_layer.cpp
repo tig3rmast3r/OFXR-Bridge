@@ -18747,7 +18747,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
     job->extra_fraction=job->aer_direct_4x ? .50F : synthetic_interpolation_fraction(state,previous,job->snapshot,1,fraction_frames);
     job->third_fraction=job->aer_direct_4x ? .75F : synthetic_interpolation_fraction(state,previous,job->snapshot,2,fraction_frames);
     job->mappings.assign(mappings.begin(), mappings.end());
-    if (previous && (state->nvidia_options.ofr || xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire))) {
+    if (previous && (state->nvidia_options.ofr || xrfg::autonomous::synthetic_camera_enabled.load(std::memory_order_acquire))) {
         const auto camera_scene = state->nvidia_options.ofr ? ofr_scene_projection(job->snapshot, job->mappings) : std::nullopt;
         job->synthetic_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->fraction,camera_scene);
         job->extra_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->extra_fraction,camera_scene);
@@ -22969,7 +22969,7 @@ XrResult layer_end_frame_impl(
         resource_mappings.mappings.size());
     const auto extra_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,1);
     const auto third_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,2);
-    const bool r19_camera=state->nvidia_options.ofr || xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire);
+    const bool r19_camera=state->nvidia_options.ofr || xrfg::autonomous::synthetic_camera_enabled.load(std::memory_order_acquire);
     const auto synthetic_camera=previous_snapshot && r19_camera ? synthetic_camera_snapshot(*previous_snapshot,current_snapshot,interpolation_fraction,state->nvidia_options.ofr?aer_scene:std::nullopt) : std::nullopt;
     const auto extra_camera=previous_snapshot && r19_camera ? synthetic_camera_snapshot(*previous_snapshot,current_snapshot,extra_fraction,state->nvidia_options.ofr?aer_scene:std::nullopt) : std::nullopt;
     const xrfg::D3D12PresentationTransform final_color_transform{};

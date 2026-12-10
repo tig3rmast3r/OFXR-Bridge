@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 130201;
+constexpr std::uint32_t kAbi = 130301;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -595,7 +595,7 @@ Settings sanitize(Settings value) noexcept {
         const Settings defaults;
         value.ofr_swap=defaults.ofr_swap;
         value.backward=defaults.backward;
-        value.rife_model=defaults.rife_model;value.r19_camera=defaults.r19_camera;
+        value.rife_model=defaults.rife_model;value.r19_camera=defaults.r19_camera;value.synthetic_camera=defaults.synthetic_camera;
         // Off is a visible primary choice. Reset only the hidden sub-modes.
         if(value.afw_mode>0)value.afw_mode=defaults.afw_mode;
         value.afw_debug=defaults.afw_debug;
@@ -801,7 +801,7 @@ Settings parse_settings(std::string_view text) {
         READ_FIELD(realvr_match_headset_aspect)
         READ_FIELD(frame_generation) READ_FIELD(rife_resolution) READ_FIELD(rife_multiplier) READ_FIELD(rife_model) READ_FIELD(hybrid_backend) READ_FIELD(preset) READ_FIELD(scale)
         READ_FIELD(pacing_mode) READ_FIELD(backward) READ_FIELD(separate_synthesis) READ_FIELD(lower_vram) READ_FIELD(prefer_fps)
-        READ_FIELD(triple_frame_gen) READ_FIELD(native_scale) READ_FIELD(frame_multiplier) READ_FIELD(auto_multiplier) READ_FIELD(auto_allow_1x) READ_FIELD(auto_max_multiplier) READ_FIELD(hybrid_depth_search) READ_FIELD(hybrid_hud_fix) READ_FIELD(hybrid_hud_strength) READ_FIELD(hybrid_hud_margin) READ_FIELD(r19_camera)
+        READ_FIELD(triple_frame_gen) READ_FIELD(native_scale) READ_FIELD(frame_multiplier) READ_FIELD(auto_multiplier) READ_FIELD(auto_allow_1x) READ_FIELD(auto_max_multiplier) READ_FIELD(hybrid_depth_search) READ_FIELD(hybrid_hud_fix) READ_FIELD(hybrid_hud_strength) READ_FIELD(hybrid_hud_margin) READ_FIELD(r19_camera) READ_FIELD(synthetic_camera)
         READ_FIELD(afw_mode) READ_FIELD(afw_debug) READ_FIELD(afw_clear_before_warping)
         READ_FIELD(afw_ignore_motion_threshold) READ_FIELD(afw_depth_dilate_mode) READ_FIELD(afw_shading_rate)
         READ_FIELD(ofr_enabled) READ_FIELD(ofr_backend) READ_FIELD(ofr_scale) READ_FIELD(ofr_swap)
@@ -866,7 +866,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
     WRITE_FIELD(realvr_match_headset_aspect)
     WRITE_FIELD(frame_generation) WRITE_FIELD(rife_resolution) WRITE_FIELD(rife_multiplier) WRITE_FIELD(rife_model) WRITE_FIELD(hybrid_backend) WRITE_FIELD(preset) WRITE_FIELD(scale)
     WRITE_FIELD(pacing_mode) WRITE_FIELD(backward) WRITE_FIELD(separate_synthesis) WRITE_FIELD(lower_vram) WRITE_FIELD(prefer_fps)
-    WRITE_FIELD(triple_frame_gen) WRITE_FIELD(native_scale) WRITE_FIELD(frame_multiplier) WRITE_FIELD(auto_multiplier) WRITE_FIELD(auto_allow_1x) WRITE_FIELD(auto_max_multiplier) WRITE_FIELD(hybrid_depth_search) WRITE_FIELD(hybrid_hud_fix) WRITE_FIELD(hybrid_hud_strength) WRITE_FIELD(hybrid_hud_margin) WRITE_FIELD(r19_camera)
+    WRITE_FIELD(triple_frame_gen) WRITE_FIELD(native_scale) WRITE_FIELD(frame_multiplier) WRITE_FIELD(auto_multiplier) WRITE_FIELD(auto_allow_1x) WRITE_FIELD(auto_max_multiplier) WRITE_FIELD(hybrid_depth_search) WRITE_FIELD(hybrid_hud_fix) WRITE_FIELD(hybrid_hud_strength) WRITE_FIELD(hybrid_hud_margin) WRITE_FIELD(r19_camera) WRITE_FIELD(synthetic_camera)
     WRITE_FIELD(afw_mode) WRITE_FIELD(afw_debug) WRITE_FIELD(afw_clear_before_warping)
     WRITE_FIELD(afw_ignore_motion_threshold) WRITE_FIELD(afw_depth_dilate_mode) WRITE_FIELD(afw_shading_rate)
     WRITE_FIELD(ofr_enabled) WRITE_FIELD(ofr_backend) WRITE_FIELD(ofr_scale) WRITE_FIELD(ofr_swap)
@@ -1182,7 +1182,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
 #undef MERGE_PROFILE
     }
 #define MERGE_FIELD(name) if (base.name != desired.name) current.name = desired.name;
-    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(pacing_priority) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(hybrid_hud_strength) MERGE_FIELD(hybrid_hud_margin) MERGE_FIELD(r19_camera)
+    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(pacing_priority) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(hybrid_hud_strength) MERGE_FIELD(hybrid_hud_margin) MERGE_FIELD(r19_camera) MERGE_FIELD(synthetic_camera)
     MERGE_FIELD(afw_mode) MERGE_FIELD(afw_debug) MERGE_FIELD(afw_clear_before_warping)
     MERGE_FIELD(afw_ignore_motion_threshold) MERGE_FIELD(afw_depth_dilate_mode) MERGE_FIELD(afw_shading_rate)
     MERGE_FIELD(ofr_enabled) MERGE_FIELD(ofr_backend) MERGE_FIELD(ofr_scale) MERGE_FIELD(ofr_swap)

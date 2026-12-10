@@ -262,6 +262,23 @@ void codec() {
     r19_edit.r19_camera=false; concurrent.enabled=false;
     const auto merged=xrfg::autonomous::merge_changes(concurrent,r19_base,r19_edit);
     require(!merged.r19_camera && !merged.enabled,"R19 live edit preserves concurrent FG edit");
+    {
+        auto sc = xrfg::autonomous::parse_settings("[ofxr]\n");
+        require(sc.synthetic_camera, "Synthetic pose interpolation defaults on");
+        sc.synthetic_camera = false;
+        require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(sc)).synthetic_camera,
+            "Basic mode forces synthetic pose interpolation on");
+        auto adv_sc = sc;
+        adv_sc.advanced_mode = true;
+        require(!xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(adv_sc, true)).synthetic_camera,
+            "Advanced mode retains synthetic pose interpolation off");
+        auto sc_base = adv_sc, sc_edit = adv_sc, sc_concurrent = adv_sc;
+        sc_edit.synthetic_camera = true;
+        sc_concurrent.enabled = false;
+        const auto sc_merged = xrfg::autonomous::merge_changes(sc_concurrent, sc_base, sc_edit);
+        require(sc_merged.synthetic_camera && !sc_merged.enabled,
+            "Synthetic pose live edit preserves concurrent FG edit");
+    }
     const auto old_memory = xrfg::autonomous::parse_settings("[ofxr]\nlower_vram=-1\n");
     require(old_memory.lower_vram == 0, "legacy route default migrates to Lower VRAM off");
     const auto explicit_memory = xrfg::autonomous::parse_settings("[ofxr]\nlower_vram=1\n");

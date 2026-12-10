@@ -1006,6 +1006,11 @@ bool generation(Panel& p) {
             disclosure_end();
         }
     }
+    if(draft.advanced_mode && disclosure(p,"Advanced",draft.synthetic_camera ? "Pose interpolation on" : "Pose interpolation off")) {
+        changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
+            {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR. Eliminates 1/2-1/4 FPS lateral head-movement stepping on SteamVR and reduces trailing-edge black bars during head turns."});
+        disclosure_end();
+    }
     if(dlssg)dlssg_preset_details(p);
     generation_details(p);
     ImGui::EndDisabled();
@@ -1702,7 +1707,7 @@ bool overlay(Panel& p) {
     group_title(p,"Mouse");
     changed|=toggle_row(p,"Confine mouse to game window","Confine mouse to game window",draft.confine_cursor,kHelpConfineCursor);
     if(draft.advanced_mode && disclosure(p,"Experimental","")) {
-        changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
+        changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Adaptively shifts OpenXR predicted display time forward (R20/R21) to further reduce black bars during fast head turns."});
         disclosure_end();
     }
     return changed;

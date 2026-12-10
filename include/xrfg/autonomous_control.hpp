@@ -119,7 +119,7 @@ struct Settings {
     float nr_compare_split{.5F};
     float nr_compare_zoom{1.F};
     bool nr_compare_swap{};
-    bool r19_camera{}; // opt-in own camera for every FG route; live pair snapshot
+    bool r19_camera{}; // opt-in R20/R21 adaptive display-time prediction shift to reduce black bars
     bool diagnostics{};
     bool status_json{true}; // external telemetry/export request; per profile, default on
     bool benchmark_csv{true}; // automatic suite CSV; independent of the flight log
@@ -161,6 +161,7 @@ struct Settings {
     bool foveated_elliptical_mask{}; // elliptical feathered lens mask instead of sharp rectangular corners
     bool foveated_nr{false}; // crop Neural Rendering (DLSS NR) to the foveal region (works even when Foveated DLSS is off)
     bool foveated_synthesis{false}; // simplify Hybrid depth search and OSR warp filtering outside the fovea (works even when Foveated DLSS is off)
+    bool synthetic_camera{true}; // generate synthetic frames in their interpolated camera pose and submit that pose to OpenXR (default on; disable only in AdvancedMode=1)
     bool operator==(const Settings&) const = default;
 };
 

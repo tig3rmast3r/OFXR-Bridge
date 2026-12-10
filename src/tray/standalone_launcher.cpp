@@ -658,7 +658,7 @@ std::string build_runtime_ini(
            "\r\nframe_generation=" + (settings.frame_generation == FrameGeneration::native_dlss ? "dlss" : "ofxr") +
            "\r\ndlssg_resolution=" + std::to_string(settings.native_scale) +
            "\r\nmotion_vectors=dlss" +
-           "\r\ndlss_flow_hybrid=0\r\nr19_camera=0" +
+           "\r\ndlss_flow_hybrid=0\r\nr19_camera=0\r\nsynthetic_camera=1" +
            "\r\nnvidia_preset=" +
            nvidia_preset_ini_value(settings.nvidia_preset) +
            "\r\nnvidia_input_scale=" +
@@ -733,6 +733,7 @@ std::string build_runtime_ini(
     replace_value("rife_multiplier", std::to_string(multiplier));
     replace_value("rife_model", std::to_string(desired.frame_generation==4 ? desired.rife_model : -1));
     replace_value("r19_camera", desired.r19_camera ? "1" : "0");
+    replace_value("synthetic_camera", desired.synthetic_camera ? "1" : "0");
     if (desired.frame_generation == 1) replace_value("frame_generation", "fsr3");
     const auto route = engine == 3 ? "djules" : engine == 2 ? "new" : "legacy";
     const auto first_section = result.find("\r\n\r\n[diagnostics]");

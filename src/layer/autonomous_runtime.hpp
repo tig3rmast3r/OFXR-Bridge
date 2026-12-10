@@ -21,6 +21,7 @@
 namespace xrfg::autonomous {
 inline std::atomic_uint64_t applied_runtime_revision{};
 inline std::atomic_bool r19_camera_enabled{};
+inline std::atomic_bool synthetic_camera_enabled{true};
 inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed) {
     if(!log_pressed && !nr_pressed && !counter_pressed)return;
     const auto base = snapshot().desired;
@@ -153,6 +154,7 @@ inline void apply_runtime_settings() {
     foveated::configure_if_loaded(fv);
     foveated::set_synthesis_enabled(s.foveated_synthesis);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
+    synthetic_camera_enabled.store(s.synthetic_camera,std::memory_order_release);
     applied=incoming.revision;
     applied_runtime_revision.store(applied,std::memory_order_release);
 }
