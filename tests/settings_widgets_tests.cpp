@@ -430,13 +430,13 @@ void actual_widgets() {
     headset.draw();
     require(snapshot().desired.diagnostics != enabled.desired.diagnostics,
         "real diagnostics checkbox publishes setting");
-    headset.select_tab("Overlay");
-    headset.activate("/Overlay_", "Experimental");headset.draw();headset.draw();
-    const bool previous_camera=snapshot().desired.r19_camera;
-    headset.activate("/Overlay_", "R19 synthetic camera (experimental)");headset.draw();headset.draw();
-    require(snapshot().desired.r19_camera!=previous_camera,"experimental camera setting remains live in Display");
     headset.select_tab("Frame generation");
     headset.activate("/Generation_", "Advanced");headset.draw();headset.draw();
+    const bool previous_camera=snapshot().desired.r19_camera;
+    headset.activate("/Generation_", "Advance pose prediction");headset.draw();headset.draw();
+    require(snapshot().desired.r19_camera!=previous_camera,"Advanced Frame generation toggle updates pose prediction lead");
+    headset.activate("/Generation_", "Advance pose prediction");headset.draw();headset.draw();
+    require(snapshot().desired.r19_camera==previous_camera,"Advanced Frame generation toggle restores pose prediction lead");
     const bool previous_synth_pose=snapshot().desired.synthetic_camera;
     require(previous_synth_pose,"synthetic pose interpolation defaults on");
     headset.activate("/Generation_", "Interpolate synthetic pose");headset.draw();headset.draw();

@@ -1006,10 +1006,17 @@ bool generation(Panel& p) {
             disclosure_end();
         }
     }
-    if(draft.advanced_mode && disclosure(p,"Advanced",draft.synthetic_camera ? "Pose interpolation on" : "Pose interpolation off")) {
-        changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
-            {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtimes such as StrandXR). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
-        disclosure_end();
+    if(draft.advanced_mode) {
+        const char* advanced_summary = draft.synthetic_camera
+            ? (draft.r19_camera ? "Pose interpolation + lead" : "Pose interpolation on")
+            : (draft.r19_camera ? "Pose lead on" : "Pose interpolation off");
+        if(disclosure(p,"Advanced",advanced_summary)) {
+            changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
+                {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtimes such as StrandXR). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
+            changed|=toggle_row(p,"Advance pose prediction","Advance pose prediction",draft.r19_camera,
+                {"Advance pose prediction","Experimental. Adaptively shifts OpenXR predicted display time forward to compensate for frame generation latency (non-Independent pacing only). Can reduce trailing black bars during fast head turns, but may cause overshoot on some headsets."});
+            disclosure_end();
+        }
     }
     if(dlssg)dlssg_preset_details(p);
     generation_details(p);
@@ -1706,10 +1713,6 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     group_title(p,"Mouse");
     changed|=toggle_row(p,"Confine mouse to game window","Confine mouse to game window",draft.confine_cursor,kHelpConfineCursor);
-    if(draft.advanced_mode && disclosure(p,"Experimental","")) {
-        changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Adaptively shifts OpenXR predicted display time forward (R20/R21) to further reduce black bars during fast head turns."});
-        disclosure_end();
-    }
     return changed;
 }
 
