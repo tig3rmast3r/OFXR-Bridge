@@ -316,6 +316,38 @@ int main(int argc,char** argv){try{
         with_res.connected=false;
         check(autonomous::interface_resolution_text(with_res).empty(),"disconnected snapshot hides resolution line");
     }
+    {
+        const auto count_header=[](const auto& p,unsigned color){return std::count(p.begin(),p.begin()+1024*50,color);};
+        const auto count_numbers=[](const auto& p,unsigned color){return std::count(p.begin()+1024*50,p.begin()+1024*206,color);};
+        const auto count_bottom=[](const auto& p,unsigned color){return std::count(p.begin()+1024*206,p.end(),color);};
+        auto luke_aer=aer;
+        luke_aer.desired.enabled=true;luke_aer.desired.ofr_enabled=true;luke_aer.desired.afw_mode=3;
+        luke_aer.runtime.luke_detected=true;luke_aer.runtime.luke_render_mode=1; // 1/2 rate
+        luke_aer.runtime.ofr_evidence.outputs=12;luke_aer.runtime.ofr_evidence.last_output_ms=now;
+        luke_aer.runtime.ofr_evidence.last_bypass_ms=0;
+        const auto aer_warn=rasterize_elliott_meter(luke_aer,now,false,false);
+        check(count_header(aer_warn,yellow)>50 && count_header(aer_warn,green)==0 &&
+            count_numbers(aer_warn,yellow)>100 && count_numbers(aer_warn,green)==0 &&
+            count_bottom(aer_warn,yellow)>200 && count_bottom(aer_warn,green)==0,
+            "Luke non-Legacy AER turns the entire overlay orange with an orange warning banner under AER Frame Gen");
+        auto luke_osr=luke_aer;
+        luke_osr.desired.ofr_enabled=false;luke_osr.desired.afw_mode=3;luke_osr.runtime.afw_running=true;
+        const auto osr_warn=rasterize_elliott_meter(luke_osr,now,false,false);
+        check(count_header(osr_warn,yellow)>50 && count_header(osr_warn,green)==0 &&
+            count_numbers(osr_warn,yellow)>100 && count_numbers(osr_warn,green)==0 &&
+            count_bottom(osr_warn,yellow)>200 && count_bottom(osr_warn,green)==0,
+            "Luke non-Legacy AER turns the entire overlay orange with an orange warning banner under OSR");
+        luke_aer.runtime.luke_render_mode=autonomous::kLukeRenderModeLegacyAer;
+        const auto aer_ok=rasterize_elliott_meter(luke_aer,now,false,false);
+        check(count_header(aer_ok,green)>50 && count_numbers(aer_ok,green)>100 && count_top(aer_ok,yellow)==0,
+            "Legacy AER restores the green overlay");
+        auto luke_stereo=active;
+        luke_stereo.desired.ofr_enabled=false;luke_stereo.desired.afw_mode=0;
+        luke_stereo.runtime.luke_detected=true;luke_stereo.runtime.luke_render_mode=1;
+        const auto stereo_ok=rasterize_elliott_meter(luke_stereo,now,false,false);
+        check(count_numbers(stereo_ok,green)>100 && count(stereo_ok,yellow)==0,
+            "Luke non-Legacy AER does not warn when both AER Frame Gen and OSR are off");
+    }
     if(argc>1){auto preview=rasterize_elliott_meter(gpu_sample,1000,false,false,&bench_rows);
         std::ofstream out(argv[1],std::ios::binary);out<<"P6\n1024 "<<bench_rows<<"\n255\n";
         for(unsigned i=0;i<1024*bench_rows;++i){char rgb[]{char(preview[i]),char(preview[i]>>8),char(preview[i]>>16)};out.write(rgb,3);}}

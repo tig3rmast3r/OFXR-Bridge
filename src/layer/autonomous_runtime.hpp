@@ -162,7 +162,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
-    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0) {
+    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0,int luke_render_mode=kLukeRenderModeUnknown) {
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
@@ -171,6 +171,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     out.auto_multiplier_active=auto_multiplier_active;
     out.aer_input_warning=aer_input_warning;
     out.uevr_blocker_mask=uevr_blocker_mask;
+    out.luke_render_mode=luke_render_mode;
     out.app_thread_model=app_thread_model;
     out.dlssg_max_multiplier=native_generated_frames?std::min(native_generated_frames+1,4U):0;
     out.afw_only_session=afw_only;

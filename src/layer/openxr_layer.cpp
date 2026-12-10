@@ -55,6 +55,7 @@
 #include "xrfg/luke_origin_continuity.hpp"
 #include "xrfg/luke_native_motion.hpp"
 #include "xrfg/luke_world_scale.hpp"
+#include "xrfg/luke_world_scale_config.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/ngx_guide_capture.hpp"
@@ -1060,6 +1061,11 @@ struct SessionState {
     std::uint64_t aer_warning_started_ms{};
     std::atomic_bool aer_input_warning{};
     std::atomic_uint32_t uevr_blocker_mask{};
+    std::uint64_t luke_render_mode_checked_ms{};
+    bool luke_render_mode_stat_valid{};
+    FILETIME luke_render_mode_mtime{};
+    std::uint64_t luke_render_mode_size{};
+    std::atomic_int luke_render_mode{xrfg::kLukeRenderModeUnknown};
     std::shared_ptr<AerNativeGuideCache> aer_native_guide_cache;
     std::array<XrPosef,2> ofr_source_poses{};
     std::array<XrFovf,2> ofr_source_fovs{};
@@ -8568,6 +8574,7 @@ XrResult layer_destroy_session_impl(XrSession session) {
         report.sessions = 0;
         report.aer_input_warning=false;
         report.uevr_blocker_mask=0;
+        report.luke_render_mode=xrfg::autonomous::kLukeRenderModeUnknown;
         report.app_thread_model=0;
         report.eye_width=0;
         report.eye_height=0;
@@ -8590,6 +8597,9 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
         state->aer_warning_started_ms=0;
         state->aer_input_warning=false;
         state->uevr_blocker_mask=0;
+        state->luke_render_mode_checked_ms=0;
+        state->luke_render_mode_stat_valid=false;
+        state->luke_render_mode.store(xrfg::kLukeRenderModeUnknown,std::memory_order_release);
         state->pipelined_wait_streak = 0;
         state->pipelined_presenter_mode = false;
         state->pipelined_presenter_start_requested = false;
@@ -21708,6 +21718,57 @@ void update_aer_input(SessionState& state,const XrFrameEndInfo* info,
     state.aer_input_warning=now-state.aer_warning_started_ms>=3000;
 }
 
+void update_luke_render_mode(SessionState& state,
+    std::uint64_t now=GetTickCount64(),
+    const std::filesystem::path& ini_override={}) {
+    const bool luke=state.luke_afw_enabled || xrfg::native_ingress::luke_detected();
+    const auto requested=xrfg::embedded::snapshot().desired;
+    const auto afw_requested=xrfg::embedded::afw_snapshot().desired;
+    const bool needs_legacy_aer=(requested.enabled && requested.ofr) || afw_requested.mode!=0;
+    if(!luke || !needs_legacy_aer) {
+        state.luke_render_mode_checked_ms=0;
+        state.luke_render_mode_stat_valid=false;
+        state.luke_render_mode.store(xrfg::kLukeRenderModeUnknown,std::memory_order_release);
+        return;
+    }
+    if(state.luke_render_mode_checked_ms && now>=state.luke_render_mode_checked_ms &&
+        now-state.luke_render_mode_checked_ms<1000) {
+        return;
+    }
+    state.luke_render_mode_checked_ms=now;
+    std::filesystem::path ini_path=ini_override;
+    if(ini_path.empty()) {
+        static const std::filesystem::path default_ini=[]() -> std::filesystem::path {
+            wchar_t executable[32768]{};
+            if(!GetModuleFileNameW(nullptr,executable,32768)) return {};
+            return std::filesystem::path(executable).parent_path()/L"RealVR.ini";
+        }();
+        ini_path=default_ini;
+    }
+    if(ini_path.empty()) {
+        state.luke_render_mode_stat_valid=false;
+        state.luke_render_mode.store(xrfg::kLukeRenderModeUnknown,std::memory_order_release);
+        return;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA attr{};
+    if(!GetFileAttributesExW(ini_path.c_str(),GetFileExInfoStandard,&attr)) {
+        state.luke_render_mode_stat_valid=false;
+        state.luke_render_mode.store(xrfg::kLukeRenderModeUnknown,std::memory_order_release);
+        return;
+    }
+    const std::uint64_t size=(std::uint64_t(attr.nFileSizeHigh)<<32)|attr.nFileSizeLow;
+    if(state.luke_render_mode_stat_valid &&
+        attr.ftLastWriteTime.dwLowDateTime==state.luke_render_mode_mtime.dwLowDateTime &&
+        attr.ftLastWriteTime.dwHighDateTime==state.luke_render_mode_mtime.dwHighDateTime &&
+        size==state.luke_render_mode_size) {
+        return;
+    }
+    state.luke_render_mode_mtime=attr.ftLastWriteTime;
+    state.luke_render_mode_size=size;
+    state.luke_render_mode_stat_valid=true;
+    state.luke_render_mode.store(xrfg::luke_render_mode_from_ini(ini_path),std::memory_order_release);
+}
+
 XrResult layer_end_frame_impl(
     XrSession session,
     const XrFrameEndInfo* end_info, xrfg::InterfaceCallTiming* api_timing = nullptr,
@@ -21806,7 +21867,7 @@ XrResult layer_end_frame_impl(
             state->independent_pacing?xrfg::autonomous::kIndependentPacingMode:state->private_runtime?(state->private_runtime->director_enabled()?(single_director_pacing(*state)?1:2):0):0,state->dispatch->steamvr_runtime,state->afw_only,
         state->private_runtime && state->luke_afw_enabled && state->luke_shared_swapchains,
         false, // no title forces the INI-only sharing policy
-        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire),state->auto_multiplier_active.load(std::memory_order_acquire),state->submitted_eye_width.load(std::memory_order_relaxed),state->submitted_eye_height.load(std::memory_order_relaxed)); }
+        state->dispatch->virtual_desktop_runtime,state->vdxr_legacy,xrfg::benchmark_eye_long_side(frame),session_uses_shared_queue(*state),state->private_runtime?static_cast<unsigned>(state->private_runtime->buffer_capacity()):0,rife_benchmark_max_multiplier(*state),state->rife_ready_after_ms.load(),state->guided_generation_ms.load(),pacing.expired,pacing.reserve,published_frame_multiplier(*state),state->aer_input_warning.load(),state->uevr_blocker_mask.load(std::memory_order_acquire),state->application_thread_model.load(std::memory_order_acquire),state->auto_multiplier_active.load(std::memory_order_acquire),state->submitted_eye_width.load(std::memory_order_relaxed),state->submitted_eye_height.load(std::memory_order_relaxed),state->luke_render_mode.load(std::memory_order_acquire)); }
     } runtime_report_scope{state,end_info};
     configure_session_guide_capture(*state);
     const std::uint32_t diagnostic_capture_frame =
@@ -21922,6 +21983,7 @@ XrResult layer_end_frame_impl(
     state->frame_call_condition.notify_all();
     state->application_frame_has_overlapping_wait = false;
     update_aer_input(*state,end_info);
+    update_luke_render_mode(*state);
     if (!frame_had_overlapping_wait && !pipelined_presenter_mode) {
         state->pipelined_wait_streak = 0;
     }

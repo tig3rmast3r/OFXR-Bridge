@@ -300,6 +300,7 @@ struct RuntimeStatus {
     bool reframework_osr{}; // stock REFramework AFR attached as OSR's eye source
     std::uint32_t eye_width{}; // active OpenXR primary stereo per-eye width (pixels)
     std::uint32_t eye_height{}; // active OpenXR primary stereo per-eye height (pixels)
+    int luke_render_mode{-1}; // [RVR] RenderMode2 from RealVR.ini when Luke Ross is active (-1 unknown, 6 Legacy AER)
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
@@ -308,6 +309,14 @@ inline constexpr std::uint32_t kUevrBlockerSyncNotVeryLate = 1U << 3;
 inline constexpr std::uint32_t kUevrBlockerSyncEarly = 1U << 4;
 std::string uevr_blocker_warning(std::uint32_t mask);
 std::string uevr_blocker_summary(std::uint32_t mask);
+inline constexpr int kLukeRenderModeUnknown = -1;
+inline constexpr int kLukeRenderModeLegacyAer = 6;
+inline bool luke_non_legacy_aer(const RuntimeStatus& r) noexcept {
+    return r.luke_detected && r.luke_render_mode >= 0 && r.luke_render_mode != kLukeRenderModeLegacyAer;
+}
+std::string_view luke_render_mode_name(int mode) noexcept;
+std::string luke_non_legacy_aer_warning(int mode, bool aer_framegen);
+std::string luke_non_legacy_aer_summary(int mode);
 inline bool pacing_comparison_runtime(const RuntimeStatus& r) noexcept {
     return !r.vdxr_legacy;
 }

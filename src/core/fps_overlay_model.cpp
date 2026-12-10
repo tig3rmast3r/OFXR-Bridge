@@ -167,7 +167,8 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
     // Premultiplied alpha: transparent black outside opaque digit strokes.
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height, 0);
     const bool reconstructing = snapshot.afw_active && (snapshot.active || snapshot.real_fps > 0);
-    const auto status = reconstructing ? color(50, 140, 255)
+    const auto status = snapshot.warning ? color(255, 192, 72)
+        : reconstructing ? color(50, 140, 255)
         : snapshot.active ? color(64, 235, 112) : color(255, 80, 80);
     const unsigned scale = std::min(width / 24, height / 12);
     const float measured = snapshot.delivered_fps;

@@ -1058,6 +1058,39 @@ void aer_framegen_widgets() {
         sample.runtime.uevr_blocker_mask=0;view.draw(true);
         require(view.rendered_text.find("Enable Ghosting Fix in UEVR")==std::string::npos,
             "clearing UEVR blockers hides the warning");
+        sample.runtime.luke_detected=true;
+        sample.runtime.luke_render_mode=1; // 1/2 rate (not Legacy AER)
+        sample.runtime.aer_input_warning=true; // suppressed when more specific Luke warning is active
+        view.draw(true);
+        require(view.rendered_text.find("Luke Ross is set to 1/2 rate (not Legacy AER)")!=std::string::npos &&
+            view.rendered_text.find("set Render mode to Legacy AER for AER Frame Gen")!=std::string::npos &&
+            view.rendered_text.find("AER input not detected")==std::string::npos,
+            "desktop and VR show Luke non-Legacy AER warning under AER Frame Gen");
+        require(interface_status_text(sample,true).find("Luke Ross: set Render mode to Legacy AER (currently 1/2 rate)")!=std::string::npos,
+            "status line surfaces Luke non-Legacy AER warning under AER Frame Gen");
+        sample.runtime.luke_render_mode=kLukeRenderModeLegacyAer;
+        sample.runtime.aer_input_warning=false;
+        view.draw(true);
+        require(view.rendered_text.find("not Legacy AER")==std::string::npos,
+            "Legacy AER clears the Luke render mode warning");
+        // Reconstruction (OSR/AFW) tab warning when AER Frame Gen is off and OSR is on.
+        sample.desired.ofr_enabled=false;sample.desired.afw_mode=3;sample.desired.luke_osr=2;
+        ++sample.revision;sample.runtime.applied_revision=sample.revision;
+        sample.runtime.luke_render_mode=2; // 1/3 rate
+        view.select_tab("Reconstruction");view.draw(true);
+        require(view.rendered_text.find("Luke Ross is set to 1/3 rate (not Legacy AER)")!=std::string::npos &&
+            view.rendered_text.find("set Render mode to Legacy AER for OSR/AFW reconstruction")!=std::string::npos,
+            "desktop and VR show Luke non-Legacy AER warning under Reconstruction when OSR is on");
+        require(interface_status_text(sample,true).find("Luke Ross: set Render mode to Legacy AER (currently 1/3 rate)")!=std::string::npos,
+            "status line surfaces Luke non-Legacy AER warning when OSR is on");
+        sample.desired.afw_mode=0;++sample.revision;sample.runtime.applied_revision=sample.revision;
+        view.draw(true);
+        require(view.rendered_text.find("not Legacy AER")==std::string::npos &&
+            interface_status_text(sample,true).find("set Render mode to Legacy AER")==std::string::npos,
+            "turning off both AER Frame Gen and OSR hides the Luke non-Legacy AER warning");
+        view.select_tab("Frame generation");
+        sample.desired.ofr_enabled=true;sample.runtime.luke_detected=false;sample.runtime.luke_render_mode=kLukeRenderModeUnknown;
+        ++sample.revision;sample.runtime.applied_revision=sample.revision;
         Snapshot aer_sample=sample;
         aer_sample.desired.independent_pacing=true;
         aer_sample.desired.frame_generation=3;

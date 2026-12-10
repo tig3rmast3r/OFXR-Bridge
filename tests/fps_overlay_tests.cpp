@@ -120,6 +120,12 @@ int main(int argc, char** argv) {
         require(rasterize_fps_overlay(240, 120, osr, false) == red,
                 "OSR without any accepted output stays inactive");
         require(std::count(red.begin(), red.end(), 0xff5050ffu) > 100, "red glyphs");
+        auto warned = afw; warned.warning = true;
+        const auto orange = rasterize_fps_overlay(240, 120, warned, false);
+        require(std::count(orange.begin(), orange.end(), 0xff48c0ffu) > 100 &&
+            std::count(orange.begin(), orange.end(), 0xff70eb40u) == 0 &&
+            std::count(orange.begin(), orange.end(), 0xffff8c32u) == 0,
+            "warning state turns compact FPS overlay orange");
         for (std::size_t i = 0; i < green.size(); ++i) {
             require(green[i] == 0 || green[i] == 0xff70eb40u, "extra text or opaque background");
             require(red[i] == (green[i] ? 0xff5050ffu : 0), "active/inactive changes more than digit color");

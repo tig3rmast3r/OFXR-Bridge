@@ -690,15 +690,17 @@ bool generation(Panel& p) {
         notice(p,Tone::idle,"AER Frame Gen replaces OSR/AFW by generating the missing eye for full stereo. Select Stereo + 2X FPS below if you also want to double FPS.");
         if(state.connected) {
             const auto now=GetTickCount64();
-            if(state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision &&
-                state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
+            const bool fresh_report=state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000;
+            const bool luke_mode_warn=luke_non_legacy_aer(state.runtime) && state.runtime.applied_revision==state.revision && fresh_report;
+            if(luke_mode_warn)
+                notice(p,Tone::warn,luke_non_legacy_aer_warning(state.runtime.luke_render_mode,true).c_str());
+            if(!luke_mode_warn && state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision && fresh_report)
                 notice(p,Tone::warn,"AER input not detected\nAER Frame Gen is enabled. Turn it off if your game uses normal stereo rendering. You can ignore this warning for Mutar mods or when you know AER is active, as detection may fail in some situations.");
-            if(state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision &&
-                state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
+            if(state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision && fresh_report)
                 notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
             const char* delivery=state.runtime.ofr_delivery==1?"Alternating eye releases":state.runtime.ofr_delivery==2?"Paired releases (phase assumed)":"Learning release cadence";
             reason(p,delivery);
-            notice(p,interface_aer_active(state,GetTickCount64())?Tone::ok:Tone::warn,
+            notice(p,(interface_aer_active(state,GetTickCount64()) && !luke_mode_warn)?Tone::ok:Tone::warn,
                 interface_aer_text(state,GetTickCount64()).c_str());
             // Passive SR/RR observations are sufficient to offer a method, not
             // proof that this eye's released colour owns compatible guides.
@@ -1091,14 +1093,19 @@ bool framewarp(Panel& p) {
     const bool active=!aer && state.connected && fresh && draft.afw_mode!=0 && r.afw_running && !r.afw_flat_scene;
     const char* activity=aer ? "Off (AER Frame Gen)" : draft.afw_mode==0 ? "Off" : active ? "Active" :
         state.connected&&fresh&&r.afw_flat_scene ? "2D scene (no stereo source)" : reconstruction_source(r)?"Waiting":"N/A";
+    const bool luke_recon_warn=(!aer || state.runtime.pacing_mode==kAfwOnlyPacingMode) && draft.afw_mode!=0 &&
+        state.connected && fresh && state.runtime.applied_revision==state.revision &&
+        luke_non_legacy_aer(state.runtime);
     const float right=right_edge();
-    title(p,"Reconstruction");state_pill(p,active?Tone::ok:Tone::idle,activity,right);
+    title(p,"Reconstruction");state_pill(p,luke_recon_warn?Tone::warn:active?Tone::ok:Tone::idle,activity,right);
     row(p,"Source",{},text_width(face_sans,p.m.body,source));
     ImGui::AlignTextToFramePadding();ImGui::TextDisabled("%s",source);
     bool changed=false;
     if(aer)notice(p,Tone::idle,"OSR/AFW off, using AER Frame Gen. Saved reconstruction preferences resume when AER Frame Gen is off.");
     if(!aer && state.connected && fresh && state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision)
         notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
+    if(luke_recon_warn)
+        notice(p,Tone::warn,luke_non_legacy_aer_warning(state.runtime.luke_render_mode,false).c_str());
     ImGui::BeginDisabled(aer);
     int reconstruction=draft.afw_mode==0?0:osr?1:2;
     if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod,aer)) {
@@ -2589,6 +2596,8 @@ void rail(Panel& p,float width,float full_width) {
 
 Tone state_tone(const Snapshot& state,std::string_view text) {
     if(state.desired.enabled && state.desired.frame_generation==4 && state.runtime.rife_error)return Tone::danger;
+    if(state.connected && ((state.desired.enabled && state.desired.ofr_enabled) || state.desired.afw_mode!=0) &&
+       luke_non_legacy_aer(state.runtime))return Tone::warn;
     if(state.desired.enabled && state.desired.ofr_enabled && state.runtime.generation_mode==3 &&
        state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready &&
        !state.runtime.provider_error && interface_aer_active(state,GetTickCount64()))return Tone::warn;

@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 131201;
+constexpr std::uint32_t kAbi = 131301;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -2216,6 +2216,36 @@ std::string uevr_blocker_summary(std::uint32_t mask) {
     if (mask & kUevrBlockerSceneView) add("disable SceneView");
     return out.empty() ? std::string{} : "UEVR: " + out;
 }
+std::string_view luke_render_mode_name(int mode) noexcept {
+    switch (mode) {
+    case 0: return "AER v2";
+    case 1: return "1/2 rate";
+    case 2: return "1/3 rate";
+    case 3: return "1/4 rate";
+    case 4: return "1/5 rate";
+    case 5: return "1/6 rate";
+    case 6: return "Legacy AER";
+    case 7: return "Mono";
+    default: return {};
+    }
+}
+std::string luke_non_legacy_aer_warning(int mode, bool aer_framegen) {
+    if (mode < 0 || mode == kLukeRenderModeLegacyAer) return {};
+    const auto name = luke_render_mode_name(mode);
+    std::string out = name.empty()
+        ? "Luke Ross is not set to Legacy AER"
+        : "Luke Ross is set to " + std::string(name) + " (not Legacy AER)";
+    out += "\nIn the Luke Ross mod menu, set Render mode to Legacy AER for ";
+    out += aer_framegen ? "AER Frame Gen" : "OSR/AFW reconstruction";
+    out += " to work properly.";
+    return out;
+}
+std::string luke_non_legacy_aer_summary(int mode) {
+    if (mode < 0 || mode == kLukeRenderModeLegacyAer) return {};
+    const auto name = luke_render_mode_name(mode);
+    if (name.empty()) return "Luke Ross: set Render mode to Legacy AER";
+    return "Luke Ross: set Render mode to Legacy AER (currently " + std::string(name) + ")";
+}
 std::string interface_status_text(const Snapshot& s,bool include_reconstruction) {
     if (!s.connected) return "No active game";
     std::string result;
@@ -2282,6 +2312,9 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
     }
     if (r.overlay_limit_mask) add("Overlay swapchain limit reached");
     if (r.uevr_blocker_mask) add(uevr_blocker_summary(r.uevr_blocker_mask));
+    const bool luke_needs_legacy_aer = (s.desired.enabled && s.desired.ofr_enabled) || s.desired.afw_mode != 0;
+    if (luke_needs_legacy_aer && luke_non_legacy_aer(r))
+        add(luke_non_legacy_aer_summary(r.luke_render_mode));
     if (r.luke_detected) add("Luke Ross detected");
     if (r.uevr_osr) add("UEVR Alternating detected");
     if (r.reframework_osr) add("REFramework AFR detected");

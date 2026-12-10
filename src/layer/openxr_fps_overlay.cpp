@@ -1207,6 +1207,8 @@ struct OpenXrFpsOverlay::Impl {
             const auto ui_state = autonomous::snapshot();
             const auto& rt = ui_state.runtime;
             const auto& ds = ui_state.desired;
+            const bool luke_needs_legacy_aer = (ds.enabled && ds.ofr_enabled) || ds.afw_mode != 0;
+            snapshot.warning = luke_needs_legacy_aer && autonomous::luke_non_legacy_aer(rt);
             if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 4) {
                 const bool hybrid_guide_fallback = rt.generation_mode == 3 && rt.motion_source == 1 &&
                     autonomous::is_guide_fallback_state(rt.generation_state);
