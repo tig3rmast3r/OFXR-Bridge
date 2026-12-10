@@ -2156,6 +2156,48 @@ void independent_clean_admission_test(bool d12) {
     check(blocked,"independent all-off backpressure belongs before next game render");
     check(f.pixels==std::vector<unsigned>({91,92}),"independent clean admission keeps exact FIFO images");
 }
+void independent_clean_subcap_admission_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111;
+    independent_fixture_mode=true;
+    Fixture f(d12,true,{},false,true,false,8,false);
+    auto chain=f.make_chain();f.transport->set_clean_bypass(true);
+    // Deliver one initial frame so startup wait is distinguished from steady-state sub-cap starvation.
+    f.unblock();
+    f.write(chain,90);f.begin_virtual();xr_ok(f.submit(chain,0),"independent clean subcap warmup input");
+    f.wait_count(1);
+    const auto idle_before=f.transport->independent_load().idle;
+    const auto idle_deadline=std::chrono::steady_clock::now()+2s;
+    while(f.transport->independent_load().idle==idle_before && std::chrono::steady_clock::now()<idle_deadline)
+        std::this_thread::sleep_for(5ms);
+    check(f.transport->independent_load().idle>idle_before,"independent clean subcap observed idle native delivery");
+    // Park the next delivered frame inside real.end() so pending stays at 1.
+    {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+    f.write(chain,91);f.begin_virtual();xr_ok(f.submit(chain,1),"independent clean subcap first input");f.wait_entered();
+    // While sub-cap starved, a second frame must be admitted without stalling at pending==1.
+    auto second_wait=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
+        return f.transport->wait_frame(nullptr,&prediction);});
+    check(second_wait.wait_for(200ms)==std::future_status::ready,"independent clean subcap overlaps second frame");
+    xr_ok(second_wait.get(),"independent clean subcap second Wait");
+    xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap second Begin");
+    f.write(chain,92);xr_ok(f.submit(chain,2),"independent clean subcap second input");
+    // A third frame (pending==2) must still block until native delivery retires a frame.
+    auto third_wait=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
+        return f.transport->wait_frame(nullptr,&prediction);});
+    const bool blocked_at_two=third_wait.wait_for(40ms)==std::future_status::timeout;
+    f.unblock();
+    check(third_wait.wait_for(2s)==std::future_status::ready,"independent clean subcap releases third Wait after delivery");
+    xr_ok(third_wait.get(),"independent clean subcap third Wait");
+    xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap third Begin");
+    f.write(chain,93);xr_ok(f.submit(chain,3),"independent clean subcap third input");
+    f.wait_count(4);
+    xr_ok(f.transport->drain(),"independent clean subcap drain");
+    xr_ok(f.transport->destroy_swapchain(chain),"independent clean subcap destroy");
+    f.transport->stop();
+    independent_fixture_mode=false;period=saved_period;
+    check(blocked_at_two,"independent clean subcap bounds queue depth at 2");
+    check(f.pixels==std::vector<unsigned>({90,91,92,93}),"independent clean subcap keeps exact FIFO images");
+}
 void independent_clean_source_test(bool d12) {
     const auto saved_period=period;
     period=11'111'111;
@@ -3395,7 +3437,7 @@ int main(int argc,char** argv){
         for(bool d12:{true,false})for(bool paced:{true,false})aer_optical_handoff_test(d12,paced);
         return 0;
     }
-    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_admission_test(true);independent_clean_admission_test(false);independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
+    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_admission_test(true);independent_clean_admission_test(false);independent_clean_subcap_admission_test(true);independent_clean_subcap_admission_test(false);independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
 if(argc>1 && std::string_view(argv[1])=="content-refusal"){content_refusal_paths();return 0;}
 if(argc>1 && std::string_view(argv[1])=="begin-renewal"){
     for(bool native:{false,true})for(bool director_only:{false,true}) {

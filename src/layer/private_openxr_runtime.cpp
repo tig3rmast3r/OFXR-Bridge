@@ -227,6 +227,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::weak_ptr<Packet> independent_preparing; // guarded by mutex
     std::atomic<std::uint64_t> independent_expired_count{};
     std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{};
+    std::atomic<std::int64_t> independent_clean_subcap_until_ns{};
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
     std::atomic<std::int64_t> independent_cycle_at{};
@@ -547,6 +548,19 @@ struct PrivateOpenXrRuntime::Impl {
             packet.ready=std::max(packet.ready,chain.images[*released].ready12_value);
         ++chain.consumers;
         ++chain.images[*released].readers;return XR_SUCCESS;
+    }
+    void note_independent_clean_starved_locked(std::int64_t now) {
+        if(!options.independent_pacing || !clean_bypass.load(std::memory_order_acquire) ||
+           independent_delivered_count.load(std::memory_order_relaxed)==0)return;
+        independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);
+        changed.notify_all();
+    }
+    void note_independent_clean_starved(std::int64_t now) {
+        if(!options.independent_pacing || !clean_bypass.load(std::memory_order_acquire) ||
+           independent_delivered_count.load(std::memory_order_relaxed)==0)return;
+        {std::scoped_lock lock(mutex);
+         independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);}
+        changed.notify_all();
     }
     void release_copied_sources(Packet& packet) {
         // Only the completed copy fence authorizes this transition.
@@ -1833,6 +1847,7 @@ struct PrivateOpenXrRuntime::Impl {
                              if(wait_deadline<horizon_cutoff && now<horizon_cutoff) {
                                  if(!idle_recorded) {
                                      ++independent_idle_count;
+                                     note_independent_clean_starved_locked(now);
                                      if(options.trace)options.trace(68,0,now,reserve.reserve());
                                      idle_recorded=true;
                                  }
@@ -1891,8 +1906,10 @@ struct PrivateOpenXrRuntime::Impl {
                 if(stopping){if(pinned_replay)unpin_held();break;}
                 if(!packet) {
                     if(!idle_recorded) {
+                        const auto idle_at=clock_ns();
                         ++independent_idle_count;
-                        if(options.trace)options.trace(68,0,clock_ns(),reserve.reserve());
+                        note_independent_clean_starved(idle_at);
+                        if(options.trace)options.trace(68,0,idle_at,reserve.reserve());
                     }
                     // Keep the runtime scene alive without claiming a new
                     // image. Reuse only the exact last released pixels/poses;
@@ -1933,7 +1950,10 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     continue;
                 }
-                if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4))++independent_starved_count;
+                if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4)) {
+                    ++independent_starved_count;
+                    note_independent_clean_starved(clock_ns());
+                }
                 // The empty-queue wake cutoff leaves time for a safe replay.
                 // A smaller final guard protects the actual native call edge;
                 // testing the exact window can pass then enter after prediction.
@@ -2787,6 +2807,7 @@ void PrivateOpenXrRuntime::set_clean_bypass(bool enabled) {
     {std::scoped_lock lock(s.mutex);
      if(s.clean_bypass.exchange(enabled)==enabled)return;
      ++s.policy_epoch;
+     s.independent_clean_subcap_until_ns.store(0,std::memory_order_release);
      s.refresh_wait_policy=PrivateRefreshWaitPolicy{};
      if(enabled && s.wait_job)s.wait_job->target=0;}
     s.changed.notify_all();
@@ -2851,11 +2872,20 @@ XrResult PrivateOpenXrRuntime::wait_frame(const XrFrameWaitInfo* info,XrFrameSta
 XrResult PrivateOpenXrRuntime::wait_for_clean_admission() {
     // With no image effects, apply backpressure before the next game render,
     // rather than letting virtual Wait run ahead until End fills the FIFO.
+    // At headset cap, hold pending==0 to avoid adding a VSync of latency;
+    // when Independent native delivery is starved/idle below cap, allow one
+    // overlapped in-flight frame (pending<2) so pipelined engines do not
+    // serialize onto the next VSync boundary and lose passthrough FPS.
     // An accepted packet keeps its native owner and is never cancelled here.
     {
         auto& s=*impl_;std::unique_lock lock(s.mutex);
-        s.changed.wait(lock,[&]{return s.stopping || XR_FAILED(s.failure) ||
-            !s.running || !s.clean_bypass.load() || s.pending==0;});
+        s.changed.wait(lock,[&]{
+            const std::size_t limit = (s.options.independent_pacing &&
+                clock_ns() < s.independent_clean_subcap_until_ns.load(std::memory_order_acquire))
+                ? std::size_t{2} : std::size_t{1};
+            return s.stopping || XR_FAILED(s.failure) ||
+                !s.running || !s.clean_bypass.load() || s.pending < limit;
+        });
         if(XR_FAILED(s.failure))return s.failure;
         if(!s.running || s.stopping)return XR_ERROR_SESSION_NOT_RUNNING;
     }
