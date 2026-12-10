@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1303.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1304.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1391,10 +1391,11 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_v474_policy_lifecycle COMMAND xrfg_three_slot_director_tests v474-policy)
         add_test(NAME xrfg_v474_d3d11_bridge COMMAND xrfg_three_slot_director_tests v474-bridge)
         add_test(NAME xrfg_vulkan_deferred_release COMMAND xrfg_three_slot_director_tests vulkan-deferred-release)
+        add_test(NAME xrfg_d3d12_reshade_deferred_release COMMAND xrfg_three_slot_director_tests d3d12-reshade-deferred-release)
         add_test(NAME xrfg_v474_history_wait COMMAND xrfg_d3d12_history_tests v474-wait)
         add_test(NAME xrfg_v474_vd_restore COMMAND xrfg_three_slot_director_tests v474-vd)
         set_tests_properties(xrfg_v474_vd_restore PROPERTIES TIMEOUT 30)
-        set_tests_properties(xrfg_v474_policy_lifecycle xrfg_v474_d3d11_bridge xrfg_v474_history_wait xrfg_vulkan_deferred_release PROPERTIES TIMEOUT 30)
+        set_tests_properties(xrfg_v474_policy_lifecycle xrfg_v474_d3d11_bridge xrfg_v474_history_wait xrfg_vulkan_deferred_release xrfg_d3d12_reshade_deferred_release PROPERTIES TIMEOUT 30)
         add_test(NAME xrfg_interface_cycle_layer COMMAND xrfg_three_slot_director_tests cycle-metrics)
         set_tests_properties(xrfg_interface_cycle_layer PROPERTIES TIMEOUT 30)
         add_test(NAME xrfg_fsr_release_identity COMMAND xrfg_three_slot_director_tests fsr-release-identity)

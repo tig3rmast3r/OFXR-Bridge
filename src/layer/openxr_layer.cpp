@@ -58,6 +58,7 @@
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/embedded_control.hpp"
 #include "xrfg/ngx_guide_capture.hpp"
+#include "xrfg/reshade_dxgi_compat.hpp"
 #include "xrfg/native_ingress.hpp"
 #include "xrfg/vulkan_native_ingress.hpp"
 #include "autonomous_runtime.hpp"
@@ -1155,6 +1156,7 @@ struct SessionState {
     xrfg::D3D12PresentationTransform presentation_transform{};
     SessionGraphicsBinding graphics_binding{SessionGraphicsBinding::none};
     std::uint64_t graphics_binding_capabilities{};
+    std::atomic_bool reshade_openxr_defer_release{};
     VkDevice luke_vulkan_device{};
     ID3D12CommandQueue* luke_context_failed_queue{}; // original registry retains ownership; bounded failed initialization retry
     std::optional<bool> luke_afw_resources_needed;
@@ -8473,6 +8475,9 @@ XrResult layer_create_session_impl(
         }
     }
     initialize_luke_synthesis_queue(*state);
+    if (xrfg::reshade_openxr_layer_loaded()) {
+        state->reshade_openxr_defer_release.store(true, std::memory_order_release);
+    }
     xrfg::bridge_flight_logger().event(
         xrfg::BridgeFlightOperation::session_binding,
         static_cast<std::int64_t>(state->graphics_binding),
@@ -9762,6 +9767,10 @@ XrResult layer_create_swapchain_impl(
         }
         std::scoped_lock lock(swapchain_state->mutex);
         swapchain_state->vulkan_bridge = std::move(bridge);
+    }
+    if (!state->reshade_openxr_defer_release.load(std::memory_order_acquire) &&
+        xrfg::reshade_openxr_layer_loaded()) {
+        state->reshade_openxr_defer_release.store(true, std::memory_order_release);
     }
     *swapchain = created_swapchain;
     // V443: creation alone does not invalidate existing frame resources.
@@ -11196,18 +11205,30 @@ XrResult release_swapchain_with_identity(
     // xrEndFrame thread only; the Vulkan copy runs on any thread that is in
     // xrEndFrame, where the queue is ours (Star Citizen ends from three).
     // Never before the first xrEndFrame, which nothing would follow.
-    // Capability 8 is Luke's native context on the D3D11 bridge, but on a
-    // D3D12 binding it is also the layer's own synthesis queue, which every
-    // bridged Vulkan session has: it must not keep those copies at release.
+    // Capability 8 is Luke's native context on a non-bridged D3D11 session,
+    // but on a D3D12 binding (including every bridged D3D11 and Vulkan
+    // session) it is the layer's own synthesis queue: it must not keep
+    // bridged copies at release. On native D3D12 sessions with ReShade's
+    // OpenXR layer loaded above us, deferring color swapchain releases until
+    // xrEndFrame lets ReShade's xrEndFrame pass finish before history capture
+    // and PrivateOpenXrRuntime readiness fencing.
     const DWORD end_thread=state->session->application_end_thread.load(std::memory_order_relaxed);
     if (!afw_producer && !state->session->luke_afw_enabled && !luke_identity &&
         end_thread && release_info &&
         release_info->type==XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO && !release_info->next) {
-        const bool luke_native=(state->session->graphics_binding_capabilities & 8ULL)!=0;
+        const bool luke_native =
+            state->session->graphics_binding == SessionGraphicsBinding::d3d11 &&
+            (state->session->graphics_binding_capabilities & 8ULL) != 0;
         std::scoped_lock lock(state->mutex);
         const bool vulkan=state->vulkan_bridge!=nullptr;
         const bool d3d11=state->bridge && !vulkan && !luke_native && end_thread==GetCurrentThreadId();
-        if ((vulkan || d3d11) && state->ownership_tracking_valid &&
+        const bool d3d12_reshade=!vulkan && !state->bridge &&
+            state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
+            state->session->reshade_openxr_defer_release.load(std::memory_order_acquire) &&
+            (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+            (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 &&
+            end_thread==GetCurrentThreadId();
+        if ((vulkan || d3d11 || d3d12_reshade) && state->ownership_tracking_valid &&
             state->waited_count>0 && !state->acquired_indices.empty()) {
             state->pending_bridge_release=state->acquired_indices.front();
             if (eye_frame) state->pending_bridge_eye_frame = *eye_frame;
@@ -11229,12 +11250,13 @@ void release_pending_bridge_image_locked(const std::shared_ptr<SwapchainState>& 
         const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         const auto result=release_swapchain_image_locked(state, &release, std::nullopt,
             eye_frame ? &*eye_frame : nullptr);
-        // d3d11_bridge 4 or vulkan_bridge 10: a deferred release ran; a the
-        // swapchain, b the image, c us since the application's release. A
-        // failure is the runtime's code, b the stage, c the image.
-        bool vulkan=false;
-        { std::scoped_lock lock(state->mutex); vulkan=state->vulkan_bridge!=nullptr; }
-        const std::uint64_t stage=vulkan?10:4;
+        // d3d11_bridge 4 (D3D11 bridge), 5 (native D3D12 ReShade), or
+        // vulkan_bridge 10: a deferred release ran; a the swapchain, b the
+        // image, c us since the application's release. A failure is the
+        // runtime's code, b the stage, c the image.
+        bool vulkan=false,d3d11=false;
+        { std::scoped_lock lock(state->mutex); vulkan=state->vulkan_bridge!=nullptr; d3d11=state->bridge!=nullptr; }
+        const std::uint64_t stage=vulkan?10:(d3d11?4:5);
         xrfg::bridge_flight_logger().event(vulkan?xrfg::BridgeFlightOperation::vulkan_bridge:xrfg::BridgeFlightOperation::d3d11_bridge,
             XR_SUCCEEDED(result)?static_cast<std::int64_t>(stage):static_cast<std::int64_t>(result),handle_value(state->handle),
             XR_SUCCEEDED(result)?index:stage,XR_SUCCEEDED(result)?static_cast<std::uint64_t>(std::max<std::int64_t>(0,elapsed)):index);
