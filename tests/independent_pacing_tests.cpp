@@ -71,7 +71,7 @@ static void osr_pair_phase_tests() {
 }
 static void physical_clock_lock_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
-  const auto anchor_lead=std::min<std::int64_t>(2'000'000,p/4);
+  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
   const auto max_step=std::min<std::int64_t>(150'000,p/64);
   constexpr std::int64_t base=10'000'000'000LL;
   // 1. Bad post-VSync seeds (+0.54ms like pid48192, +1.1ms like pid34392, +5.2ms menu)
@@ -338,7 +338,7 @@ static void osr_binding_slot_phase_tests() {
 static void physical_replay_cutoff_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
   constexpr std::int64_t base=2'000'000'000LL;
-  const auto anchor_lead=std::min<std::int64_t>(2'000'000,p/4);
+  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
   xrfg::IndependentDeliveryClock grid;
   grid.claim(base-anchor_lead,p);grid.finish(base-anchor_lead);
   // Consecutive empty-queue heartbeat replays at the physical replay cutoff

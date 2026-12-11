@@ -638,7 +638,7 @@ public:
     std::int64_t sync_physical_clock(std::int64_t vsync_at,std::int64_t period) noexcept {
         if(!delivered_ || !target_ || vsync_at<=0 || period<2'000'000 || period>50'000'000)return 0;
         period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
-        const auto anchor_lead=std::min<std::int64_t>(2'000'000,period/4);
+        const auto anchor_lead=std::min<std::int64_t>(3'000'000,period/3);
         const auto anchor=vsync_at-anchor_lead;
         auto rem=(target_-anchor)%period;
         if(rem>period/2)rem-=period;
