@@ -8778,8 +8778,10 @@ XrResult wait_for_independent_source_budget(SessionState& state,unsigned divisor
     const auto available=[&] {
         gpu_budget_blocked=false;
         if(!state.menu_enabled)return true;
+        const unsigned pipelined_headroom=
+            state.application_thread_model.load(std::memory_order_acquire)==2U ? 1U : 0U;
         if(!xrfg::independent_source_budget_available(state.independent_sources.size()+state.independent_source_reservations,state.synthesis_busy,
-            state.independent_completions.size(),state.independent_completion_busy)) {
+            state.independent_completions.size(),state.independent_completion_busy,pipelined_headroom)) {
             gpu_budget_blocked=true;
             return false;
         }

@@ -794,9 +794,12 @@ int main(){
   check(captured.reserve()==0 && !captured.take_refill());
  }
  for(unsigned queued=0;queued<4;++queued)for(bool submit:{false,true})
-  for(unsigned ready_queue=0;ready_queue<4;++ready_queue)for(bool completing:{false,true})
+  for(unsigned ready_queue=0;ready_queue<4;++ready_queue)for(bool completing:{false,true}) {
    check(xrfg::independent_source_budget_available(queued,submit,ready_queue,completing)==
        (queued+unsigned(submit)+ready_queue+unsigned(completing)<2));
+   check(xrfg::independent_source_budget_available(queued,submit,ready_queue,completing,1)==
+       (queued+unsigned(submit)+ready_queue+unsigned(completing)<3));
+  }
  xrfg::IndependentSourceClock clock;check(clock.claim(base,p,2)==base);
  clock.defer_to(base+6*p);check(clock.claim(base+6*p+1,p,2)==base+8*p);
  check(xrfg::independent_recovery_delay(2,2,p,0)==0);

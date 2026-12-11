@@ -754,8 +754,8 @@ inline constexpr unsigned kIndependentQueuedSources=6;
 // the source being rendered. Ready outputs awaiting XR are not GPU work.
 inline constexpr unsigned kIndependentGpuBatches=2;
 inline bool independent_source_budget_available(std::size_t sources,bool submitting,
-    std::size_t completions,bool completing) noexcept {
-    return sources+unsigned(submitting)+completions+unsigned(completing)<kIndependentGpuBatches;
+    std::size_t completions,bool completing,unsigned extra_batches=0) noexcept {
+    return sources+unsigned(submitting)+completions+unsigned(completing)<kIndependentGpuBatches+extra_batches;
 }
 // Bound work BEFORE rendering, including already-ready output ownership. Two
 // source batches cover generation/native overlap; only measured availability
