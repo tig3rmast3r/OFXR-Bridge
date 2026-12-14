@@ -169,7 +169,7 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
             const auto period=s->steamvr_delivery->cached_display_period();
             if(anchor && period)return xrfg::PrivatePhysicalClock{
                 std::chrono::duration_cast<std::chrono::nanoseconds>(anchor->at.time_since_epoch()).count(),
-                period->count(),anchor->frame_counter};
+                period->count(),anchor->frame_counter,anchor->streaming_vsync};
         }
         return {};
     };

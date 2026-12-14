@@ -104,6 +104,9 @@ public:
         // What the read cost. It happens on the paced presenter thread, so
         // this is the number that says whether it belongs there.
         std::chrono::microseconds cost{};
+        // True once GetTimeSinceLastVsync reports negative offsets (e.g.
+        // Steam Link / Steam Frame vrlinkdriver virtual streaming VSync).
+        bool streaming_vsync{};
     };
     [[nodiscard]] std::optional<VsyncAnchor> vsync_anchor(bool nonblocking=false) noexcept;
     [[nodiscard]] std::optional<VsyncAnchor> cached_vsync_anchor() const noexcept;

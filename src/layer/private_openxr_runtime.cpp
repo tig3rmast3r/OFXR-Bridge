@@ -1545,7 +1545,9 @@ struct PrivateOpenXrRuntime::Impl {
         try {
             // Keep exactly one native Wait ahead, using the same worker as
             // Framework. The consumer remains the sole Begin/End owner.
+            bool wait_in_flight=false;
             if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);}
+            else wait_in_flight=true;
             // OpenComposite (e.g. Skyrim VR) can Wait/Begin once on a throwaway
             // startup session without ever submitting xrEndFrame before
             // xrDestroySession. Keep the seed Wait for predict_frame(), but do
@@ -1558,6 +1560,7 @@ struct PrivateOpenXrRuntime::Impl {
             unsigned expired_cycles{};
             std::int64_t expired_started{};
             bool seen_physical_clock=false;
+            bool streaming_physical_clock=false;
             while(!stopping) {
                 // Native timing runs concurrently with generation/preparation.
                 // A Wait grants a delivery window. Prepared images wake this
@@ -1567,9 +1570,15 @@ struct PrivateOpenXrRuntime::Impl {
                 if(options.physical_clock)if(const auto phys=options.physical_clock()) {
                     has_physical_clock=true;
                     seen_physical_clock=true;
-                    const auto step=cadence.sync_physical_clock(phys->at,
-                        phys->period?phys->period:last_period);
-                    if(step && tracing())options.trace(107,0,step,cadence.target());
+                    if(phys->streaming_vsync && !streaming_physical_clock) {
+                        streaming_physical_clock=true;
+                        if(tracing())options.trace(107,2,phys->at,phys->period?phys->period:last_period);
+                    }
+                    if(!streaming_physical_clock) {
+                        const auto step=cadence.sync_physical_clock(phys->at,
+                            phys->period?phys->period:last_period);
+                        if(step && tracing())options.trace(107,0,step,cadence.target());
+                    }
                 }
                 const bool steamvr_physical_session=has_physical_clock || seen_physical_clock;
                 if(!steamvr_physical_session) {
@@ -1578,13 +1587,28 @@ struct PrivateOpenXrRuntime::Impl {
                     if(step && tracing())options.trace(107,1,step,cadence.target());
                 }
                 cadence.claim(clock_ns(),last_period);
-                const bool fast_wait=last_wait_cost<last_period/2;
+                const bool fast_wait=!streaming_physical_clock && last_wait_cost<last_period/2;
                 const auto boundary=fast_wait?cadence.entry(clock_ns(),true,false):clock_ns();
                 const auto begin_lead=options.release_on_d11_binding_submit && cadence.delivered() && fast_wait && !begun
                     ? std::min<std::int64_t>(4'000'000,last_period*3/8) : 0;
                 bool early_begin=false;
-                if(!release_independent_head_before(boundary,begin_lead,early_begin))break;
-                auto clock=take_wait();if(!clock)break;
+                if(!streaming_physical_clock) {
+                    if(!release_independent_head_before(boundary,begin_lead,early_begin))break;
+                }
+                // On streaming SteamVR drivers (Steam Link / Steam Frame,
+                // detected by negative GetTimeSinceLastVsync offsets), run
+                // xrWaitFrame strictly serially after the prior xrEndFrame and
+                // let SteamVR's WaitGetPoses pace delivery instead of
+                // overlapping WaitFrame(N+1) inside Begin..End(N) or sleeping
+                // on an external vsync_at - 3ms timer.
+                if(!wait_in_flight) {
+                    if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                    wait_in_flight=true;
+                }
+                auto clock=take_wait();wait_in_flight=false;if(!clock)break;
+                if(streaming_physical_clock) {
+                    if(!release_independent_head_before(clock_ns(),0,early_begin))break;
+                }
                 const auto prev_wait_prediction=last_native_cycle_prediction.load();
                 prediction=clock->prediction;
                 struct RecordCyclePrediction {
@@ -1606,7 +1630,10 @@ struct PrivateOpenXrRuntime::Impl {
                 const auto begin_cost=begun_at-begin_started;
                 // Start the next Wait independently of End. An early Begin
                 // must not move the next native Wait ahead of this slot.
-                if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                if(!streaming_physical_clock) {
+                    if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                    wait_in_flight=true;
+                }
                 const auto physical=period(prediction.predictedDisplayPeriod);
                 last_wait_cost=wait_leave-wait_enter;last_period=physical;
                 if(!steamvr_physical_session)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
@@ -1618,7 +1645,7 @@ struct PrivateOpenXrRuntime::Impl {
                 const auto predicted_qpc=prediction_qpc(prediction);
                 const auto window_start=early_begin?std::max(begun_at,boundary):begun_at;
                 auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
-                independent_cycle_at=cadence.target();
+                independent_cycle_at=streaming_physical_clock?begun_at:cadence.target();
                 auto cutoff=window-1'250'000; // wake before the final native-entry guard
                 auto entry_deadline=window-250'000;
                 const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
@@ -1626,7 +1653,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // prediction does not guarantee spacing after a late End.
                 // Protected optical outputs retain that actual-handoff floor.
                 // Fast Waits additionally use the absolute appointment.
-                const bool use_grid=cadence.delivered() && last_wait_cost<physical/2;
+                const bool use_grid=!streaming_physical_clock && cadence.delivered() && last_wait_cost<physical/2;
                 const auto entry_checked=clock_ns();
                 const auto spaced=cadence.entry(entry_checked,use_grid);
                 auto granted=std::max(early_begin?boundary:std::int64_t{},
@@ -1719,7 +1746,8 @@ struct PrivateOpenXrRuntime::Impl {
                 }
                 expired_cycles=0;expired_started=0;
                 const auto replay_cutoff=steamvr_physical_session && cadence.delivered() && !guided_late
-                    ? independent_physical_replay_cutoff(granted,cadence.target(),physical,cadence.lead(),cutoff)
+                    ? independent_physical_replay_cutoff(granted,
+                        streaming_physical_clock?begun_at:cadence.target(),physical,cadence.lead(),cutoff)
                     : cutoff;
                 const auto readiness_deadline=guided_late
                     ? independent_readiness_deadline(window,true)
@@ -1987,7 +2015,7 @@ struct PrivateOpenXrRuntime::Impl {
                 if(result==XR_SUCCESS && end.layerCount){
                     cycle.handed=entered;
                     cycle.pair_head=packet->phase_head;
-                    cycle.protect_next=packet->recovery.protect_next_output;
+                    cycle.protect_next=packet->recovery.protect_next_output || streaming_physical_clock;
                 }
                 const auto returned=clock_ns();begun=false;
                 finish_binding_end(*packet);
@@ -2028,7 +2056,7 @@ struct PrivateOpenXrRuntime::Impl {
                     options.trace(64,packet->sequence,std::max(std::int64_t{},boundary-wait_leave),wait_leave-wait_enter);
                     options.trace(65,packet->sequence,cap,physical*cap);
                     options.trace(67,packet->sequence,packet->independent_due+reserve.reserve(),entered);
-                    options.trace(71,packet->sequence,cadence.target(),cadence.lead());
+                    options.trace(71,packet->sequence,streaming_physical_clock?begun_at:cadence.target(),cadence.lead());
                     options.trace(72,packet->sequence,active_window,entered);
                     if(packet->recovery.protect_next_output)
                         options.trace(97,packet->sequence,std::max(std::int64_t{},granted-entry_checked),use_grid?1:0);

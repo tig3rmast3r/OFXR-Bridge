@@ -109,6 +109,7 @@ public:
 struct PrivatePhysicalClock {
     std::int64_t at{},period{};
     std::uint64_t counter{};
+    bool streaming_vsync{};
 };
 
 // Absolute display slots, rather than a new period measured from every actual

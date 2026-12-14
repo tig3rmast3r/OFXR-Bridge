@@ -147,6 +147,8 @@ struct Fixture {
     std::atomic_uint source_ready_events{},pending_source_events{};
     std::int64_t physical_origin{};
     std::atomic_bool physical_clock_enabled{true};
+    std::atomic_bool physical_clock_streaming{false};
+    std::atomic_uint overlapped_wait_count{};
     std::shared_ptr<xrfg::PrivateOpenXrRuntime> transport;
     explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false,bool d11_pair_copies=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
         current=this;
@@ -195,7 +197,7 @@ struct Fixture {
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
                 if(!physical_clock_enabled)return {};
                 const auto n=std::max(std::int64_t{},(ns()-physical_origin)/period);
-                return xrfg::PrivatePhysicalClock{physical_origin+n*period,period,1000+static_cast<std::uint64_t>(n)};
+                return xrfg::PrivatePhysicalClock{physical_origin+n*period,period,1000+static_cast<std::uint64_t>(n),physical_clock_streaming.load()};
             };
         }
         options.trace=[this](int stage,std::uint64_t seq,std::int64_t at,std::int64_t margin){if(stage==5)copy_ready_times[seq]=ns();if(stage==7)native_wait_entries[seq]=at;if(stage==10){if(margin)++pending_source_events;++source_ready_events;}if(stage==19)work_margins.push_back(margin);if(stage==11)refill_margins.push_back(margin);if(stage==17)native_margins.push_back(margin);if(stage==18)wait_input_ordinal=seq;if(stage==25)++window_renewals[seq];if(stage==45)++stalled_traces;if(stage==4) {preparation_thread=GetCurrentThreadId();if(after_head_ready)after_head_ready();if(preparation_callback)preparation_callback(seq);}if(stage==5 && prepared_callback)prepared_callback(seq);};
@@ -266,6 +268,7 @@ struct Fixture {
         if(delay){LARGE_INTEGER due{};due.QuadPart=-delay*10LL;check(f.frame_wait_timer && SetWaitableTimer(f.frame_wait_timer,&due,0,nullptr,nullptr,FALSE),"precise runtime delay");check(WaitForSingleObject(f.frame_wait_timer,1000)==WAIT_OBJECT_0,"runtime delay completed");}
         std::scoped_lock protocol(f.protocol);
         check(!f.cycle_waited && f.real_begins==f.successful_waits,"one real Wait, after prior Begin; it may overlap prior End");++f.successful_waits;f.cycle_waited=true;
+        if(f.cycle_begun)++f.overlapped_wait_count;
         // Vary the runtime horizon while retaining the monotonic prediction
         // required by OpenXR. XR time deliberately has another epoch than QPC.
         if(f.expired_until_end.load()) {
@@ -3371,7 +3374,42 @@ void independent_d11_depth_swapchain_test() {
     std::puts("Independent split D3D11 depth swapchain creation and delivery PASS");
 }
 
+void independent_steamlink_serial_pacing_test() {
+    independent_fixture_mode=true;
+    {
+        Fixture f(true,true,[](unsigned n){return n>1?9000:0;},true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        std::atomic_bool saw_streaming_latch{false};
+        std::atomic_bool saw_physical_slew{false};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && seq==2)saw_streaming_latch=true;
+            if(stage==107 && seq==0)saw_physical_slew=true;
+        };
+        const auto color=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned i=1;i<=6;++i) {
+            const unsigned v=40+i*10;
+            expected.push_back(v);
+            f.write(color,v);
+            f.begin_virtual();
+            xr_ok(f.submit(color,float(i)),"submit streaming serial frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"steamlink serial pacing drains");
+        check(saw_streaming_latch.load(),"streaming physical clock latched via trace(107,2)");
+        check(!saw_physical_slew.load(),"streaming physical clock skips vsync-3ms slew");
+        check(f.overlapped_wait_count.load()==0,"streaming physical clock runs xrWaitFrame strictly after xrEndFrame");
+        check(f.pixels==expected,"all streaming serial frames delivered cleanly in order");
+        xr_ok(f.transport->destroy_swapchain(color),"destroy color");
+    }
+    independent_fixture_mode=false;
+    std::puts("Independent Steam Link serial pacing PASS");
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}

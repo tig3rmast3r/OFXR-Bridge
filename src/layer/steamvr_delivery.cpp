@@ -171,6 +171,7 @@ struct SteamVrDelivery::Impl {
     std::atomic<std::uint64_t> vsync_version{},vsync_counter{};
     std::atomic<std::int64_t> vsync_at_ns{};
     std::atomic<std::int64_t> vsync_sampled_at_ns{};
+    std::atomic<bool> vsync_streaming{false};
     AttachRoute route{AttachRoute::none};
     bool owns_context{};
     ScenePresentationRate scene_receipts;
@@ -537,6 +538,7 @@ SteamVrDelivery::vsync_anchor(bool nonblocking) noexcept {
         auto vsync_at = now - std::chrono::nanoseconds(
             static_cast<std::int64_t>(static_cast<double>(seconds) * 1e9));
         if (seconds < 0.0F) {
+            impl_->vsync_streaming.store(true, std::memory_order_release);
             const auto period_ns = impl_->display_period
                 ? impl_->display_period->count()
                 : impl_->display_period_snapshot.load(std::memory_order_acquire);
@@ -554,6 +556,7 @@ SteamVrDelivery::vsync_anchor(bool nonblocking) noexcept {
         anchor.frame_counter = counter;
         anchor.cost = std::chrono::duration_cast<std::chrono::microseconds>(
             now - entered);
+        anchor.streaming_vsync = impl_->vsync_streaming.load(std::memory_order_acquire);
         const auto sampled_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now.time_since_epoch()).count();
         impl_->vsync_version.fetch_add(1,std::memory_order_acq_rel);
@@ -581,7 +584,9 @@ std::optional<SteamVrDelivery::VsyncAnchor> SteamVrDelivery::cached_vsync_anchor
         const auto now_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         if(now_ns<sampled_at || now_ns-sampled_at>kMaxAnchorAgeNs)return {};
-        VsyncAnchor result;result.at=std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at));result.frame_counter=counter;return result;
+        VsyncAnchor result;result.at=std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at));result.frame_counter=counter;
+        result.streaming_vsync=impl_->vsync_streaming.load(std::memory_order_acquire);
+        return result;
     }
     return {};
 }
