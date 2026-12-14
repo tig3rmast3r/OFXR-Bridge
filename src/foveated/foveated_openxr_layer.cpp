@@ -53,9 +53,12 @@ struct InstanceDispatch {
     PFN_xrAttachSessionActionSets attach_action_sets{};
     PFN_xrSyncActions sync_actions{};
     PFN_xrLocateSpace locate_space{};
+    PFN_xrPollEvent poll_event{};
 
     bool eye_gaze_ext_enabled{};
     std::atomic_bool app_suggested_bindings{false};
+    std::mutex gaze_bindings_mutex;
+    std::atomic_bool gaze_bindings_suggested{false};
     XrActionSet gaze_action_set{XR_NULL_HANDLE};
     XrAction gaze_action{XR_NULL_HANDLE};
     XrPath eye_gaze_profile_path{XR_NULL_PATH};
@@ -68,6 +71,7 @@ struct SessionRecord {
     bool system_supports_gaze{};
     bool gaze_attached{};
     bool app_attached_action_sets{};
+    std::atomic_bool app_actions_attached{false};
     bool app_called_sync_actions{};
     bool lazy_attach_attempted{};
     bool view_orient_probed{};
@@ -270,13 +274,32 @@ void setup_instance_gaze_actions(InstanceDispatch& d) noexcept {
         d.gaze_action = XR_NULL_HANDLE;
         return;
     }
+    // Defer xrSuggestInteractionProfileBindings until action sets are actually
+    // attached. Suggesting bindings during xrCreateInstance causes runtimes to
+    // emit XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED before apps like
+    // OpenComposite call xrAttachSessionActionSets, crashing their
+    // xrGetCurrentInteractionProfile() handler with XR_ERROR_ACTIONSET_NOT_ATTACHED.
+}
 
+void ensure_gaze_bindings_suggested(InstanceDispatch& d) noexcept {
+    if (d.gaze_bindings_suggested.load(std::memory_order_acquire)) return;
+    if (!d.suggest_bindings ||
+        d.gaze_action == XR_NULL_HANDLE ||
+        d.eye_gaze_profile_path == XR_NULL_PATH ||
+        d.eye_gaze_pose_path == XR_NULL_PATH) {
+        return;
+    }
+    std::scoped_lock lock(d.gaze_bindings_mutex);
+    if (d.gaze_bindings_suggested.load(std::memory_order_relaxed)) return;
     XrActionSuggestedBinding binding{d.gaze_action, d.eye_gaze_pose_path};
     XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggested.interactionProfile = d.eye_gaze_profile_path;
     suggested.countSuggestedBindings = 1;
     suggested.suggestedBindings = &binding;
-    static_cast<void>(d.suggest_bindings(d.instance, &suggested));
+    const XrResult r = d.suggest_bindings(d.instance, &suggested);
+    if (XR_SUCCEEDED(r) || r == XR_ERROR_ACTIONSETS_ALREADY_ATTACHED) {
+        d.gaze_bindings_suggested.store(true, std::memory_order_release);
+    }
 }
 
 void cleanup_session_gaze(SessionRecord& rec) noexcept {
@@ -361,6 +384,7 @@ void poll_eye_gaze_if_needed(
     if (!rec.gaze_attached && !rec.lazy_attach_attempted && !app_uses_openxr_actions &&
         rec.end_frame_count >= 30u && d.attach_action_sets && d.gaze_action_set != XR_NULL_HANDLE) {
         rec.lazy_attach_attempted = true;
+        ensure_gaze_bindings_suggested(d);
         XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         ai.countActionSets = 1;
         ai.actionSets = &d.gaze_action_set;
@@ -642,7 +666,11 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_suggest_bindings(
             copy.countSuggestedBindings = static_cast<uint32_t>(merged.size());
             copy.suggestedBindings = merged.data();
             const XrResult r = dispatch->suggest_bindings(instance, &copy);
-            if (XR_SUCCEEDED(r)) return r;
+            if (XR_SUCCEEDED(r)) {
+                std::scoped_lock lock(dispatch->gaze_bindings_mutex);
+                dispatch->gaze_bindings_suggested.store(true, std::memory_order_release);
+                return r;
+            }
         }
         return dispatch->suggest_bindings(instance, suggested_bindings);
     } catch (...) {
@@ -664,6 +692,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_attach_action_sets(
         }
 
         if (attach_info && rec->system_supports_gaze && d.gaze_action_set != XR_NULL_HANDLE) {
+            ensure_gaze_bindings_suggested(d);
             std::vector<XrActionSet> merged;
             merged.reserve(attach_info->countActionSets + 1u);
             bool already_present = false;
@@ -679,13 +708,51 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_attach_action_sets(
             copy.actionSets = merged.data();
             const XrResult r = d.attach_action_sets(session, &copy);
             if (XR_SUCCEEDED(r)) {
+                rec->app_actions_attached.store(true, std::memory_order_release);
                 std::scoped_lock lock(rec->mutex);
                 rec->gaze_attached = true;
                 rec->lazy_attach_attempted = true;
                 return r;
             }
         }
-        return d.attach_action_sets(session, attach_info);
+        const XrResult r = d.attach_action_sets(session, attach_info);
+        if (XR_SUCCEEDED(r)) {
+            rec->app_actions_attached.store(true, std::memory_order_release);
+        }
+        return r;
+    } catch (...) {
+        return XR_ERROR_RUNTIME_FAILURE;
+    }
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL fov_poll_event(
+    XrInstance instance,
+    XrEventDataBuffer* event_data) {
+    try {
+        const auto dispatch = find_instance(instance);
+        if (!dispatch || !dispatch->poll_event) return XR_ERROR_HANDLE_INVALID;
+        if (!event_data) return dispatch->poll_event(instance, event_data);
+        const void* orig_next = event_data->next;
+        constexpr int kMaxSkippedEvents = 64;
+        for (int skipped = 0; skipped < kMaxSkippedEvents; ++skipped) {
+            const XrResult r = dispatch->poll_event(instance, event_data);
+            if (r != XR_SUCCESS ||
+                event_data->type != XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+                return r;
+            }
+            const auto* ipc =
+                reinterpret_cast<const XrEventDataInteractionProfileChanged*>(event_data);
+            const auto rec = find_session(ipc->session);
+            if (rec && rec->app_actions_attached.load(std::memory_order_acquire)) {
+                return r;
+            }
+            // Skip premature or stale INTERACTION_PROFILE_CHANGED events for
+            // destroyed sessions or sessions where the app has not yet attached
+            // action sets (e.g. OpenComposite on startup or session restart).
+            event_data->type = XR_TYPE_EVENT_DATA_BUFFER;
+            event_data->next = orig_next;
+        }
+        return dispatch->poll_event(instance, event_data);
     } catch (...) {
         return XR_ERROR_RUNTIME_FAILURE;
     }
@@ -976,6 +1043,10 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_get_instance_proc_addr(
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_sync_actions);
             return XR_SUCCESS;
         }
+        if (std::strcmp(name, "xrPollEvent") == 0 && dispatch->poll_event) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_poll_event);
+            return XR_SUCCESS;
+        }
         if (std::strcmp(name, "xrLocateViews") == 0 && dispatch->locate_views) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(&fov_locate_views);
             return XR_SUCCESS;
@@ -1103,6 +1174,7 @@ XRAPI_ATTR XrResult XRAPI_CALL fov_create_api_layer_instance(
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrAttachSessionActionSets", dispatch->attach_action_sets));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrSyncActions", dispatch->sync_actions));
             static_cast<void>(load_xr_fn(next_get_proc, created, "xrLocateSpace", dispatch->locate_space));
+            static_cast<void>(load_xr_fn(next_get_proc, created, "xrPollEvent", dispatch->poll_event));
             setup_instance_gaze_actions(*dispatch);
         }
 

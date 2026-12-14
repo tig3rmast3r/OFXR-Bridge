@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -38,6 +39,265 @@ struct FakeRuntimeState {
 };
 
 FakeRuntimeState g_runtime{};
+
+XRAPI_ATTR XrResult XRAPI_CALL fake_enumerate_extensions(
+    const char* layer_name,
+    std::uint32_t property_capacity_input,
+    std::uint32_t* property_count_output,
+    XrExtensionProperties* properties);
+XRAPI_ATTR XrResult XRAPI_CALL fake_stub_success();
+
+struct FakeGazeRuntimeState {
+    std::uintptr_t next_instance_id{0x2000};
+    std::uintptr_t next_session_id{0x3000};
+    std::uintptr_t next_action_set_id{0x4000};
+    std::uintptr_t next_action_id{0x5000};
+    std::uintptr_t next_space_id{0x6000};
+    std::uint32_t suggest_calls{};
+    std::uint32_t attach_calls{};
+    std::uint32_t last_attach_count{};
+    bool suggest_before_first_attach{};
+    std::deque<XrEventDataBuffer> events;
+};
+
+FakeGazeRuntimeState g_gaze_rt{};
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_instance(
+    const XrInstanceCreateInfo* create_info,
+    const XrApiLayerCreateInfo* /*layer_info*/,
+    XrInstance* instance) {
+    if (!create_info || !instance) return XR_ERROR_VALIDATION_FAILURE;
+    *instance = reinterpret_cast<XrInstance>(g_gaze_rt.next_instance_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_destroy_instance(XrInstance /*instance*/) {
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_get_system_properties(
+    XrInstance /*instance*/,
+    XrSystemId /*systemId*/,
+    XrSystemProperties* properties) {
+    if (!properties) return XR_ERROR_VALIDATION_FAILURE;
+    for (XrBaseOutStructure* node = reinterpret_cast<XrBaseOutStructure*>(properties->next);
+         node != nullptr;
+         node = node->next) {
+        if (node->type == XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT) {
+            auto* gp = reinterpret_cast<XrSystemEyeGazeInteractionPropertiesEXT*>(node);
+            gp->supportsEyeGazeInteraction = XR_TRUE;
+        }
+    }
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_session(
+    XrInstance /*instance*/,
+    const XrSessionCreateInfo* /*create_info*/,
+    XrSession* session) {
+    if (!session) return XR_ERROR_VALIDATION_FAILURE;
+    *session = reinterpret_cast<XrSession>(g_gaze_rt.next_session_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_destroy_session(XrSession /*session*/) {
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_string_to_path(
+    XrInstance /*instance*/,
+    const char* path_string,
+    XrPath* path) {
+    if (!path_string || !path) return XR_ERROR_VALIDATION_FAILURE;
+    if (std::strcmp(path_string, "/interaction_profiles/ext/eye_gaze_interaction") == 0) {
+        *path = 101;
+    } else if (std::strcmp(path_string, "/user/eyes_ext/input/gaze_ext/pose") == 0) {
+        *path = 102;
+    } else {
+        *path = 200;
+    }
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_action_set(
+    XrInstance /*instance*/,
+    const XrActionSetCreateInfo* /*create_info*/,
+    XrActionSet* action_set) {
+    if (!action_set) return XR_ERROR_VALIDATION_FAILURE;
+    *action_set = reinterpret_cast<XrActionSet>(g_gaze_rt.next_action_set_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_destroy_action_set(XrActionSet /*action_set*/) {
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_action(
+    XrActionSet /*action_set*/,
+    const XrActionCreateInfo* /*create_info*/,
+    XrAction* action) {
+    if (!action) return XR_ERROR_VALIDATION_FAILURE;
+    *action = reinterpret_cast<XrAction>(g_gaze_rt.next_action_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_destroy_action(XrAction /*action*/) {
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_reference_space(
+    XrSession /*session*/,
+    const XrReferenceSpaceCreateInfo* /*create_info*/,
+    XrSpace* space) {
+    if (!space) return XR_ERROR_VALIDATION_FAILURE;
+    *space = reinterpret_cast<XrSpace>(g_gaze_rt.next_space_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_create_action_space(
+    XrSession /*session*/,
+    const XrActionSpaceCreateInfo* /*create_info*/,
+    XrSpace* space) {
+    if (!space) return XR_ERROR_VALIDATION_FAILURE;
+    *space = reinterpret_cast<XrSpace>(g_gaze_rt.next_space_id++);
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_destroy_space(XrSpace /*space*/) {
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_suggest_bindings(
+    XrInstance /*instance*/,
+    const XrInteractionProfileSuggestedBinding* suggested) {
+    if (!suggested) return XR_ERROR_VALIDATION_FAILURE;
+    if (g_gaze_rt.attach_calls == 0) {
+        g_gaze_rt.suggest_before_first_attach = true;
+    }
+    ++g_gaze_rt.suggest_calls;
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_attach_action_sets(
+    XrSession /*session*/,
+    const XrSessionActionSetsAttachInfo* attach_info) {
+    if (!attach_info) return XR_ERROR_VALIDATION_FAILURE;
+    ++g_gaze_rt.attach_calls;
+    g_gaze_rt.last_attach_count = attach_info->countActionSets;
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_poll_event(
+    XrInstance /*instance*/,
+    XrEventDataBuffer* event_data) {
+    if (!event_data) return XR_ERROR_VALIDATION_FAILURE;
+    if (g_gaze_rt.events.empty()) return XR_EVENT_UNAVAILABLE;
+    *event_data = g_gaze_rt.events.front();
+    g_gaze_rt.events.pop_front();
+    return XR_SUCCESS;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL gaze_rt_get_instance_proc_addr(
+    XrInstance instance,
+    const char* name,
+    PFN_xrVoidFunction* function) {
+    if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
+    *function = nullptr;
+    if (std::strcmp(name, "xrGetInstanceProcAddr") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_get_instance_proc_addr);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&fake_enumerate_extensions);
+        return XR_SUCCESS;
+    }
+    if (instance == XR_NULL_HANDLE) return XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (std::strcmp(name, "xrDestroyInstance") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_destroy_instance);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrGetSystemProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_get_system_properties);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrCreateSession") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_create_session);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrDestroySession") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_destroy_session);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrStringToPath") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_string_to_path);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrCreateActionSet") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_create_action_set);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrDestroyActionSet") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_destroy_action_set);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrCreateAction") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_create_action);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrDestroyAction") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_destroy_action);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrCreateReferenceSpace") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_create_reference_space);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrCreateActionSpace") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_create_action_space);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrDestroySpace") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_destroy_space);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrSuggestInteractionProfileBindings") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_suggest_bindings);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrAttachSessionActionSets") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_attach_action_sets);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrPollEvent") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&gaze_rt_poll_event);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrSyncActions") == 0 || std::strcmp(name, "xrLocateSpace") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(&fake_stub_success);
+        return XR_SUCCESS;
+    }
+    return XR_ERROR_FUNCTION_UNSUPPORTED;
+}
+
+void push_ipc_event(XrSession session) {
+    XrEventDataBuffer buf{XR_TYPE_EVENT_DATA_BUFFER};
+    auto* ev = reinterpret_cast<XrEventDataInteractionProfileChanged*>(&buf);
+    ev->type = XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED;
+    ev->next = nullptr;
+    ev->session = session;
+    g_gaze_rt.events.push_back(buf);
+}
+
+void push_state_event(XrSession session, XrSessionState state) {
+    XrEventDataBuffer buf{XR_TYPE_EVENT_DATA_BUFFER};
+    auto* ev = reinterpret_cast<XrEventDataSessionStateChanged*>(&buf);
+    ev->type = XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED;
+    ev->next = nullptr;
+    ev->session = session;
+    ev->state = state;
+    ev->time = 1000;
+    g_gaze_rt.events.push_back(buf);
+}
 
 XRAPI_ATTR XrResult XRAPI_CALL fake_enumerate_extensions(
     const char* /*layer_name*/,
@@ -607,6 +867,158 @@ int main(int argc, char** argv) {
                       << " probed_failing_calls=" << g_reentrant_enum_calls << '\n';
             return EXIT_FAILURE;
         }
+    }
+
+    // 6. OpenComposite startup & session-restart compatibility:
+    //    - xrCreateInstance must NOT proactively call xrSuggestInteractionProfileBindings.
+    //    - Premature/stale XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED events
+    //      before xrAttachSessionActionSets (or for a destroyed session) must be
+    //      skipped in xrPollEvent so OpenComposite does not abort in
+    //      xrGetCurrentInteractionProfile() with XR_ERROR_ACTIONSET_NOT_ATTACHED.
+    //    - Gaze bindings must be suggested lazily right before first attach,
+    //      not duplicated on session restart, and valid INTERACTION_PROFILE_CHANGED
+    //      events after attach must pass through untouched.
+    {
+        g_gaze_rt = {};
+        XrApiLayerNextInfo fov_next{};
+        fov_next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        fov_next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        fov_next.structSize = sizeof(fov_next);
+        strncpy_s(fov_next.layerName, kFoveatedLayerName, _TRUNCATE);
+        fov_next.nextGetInstanceProcAddr = &gaze_rt_get_instance_proc_addr;
+        fov_next.nextCreateApiLayerInstance = &gaze_rt_create_instance;
+        fov_next.next = nullptr;
+
+        XrApiLayerCreateInfo layer_create_info{};
+        layer_create_info.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+        layer_create_info.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+        layer_create_info.structSize = sizeof(layer_create_info);
+        layer_create_info.nextInfo = &fov_next;
+
+        XrInstanceCreateInfo create_info{XR_TYPE_INSTANCE_CREATE_INFO};
+        strncpy_s(create_info.applicationInfo.applicationName, "OpenComposite-Test", _TRUNCATE);
+        create_info.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
+
+        XrInstance instance = XR_NULL_HANDLE;
+        if (XR_FAILED(fov_req.createApiLayerInstance(&create_info, &layer_create_info, &instance)) ||
+            instance == XR_NULL_HANDLE) {
+            std::cerr << "Foveated OpenComposite test createApiLayerInstance failed\n";
+            return EXIT_FAILURE;
+        }
+
+        if (g_gaze_rt.suggest_calls != 0) {
+            std::cerr << "Foveated layer suggested gaze bindings prematurely during xrCreateInstance: "
+                      << g_gaze_rt.suggest_calls << '\n';
+            return EXIT_FAILURE;
+        }
+
+        PFN_xrCreateSession create_session = nullptr;
+        PFN_xrDestroySession destroy_session = nullptr;
+        PFN_xrAttachSessionActionSets attach_sets = nullptr;
+        PFN_xrPollEvent poll_event = nullptr;
+        PFN_xrDestroyInstance destroy_instance = nullptr;
+        fov_req.getInstanceProcAddr(instance, "xrCreateSession", reinterpret_cast<PFN_xrVoidFunction*>(&create_session));
+        fov_req.getInstanceProcAddr(instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&destroy_session));
+        fov_req.getInstanceProcAddr(instance, "xrAttachSessionActionSets", reinterpret_cast<PFN_xrVoidFunction*>(&attach_sets));
+        fov_req.getInstanceProcAddr(instance, "xrPollEvent", reinterpret_cast<PFN_xrVoidFunction*>(&poll_event));
+        fov_req.getInstanceProcAddr(instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&destroy_instance));
+        if (!create_session || !destroy_session || !attach_sets || !poll_event || !destroy_instance) {
+            std::cerr << "Foveated OpenComposite test failed to resolve XR entry points\n";
+            return EXIT_FAILURE;
+        }
+
+        XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
+        sci.systemId = 1;
+        XrSession session1 = XR_NULL_HANDLE;
+        if (XR_FAILED(create_session(instance, &sci, &session1)) || session1 == XR_NULL_HANDLE) {
+            std::cerr << "Foveated OpenComposite test create_session(1) failed\n";
+            return EXIT_FAILURE;
+        }
+
+        // Premature INTERACTION_PROFILE_CHANGED before attach must be skipped;
+        // SESSION_STATE_CHANGED must still be delivered.
+        push_ipc_event(session1);
+        push_state_event(session1, XR_SESSION_STATE_READY);
+        XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
+        if (poll_event(instance, &ev) != XR_SUCCESS ||
+            ev.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            std::cerr << "Premature INTERACTION_PROFILE_CHANGED on unattached session1 was not filtered\n";
+            return EXIT_FAILURE;
+        }
+
+        // Attaching app action sets lazily suggests gaze bindings once right before attach.
+        XrActionSet app_set = reinterpret_cast<XrActionSet>(0x9001);
+        XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+        ai.countActionSets = 1;
+        ai.actionSets = &app_set;
+        if (XR_FAILED(attach_sets(session1, &ai))) {
+            std::cerr << "attach_sets(session1) failed\n";
+            return EXIT_FAILURE;
+        }
+        if (g_gaze_rt.suggest_calls != 1 || !g_gaze_rt.suggest_before_first_attach ||
+            g_gaze_rt.last_attach_count != 2) {
+            std::cerr << "Deferred gaze suggest/attach check failed: suggest=" << g_gaze_rt.suggest_calls
+                      << " before_attach=" << g_gaze_rt.suggest_before_first_attach
+                      << " attach_count=" << g_gaze_rt.last_attach_count << '\n';
+            return EXIT_FAILURE;
+        }
+
+        // After attach, INTERACTION_PROFILE_CHANGED for session1 must pass through.
+        push_ipc_event(session1);
+        ev = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
+        if (poll_event(instance, &ev) != XR_SUCCESS ||
+            ev.type != XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            std::cerr << "Valid INTERACTION_PROFILE_CHANGED on attached session1 was dropped\n";
+            return EXIT_FAILURE;
+        }
+
+        // Simulate OpenComposite MaybeRestartForInputs: destroy session1, create session2.
+        if (XR_FAILED(destroy_session(session1))) {
+            std::cerr << "destroy_session(session1) failed\n";
+            return EXIT_FAILURE;
+        }
+        XrSession session2 = XR_NULL_HANDLE;
+        if (XR_FAILED(create_session(instance, &sci, &session2)) || session2 == XR_NULL_HANDLE) {
+            std::cerr << "create_session(session2) failed\n";
+            return EXIT_FAILURE;
+        }
+
+        // Stale event from destroyed session1 + premature event from unattached session2
+        // must both be skipped until session2 attaches its action sets.
+        push_ipc_event(session1);
+        push_ipc_event(session2);
+        push_state_event(session2, XR_SESSION_STATE_READY);
+        ev = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
+        if (poll_event(instance, &ev) != XR_SUCCESS ||
+            ev.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+            std::cerr << "Stale/premature INTERACTION_PROFILE_CHANGED during session2 restart was not filtered\n";
+            return EXIT_FAILURE;
+        }
+
+        // Attaching session2 must NOT re-suggest gaze bindings (already suggested on instance).
+        XrActionSet app_set2 = reinterpret_cast<XrActionSet>(0x9002);
+        ai.actionSets = &app_set2;
+        if (XR_FAILED(attach_sets(session2, &ai))) {
+            std::cerr << "attach_sets(session2) failed\n";
+            return EXIT_FAILURE;
+        }
+        if (g_gaze_rt.suggest_calls != 1 || g_gaze_rt.last_attach_count != 2) {
+            std::cerr << "Session2 attach re-suggested or dropped gaze set: suggest="
+                      << g_gaze_rt.suggest_calls << " attach_count=" << g_gaze_rt.last_attach_count << '\n';
+            return EXIT_FAILURE;
+        }
+
+        // After session2 attach, INTERACTION_PROFILE_CHANGED for session2 passes through.
+        push_ipc_event(session2);
+        ev = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
+        if (poll_event(instance, &ev) != XR_SUCCESS ||
+            ev.type != XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            std::cerr << "Valid INTERACTION_PROFILE_CHANGED on attached session2 was dropped\n";
+            return EXIT_FAILURE;
+        }
+
+        destroy_session(session2);
+        destroy_instance(instance);
     }
 
     FreeLibrary(fov_mod);
