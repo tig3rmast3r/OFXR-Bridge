@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1317;
+        idle.build = 1318;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1317") ||
+            !contains(without, "\"build\": 1318") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -439,9 +439,12 @@ int main(int argc,char** argv) {
     const std::filesystem::path layer_path =
         L"C:\\Program Files\\OFXR Bridge\\RuntimeLayer\\v030\\layer.dll";
     const std::string manifest = build_implicit_layer_manifest(layer_path, 18);
+    const std::string manifest_x86 =
+        build_implicit_layer_manifest(layer_path, 18, /*is_32bit=*/true);
     if (!contains(manifest, "C:\\\\Program Files\\\\OFXR Bridge") ||
         !contains(manifest, "\"implementation_version\": \"18\"") ||
-        !contains(manifest, "manual persistent implicit layer") ||
+        !contains(manifest, "64-bit implicit layer") ||
+        !contains(manifest_x86, "32-bit implicit layer") ||
         !contains(
             manifest,
             "\"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"") ||

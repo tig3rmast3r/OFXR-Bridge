@@ -361,7 +361,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
         if (!write_text_atomic(
                 generated_manifest,
                 xrfg::standalone::build_implicit_layer_manifest(
-                    runtime_dll, kImplementationVersion),
+                    runtime_dll, kImplementationVersion, /*is_32bit=*/false),
                 error) ||
             !write_runtime_configuration(state, error, generated_manifest)) {
             remove_manifest_file(generated_manifest);
@@ -419,7 +419,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                     last_error_message(L"Installing the 32-bit layer"));
             } else if (!write_text_atomic(generated_x86_manifest,
                            xrfg::standalone::build_implicit_layer_manifest(
-                               runtime_x86_dll, kImplementationVersion),
+                               runtime_x86_dll, kImplementationVersion, /*is_32bit=*/true),
                            &x86_error)) {
                 log_lifecycle(state.local_directory, L"x86-layer", x86_error);
             } else {

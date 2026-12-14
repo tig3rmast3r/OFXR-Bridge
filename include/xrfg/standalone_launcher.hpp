@@ -231,7 +231,8 @@ Keybinds runtime_keybinds(const LauncherSettings& settings);
 
 [[nodiscard]] std::string build_implicit_layer_manifest(
     const std::filesystem::path& layer_dll,
-    std::uint32_t implementation_version);
+    std::uint32_t implementation_version,
+    bool is_32bit = false);
 
 [[nodiscard]] std::string build_foveated_layer_manifest(
     const std::filesystem::path& layer_dll,

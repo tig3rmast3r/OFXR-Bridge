@@ -610,7 +610,8 @@ std::string build_vulkan_layer_manifest(
 
 std::string build_implicit_layer_manifest(
     const std::filesystem::path& layer_dll,
-    std::uint32_t implementation_version) {
+    std::uint32_t implementation_version,
+    bool is_32bit) {
     const std::string escaped_path = escape_json(wide_to_utf8(
         std::filesystem::absolute(layer_dll).lexically_normal().native()));
     return "{\n"
@@ -623,7 +624,8 @@ std::string build_implicit_layer_manifest(
            std::to_string(implementation_version) + "\",\n"
            "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
            std::to_string(implementation_version) +
-           ") manual persistent implicit layer\",\n"
+           (is_32bit ? ") 32-bit implicit layer\",\n"
+                     : ") 64-bit implicit layer\",\n") +
            "    \"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"\n"
            "  }\n"
            "}\n";
