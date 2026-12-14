@@ -1557,19 +1557,23 @@ struct PrivateOpenXrRuntime::Impl {
             }
             unsigned expired_cycles{};
             std::int64_t expired_started{};
+            bool seen_physical_clock=false;
             while(!stopping) {
                 // Native timing runs concurrently with generation/preparation.
                 // A Wait grants a delivery window. Prepared images wake this
                 // consumer immediately within it; Wait return is not a cutoff.
+                const auto sync_now=clock_ns();
                 bool has_physical_clock=false;
                 if(options.physical_clock)if(const auto phys=options.physical_clock()) {
                     has_physical_clock=true;
+                    seen_physical_clock=true;
                     const auto step=cadence.sync_physical_clock(phys->at,
                         phys->period?phys->period:last_period);
                     if(step && tracing())options.trace(107,0,step,cadence.target());
                 }
-                if(!has_physical_clock) {
-                    const auto step=cadence.sync_wait_boundary(clock_ns(),last_period);
+                const bool steamvr_physical_session=has_physical_clock || seen_physical_clock;
+                if(!steamvr_physical_session) {
+                    const auto step=cadence.sync_wait_boundary(sync_now,last_period);
                     if(step>0)independent_wait_slew_ns.fetch_add(step,std::memory_order_relaxed);
                     if(step && tracing())options.trace(107,1,step,cadence.target());
                 }
@@ -1605,7 +1609,7 @@ struct PrivateOpenXrRuntime::Impl {
                 if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
                 const auto physical=period(prediction.predictedDisplayPeriod);
                 last_wait_cost=wait_leave-wait_enter;last_period=physical;
-                if(!has_physical_clock)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
+                if(!steamvr_physical_session)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
                 cadence.claim(begun_at,physical,prediction.predictedDisplayTime>last_end_prediction);
                 FinishCycle cycle{cadence};
                 // A prefetched prediction can arrive during the prior End.
@@ -1637,7 +1641,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // instead of discarding the begun cycle into a self-sustaining
                 // discard + blocking-wait + duplicate-prediction loop.
                 if(granted>=cutoff && predicted_qpc && *predicted_qpc>granted+1'250'000 &&
-                   (has_physical_clock || granted<=window_start+2*physical)) {
+                   (steamvr_physical_session || granted<=window_start+2*physical)) {
                     window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
                     cutoff=window-1'250'000;
                     entry_deadline=window-250'000;
@@ -1666,7 +1670,7 @@ struct PrivateOpenXrRuntime::Impl {
                     // which can itself expire a 90 Hz prediction. Close cleanly
                     // with a safe held replay when possible, or close immediately
                     // via stage 56 once xrBeginFrame stalled >= 2P.
-                    if(has_physical_clock && prediction.shouldRender && pin_held()) {
+                    if(steamvr_physical_session && prediction.shouldRender && pin_held()) {
                         auto end=held->info;
                         auto recovery_time=display_time(prediction);
                         const auto prev_end=last_end_display.load();
@@ -1690,7 +1694,7 @@ struct PrivateOpenXrRuntime::Impl {
                         if(expired_cycles>1 && last_wait_cost<physical/2 && !sleep_until(clock_ns()+physical,1'250'000))break;
                         continue;
                     }
-                    if(has_physical_clock || expired_cycles>=8 || entry_checked-expired_started>=100'000'000 || begin_cost>=2*physical) {
+                    if(steamvr_physical_session || expired_cycles>=8 || entry_checked-expired_started>=100'000'000 || begin_cost>=2*physical) {
                         XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
                         empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                         auto recovery_time=display_time(prediction);
@@ -1707,14 +1711,14 @@ struct PrivateOpenXrRuntime::Impl {
                             break;
                         }
                         if(tracing())options.trace(56,0,entry_checked-expired_started,expired_cycles);
-                        if((!has_physical_clock || expired_cycles>1) && last_wait_cost<physical/2 &&
+                        if((!steamvr_physical_session || expired_cycles>1) && last_wait_cost<physical/2 &&
                            !sleep_until(clock_ns()+physical,1'250'000))break;
-                        if(!has_physical_clock) {expired_cycles=6;expired_started=clock_ns();}
+                        if(!steamvr_physical_session) {expired_cycles=6;expired_started=clock_ns();}
                     }
                     continue;
                 }
                 expired_cycles=0;expired_started=0;
-                const auto replay_cutoff=has_physical_clock && cadence.delivered() && !guided_late
+                const auto replay_cutoff=steamvr_physical_session && cadence.delivered() && !guided_late
                     ? independent_physical_replay_cutoff(granted,cadence.target(),physical,cadence.lead(),cutoff)
                     : cutoff;
                 const auto readiness_deadline=guided_late
@@ -1820,7 +1824,7 @@ struct PrivateOpenXrRuntime::Impl {
                      if(stopping)break;
                      const auto now=clock_ns();
                      if(now>=active_entry_deadline) {
-                         if(has_physical_clock && prediction.shouldRender && predicted_qpc &&
+                         if(steamvr_physical_session && prediction.shouldRender && predicted_qpc &&
                             active_entry_deadline<*predicted_qpc-250'000 && now<*predicted_qpc-250'000) {
                              active_window=*predicted_qpc;
                              active_entry_deadline=*predicted_qpc-250'000;
@@ -1842,7 +1846,7 @@ struct PrivateOpenXrRuntime::Impl {
                          // When held cannot be replayed (e.g. post-expiry serial
                          // advance or OSR), keep this begun cycle open until a
                          // fresh image arrives or the prediction horizon ends.
-                         if(has_physical_clock && prediction.shouldRender && predicted_qpc) {
+                         if(steamvr_physical_session && prediction.shouldRender && predicted_qpc) {
                              const auto horizon_cutoff=*predicted_qpc-1'250'000;
                              if(wait_deadline<horizon_cutoff && now<horizon_cutoff) {
                                  if(!idle_recorded) {
@@ -1925,7 +1929,7 @@ struct PrivateOpenXrRuntime::Impl {
                         unpin_held();
                         if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
                         if(XR_FAILED(result))held.reset();
-                    } else if(has_physical_clock && prediction.shouldRender && predicted_qpc &&
+                    } else if(steamvr_physical_session && prediction.shouldRender && predicted_qpc &&
                               clock_ns()>=*predicted_qpc-1'250'000) {
                         // We held this SteamVR begun cycle across its entire
                         // prediction horizon with no fresh image and no reusable
@@ -1957,7 +1961,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // The empty-queue wake cutoff leaves time for a safe replay.
                 // A smaller final guard protects the actual native call edge;
                 // testing the exact window can pass then enter after prediction.
-                if(clock_ns()>=active_entry_deadline && has_physical_clock && prediction.shouldRender &&
+                if(clock_ns()>=active_entry_deadline && steamvr_physical_session && prediction.shouldRender &&
                    predicted_qpc && active_entry_deadline<*predicted_qpc-250'000) {
                     active_window=*predicted_qpc;
                     active_entry_deadline=*predicted_qpc-250'000;

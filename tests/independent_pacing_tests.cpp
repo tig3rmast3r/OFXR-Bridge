@@ -112,8 +112,35 @@ static void physical_clock_lock_tests() {
    drifted.finish(t);
   }
   check(max_abs_err<=200'000);
+  // 3. Steam Link / Steam Frame style negative GetTimeSinceLastVsync offsets
+  // (-1 to -2 refreshes ahead of wall-clock) folded back by whole periods (or
+  // even passed directly in the future) must lock to the identical pre-VSync phase.
+  {
+   xrfg::IndependentDeliveryClock folded;
+   const auto bad_seed=base+1'500'000;
+   folded.claim(bad_seed,p);folded.finish(bad_seed);
+   std::int64_t prev=bad_seed;
+   for(int i=1;i<=80;++i) {
+    // Simulate negative seconds (-12.43ms / -22.22ms) -> vsync 1-2 refreshes ahead.
+    const auto future_vsync=base+(i+(i%2==0?1:2))*p;
+    const auto ahead=future_vsync-(prev+1);
+    const auto back_steps=(ahead+p-1)/p;
+    const auto wrapped_vsync=future_vsync-back_steps*p;
+    check(wrapped_vsync<=prev+1);
+    const auto step=folded.sync_physical_clock(wrapped_vsync,p);
+    check(step>=-max_step && step<=max_step);
+    const auto t=folded.claim(prev+1,p);
+    check(t-prev>=p/2+folded.lead());
+    folded.finish(t);
+    prev=t;
+   }
+   auto err=(folded.target()-(base-anchor_lead))%p;
+   if(err>p/2)err-=p;
+   if(err<=-p/2)err+=p;
+   check(err>=-100'000 && err<=100'000);
+  }
  }
- std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
+ std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery, negative-offset Steam Link wrap, and 10k-frame crystal drift lock PASS");
 }
 static void wait_boundary_phase_lock_tests() {
  for(const std::int64_t p:{6'944'444LL,11'111'111LL,13'888'888LL}) {

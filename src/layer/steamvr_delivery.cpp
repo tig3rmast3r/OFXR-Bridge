@@ -170,6 +170,7 @@ struct SteamVrDelivery::Impl {
     std::atomic<std::int64_t> display_period_snapshot{};
     std::atomic<std::uint64_t> vsync_version{},vsync_counter{};
     std::atomic<std::int64_t> vsync_at_ns{};
+    std::atomic<std::int64_t> vsync_sampled_at_ns{};
     AttachRoute route{AttachRoute::none};
     bool owns_context{};
     ScenePresentationRate scene_receipts;
@@ -515,20 +516,50 @@ SteamVrDelivery::vsync_anchor(bool nonblocking) noexcept {
         const bool ok = impl_->system->GetTimeSinceLastVsync(&seconds, &counter);
         const auto now = std::chrono::steady_clock::now();
         // Documented to return false with zeroes when the runtime has no vsync
-        // times. A negative or absurd value would be worse than none, since a
-        // caller would treat it as a real anchor.
-        if (!ok || !(seconds >= 0.0F) || seconds > 1.0F) {
+        // times. Wireless streaming drivers (e.g. Steam Link / Steam Frame
+        // vrlinkdriver) can report a small negative offset (-1 to -2 refreshes)
+        // when their virtual VSync timestamp leads wall-clock; fold that back
+        // by whole display periods so anchor.at <= now with exact VSync phase.
+        if (!ok || !std::isfinite(seconds) || seconds < -0.1F || seconds > 1.0F) {
+            if (bridge_flight_logger().enabled()) {
+                const auto us = std::isfinite(seconds)
+                    ? static_cast<std::int64_t>(std::clamp(static_cast<double>(seconds) * 1e6, -1e9, 1e9))
+                    : std::int64_t{-1};
+                bridge_flight_logger().event(
+                    BridgeFlightOperation::compositor_vsync,
+                    ok ? -2 : -1,
+                    counter,
+                    static_cast<std::uint64_t>(us),
+                    0);
+            }
             return std::nullopt;
         }
-        VsyncAnchor anchor{};
-        anchor.at = now - std::chrono::nanoseconds(
+        auto vsync_at = now - std::chrono::nanoseconds(
             static_cast<std::int64_t>(static_cast<double>(seconds) * 1e9));
+        if (seconds < 0.0F) {
+            const auto period_ns = impl_->display_period
+                ? impl_->display_period->count()
+                : impl_->display_period_snapshot.load(std::memory_order_acquire);
+            if (period_ns >= 2'000'000 && period_ns <= 50'000'000) {
+                const auto ahead_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    vsync_at - now).count();
+                if (ahead_ns > 0) {
+                    const auto back_steps = (ahead_ns + period_ns - 1) / period_ns;
+                    vsync_at -= std::chrono::nanoseconds(back_steps * period_ns);
+                }
+            }
+        }
+        VsyncAnchor anchor{};
+        anchor.at = vsync_at;
         anchor.frame_counter = counter;
         anchor.cost = std::chrono::duration_cast<std::chrono::microseconds>(
             now - entered);
+        const auto sampled_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()).count();
         impl_->vsync_version.fetch_add(1,std::memory_order_acq_rel);
         impl_->vsync_counter.store(counter,std::memory_order_relaxed);
         impl_->vsync_at_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(anchor.at.time_since_epoch()).count(),std::memory_order_relaxed);
+        impl_->vsync_sampled_at_ns.store(sampled_ns,std::memory_order_relaxed);
         impl_->vsync_version.fetch_add(1,std::memory_order_release);
         return anchor;
     } catch (...) {
@@ -538,13 +569,18 @@ SteamVrDelivery::vsync_anchor(bool nonblocking) noexcept {
 
 std::optional<SteamVrDelivery::VsyncAnchor> SteamVrDelivery::cached_vsync_anchor() const noexcept {
     if(!impl_)return {};
+    constexpr std::int64_t kMaxAnchorAgeNs=2'000'000'000LL;
     for(unsigned attempt=0;attempt<3;++attempt) {
         const auto before=impl_->vsync_version.load(std::memory_order_acquire);
         if(before&1)continue;
         const auto at=impl_->vsync_at_ns.load(std::memory_order_relaxed);
         const auto counter=impl_->vsync_counter.load(std::memory_order_relaxed);
+        const auto sampled_at=impl_->vsync_sampled_at_ns.load(std::memory_order_relaxed);
         if(before!=impl_->vsync_version.load(std::memory_order_acquire))continue;
-        if(at<=0 || !counter)return {};
+        if(at<=0 || !counter || sampled_at<=0)return {};
+        const auto now_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if(now_ns<sampled_at || now_ns-sampled_at>kMaxAnchorAgeNs)return {};
         VsyncAnchor result;result.at=std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at));result.frame_counter=counter;return result;
     }
     return {};
