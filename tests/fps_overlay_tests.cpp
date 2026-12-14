@@ -37,6 +37,10 @@ int main(int argc, char** argv) {
         deferred.submitted(50'000'000,true); // Earlier S confirmed after a newer S.
         require(deferred.snapshot(700'000'000).active,
             "late GPU confirmation must not replace the newer synthetic timestamp");
+        require(deferred.snapshot(299'000'000).active,
+            "minor async delivery timestamp lead must not falsely flash inactive/red");
+        require(!deferred.snapshot(200'000'000).active,
+            "distant future synthetic timestamp must not mark an older snapshot active");
         FpsCounter unique;
         for (int i = 0; i < 144; ++i) {
             const auto t = static_cast<std::int64_t>(i) * 1'000'000'000 / 144;
@@ -69,6 +73,14 @@ int main(int argc, char** argv) {
         require(!aer.snapshot(1'010'000'000).aer_all_mixed &&
             displayed_fps_rates({89.0f,45.5f,43.5f},90.0f,false).generated == 43.5f,
             "a real-only frame must keep AER's measured generated rate visible");
+        for (const float rate : {71.3f, 72.5f}) {
+            const auto steady = displayed_fps_rates({rate, 35.5f, 35.8f}, 72.0f, false);
+            require(steady.output == 72.0f && steady.real == 35.5f && steady.generated == 35.8f,
+                "steady non-AER output within the rounding band must snap to nominal refresh");
+        }
+        const auto dropped = displayed_fps_rates({69.9f, 35.0f, 34.9f}, 72.0f, false);
+        require(dropped.output == 69.9f && dropped.real == 35.0f && dropped.generated == 34.9f,
+            "non-AER display must preserve real drops outside the rounding band");
         require(rasterize_fps_overlay(24, 12, {144, true, false, 78, true}, false) ==
             rasterize_fps_overlay(24, 12, {0,true,false,78,true}, false), "fresh delivered count must override submissions");
         for (auto position : {FpsOverlayPosition::off, FpsOverlayPosition::upper_left,

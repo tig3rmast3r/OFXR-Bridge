@@ -66,7 +66,10 @@ FpsSnapshot FpsCounter::snapshot(std::int64_t now) const noexcept {
     }
     // Hysteresis across alternating S/B slots; no green merely because armed,
     // initialized, primed, repeated, or because an attempted S failed.
-    result.active = last_synthetic_ns_ >= 0 && now >= last_synthetic_ns_ &&
+    // Allow minor negative skew when an async delivery receipt is stamped
+    // slightly after the caller sampled `now`.
+    result.active = last_synthetic_ns_ >= 0 &&
+        last_synthetic_ns_ - now <= 50'000'000 &&
         now - last_synthetic_ns_ < 500'000'000;
     result.aer_eye_equivalents = mixed != 0;
     result.aer_all_mixed = result.active && mixed && mixed == outputs && seconds >= 0.5f;
@@ -80,10 +83,14 @@ float displayed_rate(float rate, float refresh_hz) noexcept {
 }
 
 FpsDisplayRates displayed_fps_rates(FpsDisplayRates measured, float refresh_hz, bool aer_all_mixed) noexcept {
-    // The measurement window can straddle a submission. At steady AER cadence
-    // an admitted output contributes one eye to each rate. Require all three
-    // measurements to be close before presenting the nominal cadence.
-    if (!aer_all_mixed || !std::isfinite(refresh_hz) || refresh_hz <= 0.0f) return measured;
+    // The measurement window can straddle a submission. Snap output FPS to the
+    // nominal refresh rate within the rounding band so steady delivery does not
+    // oscillate +/-1 FPS. At steady AER cadence an admitted output contributes
+    // one eye to each rate; require all three measurements to be close before
+    // presenting the nominal real/generated rates as well.
+    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0f) return measured;
+    if (!aer_all_mixed)
+        return {displayed_rate(measured.output, refresh_hz), measured.real, measured.generated};
     const float half = refresh_hz * 0.5f;
     if (displayed_rate(measured.output, refresh_hz) == refresh_hz &&
         displayed_rate(measured.real, half) == half &&
