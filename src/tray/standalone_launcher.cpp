@@ -626,7 +626,10 @@ std::string build_implicit_layer_manifest(
            std::to_string(implementation_version) +
            (is_32bit ? ") 32-bit implicit layer\",\n"
                      : ") 64-bit implicit layer\",\n") +
-           "    \"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"\n"
+           "    \"disable_environment\": \"" +
+           (is_32bit ? "XRFG_DISABLE_OFXR_BRIDGE_X86"
+                     : "XRFG_DISABLE_OFXR_BRIDGE") +
+           "\"\n"
            "  }\n"
            "}\n";
 }
