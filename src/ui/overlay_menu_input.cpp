@@ -14,6 +14,7 @@
 #include <cfloat>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -721,8 +722,34 @@ template<unsigned Index> ULONG STDMETHODCALLTYPE direct_release(void* device) {
     auto& s=state();auto count=s.direct[Index].release.stdcall<ULONG>(device);
     if(!count){std::scoped_lock lock(s.mutex);s.direct_kind.erase(device);s.direct_buttons.erase(device);}return count;
 }
+HMODULE find_system_dinput8_module() {
+    // Resolve Windows' real dinput8.dll by full system path so game-folder
+    // dinput8.dll proxies (e.g. VR mods, ASI loaders) are never invoked or
+    // inline-hooked instead of system DirectInput.
+    static const auto paths=[]() {
+        std::vector<std::wstring> result;
+        auto add=[&](UINT(WINAPI* query)(LPWSTR,UINT)) {
+            wchar_t dir[MAX_PATH]{};
+            const UINT len=query(dir,MAX_PATH);
+            if(len==0||len>=MAX_PATH)return;
+            std::wstring full(dir,len);
+            if(!full.empty()&&full.back()!=L'\\'&&full.back()!=L'/')full.push_back(L'\\');
+            full+=L"dinput8.dll";
+            if(std::find(result.begin(),result.end(),full)==result.end())result.push_back(std::move(full));
+        };
+#if defined(_M_IX86)
+        add(GetSystemWow64DirectoryW);
+#endif
+        add(GetSystemDirectoryW);
+        return result;
+    }();
+    for(const auto& path:paths) {
+        if(HMODULE module=GetModuleHandleW(path.c_str()))return module;
+    }
+    return nullptr;
+}
 void discover_direct_input() {
-    auto& s=state();HMODULE module=GetModuleHandleW(L"dinput8.dll");if(!module)return;
+    auto& s=state();HMODULE module=find_system_dinput8_module();if(!module)return;
     std::scoped_lock install(s.install_mutex);if(s.direct_module==module)return;
     using Factory=HRESULT(WINAPI*)(HINSTANCE,DWORD,REFIID,void**,IUnknown*);
     auto factory=reinterpret_cast<Factory>(GetProcAddress(module,"DirectInput8Create"));if(!factory)return;
