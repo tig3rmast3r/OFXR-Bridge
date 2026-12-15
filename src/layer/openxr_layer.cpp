@@ -3383,9 +3383,10 @@ struct SwapchainState {
     // decision waits until xrEndFrame names this swapchain as a projection
     // view. Guarded by call_mutex.
     bool generation_eligible_pending{};
-    // Ordinary D11 bridge only; call_mutex. No borrowed extension pointers.
+    // Deferred bridge / native D3D12 ReShade release; call_mutex. No borrowed extension pointers.
     std::optional<std::uint32_t> pending_bridge_release;
     std::optional<OfxrEyeFrameMetadataV1> pending_bridge_eye_frame;
+    std::optional<std::uint64_t> pending_bridge_release_publication;
     std::chrono::steady_clock::time_point pending_bridge_release_at{};
     std::uint32_t enumerated_image_count{};
     // An attempt that failed for its own reasons -- synthesis, interop -- is
@@ -10517,7 +10518,8 @@ XrResult release_swapchain_image_locked(
     const std::shared_ptr<SwapchainState>& state,
     const XrSwapchainImageReleaseInfo* release_info,
     std::optional<xrfg::LukeRenderIdentity> luke_identity,
-    const OfxrEyeFrameMetadataV1* eye_frame) {
+    const OfxrEyeFrameMetadataV1* eye_frame,
+    std::optional<std::uint64_t> deferred_release_publication = std::nullopt) {
     const auto swapchain=state->handle;
     std::optional<std::uint32_t> candidate_index;
     std::shared_ptr<xrfg::D3D12SwapchainHistory> history;
@@ -10658,7 +10660,8 @@ XrResult release_swapchain_image_locked(
         xrfg::two_frame_capture_timeline("original_image_d11",result,handle_value(state->handle),0,*candidate_index);
     }
     const auto release_publication = release_bound_guides && candidate_index
-        ? xrfg::dlss_motion_vector_publications() : 0;
+        ? deferred_release_publication.value_or(xrfg::dlss_motion_vector_publications())
+        : 0;
     const HRESULT composition_result = candidate_index && !idle_luke && captures_needed
         ? capture_composition_image(state, *candidate_index) : S_FALSE;
 
@@ -11246,19 +11249,36 @@ XrResult release_swapchain_with_identity(
         const bool luke_native =
             state->session->graphics_binding == SessionGraphicsBinding::d3d11 &&
             (state->session->graphics_binding_capabilities & 8ULL) != 0;
-        std::scoped_lock lock(state->mutex);
-        const bool vulkan=state->vulkan_bridge!=nullptr;
-        const bool d3d11=state->bridge && !vulkan && !luke_native && end_thread==GetCurrentThreadId();
-        const bool d3d12_reshade=!vulkan && !state->bridge &&
-            state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
-            state->session->reshade_openxr_defer_release.load(std::memory_order_acquire) &&
-            (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
-            (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 &&
-            end_thread==GetCurrentThreadId();
-        if ((vulkan || d3d11 || d3d12_reshade) && state->ownership_tracking_valid &&
-            state->waited_count>0 && !state->acquired_indices.empty()) {
-            state->pending_bridge_release=state->acquired_indices.front();
+        std::optional<std::uint32_t> deferred_index;
+        bool deferred_d3d12_reshade = false;
+        {
+            std::scoped_lock lock(state->mutex);
+            const bool vulkan=state->vulkan_bridge!=nullptr;
+            const bool d3d11=state->bridge && !vulkan && !luke_native && end_thread==GetCurrentThreadId();
+            const bool d3d12_reshade=!vulkan && !state->bridge &&
+                state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
+                state->session->reshade_openxr_defer_release.load(std::memory_order_acquire) &&
+                (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+                (state->create_info.usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 &&
+                end_thread==GetCurrentThreadId();
+            if ((vulkan || d3d11 || d3d12_reshade) && state->ownership_tracking_valid &&
+                state->waited_count>0 && !state->acquired_indices.empty()) {
+                deferred_index = state->acquired_indices.front();
+                deferred_d3d12_reshade = d3d12_reshade;
+            }
+        }
+        if (deferred_index) {
+            state->pending_bridge_release = *deferred_index;
             if (eye_frame) state->pending_bridge_eye_frame = *eye_frame;
+            // Native D3D12 apps already finished rendering and DLSS evaluation
+            // before xrReleaseSwapchainImage; only ReShade's post-process runs
+            // at xrEndFrame. Snapshot the DLSS publication watermark now so
+            // both eyes keep distinct release watermarks when flushed together.
+            if (deferred_d3d12_reshade) {
+                state->pending_bridge_release_publication = xrfg::dlss_motion_vector_publications();
+            } else {
+                state->pending_bridge_release_publication.reset();
+            }
             state->pending_bridge_release_at=std::chrono::steady_clock::now();
             return XR_SUCCESS;
         }
@@ -11272,11 +11292,13 @@ void release_pending_bridge_image_locked(const std::shared_ptr<SwapchainState>& 
         const auto index=*state->pending_bridge_release;
         state->pending_bridge_release.reset();
         const auto eye_frame = std::exchange(state->pending_bridge_eye_frame, std::nullopt);
+        const auto deferred_release_publication =
+            std::exchange(state->pending_bridge_release_publication, std::nullopt);
         const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now()-state->pending_bridge_release_at).count();
         const XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         const auto result=release_swapchain_image_locked(state, &release, std::nullopt,
-            eye_frame ? &*eye_frame : nullptr);
+            eye_frame ? &*eye_frame : nullptr, deferred_release_publication);
         // d3d11_bridge 4 (D3D11 bridge), 5 (native D3D12 ReShade), or
         // vulkan_bridge 10: a deferred release ran; a the swapchain, b the
         // image, c us since the application's release. A failure is the

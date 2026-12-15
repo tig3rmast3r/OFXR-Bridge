@@ -303,6 +303,102 @@ void d3d12_reshade_deferred_release_test() {
     check(d3d12_reshade_runtime_releases==5 && !chain->pending_bridge_release,"cross-thread D12 ReShade release stays immediate");
     waited(chain);check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)),"deferred before destroy");
     check(XR_SUCCEEDED(layer_destroy_swapchain_impl(chain->handle)) && d3d12_reshade_runtime_releases==5,"destroy drops deferred D12 ReShade release");
+    // Two-eye Hybrid ReShade deferral with inverted first_publication order
+    // (Right stream discovered first, e.g. reused across VR exit/re-entry):
+    // snapshotting the DLSS publication watermark at each eye's app release
+    // must keep Left/Right guides unswapped after release_pending_bridge_images().
+    {
+        auto s2=session();s2->presenter_active=false;s2->three_slot_director=false;
+        s2->graphics_binding=SessionGraphicsBinding::d3d12;s2->d3d12_device=d12;s2->d3d12_queue=queue;
+        s2->graphics_binding_capabilities|=8ULL;
+        s2->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
+        s2->hybrid_requested=true;s2->dlss_motion_vectors=true;s2->menu_enabled=true;
+        s2->luke_afw_enabled=false;s2->djules_history_wait_enabled=false;
+        s2->reshade_openxr_defer_release.store(true,std::memory_order_release);
+        s2->dispatch->release_swapchain_image=+[](XrSwapchain,const XrSwapchainImageReleaseInfo*)->XrResult{return XR_SUCCESS;};
+        const auto make_tex=[&](UINT size) {
+            D3D12_RESOURCE_DESC td{};td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            td.Width=td.Height=size;td.DepthOrArraySize=td.MipLevels=1;
+            td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
+            ComPtr<ID3D12Resource> r;
+            check(SUCCEEDED(d12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&td,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&r))),"D12 ReShade stereo tex");
+            return r;
+        };
+        auto sr_color=make_tex(32),motion=make_tex(32),depth=make_tex(32);
+        std::array<std::shared_ptr<SwapchainState>,2> eyes;
+        for(unsigned eye=0;eye<2;++eye) {
+            XrSwapchainCreateInfo eci=ci;eci.width=eci.height=32;
+            auto ec=std::make_shared<SwapchainState>(s2,eci);
+            ec->handle=reinterpret_cast<XrSwapchain>(std::uintptr_t(0x474010+eye));
+            ec->enumerated_d3d12_images.push_back(make_tex(32));ec->enumerated_image_count=1;
+            ec->d3d12_history=std::make_shared<xrfg::D3D12SwapchainHistory>();
+            ID3D12Resource* img=ec->enumerated_d3d12_images[0].Get();
+            check(SUCCEEDED(ec->d3d12_history->initialize(d12.Get(),queue.Get(),std::span<ID3D12Resource* const>(&img,1),D3D12_RESOURCE_STATE_COMMON)),"D12 ReShade eye history");
+            eyes[eye]=ec;
+            std::scoped_lock lock(g_state_mutex);g_swapchains[ec->handle]=ec;
+        }
+        struct StereoCleanup {
+            std::array<std::shared_ptr<SwapchainState>,2>& eyes;
+            ~StereoCleanup() {
+                for(auto& c:eyes) if(c && c->d3d12_history) static_cast<void>(c->d3d12_history->wait_for_idle());
+                xrfg::configure_dlss_motion_vector_tracking(false);
+                xrfg::retire_disabled_dlss_motion_vector_resources();
+                std::scoped_lock lock(g_state_mutex);
+                for(auto& c:eyes) if(c) g_swapchains.erase(c->handle);
+            }
+        } stereo_cleanup{eyes};
+        ProjectionSnapshot proj;proj.layers.resize(1);proj.layers[0].views.resize(2);
+        for(unsigned eye=0;eye<2;++eye) {
+            auto& v=proj.layers[0].views[eye];v.pose.orientation.w=1;
+            v.subImage.swapchain=eyes[eye]->handle;v.subImage.imageRect.extent={32,32};
+        }
+        auto maps=build_projection_resource_mappings(proj);
+        check(maps.ready(),"D12 ReShade stereo mappings");note_projection_eyes(proj,maps);
+        xrfg::configure_dlss_motion_vector_tracking(false);
+        xrfg::retire_disabled_dlss_motion_vector_resources();
+        xrfg::configure_dlss_motion_vector_tracking(true);
+        ComPtr<ID3D12CommandAllocator> alloc;ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Fence> fence;
+        check(SUCCEEDED(d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc))) &&
+            SUCCEEDED(d12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&list))) &&
+            SUCCEEDED(list->Close()) && SUCCEEDED(d12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence))),"D12 ReShade guide context");
+        std::uint64_t fv{};
+        const auto publish_eye=[&](unsigned eye) {
+            check(SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(),nullptr)),"D12 ReShade guide reset");
+            xrfg::DlssMotionVectorPublication p{};p.stream=eye?47411:47422;
+            p.output=sr_color.Get();p.motion_vectors=motion.Get();p.depth=depth.Get();
+            p.output_width=p.output_height=p.motion_width=p.motion_height=p.depth_width=p.depth_height=32;
+            p.producer_queue=queue.Get();p.producer_command_list=list.Get();
+            p.resource_state=p.depth_resource_state=D3D12_RESOURCE_STATE_COMMON;
+            p.camera_data_valid=p.camera_matrices_valid=true;
+            p.camera_view_to_clip={1,0,0,0, 0,1,0,0, 0,0,1.001F,1, 0,0,-.1001F,0};
+            p.camera_position={eye?.03F:-.03F,0,0};
+            p.camera_right={1,0,0};p.camera_up={0,1,0};p.camera_forward={0,0,1};
+            auto frame=xrfg::publish_dlss_motion_vectors(p);check(bool(frame),"D12 ReShade eye guide publish");
+            check(SUCCEEDED(list->Close()),"D12 ReShade guide close");
+            ID3D12CommandList* lists[]{list.Get()};queue->ExecuteCommandLists(1,lists);
+            xrfg::report_dlss_motion_vector_submission(queue.Get(),1,lists);
+            check(SUCCEEDED(queue->Signal(fence.Get(),++fv)) && SUCCEEDED(wait_composition_fence(fence.Get(),fv)),"D12 ReShade guide complete");
+            return frame;
+        };
+        // Seed Right stream (47411) first so first_publication order is inverted.
+        publish_eye(1);
+        observe_application_frame_thread(*s2,true);
+        const auto left_pub=publish_eye(0);
+        waited(eyes[0]);check(XR_SUCCEEDED(layer_release_swapchain_image_impl(eyes[0]->handle,&release)),"deferred left ReShade release");
+        check(eyes[0]->pending_bridge_release==0U && eyes[0]->pending_bridge_release_publication==left_pub->publication,"left release snapshots its DLSS watermark");
+        const auto right_pub=publish_eye(1);
+        waited(eyes[1]);check(XR_SUCCEEDED(layer_release_swapchain_image_impl(eyes[1]->handle,&release)),"deferred right ReShade release");
+        check(eyes[1]->pending_bridge_release==0U && eyes[1]->pending_bridge_release_publication==right_pub->publication,"right release snapshots its DLSS watermark");
+        release_pending_bridge_images(s2);
+        check(eyes[0]->release_publication==left_pub->publication && eyes[1]->release_publication==right_pub->publication &&
+            eyes[0]->release_publication<eyes[1]->release_publication,"EndFrame flush preserves distinct per-eye release watermarks");
+        refresh_release_bound_projection_guides(*s2,proj,maps);
+        check(eyes[0]->last_released_motion_vectors && eyes[0]->last_released_motion_vectors->eyes[0]->stream==47422 &&
+            eyes[1]->last_released_motion_vectors && eyes[1]->last_released_motion_vectors->eyes[0]->stream==47411,
+            "deferred ReShade D12 assigns Left/Right DLSS guides without swapping");
+        check(eyes[0]->fsr_eye_identity.stream==47422 && eyes[1]->fsr_eye_identity.stream==47411,
+            "deferred ReShade D12 latches exact Left/Right eye identities despite right-first discovery");
+    }
     std::cout<<"Native D3D12 ReShade deferred release GPU history and ordering PASS\n";
 }
 
