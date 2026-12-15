@@ -291,6 +291,8 @@ public:
     struct SwapchainMapping { XrSwapchain handle{}, native{}; };
     // CPU-only inventory; busy transport returns no partial snapshot.
     [[nodiscard]] std::optional<std::vector<SwapchainMapping>> native_swapchain_mapping() const;
+    struct FailureDiagnostic { XrResult result{XR_SUCCESS}; const char* site{}; };
+    [[nodiscard]] FailureDiagnostic last_failure() const noexcept;
 private:
     XrResult create_swapchain_impl(const XrSwapchainCreateInfo*,XrSwapchain*,
         D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false);

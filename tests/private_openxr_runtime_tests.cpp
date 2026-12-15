@@ -572,6 +572,8 @@ void failure_wakeup() {
     for(int n=0;n<3;++n){f.begin_virtual();xr_ok(f.submit(chain,n),"failure test accept");if(!n)f.wait_entered();}
     f.begin_virtual();auto pending=std::async(std::launch::async,[&]{return f.submit(chain,4);});check(pending.wait_for(50ms)==std::future_status::timeout,"failure test full");
     f.fail_end=true;f.unblock();check(pending.wait_for(3s)==std::future_status::ready,"runtime failure wakes blocked producer");check(pending.get()==XR_ERROR_RUNTIME_FAILURE,"runtime error propagated, no fabricated success after failure");
+    const auto diag=f.transport->last_failure();
+    check(diag.result==XR_ERROR_RUNTIME_FAILURE,"last_failure exposes exact XrResult");
     std::puts("Runtime failure propagation and cancellation PASS");
 }
 // V417 in the consumer: one frame refused for its contents (OpenComposite's

@@ -4616,7 +4616,7 @@ bool queued_luke_rife_publication(const SessionState& state) noexcept {
     const xrfg::D3D11PublicationReceipt* completed_publication=nullptr,
     ID3D11Texture2D* completed_texture=nullptr,bool queued_publication=false,
     ID3D12Resource* completed_texture12=nullptr,ID3D12Fence* completed_fence12=nullptr,
-    std::uint64_t completed_value12=0) noexcept {
+    std::uint64_t completed_value12=0,XrResult* failure_xr=nullptr) noexcept {
     try {
         if (image.handle == XR_NULL_HANDLE || image.phase == PrivateOwnershipPhase::idle) {
             return true;
@@ -4644,6 +4644,7 @@ bool queued_luke_rife_publication(const SessionState& state) noexcept {
                 image.acquired_index,
                 static_cast<std::uint64_t>(image.phase));
             if (wait_result != XR_SUCCESS && wait_result != XR_SESSION_LOSS_PENDING) {
+                if (failure_xr) *failure_xr = wait_result;
                 return false;
             }
             image.phase = PrivateOwnershipPhase::waited;
@@ -4688,6 +4689,7 @@ bool queued_luke_rife_publication(const SessionState& state) noexcept {
             image.acquired_index,
             static_cast<std::uint64_t>(image.phase));
         if (XR_FAILED(release_result)) {
+            if (failure_xr) *failure_xr = release_result;
             image.phase = PrivateOwnershipPhase::release_pending;
             return false;
         }
@@ -11335,7 +11337,8 @@ using OwnedCompositionLayer = std::variant<
     XrCompositionLayerPassthroughANDROID>;
 
 [[nodiscard]] bool acquire_and_wait_private_image(SessionState* session,
-    const std::shared_ptr<Dispatch>& dispatch, PrivateSwapchainState& image) noexcept;
+    const std::shared_ptr<Dispatch>& dispatch, PrivateSwapchainState& image,
+    XrResult* failure_xr = nullptr) noexcept;
 
 [[nodiscard]] bool hold_djules_synthetic(std::chrono::nanoseconds age,
     std::chrono::nanoseconds period, bool pixels_ready, bool prior_owned_frame,
@@ -15285,7 +15288,8 @@ void place_snapshot_panels(const ProjectionSnapshot& snapshot,float fraction,
 [[nodiscard]] bool acquire_and_wait_private_image(
     SessionState* session,
     const std::shared_ptr<Dispatch>& dispatch,
-    PrivateSwapchainState& image) noexcept {
+    PrivateSwapchainState& image,
+    XrResult* failure_xr) noexcept {
     try {
         if (!dispatch || image.handle == XR_NULL_HANDLE ||
             dispatch->acquire_swapchain_image == nullptr ||
@@ -15294,7 +15298,8 @@ void place_snapshot_panels(const ProjectionSnapshot& snapshot,float fraction,
             return false;
         }
         if (image.phase != PrivateOwnershipPhase::idle &&
-            !release_private_image(session, dispatch, image)) {
+            !release_private_image(session, dispatch, image, nullptr, nullptr, false,
+                nullptr, nullptr, 0, failure_xr)) {
             return false;
         }
 
@@ -15316,6 +15321,7 @@ void place_snapshot_panels(const ProjectionSnapshot& snapshot,float fraction,
             acquired_index,
             static_cast<std::uint64_t>(image.phase));
         if (XR_FAILED(acquire_result)) {
+            if (failure_xr) *failure_xr = acquire_result;
             return false;
         }
         image.acquired_index = acquired_index;
@@ -15339,6 +15345,7 @@ void place_snapshot_panels(const ProjectionSnapshot& snapshot,float fraction,
             image.acquired_index,
             static_cast<std::uint64_t>(image.phase));
         if (wait_result != XR_SUCCESS && wait_result != XR_SESSION_LOSS_PENDING) {
+            if (failure_xr) *failure_xr = wait_result;
             return false;
         }
         image.phase = PrivateOwnershipPhase::waited;
@@ -15531,6 +15538,7 @@ struct PreparedGeneration {
     PreparedGenerationKind kind{PreparedGenerationKind::none};
     GenerationPrepareReason reason{GenerationPrepareReason::exception};
     HRESULT failure_hresult{S_OK};
+    XrResult failure_xr_result{XR_SUCCESS};
     XrSwapchain current_handle{XR_NULL_HANDLE};
     XrSwapchain synthetic_handle{XR_NULL_HANDLE};
     XrSwapchain extra_handle{XR_NULL_HANDLE},third_handle{XR_NULL_HANDLE};
@@ -16061,7 +16069,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         if (!generation->staged_outputs && !generation->pooled_native_outputs && !late_luke_publication && !acquire_and_wait_private_image(
                 state->session.get(),
                 state->session->dispatch,
-                current_image)) {
+                current_image,
+                &output.failure_xr_result)) {
             output.reason = GenerationPrepareReason::current_private_acquire_failed;
             if (request_pair) {
                 std::scoped_lock gpu_lock(state->session->gpu_mutex);
@@ -16074,7 +16083,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             !acquire_and_wait_private_image(
                 state->session.get(),
                 state->session->dispatch,
-                synthetic_image)) {
+                synthetic_image,
+                &output.failure_xr_result)) {
             output.reason =
                 GenerationPrepareReason::synthetic_private_acquire_failed;
             static_cast<void>(release_private_image(
@@ -16091,7 +16101,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         // about to write them, so carry that guarantee across before any
         // synthesis is queued.
         if (request_extra && !defer_extra_acquire && !generation->staged_outputs && !generation->pooled_native_outputs && !acquire_and_wait_private_image(
-                state->session.get(), state->session->dispatch, extra_image)) {
+                state->session.get(), state->session->dispatch, extra_image, &output.failure_xr_result)) {
             static_cast<void>(release_private_image(state->session.get(), state->session->dispatch, synthetic_image));
             static_cast<void>(release_private_image(state->session.get(), state->session->dispatch, current_image));
             { std::scoped_lock gpu_lock(state->session->gpu_mutex); static_cast<void>(synthesizer->retire_previous()); }
@@ -16099,7 +16109,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             return output;
         }
 
-        if(request_third && !generation->pooled_native_outputs && !acquire_and_wait_private_image(state->session.get(),state->session->dispatch,third_image)){
+        if(request_third && !generation->pooled_native_outputs && !acquire_and_wait_private_image(state->session.get(),state->session->dispatch,third_image,&output.failure_xr_result)){
             release_private_image(state->session.get(),state->session->dispatch,extra_image);
             release_private_image(state->session.get(),state->session->dispatch,synthetic_image);
             release_private_image(state->session.get(),state->session->dispatch,current_image);
@@ -16964,6 +16974,12 @@ void save_synthesis_failure(const std::shared_ptr<SessionState>& state,
                 << " model=" << state->nvidia_options.rife_model << "\n";}
         if(state->d3d12_device)text << "device_hresult=" << std::hex
             << static_cast<unsigned long>(state->d3d12_device->GetDeviceRemovedReason()) << std::dec << "\n";
+        if(state->private_runtime) {
+            const auto diag=state->private_runtime->last_failure();
+            if(XR_FAILED(diag.result) || diag.site)
+                text << "private_runtime_failure=" << static_cast<std::int64_t>(diag.result)
+                    << " private_runtime_site=" << (diag.site?diag.site:"none") << "\n";
+        }
         if(prepared) {
             text << "prepared_kind=" << static_cast<unsigned>(prepared->kind)
                 << " reason=" << static_cast<std::int64_t>(prepared->reason)
@@ -16972,8 +16988,9 @@ void save_synthesis_failure(const std::shared_ptr<SessionState>& state,
                 const auto& g=resource.generation;
                 text << "resource=" << handle_value(resource.application_swapchain)
                     << " kind=" << static_cast<unsigned>(g.kind) << " reason=" << static_cast<std::int64_t>(g.reason)
-                    << " hresult=" << std::hex << static_cast<unsigned long>(g.failure_hresult) << std::dec
-                    << " current=" << handle_value(g.current_handle) << " synthetic=" << handle_value(g.synthetic_handle)
+                    << " hresult=" << std::hex << static_cast<unsigned long>(g.failure_hresult) << std::dec;
+                if(g.failure_xr_result!=XR_SUCCESS)text << " xr_result=" << static_cast<std::int64_t>(g.failure_xr_result);
+                text << " current=" << handle_value(g.current_handle) << " synthetic=" << handle_value(g.synthetic_handle)
                     << " extra=" << handle_value(g.extra_handle) << " third=" << handle_value(g.third_handle)
                     << " current_slot=" << g.current_slot << " synthetic_slot=" << g.synthetic_slot
                     << " fence_target=" << g.worker_fence_value;

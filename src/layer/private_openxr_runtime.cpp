@@ -290,6 +290,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::atomic<XrTime> last_end_prediction{}; // native cycle, independent of an OSR content timestamp
     std::atomic<XrTime> last_native_cycle_prediction{}; // latest native Wait prediction consumed (delivered or idle)
     XrResult failure{XR_SUCCESS};
+    const char* failure_site{};
     XrFrameState anchor{XR_TYPE_FRAME_STATE};
     std::int64_t anchor_at{};
     std::int64_t anchor_offset{};
@@ -469,8 +470,8 @@ struct PrivateOpenXrRuntime::Impl {
         if(options.trace)options.trace(43,sequence,static_cast<std::int64_t>(result),1);
         return XR_SUCCESS;
     }
-    void fail(XrResult result) {
-        {std::scoped_lock lock(mutex);if(XR_SUCCEEDED(failure))failure=result;}
+    void fail(XrResult result,const char* site=nullptr) {
+        {std::scoped_lock lock(mutex);if(XR_SUCCEEDED(failure)){failure=result;failure_site=site;}}
         trace(-1,static_cast<std::uint64_t>(-result));
         stopping=true;fifo->stop();changed.notify_all();SetEvent(independent_ready);
     }
@@ -1035,13 +1036,13 @@ struct PrivateOpenXrRuntime::Impl {
                 }
                 if(FAILED(ready) || !reserve_preparation(*packet)) {
                     if(SUCCEEDED(ready) && packet->expired_by_director.load()) {retire_expired(packet);continue;}
-                    if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);
+                    if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE,FAILED(ready)?"prepare_ready":"prepare_reserve");
                     retire(packet);fifo->retire();break;
                 }
                 const auto reserved_at=clock_ns();packet->reserved_at=reserved_at;
                 trace(4,packet->sequence);
                 const auto result=publish(*packet);
-                if(XR_FAILED(result)) {if(!stopping)fail(result);retire(packet);fifo->retire();break;}
+                if(XR_FAILED(result)) {if(!stopping)fail(result,"prepare_publish");retire(packet);fifo->retire();break;}
                 if(pipelined_copy() && !options.release_on_binding_queue_submit) {
                     {std::scoped_lock lock(mutex);copying.push_back(std::move(packet));}
                     changed.notify_all();
@@ -1062,7 +1063,7 @@ struct PrivateOpenXrRuntime::Impl {
                     enqueue_prepared(std::move(packet));
                 } else finish_preparation(std::move(packet));
             }
-        } catch(...) {if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);}
+        } catch(...) {if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE,"prepare_exception");}
         {std::scoped_lock lock(mutex);preparer_done=true;}
         changed.notify_all();
     }
@@ -1124,7 +1125,7 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                 }
                 if(FAILED(completed) || stopping) {
-                    if(FAILED(completed) && !stopping)fail(xr(completed));
+                    if(FAILED(completed) && !stopping)fail(xr(completed),"copy_complete");
                     if(!packet->copy_owns_sources){retire(packet);fifo->retire();}
                 } else if(!packet->copy_owns_sources)finish_preparation(std::move(packet));
             }catch(...) {
@@ -1132,7 +1133,7 @@ struct PrivateOpenXrRuntime::Impl {
                     {std::scoped_lock lock(mutex);copy_banks[packet->copy_bank].busy=false;}
                     changed.notify_all();
                 }
-                if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);
+                if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE,"copy_exception");
                 if(packet && !packet->copy_owns_sources){retire(packet);fifo->retire();}
             }
             {std::scoped_lock lock(mutex);copy_completion_active=false;
@@ -1417,7 +1418,7 @@ struct PrivateOpenXrRuntime::Impl {
                     const bool new_release=tracing() && std::any_of(head->targets.begin(),head->targets.end(),
                         [](const auto& target){return !target->released;});
                     const auto result=release_prepared(*head);
-                    if(XR_FAILED(result)){if(!stopping)fail(result);return false;}
+                    if(XR_FAILED(result)){if(!stopping)fail(result,"independent_release_head");return false;}
                     if(new_release)options.trace(73,head->sequence,clock_ns(),boundary);
                     if(begin_lead && head->copy_owns_sources && d11_binding_handoff(*head)) {
                         // Give the copy until the earlier setup appointment.
@@ -1444,9 +1445,9 @@ struct PrivateOpenXrRuntime::Impl {
             const auto left=boundary-clock_ns();if(left<=0)return true;
             if(left<=1'250'000){YieldProcessor();continue;}
             LARGE_INTEGER due{};due.QuadPart=-std::max<std::int64_t>(1,(left-1'250'000+99)/100);
-            if(!SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){fail(XR_ERROR_RUNTIME_FAILURE);return false;}
+            if(!SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){fail(XR_ERROR_RUNTIME_FAILURE,"independent_head_timer");return false;}
             HANDLE wake[]={independent_ready,timer};
-            if(WaitForMultipleObjects(2,wake,FALSE,INFINITE)==WAIT_FAILED){fail(XR_ERROR_RUNTIME_FAILURE);return false;}
+            if(WaitForMultipleObjects(2,wake,FALSE,INFINITE)==WAIT_FAILED){fail(XR_ERROR_RUNTIME_FAILURE,"independent_head_wait");return false;}
         }
         return false;
     }
@@ -1602,7 +1603,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // overlapping WaitFrame(N+1) inside Begin..End(N) or sleeping
                 // on an external vsync_at - 3ms timer.
                 if(!wait_in_flight) {
-                    if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                    if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID,"independent_post_wait_serial");break;}
                     wait_in_flight=true;
                 }
                 auto clock=take_wait();wait_in_flight=false;if(!clock)break;
@@ -1619,19 +1620,19 @@ struct PrivateOpenXrRuntime::Impl {
                 } record_cycle{last_native_cycle_prediction,prediction.predictedDisplayTime};
                 const auto wait_enter=clock->entered,wait_leave=clock->returned;
                 auto result=clock->result;
-                if(XR_FAILED(result)){if(!stopping)fail(result);break;}
+                if(XR_FAILED(result)){if(!stopping)fail(result,"independent_wait");break;}
                 XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
                 const auto begin_started=clock_ns();
                 const auto begin_enter=options.release_on_d11_binding_submit?begin_started:0;
                 result=options.real.begin(options.real.session,&begin);
-                if(XR_FAILED(result)){if(!stopping)fail(result);break;}
+                if(XR_FAILED(result)){if(!stopping)fail(result,"independent_begin");break;}
                 begun=true;
                 const auto begun_at=clock_ns();
                 const auto begin_cost=begun_at-begin_started;
                 // Start the next Wait independently of End. An early Begin
                 // must not move the next native Wait ahead of this slot.
                 if(!streaming_physical_clock) {
-                    if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);break;}
+                    if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID,"independent_post_wait");break;}
                     wait_in_flight=true;
                 }
                 const auto physical=period(prediction.predictedDisplayPeriod);
@@ -1907,7 +1908,7 @@ struct PrivateOpenXrRuntime::Impl {
                     // Even an expired native image must balance acquire/wait/
                     // release under the binding's synchronization contract.
                     result=release_prepared(*packet);
-                    if(XR_FAILED(result)){if(!stopping)fail(result);retire(packet);fifo->retire();packet.reset();break;}
+                    if(XR_FAILED(result)){if(!stopping)fail(result,"independent_release_prepared");retire(packet);fifo->retire();packet.reset();break;}
                     constexpr XrDuration kOsrClockDriftAllowanceNs=1'000'000;
                     const auto last_display=last_end_display.load();
                     const bool behind_displayed=packet->content_time<=last_display;
@@ -2064,11 +2065,11 @@ struct PrivateOpenXrRuntime::Impl {
                 }
                 if(XR_SUCCEEDED(result)){last_end_display=end.displayTime;trace(2,packet->sequence);}
                 result=drop_refused_frame(packet->sequence,result,packet->content_time>0);
-                if(XR_FAILED(result) && !stopping)fail(result);
+                if(XR_FAILED(result) && !stopping)fail(result,"independent_end");
                 retire(packet,prediction.predictedDisplayTime);record_cycle.done=true;fifo->retire();
                 if(XR_FAILED(result))break;
             }
-        }catch(...){if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE);}
+        }catch(...){if(!stopping)fail(XR_ERROR_RUNTIME_FAILURE,"independent_exception");}
         if(begun) {
             XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};empty.displayTime=prediction.predictedDisplayTime;
             empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -3052,7 +3053,7 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     if(s.d12()? !s.options.independent_pacing : !s.options.d11_release_readiness) {
         const auto ready=s.d12()?s.producer_queue12->Signal(s.ready12.Get(),packet->ready):s.context11->Signal(s.ready11.Get(),packet->ready);
         if(!s.d12())s.context11->Flush();
-        if(FAILED(ready)) {s.fail(XR_ERROR_RUNTIME_FAILURE);return XR_ERROR_RUNTIME_FAILURE;}
+        if(FAILED(ready)) {s.fail(XR_ERROR_RUNTIME_FAILURE,"end_frame_ready_signal");return XR_ERROR_RUNTIME_FAILURE;}
         s.ready_serial=packet->ready;
     }
     packet->accepted_at=clock_ns();
@@ -3423,6 +3424,10 @@ std::optional<std::vector<PrivateOpenXrRuntime::SwapchainMapping>> PrivateOpenXr
     std::vector<SwapchainMapping> result;result.reserve(impl_->chains.size());
     for(const auto& [handle,chain]:impl_->chains)result.push_back({handle,Impl::destination(*chain).handle});
     return result;
+}
+PrivateOpenXrRuntime::FailureDiagnostic PrivateOpenXrRuntime::last_failure() const noexcept {
+    std::scoped_lock lock(impl_->mutex);
+    return {impl_->failure,impl_->failure_site};
 }
 bool PrivateOpenXrRuntime::owns(XrSwapchain handle) const {std::scoped_lock lock(impl_->mutex);return impl_->chains.contains(handle);}
 } // namespace xrfg
