@@ -103,7 +103,7 @@ struct Settings {
     bool nr_before_sr{false};
     int nr_inject_point{2}; // 0=Before SR, 1=After SR, 2=Post-tonemap (OpenXR, default)
     float nr_intensity{1.F};
-    int nr_preset{};
+    int nr_preset{}; // 0=Default, 1=A, 2=B, 3=C
     int nr_style{};
     float nr_local_structure{1.F};
     float nr_local_tone{1.F};
@@ -135,7 +135,7 @@ struct Settings {
     bool luke_shared_swapchains{true}; // INI-only startup policy: share compatible final native outputs
     bool nr_second_pass{}; // optional second NR evaluation, sharing the current model settings
     bool nr_second_pass_custom{}; // independent Pass 2 preset/style/intensity/structure/tone
-    int nr_pass2_preset{}; // 0..3
+    int nr_pass2_preset{}; // 0=Default, 1=A, 2=B, 3=C
     int nr_pass2_style{}; // 0..2
     float nr_pass2_intensity{1.F};
     float nr_pass2_local_structure{1.F};

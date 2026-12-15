@@ -311,10 +311,31 @@ void release_controls() {
     desktop.select_tab("Neural Rendering");desktop.draw(true);
     require(desktop.rendered_text.find("2x NR")!=std::string::npos,
         "basic Neural Rendering UI exposes one second-pass checkbox");
+    desktop.choose("Model preset",1,"A","/Neural_");
+    require(snapshot().desired.nr_preset==1,"Neural Rendering Preset A maps to NGX preset 1");
+    desktop.choose("Model preset",2,"B","/Neural_");
+    require(snapshot().desired.nr_preset==2,"Neural Rendering Preset B maps to NGX preset 2");
+    desktop.choose("Model preset",3,"C","/Neural_");
+    require(snapshot().desired.nr_preset==3,"Neural Rendering Preset C maps to NGX preset 3");
+    desktop.choose("Model preset",0,"Default","/Neural_");
+    require(snapshot().desired.nr_preset==0,"Neural Rendering Preset Default maps to NGX preset 0");
     desktop.activate("/Neural_","2x NR");desktop.draw();
     auto double_pass=single_pass;double_pass.nr_second_pass=true;
     require(snapshot().desired==double_pass,
         "second-pass checkbox is editable with NR off and changes no shared NR parameters");
+    desktop.activate("/Neural_","Second pass options");desktop.draw();
+    desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
+    require(snapshot().desired.nr_second_pass_custom,"custom pass 2 toggle publishes hot setting");
+    desktop.choose("Pass 2 model preset",1,"A","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==1,"Pass 2 Preset A maps to NGX preset 1");
+    desktop.choose("Pass 2 model preset",2,"B","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==2,"Pass 2 Preset B maps to NGX preset 2");
+    desktop.choose("Pass 2 model preset",3,"C","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==3,"Pass 2 Preset C maps to NGX preset 3");
+    desktop.choose("Pass 2 model preset",0,"Default","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==0,"Pass 2 Preset Default maps to NGX preset 0");
+    desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
+    desktop.activate("/Neural_","Second pass options");desktop.draw();
     desktop.activate("/Neural_","2x NR");desktop.draw();
     require(snapshot().desired==single_pass,"second-pass checkbox returns to the unchanged single-pass settings");
     desktop.select_tab("Overlay");desktop.draw(true);

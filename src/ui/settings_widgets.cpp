@@ -1220,7 +1220,7 @@ bool neural(Panel& p) {
     changed|=slider(p,"Colour","Colour strength",draft.nr_colour_strength,0,1,"%.2f",{"Colour strength","How much model colour is transferred."});
     changed|=slider(p,"Intensity","Intensity",draft.nr_intensity,0,2,"%.2f",{"Intensity","Overall strength of the effect."});
     group_title(p,"Model");
-    changed|=segmented(p,"Preset","Model preset",draft.nr_preset,{{"Default"},{"1"},{"2"},{"3"}},{"Model preset","Which NVIDIA model preset to run."});
+    changed|=segmented(p,"Preset","Model preset",draft.nr_preset,{{"Default"},{"A"},{"B"},{"C"}},{"Model preset","Which NVIDIA model preset to run."});
     changed|=segmented(p,"Style","Style",draft.nr_style,{{"Standard"},{"Natural"},{"Cinematic"}},{"Style","Standard, Natural or Cinematic."});
     int scale=static_cast<int>(draft.nr_working_scale*100.F+.5F);
     if(slider_int(p,"Resolution","Model resolution",scale,25,100,"%d%%",{"Model resolution","Working resolution of the model."})) {
@@ -1270,7 +1270,7 @@ bool neural(Panel& p) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
             {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
         if(draft.nr_second_pass_custom) {
-            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"1"},{"2"},{"3"}},{});
+            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"A"},{"B"},{"C"}},{});
             changed|=segmented(p,"Pass 2 style","Pass 2 style",draft.nr_pass2_style,{{"Standard"},{"Natural"},{"Cinematic"}},{});
             changed|=slider(p,"Pass 2 intensity","Pass 2 intensity",draft.nr_pass2_intensity,0,2,"%.2f",{});
             changed|=slider(p,"Pass 2 structure","Pass 2 local structure",draft.nr_pass2_local_structure,0,2,"%.2f",{});
