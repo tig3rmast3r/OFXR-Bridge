@@ -22,19 +22,21 @@ namespace xrfg::autonomous {
 inline std::atomic_uint64_t applied_runtime_revision{};
 inline std::atomic_bool r19_camera_enabled{};
 inline std::atomic_bool synthetic_camera_enabled{true};
-inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed) {
-    if(!log_pressed && !nr_pressed && !counter_pressed)return;
+inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed,
+                                   bool framegen_pressed=false) {
+    if(!log_pressed && !nr_pressed && !counter_pressed && !framegen_pressed)return;
     const auto base = snapshot().desired;
     auto edited = base;
     if(log_pressed)edited.diagnostics=!base.diagnostics;
     if(nr_pressed)edited.nr_enabled=!base.nr_enabled;
     if(counter_pressed)edited.overlay_enabled=!base.overlay_enabled;
+    if(framegen_pressed && !base.afw_only)edited.enabled=!base.enabled;
     request_changes(base, edited);
 }
 inline void poll_diagnostic_logging_key() {
-    static DiagnosticKeyEdge logging,nr,counter;
+    static DiagnosticKeyEdge logging,nr,counter,framegen;
     apply_toggle_shortcuts(logging.poll(KeybindAction::logging),nr.poll(KeybindAction::nr),
-        counter.poll(KeybindAction::fps_counter));
+        counter.poll(KeybindAction::fps_counter),framegen.poll(KeybindAction::framegen));
 }
 inline void apply_runtime_settings() {
     static std::mutex mutex;

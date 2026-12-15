@@ -50,20 +50,14 @@ constexpr UINT_PTR kTrayId = 1;
 constexpr UINT_PTR kBenchmarkTimer = 558;
 constexpr UINT_PTR kStatusTimer = 559;
 constexpr UINT_PTR kRifeSetupTimer = 837;
-constexpr int kPauseHotkeyId = 1;
 constexpr UINT kArmPollMilliseconds = 250;
 constexpr std::uint32_t kImplementationVersion = XRFG_IMPLEMENTATION_VERSION;
 // One Donate entry each, creator first, as in the About box and the README.
 constexpr wchar_t kDonateCreatorUrl[] = L"https://ko-fi.com/tig3rmast3r";
 constexpr wchar_t kDonateMaintainerUrl[] = L"https://ko-fi.com/djules";
-// The pause symbol beside the menu's "Resume frame generation", orange so a
-// glance at the menu says generation is off. The FPS overlay's pause symbol
-// is the same colour.
-constexpr COLORREF kPausedColor = RGB(230, 115, 0);
 
 enum MenuCommand : UINT {
     toggle_arm = 90,
-    toggle_pause = 91,
     configure_keybinds = 92,
     check_rife = 95,
     reinstall_rife = 112,
@@ -101,12 +95,6 @@ struct AppState {
     xrfg::implicit_layer::RegistryScope armed_scope{
         xrfg::implicit_layer::RegistryScope::current_user};
     HANDLE arm_signal{};
-    // Set while "Pause frame generation" is on. Made with the arm and closed
-    // with it, so every arm starts resumed; null if it could not be made.
-    HANDLE pause_signal{};
-    bool paused{};
-    // The `pause_hotkey` of tray.ini is held system-wide, while armed only.
-    bool pause_hotkey_registered{};
     // Alternate namespace used by lifecycle tests, never read from user INI.
     std::wstring registry_subkey{xrfg::implicit_layer::kRegistrySubkey};
     HICON armed_icon{};
@@ -351,13 +339,6 @@ void log_lifecycle(const std::filesystem::path& local_directory,
         *manifest = generated_manifest;
         state.arm_signal = xrfg::implicit_layer::create_arm_signal(generated_manifest, error);
         if (!state.arm_signal) return false;
-        // Not worth refusing the arm over: without it the menu entry is grey.
-        std::wstring pause_error;
-        state.pause_signal = xrfg::implicit_layer::create_pause_signal(
-            generated_manifest, &pause_error);
-        state.paused = false;
-        if (!state.pause_signal)
-            log_lifecycle(state.local_directory, L"pause-control", pause_error);
         if (!write_text_atomic(
                 generated_manifest,
                 xrfg::standalone::build_implicit_layer_manifest(
@@ -662,8 +643,8 @@ void register_x86_manifest(
 }
 
 [[nodiscard]] std::wstring tray_tooltip(const AppState& state) {
-    std::wstring tooltip = std::wstring(kApplicationName) + (state.paused ? L" - paused"
-        : state.armed ? L" - active" : L" - inactive");
+    std::wstring tooltip = std::wstring(kApplicationName) +
+        (state.armed ? L" - active" : L" - inactive");
     const auto desired = xrfg::autonomous::snapshot().desired;
     if (desired.frame_generation == 2) tooltip += L" - DLSS FG";
     else if (desired.frame_generation == 1) tooltip += L" - FSR 3.1";
@@ -709,40 +690,6 @@ void show_balloon(
     return Shell_NotifyIconW(NIM_ADD, &state.icon) != FALSE;
 }
 
-// Takes tray.ini's `pause_hotkey` for as long as the bridge is armed. The key
-// is the tray's and not the layer's: nothing is added to the game, and the
-// same chord works in every title. A key another program already holds is
-// left to it; the menu entry still works.
-void register_pause_hotkey(AppState& state) {
-    if (state.pause_hotkey_registered || state.window == nullptr ||
-        state.pause_signal == nullptr) return;
-    const auto hotkey = xrfg::standalone::runtime_keybinds(state.settings)[xrfg::KeybindAction::framegen];
-    if (!hotkey.key) return;
-    state.pause_hotkey_registered = RegisterHotKey(
-        state.window, kPauseHotkeyId, hotkey.modifiers | MOD_NOREPEAT,
-        hotkey.key) != FALSE;
-    if (!state.pause_hotkey_registered)
-        log_lifecycle(state.local_directory, L"pause-hotkey",
-            last_error_message(L"Registering the pause key"));
-}
-
-void unregister_pause_hotkey(AppState& state) {
-    if (!state.pause_hotkey_registered) return;
-    UnregisterHotKey(state.window, kPauseHotkeyId);
-    state.pause_hotkey_registered = false;
-}
-
-// Ends the pause with the arm it belonged to. A running session keeps its own
-// handle, and by now the arm signal has stopped it for good.
-void close_pause_signal(AppState& state) {
-    unregister_pause_hotkey(state);
-    if (state.pause_signal) {
-        CloseHandle(state.pause_signal);
-        state.pause_signal = nullptr;
-    }
-    state.paused = false;
-}
-
 [[nodiscard]] bool disarm_bridge(
     AppState& state,
     std::wstring* error) {
@@ -766,7 +713,6 @@ void close_pause_signal(AppState& state) {
         CloseHandle(state.arm_signal);
         state.arm_signal = nullptr;
     }
-    close_pause_signal(state);
     state.armed = false;
     state.armed_manifest.clear();
     state.armed_vulkan_manifest.clear();
@@ -818,7 +764,6 @@ void close_pause_signal(AppState& state) {
             CloseHandle(state.arm_signal);
             state.arm_signal = nullptr;
         }
-        close_pause_signal(state);
         return false;
     }
     // The 32-bit and foveated manifests are registered only once the helper
@@ -839,7 +784,6 @@ void close_pause_signal(AppState& state) {
             CloseHandle(state.arm_signal);
             state.arm_signal = nullptr;
         }
-        close_pause_signal(state);
         return false;
     }
     register_x86_manifest(state, x86_manifest, scope);
@@ -858,7 +802,6 @@ void close_pause_signal(AppState& state) {
         state.foveated_arm_retry_attempts = 0;
     }
     state.armed = true;
-    register_pause_hotkey(state);
     state.armed_manifest = manifest;
     state.armed_scope = scope;
     log_lifecycle(state.local_directory,
@@ -1005,14 +948,12 @@ bool apply_keybinds(AppState& state,const std::array<std::string,xrfg::kKeybindC
     state.settings=std::move(updated);log_lifecycle(state.local_directory,L"keybinds-changed");return true;
 }
 void change_keybinds(AppState& state) {
-    unregister_pause_hotkey(state);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_HOTKEY_CLASS};InitCommonControlsEx(&controls);
     KeybindDialog dialog;const auto fields=xrfg::standalone::keybind_settings(state.settings);
     for(unsigned i=0;i<xrfg::kKeybindCount;++i)dialog.settings[i]=*fields[i];
     const auto answer=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_KEYBINDS),state.window,keybind_dialog_procedure,reinterpret_cast<LPARAM>(&dialog));
     xrfg::autonomous::suspend_keybinds(false);
     if(answer==IDOK && !apply_keybinds(state,dialog.settings))show_error(state.window,L"Unable to save the keybinds. The previous bindings are still active.");
-    if(state.armed)register_pause_hotkey(state);
 }
 
 struct RifeInstallDialog {
@@ -1333,7 +1274,6 @@ void write_status(const AppState& state, bool final = false) {
         if(!xrfg::autonomous::snapshot().desired.status_json && !(final&&state.status_export_active))return;
         xrfg::standalone::StatusInputs inputs;
         inputs.armed = state.armed;
-        inputs.paused = state.paused;
         inputs.build = kImplementationVersion;
         inputs.settings = state.settings;
         SYSTEMTIME now{};
@@ -1346,6 +1286,7 @@ void write_status(const AppState& state, bool final = false) {
         const auto current = xrfg::autonomous::snapshot();
         inputs.configured_multiplier=xrfg::autonomous::generation_multiplier(current.desired);
         if (!final && current.connected && current.runtime.process_id) {
+            inputs.paused = !current.desired.enabled;
             const auto& runtime = current.runtime;
             const auto& m = runtime.telemetry;
             const auto tick = GetTickCount64();
@@ -1422,30 +1363,6 @@ void handle_command(AppState& state, UINT command) {
             if (!arm_bridge(state, &error)) {
                 show_error(state.window, error);
             }
-        }
-        write_status(state);
-        break;
-    case toggle_pause:
-        if (!state.armed || !state.pause_signal) break;
-        if (state.paused ? ResetEvent(state.pause_signal)
-                         : SetEvent(state.pause_signal)) {
-            state.paused = !state.paused;
-            log_lifecycle(state.local_directory, state.paused ? L"pause" : L"resume");
-            refresh_tray_icon(state);
-            if (state.paused) {
-                show_balloon(
-                    state,
-                    L"Frame generation paused",
-                    L"Running games still go through the bridge. To rule OFXR out, disarm and restart the game.");
-            } else {
-                show_balloon(
-                    state,
-                    L"Frame generation resumed",
-                    L"Running games generate frames again.");
-            }
-        } else {
-            show_error(
-                state.window, last_error_message(L"Switching the frame generation pause"));
         }
         write_status(state);
         break;
@@ -1702,9 +1619,6 @@ LRESULT CALLBACK window_procedure(
         return DefWindowProcW(window,message,wparam,lparam);
     case WM_COMMAND:
         handle_command(*state, LOWORD(wparam));
-        return 0;
-    case WM_HOTKEY:
-        if (wparam == kPauseHotkeyId) handle_command(*state, toggle_pause);
         return 0;
     case WM_CLOSE: {
         std::wstring error;
