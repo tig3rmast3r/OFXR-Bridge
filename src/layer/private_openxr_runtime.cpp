@@ -158,6 +158,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::int64_t copy_started{},reserved_at{},binding_wait{};
         bool measure_copy{};
         bool copy_owns_sources{}; // the completion worker retires these readers, even after End
+        bool used_producer_copy{};
         std::atomic<std::int64_t> copy_completed_at{};
     };
     struct WaitResult {
@@ -311,6 +312,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::uint64_t stop_epoch{}; // mutex; unpublished optional owners cannot cross stop/start
     std::uint64_t sequence{},ready_serial{},copy_serial{};
     std::uint64_t clean_last_ready{},clean_prev_ready{};
+    ID3D12CommandQueue* last_copy_queue{};
     std::size_t pending{},outstanding_reservations{};
     ComPtr<ID3D12Device> device12;
     ComPtr<ID3D12CommandQueue> queue12;
@@ -365,6 +367,12 @@ struct PrivateOpenXrRuntime::Impl {
         return requested;
     }
     ~Impl(){if(copy_completion_event)CloseHandle(copy_completion_event);if(fence_event)CloseHandle(fence_event);if(clean_lag_event)CloseHandle(clean_lag_event);if(independent_ready)CloseHandle(independent_ready);if(timer)CloseHandle(timer);if(wait_timer)CloseHandle(wait_timer);}
+    bool use_producer_copy_queue(const Packet& packet) const noexcept {
+        if(!packet.clean_bypass || !options.independent_pacing || !d12() ||
+           !producer_queue12 || producer_queue12.Get()==queue12.Get())return false;
+        return std::none_of(packet.leases.begin(),packet.leases.end(),
+            [](const auto& lease){return bool(lease.publication_fence);});
+    }
     bool d12() const noexcept {return device12!=nullptr;}
     std::int64_t period(XrDuration fallback) {
         auto value=options.physical_period?options.physical_period():0;
@@ -427,11 +435,12 @@ struct PrivateOpenXrRuntime::Impl {
         return SUCCEEDED(device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,
             D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback_out)));
     }
-    void report_copy_clock(std::uint64_t sequence,CopyBank* bank=nullptr) {
+    void report_copy_clock(std::uint64_t sequence,CopyBank* bank=nullptr,ID3D12CommandQueue* clock_queue=nullptr) {
         auto* readback=bank?bank->readback.Get():copy_clock_readback.Get();
+        auto* const target_queue=clock_queue?clock_queue:queue12.Get();
         UINT64 gpu{},cpu{},frequency{};
-        if(FAILED(queue12->GetTimestampFrequency(&frequency)) || !frequency ||
-            FAILED(queue12->GetClockCalibration(&gpu,&cpu)))return;
+        if(FAILED(target_queue->GetTimestampFrequency(&frequency)) || !frequency ||
+            FAILED(target_queue->GetClockCalibration(&gpu,&cpu)))return;
         void* mapped{};D3D12_RANGE read{0,16},written{};
         if(FAILED(readback->Map(0,&read,&mapped)))return;
         const auto* stamps=static_cast<const UINT64*>(mapped);
@@ -903,10 +912,13 @@ struct PrivateOpenXrRuntime::Impl {
                     commands->EndQuery(query_heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
                     commands->ResolveQueryData(query_heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,query_readback,0);
                 }
+                auto* const copy_queue=packet.used_producer_copy?producer_queue12.Get():queue12.Get();
                 if(SUCCEEDED(copied))copied=commands->Close();
-                if(SUCCEEDED(copied)){ID3D12CommandList* lists[]={commands.Get()};queue12->ExecuteCommandLists(1,lists);
-                    if(packet.capture_token)two_frame_capture_submission(queue12.Get(),1,lists);
-                    copied=queue12->Signal(copy12.Get(),copy_serial+1);if(SUCCEEDED(copied))++copy_serial;}
+                if(SUCCEEDED(copied) && last_copy_queue && last_copy_queue!=copy_queue && copy_serial)
+                    copied=await(copy12.Get(),copy_serial,false);
+                if(SUCCEEDED(copied)){ID3D12CommandList* lists[]={commands.Get()};copy_queue->ExecuteCommandLists(1,lists);
+                    if(packet.capture_token)two_frame_capture_submission(copy_queue,1,lists);
+                    copied=copy_queue->Signal(copy12.Get(),copy_serial+1);if(SUCCEEDED(copied)){++copy_serial;last_copy_queue=copy_queue;}}
                 if(bank && SUCCEEDED(copied)) {
                     packet.copy_value=copy_serial;packet.copy_started=copy_started;packet.measure_copy=measure;
                     if(diagnostic)options.trace(89,packet.sequence,static_cast<std::int64_t>(copy_serial),static_cast<std::int64_t>(copy12->GetCompletedValue()));
@@ -917,12 +929,12 @@ struct PrivateOpenXrRuntime::Impl {
                     // A partial native-acquire failure still owns these GPU
                     // reads. Finish them before returning a failed packet.
                     copied=await(copy12.Get(),packet.copy_value,false);
-                    if(SUCCEEDED(copied) && measure)report_copy_clock(packet.sequence,bank);
+                    if(SUCCEEDED(copied) && measure)report_copy_clock(packet.sequence,bank,copy_queue);
                     {std::scoped_lock lock(mutex);bank->busy=false;packet.copy_bank=2;}
                     packet.copy_value=0;changed.notify_all();
                 } else if(!bank) {
                     if(SUCCEEDED(copied))copied=await(copy12.Get(),copy_serial,false);
-                    if(SUCCEEDED(copied) && measure)report_copy_clock(packet.sequence);
+                    if(SUCCEEDED(copied) && measure)report_copy_clock(packet.sequence,nullptr,copy_queue);
                 } else if(FAILED(copied)) {
                     {std::scoped_lock lock(mutex);bank->busy=false;packet.copy_bank=2;}
                     changed.notify_all();
@@ -1021,21 +1033,32 @@ struct PrivateOpenXrRuntime::Impl {
             while(!stopping) {
                 auto entry=fifo->pop();if(!entry)break;auto packet=std::move(*entry);
                 if(options.independent_pacing){std::scoped_lock lock(mutex);independent_preparing=packet;}
-                bool source_pending=d12()?ready12->GetCompletedValue()<packet->ready:
-                    ready11->GetCompletedValue()<packet->ready;
-                const auto source_wait_enter=clock_ns();
-                auto ready=d12()?await(ready12.Get(),packet->ready):await(ready11.Get(),packet->ready);
-                for(const auto& lease:packet->leases)if(SUCCEEDED(ready) && lease.publication_fence) {
-                    source_pending|=lease.publication_fence->GetCompletedValue()<lease.publication_value;
-                    ready=await(lease.publication_fence.Get(),lease.publication_value);
+                const bool producer_copy=use_producer_copy_queue(*packet);
+                HRESULT ready=S_OK;
+                if(producer_copy) {
+                    // Clean passthrough copy executes on producer_queue12 itself,
+                    // strictly ordered after the game's render on the same FIFO
+                    // queue without a cross-queue CPU fence round-trip or WDDM
+                    // HIGH-priority preemption. complete_copies() awaits copy12
+                    // before releasing the native target to the runtime.
+                    packet->used_producer_copy=true;
+                } else {
+                    bool source_pending=d12()?ready12->GetCompletedValue()<packet->ready:
+                        ready11->GetCompletedValue()<packet->ready;
+                    const auto source_wait_enter=clock_ns();
+                    ready=d12()?await(ready12.Get(),packet->ready):await(ready11.Get(),packet->ready);
+                    for(const auto& lease:packet->leases)if(SUCCEEDED(ready) && lease.publication_fence) {
+                        source_pending|=lease.publication_fence->GetCompletedValue()<lease.publication_value;
+                        ready=await(lease.publication_fence.Get(),lease.publication_value);
+                    }
+                    // A source already complete when dequeued may have spent time
+                    // behind a real-chain lease. Do not mistake that backlog for
+                    // input jitter and add refill delay on every prepared image.
+                    packet->source_ready_at=source_pending?clock_ns():packet->accepted_at;
+                    packet->source_ready.store(true,std::memory_order_release);
+                    if(source_pending)packet->work_ns=std::max(std::int64_t{},packet->source_ready_at-source_wait_enter);
+                    if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,source_pending?1:0);
                 }
-                // A source already complete when dequeued may have spent time
-                // behind a real-chain lease. Do not mistake that backlog for
-                // input jitter and add refill delay on every prepared image.
-                packet->source_ready_at=source_pending?clock_ns():packet->accepted_at;
-                packet->source_ready.store(true,std::memory_order_release);
-                if(source_pending)packet->work_ns=std::max(std::int64_t{},packet->source_ready_at-source_wait_enter);
-                if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,source_pending?1:0);
                 if(SUCCEEDED(ready) && options.independent_pacing &&
                     (packet->expired_by_director.load() || expired_independent(*packet))) {
                     // Final consumer expired this packet while GPU source reads
@@ -1052,7 +1075,7 @@ struct PrivateOpenXrRuntime::Impl {
                 trace(4,packet->sequence);
                 const auto result=publish(*packet);
                 if(XR_FAILED(result)) {if(!stopping)fail(result,"prepare_publish");retire(packet);fifo->retire();break;}
-                if(pipelined_copy() && !options.release_on_binding_queue_submit) {
+                if(pipelined_copy() && (!options.release_on_binding_queue_submit || packet->used_producer_copy)) {
                     {std::scoped_lock lock(mutex);copying.push_back(std::move(packet));}
                     changed.notify_all();
                 } else if(queue_d11_completion(packet)) {
@@ -1101,15 +1124,25 @@ struct PrivateOpenXrRuntime::Impl {
             const bool d11_deferred=!d12() && !packet->copy_owns_sources;
             // This event belongs ONLY to the completer. The preparer may be
             // waiting concurrently on a different source/publication fence.
-            const HRESULT completed=!packet->copy_value?S_OK:d12()
-                ? await(copy12.Get(),packet->copy_value,false,copy_completion_event)
-                : await(copy11.Get(),packet->copy_value,false,copy_completion_event);
+            const HRESULT completed=!packet->copy_value
+                ? ((packet->used_producer_copy && packet->ready && d12())
+                    ? await(ready12.Get(),packet->ready,false,copy_completion_event)
+                    : S_OK)
+                : d12()
+                    ? await(copy12.Get(),packet->copy_value,false,copy_completion_event)
+                    : await(copy11.Get(),packet->copy_value,false,copy_completion_event);
             if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
+            if(SUCCEEDED(completed) && packet->used_producer_copy) {
+                packet->source_ready_at=clock_ns();
+                packet->source_ready.store(true,std::memory_order_release);
+                if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,1);
+            }
             try {
                 if(packet->copy_bank<copy_banks.size()) {
                     auto& bank=copy_banks[packet->copy_bank];
                     if(SUCCEEDED(completed)) {
-                        if(packet->measure_copy)report_copy_clock(packet->sequence,&bank);
+                        if(packet->measure_copy)report_copy_clock(packet->sequence,&bank,
+                            packet->used_producer_copy?producer_queue12.Get():queue12.Get());
                         if(packet->copy_owns_sources) {
                             release_copied_sources(*packet);
                             trace(5,packet->sequence);
@@ -1941,7 +1974,10 @@ struct PrivateOpenXrRuntime::Impl {
                          } else if(now+1'500'000<active_entry_deadline) {
                              if(const auto next=independent_preparing.lock();
                                 next && next!=packet && next->clean_bypass &&
-                                next->source_ready.load(std::memory_order_acquire))
+                                (next->source_ready.load(std::memory_order_acquire) ||
+                                 (next->used_producer_copy && d12() && ready12 &&
+                                  ready12->GetCompletedValue()!=UINT64_MAX &&
+                                  ready12->GetCompletedValue()>=next->ready)))
                                  superseded_clean=true;
                          }
                      }}
@@ -2780,7 +2816,7 @@ XrResult PrivateOpenXrRuntime::start() {
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.independent_interrupted_before=0;s.independent_reserve_limit=0;
     s.last_independent_source_sequence=0;s.newest_independent_batch_id=0;
-    s.clean_last_ready=0;s.clean_prev_ready=0;
+    s.clean_last_ready=0;s.clean_prev_ready=0;s.last_copy_queue=nullptr;
     s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.destroying_session=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
     if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
