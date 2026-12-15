@@ -154,9 +154,11 @@ public:
         // Share each eligible application color swapchain's native sink across
         // both real and generated publication lanes so OFXR adds zero native sinks.
         bool share_source_native_sink{};
-        // Pimax OpenXR recycles the just-released image index if Acquire runs
-        // before EndFrame consumes it. Hold endpoint.pending_target until
-        // retire() (after real.end() returns) and skip early head release.
+        // Runtimes such as Pimax OpenXR and Somnium VR1 recycle or reject
+        // xrEndFrame (XR_ERROR_CALL_ORDER_INVALID) if Acquire runs before
+        // EndFrame consumes the just-released shared image. Hold
+        // endpoint.pending_target until retire() (after real.end() returns)
+        // and skip early head release.
         bool hold_shared_sink_until_end{};
     };
     explicit PrivateOpenXrRuntime(Options);
