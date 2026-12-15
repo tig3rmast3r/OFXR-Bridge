@@ -2186,22 +2186,23 @@ void independent_clean_subcap_admission_test(bool d12) {
     xr_ok(second_wait.get(),"independent clean subcap second Wait");
     xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap second Begin");
     f.write(chain,92);xr_ok(f.submit(chain,2),"independent clean subcap second input");
-    // A third frame (pending==2) must still block until native delivery retires a frame.
+    // Below cap the game is never held by our queue, even with two frames pending.
     auto third_wait=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
         return f.transport->wait_frame(nullptr,&prediction);});
-    const bool blocked_at_two=third_wait.wait_for(40ms)==std::future_status::timeout;
-    f.unblock();
-    check(third_wait.wait_for(2s)==std::future_status::ready,"independent clean subcap releases third Wait after delivery");
+    check(third_wait.wait_for(200ms)==std::future_status::ready,"independent clean subcap never holds the game at pending==2");
     xr_ok(third_wait.get(),"independent clean subcap third Wait");
     xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap third Begin");
     f.write(chain,93);xr_ok(f.submit(chain,3),"independent clean subcap third input");
-    f.wait_count(4);
+    std::this_thread::sleep_for(50ms); // let 92 and 93 both become prepared behind 91
+    f.unblock();
+    f.wait_count(3);
+    std::this_thread::sleep_for(30ms);
     xr_ok(f.transport->drain(),"independent clean subcap drain");
     xr_ok(f.transport->destroy_swapchain(chain),"independent clean subcap destroy");
     f.transport->stop();
     independent_fixture_mode=false;period=saved_period;
-    check(blocked_at_two,"independent clean subcap bounds queue depth at 2");
-    check(f.pixels==std::vector<unsigned>({90,91,92,93}),"independent clean subcap keeps exact FIFO images");
+    // Mailbox: 92 was superseded by the newer 93; delivered images stay ordered.
+    check(f.pixels==std::vector<unsigned>({90,91,93}),"independent clean subcap delivers the newest frame and retires the superseded one");
 }
 void independent_clean_source_test(bool d12) {
     const auto saved_period=period;
@@ -2241,7 +2242,12 @@ void independent_clean_source_test(bool d12) {
     xr_ok(f.transport->drain(),"clean Independent drain");
     check(f.pixels==std::vector<unsigned>({40,80,120}) && f.positions==std::vector<float>({1,2,3}),
         "clean Independent source pixels and poses remain ordered");
-    check(f.replayed_ends>0,"clean sparse producer retains a scene between real frames");
+    const auto active_replays=f.replayed_ends.load();
+    check(active_replays<=1,"clean active subcap gameplay avoids full-rate idle replays");
+    const auto heartbeat_deadline=std::chrono::steady_clock::now()+1500ms;
+    while(f.replayed_ends.load()<=active_replays && std::chrono::steady_clock::now()<heartbeat_deadline)
+        std::this_thread::sleep_for(10ms);
+    check(f.replayed_ends.load()>active_replays,"clean stalled producer still sends keep-alive replay to retain scene");
     xr_ok(f.transport->destroy_swapchain(chain),"clean Independent source destroy");
     f.transport->stop();
     independent_fixture_mode=false;period=saved_period;
