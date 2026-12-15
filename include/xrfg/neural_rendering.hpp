@@ -118,6 +118,7 @@ void retry();
 Status status();
 // Observe an application's direct command list so NR can restore bound compute
 // root signatures, root arguments, PSO, and descriptor heaps after its passes.
+void set_command_list_tracking_enabled(bool enabled) noexcept;
 void observe_command_list(ID3D12GraphicsCommandList* list) noexcept;
 void on_command_list_reset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial_state) noexcept;
 // Execute a callback while preserving and restoring the command list's tracked

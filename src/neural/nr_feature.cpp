@@ -2095,6 +2095,11 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
 
     BindNrDevice(nr,device);
 
+    if (!DlssNr::CommandListStateTracker::instance().ensure_ready(submissionList.Get())) {
+        device->Release();
+        return;
+    }
+
     DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
     struct NrStateRestoreLogger {
         DlssNr::CommandListStateTracker::RestoreSummary& summary;
@@ -2893,6 +2898,11 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     }
 
     BindNrDevice(nr,device);
+
+    if (!DlssNr::CommandListStateTracker::instance().ensure_ready(submissionList.Get())) {
+        device->Release();
+        return;
+    }
 
     DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
     struct NrStateRestoreLogger {
@@ -4395,12 +4405,17 @@ void AbandonCommandListSubmission(const std::vector<NrSubmissionReceipt>& receip
 void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
 {
     if (!list) return;
+    auto& tracker = CommandListStateTracker::instance();
+    if (!tracker.tracking_enabled()) {
+        tracker.note_disabled_observe();
+        return;
+    }
     try {
         auto native = NrNativeCommandList(list);
         if (!native) return;
-        const auto mask = CommandListStateTracker::instance().observe(native.Get());
+        const auto mask = tracker.observe(native.Get());
         static std::atomic_bool logged{false};
-        if (!logged.exchange(true, std::memory_order_acq_rel))
+        if (mask && !logged.exchange(true, std::memory_order_acq_rel))
             LOG_INFO("DLSS-NR command-list state hooks installed mask=0x{:X}", mask);
     } catch (...) {}
 }
@@ -4408,9 +4423,11 @@ void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
 void OnCommandListReset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initialState) noexcept
 {
     if (!list) return;
+    auto& tracker = CommandListStateTracker::instance();
+    if (!tracker.tracking_enabled()) return;
     try {
         auto native = NrNativeCommandList(list);
-        if (native) CommandListStateTracker::instance().on_reset(native.Get(), initialState);
+        if (native) tracker.on_reset(native.Get(), initialState);
     } catch (...) {}
 }
 
@@ -4592,6 +4609,7 @@ void configure(const Settings& settings) {
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);
     if(settings.crash_debug)static_cast<void>(NrFlightTrace::GetState()); // preallocate before a fault
     DeviceRemovalDred::EnableDiagnosticsOnce();
+    if (settings.enabled) DlssNr::CommandListStateTracker::instance().set_tracking_enabled(true);
 }
 void before_sr(unsigned int handle,ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue,int explicit_eye) {
@@ -4662,6 +4680,9 @@ Status status() {
         c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning() &&
             g_postTonemapFallbackActive.load(std::memory_order_acquire)};
 }
+void set_command_list_tracking_enabled(bool enabled) noexcept {
+    DlssNr::CommandListStateTracker::instance().set_tracking_enabled(enabled);
+}
 void observe_command_list(ID3D12GraphicsCommandList* list) noexcept {
     DlssNr::ObserveCommandList(list);
 }
@@ -4676,7 +4697,8 @@ bool run_with_preserved_command_list_state(
     if (!list) return fn(context);
     try {
         auto native = DlssNr::NrNativeCommandList(list);
-        if (native) DlssNr::CommandListStateTracker::instance().observe(native.Get());
+        if (native && !DlssNr::CommandListStateTracker::instance().ensure_ready(native.Get()))
+            return false;
         DlssNr::CommandListStateTracker::Scope guard(list, native.Get(), nullptr);
         return fn(context);
     } catch (...) {

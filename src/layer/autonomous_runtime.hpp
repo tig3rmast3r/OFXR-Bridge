@@ -129,6 +129,7 @@ inline void apply_runtime_settings() {
     n.foveated_debug_box = s.foveated_debug_box;
     n.foveated_swap_eyes = s.foveated_swap_eyes;
     neural_rendering::configure(n);
+    neural_rendering::set_command_list_tracking_enabled(s.nr_enabled || s.foveated_enabled);
     foveated::RuntimeConfig fv{};
     fv.enabled = s.foveated_enabled;
     fv.mode = s.foveated_mode;
