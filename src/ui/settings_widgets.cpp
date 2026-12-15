@@ -735,7 +735,7 @@ bool generation(Panel& p) {
     if(draft.frame_generation==3 && state.connected && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
         (interface_state_text(state)=="Fallback" ||
          (draft.ofr_enabled && interface_aer_active(state,GetTickCount64()) &&
-          state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready))) {
+          state.runtime.motion_source==1 && is_guide_fallback_state(state.runtime.generation_state)))) {
         notice(p,Tone::warn,"DLSS vectors missing - Hybrid is using optical flow fallback.");
     }
 

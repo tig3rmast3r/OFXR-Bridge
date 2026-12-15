@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 132501;
+constexpr std::uint32_t kAbi = 132601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -2125,7 +2125,7 @@ std::string_view interface_state_text(const Snapshot& s) noexcept {
         (r.generation_state == GenerationState::ready || hybrid_guide_fallback) && !r.provider_error;
     const bool active = telemetry_fresh && (r.telemetry.generating || auto_passthrough_1x);
     if (active && (r.generation_mode == 0 || r.generation_mode == 3) && r.motion_source == 1 &&
-        r.generation_state != GenerationState::ready) return "Fallback";
+        is_guide_fallback_state(r.generation_state)) return "Fallback";
     if (active) {
         const auto now=GetTickCount64();
         const bool fresh=r.heartbeat_ms && now>=r.heartbeat_ms && now-r.heartbeat_ms<2000;

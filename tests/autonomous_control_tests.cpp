@@ -466,6 +466,18 @@ void route_profiles() {
     select_generation(hybrid,0,2);
     require(hybrid.scale==0 && hybrid.lower_vram==0 && hybrid.motion_vectors==0,"Hybrid leaves existing OFXR profile unchanged");
     require(generation_status_text(3,1,GenerationState::missing_motion).starts_with("Fallback to optical flow:"),"Hybrid missing guides reports fallback");
+    {
+        Snapshot hs; hs.connected=true; hs.desired.enabled=true; hs.desired.frame_generation=3;
+        hs.runtime.applied_revision=hs.revision;
+        hs.runtime.generation_mode=3; hs.runtime.motion_source=1;
+        hs.runtime.telemetry.updated_ms=GetTickCount64(); hs.runtime.telemetry.generating=true;
+        hs.runtime.generation_state=GenerationState::missing_motion;
+        require(interface_state_text(hs)=="Fallback","Hybrid missing_motion reports Fallback");
+        hs.runtime.generation_state=GenerationState::waiting;
+        require(interface_state_text(hs)!="Fallback","Hybrid waiting does not falsely report DLSS vectors missing fallback");
+        hs.runtime.generation_state=GenerationState::recovering;
+        require(interface_state_text(hs)!="Fallback","Hybrid recovering does not falsely report DLSS vectors missing fallback");
+    }
     Settings saved;saved.advanced_mode=true;
     for (int i = 0; i < 6; ++i) {
         select_generation(saved, i < 4 ? 0 : i - 3, i < 4 ? i : 3);
