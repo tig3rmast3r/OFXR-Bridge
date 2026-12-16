@@ -434,6 +434,7 @@ struct Dispatch {
     bool steamvr_runtime{};
     bool virtual_desktop_runtime{};
     bool pimax_runtime{};
+    bool strandxr_runtime{};
     bool inline_unless_pipelined{};
     XrVersion runtime_version{};
     std::string runtime_name;
@@ -7838,6 +7839,18 @@ XrResult layer_create_api_layer_instance_impl(
             dispatch->runtime_name = properties.runtimeName;
             dispatch->virtual_desktop_runtime = dispatch->runtime_name.find("VirtualDesktopXR") != std::string::npos;
             dispatch->pimax_runtime = dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
+            dispatch->strandxr_runtime = [&] {
+                constexpr std::string_view needle = "strandxr";
+                if (dispatch->runtime_name.size() < needle.size()) return false;
+                auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+                for (std::size_t i = 0; i + needle.size() <= dispatch->runtime_name.size(); ++i) {
+                    bool ok = true;
+                    for (std::size_t j = 0; j < needle.size(); ++j)
+                        if (lower(dispatch->runtime_name[i + j]) != needle[j]) { ok = false; break; }
+                    if (ok) return true;
+                }
+                return false;
+            }();
             dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime || dispatch->pimax_runtime;
             dispatch->steamvr_runtime =
                 std::string_view(dispatch->runtime_name).find("SteamVR") !=
