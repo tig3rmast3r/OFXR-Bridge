@@ -130,3 +130,15 @@
 - [changed] Clearer **AER Frame Gen** modes (**Stereo only (1X FPS)** and **Stereo + 2X FPS**), active multiplier and per-eye OpenXR resolution shown in the overlay, and UEVR setup warnings in the overlay and tray.
 - [changed] Lower VRAM usage across D3D12, D3D11, Vulkan, OSR, Neural Rendering, and Foveated rendering, with automatic memory release when features are disabled.
 - [fix] Numerous stability, pacing, D3D11/Vulkan, UEVR, Luke Ross, and Neural Rendering fixes (late GPU fence recovery, SteamVR/OpenComposite startup, canted-lens alignment, per-eye guide tracking, and INI persistence).
+
+## V 0.5.1 (2026/12/16)
+
+- [new] **5X and 6X frame generation** on **Hybrid** and **OpticalFlow** (including **Auto** scaling up to 6X; default max stays 4X).
+- [new] **Mouse cursor fix** for **Hybrid**—smoothly interpolates in-game VR mouse cursors (such as MSFS 2024) at full headset refresh rate.
+- [new] **Hosted FP8 and INT8 Pass-in-one Neural Rendering models** (RTX 30/40/50)—replicate 2x or 3x NR in a single pass using user-supplied `nvfp4` model packs from [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases), with no `nvngx_dlssnr.dll` required.
+- [changed] **Synthetic pose interpolation** is now on by default for smoother head turns and less lateral stepping (toggleable under **Frame generation → Advanced** alongside **Advance pose prediction**).
+- [changed] **F7** now toggles frame generation on/off live, and turning all effects off uses a faster, lower-overhead passthrough path.
+- [changed] Renamed NVIDIA Neural Rendering presets to **A / B / C** and added a Luke Ross overlay warning when the mod is not set to **Legacy AER**.
+- [fix] Fixed wireless stuttering on **Steam Link / Steam Frame** and session errors on strict third-party OpenXR runtimes (such as **Somnium VR1** and **Pimax**).
+- [fix] Fixed Post-tonemap Neural Rendering ghosting in **Luke Ross** games and frame drops / Bypass flashes when **Foveated NR** is off.
+- [fix] Fixed stereo Neural Rendering stalls, peripheral head-motion border artifacts with NVIDIA Optical Flow, ReShade D3D12/D3D11 guide capture, and false red/orange FPS overlay flashes.

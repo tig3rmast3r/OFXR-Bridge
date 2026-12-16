@@ -15,8 +15,9 @@ Accepted OptiScaler V33034 components and their extracted shaders: GPL3;
 licence preserved as OptiScaler-GPL-3.0.txt and in the NR source notices.
 Hosted FP8/INT8 Neural Rendering pass host (`NrHost`, `NrHostPlan`,
 `NrWeightUpload`) ported from `wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass`
-v0.10.3.3: GPL-3.0; external model weights and cubins (`nvfp4\`) are never
-bundled and remain user-supplied.
+v0.10.3.3 (https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass):
+GPL-3.0; external model weights and cubins (`nvfp4\`) are never bundled and
+remain user-supplied.
 Dear ImGui: MIT, notice preserved.
 Atkinson Hyperlegible Next and Mono (settings panel fonts, static Latin subsets): SIL OFL 1.1,
 licence preserved as Atkinson-Hyperlegible-OFL.txt.

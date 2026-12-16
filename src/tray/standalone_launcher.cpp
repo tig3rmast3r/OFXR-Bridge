@@ -593,7 +593,7 @@ std::string build_vulkan_layer_manifest(
            "    \"api_version\": \"1.3.296\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
            "): serialises Vulkan queue submissions while the bridge is armed\",\n"
            "    \"functions\": {\n"
@@ -622,7 +622,7 @@ std::string build_implicit_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
            (is_32bit ? ") 32-bit implicit layer\",\n"
                      : ") 64-bit implicit layer\",\n") +
@@ -647,7 +647,7 @@ std::string build_foveated_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
            ") companion foveated DLSS layer\",\n"
            "    \"disable_environment\": \"OFXR_DISABLE_FOVEATED_LAYER\"\n"

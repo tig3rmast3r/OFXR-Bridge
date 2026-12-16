@@ -99,7 +99,7 @@ if(Test-Path -LiteralPath $x86Layer){
     throw 'Missing 32-bit layer (ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll). Build with Build-Autonomous.ps1 (without -SkipX86Layer) before packaging.'
 }
 $versionInfo=[Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $release 'OFXRBridgeTray.exe'))
-if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 5 -or $versionInfo.FileBuildPart -ne 0 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.5.0 build.'}
+if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 5 -or $versionInfo.FileBuildPart -ne 1 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.5.1 build.'}
 foreach($name in $providers.Keys){
     $path=Join-Path (Join-Path $release 'ofxr') $name
     Require-X64 $path
@@ -135,7 +135,7 @@ $documents+='LEGGIMI-RADEON.txt'
 if($StandaloneInstaller){$tools+=@('tools/Install-RifeVulkan.ps1','Install-RIFE-Vulkan.cmd')}
 $documents+='docs/RIFE_VULKAN.md'
 foreach($relative in $documents+$tools){if(-not (Test-Path -LiteralPath (Join-Path $SourceDir $relative))){throw "Missing distribution source file: $relative"}}
-$name='OFXR-BRIDGE-0.5.0-v'+$Version
+$name='OFXR-BRIDGE-0.5.1-v'+$Version
 $stage=Join-Path $OutDir $name
 $archive=Join-Path $OutDir ($name+'.zip')
 if((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)){throw 'Existing package is preserved. Choose another empty output directory.'}
