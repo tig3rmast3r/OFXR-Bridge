@@ -4132,7 +4132,11 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
 
     if (!split_sbs) {
         std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
-        bool forbid_raw_guide_fallback = false;
+        // Luke Ross AER raw DLSS motion vectors span current eye -> opposite eye
+        // (1-frame span with stereo IPD parallax), while Post-Tonemap NR keeps
+        // per-eye temporal history (2-frame same-eye span). Forbid raw DLSS
+        // fallback so Post-Tonemap NR uses its same-eye optical flow instead.
+        bool forbid_raw_guide_fallback = state->session->luke_afw_enabled;
         static_cast<void>(session_osr_nr_guide(
             *state->session, state->handle, guide, forbid_raw_guide_fallback));
         if (!guide && !forbid_raw_guide_fallback) {
@@ -4190,12 +4194,12 @@ bool session_osr_nr_guide(const SessionState& session, XrSwapchain swapchain,
 
         std::shared_ptr<const xrfg::DlssMotionVectorFrame> guide;
         int split_half = -1;
-        if (guide_set && guide_set->eye_count >= 2 &&
+        if (!state->session->luke_afw_enabled && guide_set && guide_set->eye_count >= 2 &&
             guide_set->eyes[static_cast<std::size_t>(eye)] &&
             guide_set->eyes[static_cast<std::size_t>(eye)]->depth &&
             guide_set->eyes[static_cast<std::size_t>(eye)]->motion_vectors) {
             guide = guide_set->eyes[static_cast<std::size_t>(eye)];
-        } else if (guide_set && guide_set->eye_count == 1 &&
+        } else if (!state->session->luke_afw_enabled && guide_set && guide_set->eye_count == 1 &&
                    guide_set->eyes[0] &&
                    guide_set->eyes[0]->depth &&
                    guide_set->eyes[0]->motion_vectors &&

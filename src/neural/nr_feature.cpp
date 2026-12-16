@@ -3993,8 +3993,16 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         }
     }
 
-    const unsigned int flowW = std::max(32u, (workWidth + 3u) / 4u);
-    const unsigned int flowH = std::max(32u, (workHeight + 3u) / 4u);
+    unsigned int flowW = std::max(32u, (workWidth + 3u) / 4u);
+    unsigned int flowH = std::max(32u, (workHeight + 3u) / 4u);
+    constexpr unsigned int kMaxFlowDim = 320u;
+    const unsigned int flowMax = std::max(flowW, flowH);
+    if (flowMax > kMaxFlowDim) {
+        flowW = std::max(32u, static_cast<unsigned int>(
+            (static_cast<std::uint64_t>(flowW) * kMaxFlowDim + flowMax / 2u) / flowMax));
+        flowH = std::max(32u, static_cast<unsigned int>(
+            (static_cast<std::uint64_t>(flowH) * kMaxFlowDim + flowMax / 2u) / flowMax));
+    }
     const bool directTargetRead = !fovea.active && !targetSubrect && !isHdrBuffer &&
         (reduced || targetDesc.Format == scratchFormat) &&
         (targetDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
