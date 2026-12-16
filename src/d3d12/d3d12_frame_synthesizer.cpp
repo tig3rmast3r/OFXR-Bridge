@@ -5296,7 +5296,7 @@ struct D3D12FrameSynthesizer::Impl {
         c.tolerance = static_cast<float>(std::clamp(hybrid_mouse_cursor_tolerance(), 0, 100)) * 0.01F;
         c.debug_flags = hybrid_mouse_cursor_debug() ? 1U : 0U;
         const std::uint64_t prev_ms = last_cursor_pos_ms[c.eye_slot];
-        if (prev_ms != 0ULL && now_ms >= prev_ms && (now_ms - prev_ms) <= 350ULL) {
+        if (prev_ms != 0ULL && now_ms >= prev_ms && (now_ms - prev_ms) <= 500ULL) {
             c.prev_cursor_pos = last_cursor_pos[c.eye_slot];
             c.prev_cursor_weight = 1.0F;
         }

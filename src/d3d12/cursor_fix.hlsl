@@ -773,8 +773,10 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
         float min_he = 5.0 * res_scale;
         float2 raw_he = any ? (pmax - pmin) * 0.5 : float2(10.0 * res_scale, 10.0 * res_scale);
         float aspect = max(raw_he.x, raw_he.y) / max(min(raw_he.x, raw_he.y), 4.0 * res_scale);
+        // Allow up to 3 stray dial taps on the outer ring (so real cursors over busy cockpit
+        // instruments are never dropped); full 1D cockpit edges are rejected in the final bbox check.
         bool size_ok = raw_he.x <= max_half_px * 1.05 && raw_he.y <= max_half_px * 1.05 &&
-            aspect <= 2.4 && perim_hits <= 4u;
+            aspect <= 2.4 && perim_hits <= 3u;
         float2 he = max(raw_he, float2(min_he, min_he));
         gs_half[tid] = clamp(he, float2(min_he, min_he), float2(max_half_px, max_half_px));
         gs_mass[tid] = size_ok ? mass : 0.0;
@@ -845,17 +847,17 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             evaluate_sprite_pair(cA, cB, he, res_scale, max_half_px, fg_thresh, max_sprite_err,
                 avg_err, swap_err, iou, sprite_cov, fg_sum, fg_cnt);
 
-            if (fg_cnt < 6u || fg_sum < 0.35) {
+            if (fg_cnt < 4u || fg_sum < 0.25) {
                 if (diag_rej < 4u) diag_rej = 4u;
                 continue;
             }
-            // When crossing a contrast boundary (e.g. dark airplane wing <-> bright sky),
-            // mask_iou drops even though cursor pixels match identically. Require a real
-            // raw-IoU floor before crediting sprite_cov so tiny 2-pixel noise pairs cannot
-            // spoof high eff_iou.
-            float min_raw_iou = lerp(0.26, 0.14, tol);
-            float eff_iou = (iou >= min_raw_iou && avg_err < max_sprite_err * 0.80 && (!has_mouse || dir_cos >= min_dir_cos))
-                ? max(iou, min(sprite_cov, iou + 0.35) * 0.75)
+            // When crossing a contrast boundary (e.g. dark cockpit frame <-> bright sky/runway),
+            // mask_iou drops even though cursor pixels match identically. Keep a real raw-IoU floor
+            // (0.13 at 50% tol) so tiny specular noise cannot spoof eff_iou while real cursor
+            // boundary crossings stay smooth.
+            float min_raw_iou = lerp(0.18, 0.08, tol);
+            float eff_iou = (iou >= min_raw_iou && avg_err < max_sprite_err * 0.85 && (!has_mouse || dir_cos >= min_dir_cos))
+                ? max(iou, min(sprite_cov, iou + 0.40) * 0.75)
                 : iou;
             if (avg_err < diag_err) {
                 diag_err = avg_err;
@@ -863,12 +865,13 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 diag_cos = dir_cos;
             }
 
-            // Strict cold-acquisition gates vs smooth continuation near PrevCursorPos:
-            // prevents single-frame false locks from flashing on screen edges or distant clutter.
+            // Balanced cold-acquisition gates vs smooth continuation near PrevCursorPos:
+            // relies on geometric compactness (perim_hits <= 1 & final bbox check) to reject
+            // cockpit edges without starving real cursor sweeps during taxiing / head turns.
             bool near_prev = PrevCursorWeight > 0.0 && prev_cursor_dist(cA) <= 0.16 * eye_dim;
-            float req_err = near_prev ? max_sprite_err : lerp(0.10, 0.22, tol);
-            float req_iou = near_prev ? min_iou : lerp(0.58, 0.32, tol);
-            float req_cos = near_prev ? min_dir_cos : lerp(0.76, 0.32, tol);
+            float req_err = near_prev ? max_sprite_err : lerp(0.14, 0.28, tol);
+            float req_iou = near_prev ? min_iou : lerp(0.46, 0.22, tol);
+            float req_cos = near_prev ? min_dir_cos : lerp(0.65, 0.20, tol);
 
             if (!near_prev) {
                 float2 uvA = (cA - TargetRect.xy) / max(TargetRect.zw, float2(1.0, 1.0));
@@ -889,7 +892,10 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 if (diag_rej < 3u) diag_rej = 3u;
                 continue;
             }
-            if (avg_err > req_err || eff_iou < req_iou) {
+            // Small anti-aliased cursors crossing light/dark backgrounds can reach err ~= 0.22-0.27
+            // even while shape (eff_iou >= 0.45) and direction (dir_cos >= 0.90) are dead-on.
+            float eff_req_err = (eff_iou >= 0.45 && dir_cos >= 0.90) ? min(req_err + 0.06, 0.30) : req_err;
+            if (avg_err > eff_req_err || eff_iou < req_iou) {
                 if (diag_rej < 5u) diag_rej = 5u;
                 continue;
             }
@@ -1170,12 +1176,14 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
         }
     }
 
-    // Thread 0 measures tight bounding box and writes final CursorTrack.
+    // Thread 0 measures tight sprite-consistent bounding box out to max_half_px and writes final CursorTrack.
+    // Rejects locks whose matched foreground extends all the way to the max_half_px ceiling
+    // (1D cockpit window/panel edges rather than a compact isolated cursor).
     if (tid == 0u) {
-        float2 scan = clamp(ref_half + float2(12.0, 12.0) * res_scale,
-            float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px, max_half_px));
+        float2 scan = float2(max_half_px, max_half_px);
         float2 max_ext = float2(8.0 * res_scale, 8.0 * res_scale);
         float bbox_thresh = max(fg_thresh * 0.7, 0.04);
+        float sprite_box_err = max(max_sprite_err * 1.15, 0.24);
         [loop] for (int esy = -6; esy <= 6; ++esy) {
             [loop] for (int esx = -6; esx <= 6; ++esx) {
                 float2 u = float2(float(esx), float(esy)) * (scan / 6.0);
@@ -1183,10 +1191,23 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 bool okA, okB;
                 float mA = sample_disagreement(ref_cA + u, aA, bA, okA);
                 float mB = sample_disagreement(ref_cB + u, aB, bB, okB);
-                if ((okA && mA > bbox_thresh) || (okB && mB > bbox_thresh)) {
+                if (okA && okB && (mA > bbox_thresh || mB > bbox_thresh) &&
+                    perceptual_diff(aA.rgb, bB.rgb) < sprite_box_err) {
                     max_ext = max(max_ext, abs(u));
                 }
             }
+        }
+        if (max_ext.x >= max_half_px * 0.88 || max_ext.y >= max_half_px * 0.88) {
+            CursorTrack rej_tr = (CursorTrack)0;
+            rej_tr.valid = 0u;
+            rej_tr.mode = 0u;
+            rej_tr.blob_count = min(raw_count, 63u);
+            rej_tr.diag_packed = pack_diag(5u, gs_diag_err[0], gs_diag_iou[0], gs_diag_cos[0]);
+            rej_tr.posA_B = ref_cA;
+            rej_tr.posB = ref_cB;
+            rej_tr.half_extent = max_ext;
+            TracksOut[EyeSlot] = rej_tr;
+            return;
         }
         float pad_ext = 6.0 * res_scale;
         float2 final_half = clamp(max_ext + float2(pad_ext, pad_ext),
