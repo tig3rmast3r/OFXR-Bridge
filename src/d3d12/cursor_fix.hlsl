@@ -60,7 +60,7 @@ cbuffer CursorFixParameters : register(b0) {
     uint DebugFlags;
     float2 PrevCursorPos;
     float PrevCursorWeight;
-    uint Reserved0;
+    float StereoHintY;
 };
 
 static const uint kGridSize = 256u;
@@ -401,7 +401,7 @@ void CursorDetectCS(uint3 id : SV_DispatchThreadID) {
     float2 cell_center = cell_origin + 0.5 * cell_size;
     float eye_dim = max(TargetRect.z, TargetRect.w);
     float res_scale = max(eye_dim / 2000.0, 0.5);
-    float detect_thresh = lerp(0.24, 0.06, saturate(Sensitivity));
+    float detect_thresh = lerp(0.28, 0.08, saturate(Sensitivity));
     float mv_pitch = local_mv_pitch(cell_center);
     // Cap r_jit so peripheral MV shimmer vanishes without swallowing slow 12-25px cursor moves.
     float r_jit = clamp(max(2.0 * res_scale, mv_pitch * 1.1), 2.0 * res_scale, 3.5 * res_scale);
@@ -453,7 +453,7 @@ void CursorBlobsCS(uint3 id : SV_DispatchThreadID) {
     float c_avg, c_peak;
     float2 c_sub;
     unpack_cell(center_word, c_hits, c_avg, c_peak, c_sub, c_pol);
-    float peak_thresh = lerp(0.28, 0.08, saturate(Sensitivity));
+    float peak_thresh = lerp(0.32, 0.10, saturate(Sensitivity));
     if (c_hits == 0u || c_peak < peak_thresh) return;
 
     float2 cell_size = TargetRect.zw / float(kGridSize);
@@ -800,7 +800,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             float2 cA = gs_pos[i];
             float2 cB = gs_pos[j];
             float dist = length(cB - cA);
-            if (dist < max(5.0 * res_scale, 0.4 * min(cell_size.x, cell_size.y)) || dist > 0.38 * eye_dim) continue;
+            if (dist < max(5.0 * res_scale, 0.4 * min(cell_size.x, cell_size.y)) || dist > 0.24 * eye_dim) continue;
 
             // Remove head rotation before checking mouse direction.
             MappedCoord a_img = prev_image_for_current(cA);
@@ -817,15 +817,17 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             evaluate_sprite_pair(cA, cB, he, res_scale, max_half_px, fg_thresh, max_sprite_err,
                 avg_err, swap_err, iou, sprite_cov, fg_sum, fg_cnt);
 
-            if (fg_cnt < 2u || fg_sum < 0.20) {
+            if (fg_cnt < 6u || fg_sum < 0.35) {
                 if (diag_rej < 4u) diag_rej = 4u;
                 continue;
             }
-            // When crossing a contrast boundary (e.g. dark airplane wing <-> bright sky in
-            // external view), mask_iou drops even though the cursor pixels match identically
-            // (low avg_err and high sprite_cov). Credit sprite_cov when direction & error agree.
-            float eff_iou = (avg_err < max_sprite_err * 0.80 && (!has_mouse || dir_cos >= min_dir_cos))
-                ? max(iou, sprite_cov * 0.75)
+            // When crossing a contrast boundary (e.g. dark airplane wing <-> bright sky),
+            // mask_iou drops even though cursor pixels match identically. Require a real
+            // raw-IoU floor before crediting sprite_cov so tiny 2-pixel noise pairs cannot
+            // spoof high eff_iou.
+            float min_raw_iou = lerp(0.26, 0.14, tol);
+            float eff_iou = (iou >= min_raw_iou && avg_err < max_sprite_err * 0.80 && (!has_mouse || dir_cos >= min_dir_cos))
+                ? max(iou, min(sprite_cov, iou + 0.35) * 0.75)
                 : iou;
             if (avg_err < diag_err) {
                 diag_err = avg_err;
@@ -833,16 +835,33 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 diag_cos = dir_cos;
             }
 
+            // Strict cold-acquisition gates vs smooth continuation near PrevCursorPos:
+            // prevents single-frame false locks from flashing on screen edges or distant clutter.
+            bool near_prev = PrevCursorWeight > 0.0 && length(cA - PrevCursorPos) <= 0.16 * eye_dim;
+            float req_err = near_prev ? max_sprite_err : lerp(0.10, 0.22, tol);
+            float req_iou = near_prev ? min_iou : lerp(0.58, 0.32, tol);
+            float req_cos = near_prev ? min_dir_cos : lerp(0.76, 0.32, tol);
+
+            if (!near_prev) {
+                float2 uvA = (cA - TargetRect.xy) / max(TargetRect.zw, float2(1.0, 1.0));
+                float2 uvB = (cB - TargetRect.xy) / max(TargetRect.zw, float2(1.0, 1.0));
+                if (uvA.x < 0.05 || uvA.x > 0.95 || uvA.y < 0.05 || uvA.y > 0.95 ||
+                    uvB.x < 0.05 || uvB.x > 0.95 || uvB.y < 0.05 || uvB.y > 0.95) {
+                    if (diag_rej < 3u) diag_rej = 3u;
+                    continue;
+                }
+            }
+
             bool bg_proves_forward = swap_err > avg_err + 0.04;
-            if (has_mouse && !bg_proves_forward && dir_cos < max(min_dir_cos, 0.15)) {
+            if (has_mouse && !bg_proves_forward && dir_cos < max(req_cos, 0.20)) {
                 if (diag_rej < 3u) diag_rej = 3u;
                 continue;
             }
-            if (has_mouse && bg_proves_forward && dir_cos < min_dir_cos) {
+            if (has_mouse && bg_proves_forward && dir_cos < req_cos) {
                 if (diag_rej < 3u) diag_rej = 3u;
                 continue;
             }
-            if (avg_err > max_sprite_err || eff_iou < min_iou) {
+            if (avg_err > req_err || eff_iou < req_iou) {
                 if (diag_rej < 5u) diag_rej = 5u;
                 continue;
             }
@@ -854,11 +873,24 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 continue;
             }
 
-            // Bonus for clean polarity (A=1, B=2), temporal continuity, and moderate distance.
+            // Cross-eye stereo Y consistency: real VR cursors share Y within ~0-2% across eyes.
+            float stereo_adj = 0.0;
+            if (StereoHintY >= 0.0) {
+                float cand_y = (cB.y - TargetRect.y) / max(TargetRect.w, 1.0);
+                float dy_s = abs(cand_y - StereoHintY);
+                if (dy_s < 0.08) {
+                    stereo_adj = 0.45 * (1.0 - smoothstep(0.03, 0.08, dy_s));
+                } else if (!(avg_err < 0.09 && iou > 0.70 && dir_cos > 0.90)) {
+                    stereo_adj = -0.65;
+                }
+            }
+
+            // Bonus for clean polarity (A=1, B=2), temporal continuity, stereo agreement, and moderate distance.
             float pol_bonus = (gs_pol[i] == 1u && gs_pol[j] == 2u) ? 0.35 : 0.0;
             float temp_bonus = temporal_bonus(cA, eye_dim);
-            float dist_pen = saturate((dist / eye_dim - 0.18) * 1.8) * 0.45;
-            float score = (1.0 - avg_err * 2.5) + eff_iou * 1.2 + dir_cos * 0.55 + pol_bonus + temp_bonus - dist_pen +
+            float dist_pen = saturate((dist / eye_dim - 0.14) * 2.2) * 0.45;
+            float score = (1.0 - avg_err * 2.5) + eff_iou * 1.2 + dir_cos * 0.55 + pol_bonus +
+                temp_bonus + stereo_adj - dist_pen +
                 min(fg_sum * 0.04, 0.3) + min(max(swap_err - avg_err, 0.0), 0.20);
             if (score > best_s) {
                 best_s = score;
@@ -915,11 +947,9 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
     bool found = gs_best_score[0] > accept_floor;
     uint track_mode = found ? 1u : 0u;
 
-    // Phase B: Multi-blob overlapping slow-move detector with dipole & polarity verification.
-    // Tests up to 8 top compact blobs, uses a tight dipole jitter radius so slow 10-30px
-    // shifts outside the foveated inset (upper sky / lower cockpit interior) still register,
-    // and verifies polarity-specific shift cancellation.
-    if (!found && has_mouse) {
+    // Phase B: Slow-move continuation detector (ONLY runs near an existing PrevCursorPos lock;
+    // never starts a cold lock on mode=2, eliminating single-eye/noisy-scene hallucinations).
+    if (!found && has_mouse && PrevCursorWeight > 0.0) {
         uint cand_n = min(count, 8u);
         float dip_detect = lerp(0.18, 0.06, saturate(Sensitivity));
         float ham_pad_b = 14.0 * res_scale;
@@ -927,12 +957,13 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
         float min_dip_bal = lerp(0.18, 0.06, tol);
         float min_dip_cos = lerp(0.45, 0.00, tol);
 
-        // Compute novelty dipole (c_novA -> c_novB) for top 8 blobs in parallel.
+        // Compute novelty dipole (c_novA -> c_novB) for top 8 blobs near PrevCursorPos.
         if (tid < 8u) {
             gs_dip_ok[tid] = 0u;
             gs_dip_cos[tid] = 0.0;
             gs_dip_dir[tid] = mdir;
-            if (tid < cand_n && gs_mass[tid] >= 0.10) {
+            if (tid < cand_n && gs_mass[tid] >= 0.10 &&
+                length(gs_pos[tid] - PrevCursorPos) <= 0.12 * eye_dim) {
                 float2 bpos0 = gs_pos[tid];
                 float2 bhalf0 = gs_half[tid];
                 float2 dspan = clamp(bhalf0 + float2(12.0, 12.0) * res_scale,
@@ -1201,15 +1232,17 @@ CursorApplyVertex CursorApplyVS(uint vertex_id : SV_VertexID) {
     if (output.quad_id < 3u) {
         if (tr.valid != 0u) {
             float res_scale = max(max(TargetRect.z, TargetRect.w) / 2000.0, 0.5);
-            float2 pad = tr.half_extent + float2(4.0, 4.0) * res_scale;
+            // Expand erase quads by 16*res_scale to cover and clean up FidelityFX optical-flow
+            // distortion halos ("spider web") created around posA and posB over flight instruments.
+            float2 flow_pad = tr.half_extent + float2(16.0, 16.0) * res_scale;
             if (output.quad_id == 0u) {
                 float2 ghost_a = lerp(tr.posA_camB, tr.posA_B, Fraction);
-                bmin = min(tr.posA_camB, ghost_a) - pad;
-                bmax = max(tr.posA_camB, ghost_a) + pad;
+                bmin = min(tr.posA_camB, ghost_a) - flow_pad;
+                bmax = max(tr.posA_camB, ghost_a) + flow_pad;
             } else if (output.quad_id == 1u) {
                 float2 ghost_b = lerp(tr.posB_camB, tr.posB, Fraction);
-                bmin = min(tr.posB, ghost_b) - pad;
-                bmax = max(tr.posB, ghost_b) + pad;
+                bmin = min(tr.posB, ghost_b) - flow_pad;
+                bmax = max(tr.posB, ghost_b) + flow_pad;
             } else {
                 float2 posT = lerp(tr.posA_camB, tr.posB, Fraction);
                 bmin = posT - tr.half_extent;
@@ -1306,53 +1339,85 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
     }
 
     float res_scale = max(max(TargetRect.z, TargetRect.w) / 2000.0, 0.5);
-    float dil_step = clamp(round(res_scale), 1.0, 3.0);
-    float matte_lo = lerp(0.08, 0.02, saturate(Sensitivity));
-    float matte_hi = lerp(0.24, 0.09, saturate(Sensitivity));
+    float matte_lo = lerp(0.10, 0.03, saturate(Sensitivity));
+    float matte_hi = lerp(0.26, 0.11, saturate(Sensitivity));
     float taper_px = 4.0 * res_scale;
+    float flow_inner_pad = 4.0 * res_scale;
+    float flow_outer_pad = 16.0 * res_scale;
 
     float2 p = output_to_current(floor(input.position.xy));
 
+    // Quad 0: Restore clean uncovered Frame-B background (via exact DLSS background MV) across
+    // posA AND its surrounding FidelityFX optical-flow distortion halo, wherever p_B is safely
+    // outside Frame B's cursor footprint.
     if (input.quad_id == 0u) {
+        float2 ghost_a = lerp(tr.posA_camB, tr.posA_B, Fraction);
+        bool mv_ok = false;
+        float2 mv = game_motion_for_pixel(p, mv_ok);
         float2 dispA = tr.posA_B - tr.posA_camB;
-        float2 p_g = p + (1.0 - Fraction) * dispA;
+        float2 p_B = mv_ok ? (p - (1.0 - Fraction) * mv) : (p + (1.0 - Fraction) * dispA);
+
+        // Safety: never copy pixels from inside Frame B's cursor (posB) into the background.
+        float2 d_to_B = abs(p_B - tr.posB) / max(tr.half_extent, float2(1.0, 1.0));
+        if (max(d_to_B.x, d_to_B.y) < 1.02) discard;
         if (tr.mode == 2u) {
             float2 mid = 0.5 * (tr.posA_B + tr.posB);
-            if (dot(p_g - mid, tr.posB - tr.posA_B) > res_scale) discard;
+            if (dot(p_B - mid, tr.posB - tr.posA_B) > 0.0) discard;
         }
-        float m = dilated_cursor_mask_at(p_g, dil_step);
-        if (length(dispA) > 1.5 * res_scale) {
-            m = max(m, dilated_cursor_mask_at(p + dispA, dil_step));
-        }
-        float2 d_box = abs(p_g - tr.posA_B);
-        float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, d_box);
-        float alpha = smoothstep(matte_lo, matte_hi, m) * min(edge.x, edge.y);
+
+        float2 d_box = abs(p - ghost_a);
+        float2 inner = tr.half_extent + float2(flow_inner_pad, flow_inner_pad);
+        float2 outer = tr.half_extent + float2(flow_outer_pad, flow_outer_pad);
+        float2 edge = 1.0 - smoothstep(inner, outer, d_box);
+        float alpha = min(edge.x, edge.y);
         if (alpha <= 1.0e-3) discard;
-        float4 bg = sample_current(p_g);
+        float4 bg = sample_current(p_B);
         return float4(saturate(bg.rgb), alpha);
     }
 
+    // Quad 1: Restore clean uncovered Frame-A background (via exact DLSS background MV) across
+    // posB AND its surrounding FidelityFX optical-flow distortion halo, wherever p_A_in_B is
+    // safely outside Frame A's cursor footprint.
     if (input.quad_id == 1u) {
+        float2 ghost_b = lerp(tr.posB_camB, tr.posB, Fraction);
+        bool mv_ok = false;
+        float2 mv = game_motion_for_pixel(p, mv_ok);
         float2 dispB = tr.posB - tr.posB_camB;
-        float2 p_g = p + (1.0 - Fraction) * dispB;
+        float2 p_B = mv_ok ? (p - (1.0 - Fraction) * mv) : (p + (1.0 - Fraction) * dispB);
+
+        // Safety: never copy pixels from inside Frame A's cursor (posA_B) into the background.
+        float2 d_to_A = abs(p_B - tr.posA_B) / max(tr.half_extent, float2(1.0, 1.0));
+        if (max(d_to_A.x, d_to_A.y) < 1.02) discard;
         if (tr.mode == 2u) {
             float2 mid = 0.5 * (tr.posA_B + tr.posB);
-            if (dot(p_g - mid, tr.posB - tr.posA_B) < -res_scale) discard;
+            if (dot(p_B - mid, tr.posB - tr.posA_B) < 0.0) discard;
         }
-        float m = dilated_cursor_mask_at(p_g, dil_step);
-        if (length(dispB) > 1.5 * res_scale) {
-            m = max(m, dilated_cursor_mask_at(p, dil_step));
-        }
-        float2 d_box = abs(p_g - tr.posB);
-        float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, d_box);
-        float alpha = smoothstep(matte_lo, matte_hi, m) * min(edge.x, edge.y);
+
+        float2 d_box = abs(p - ghost_b);
+        float2 inner = tr.half_extent + float2(flow_inner_pad, flow_inner_pad);
+        float2 outer = tr.half_extent + float2(flow_outer_pad, flow_outer_pad);
+        float2 edge = 1.0 - smoothstep(inner, outer, d_box);
+        float alpha = min(edge.x, edge.y);
         if (alpha <= 1.0e-3) discard;
-        MappedCoord a_bg = prev_image_for_current(p_g);
-        if (a_bg.valid < 0.5) discard;
-        float4 bg = sample_previous(a_bg.coordinate);
+
+        float2 p_A;
+        if (mv_ok) {
+            p_A = p + Fraction * mv;
+            float2 lo = SourceRect.xy - 0.5;
+            float2 hi = SourceRect.xy + SourceRect.zw - 0.5;
+            if (p_A.x < lo.x || p_A.y < lo.y || p_A.x > hi.x || p_A.y > hi.y) discard;
+        } else {
+            MappedCoord a_bg = prev_image_for_current(p_B);
+            if (a_bg.valid < 0.5) discard;
+            p_A = a_bg.coordinate;
+        }
+        float4 bg = sample_previous(p_A);
         return float4(saturate(bg.rgb), alpha);
     }
 
+    // Quad 2: Stamp the interpolated cursor at posT using jitter-immune novelty gated by
+    // sprite color consistency (fgA ~= fgB) so cockpit dial/text shimmer inside the cursor
+    // box is never copied onto the moving cursor.
     float2 posT = lerp(tr.posA_camB, tr.posB, Fraction);
     float2 u = p - posT;
     float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, abs(u));
@@ -1365,23 +1430,27 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
     bool okA, okB;
     float mA = sample_disagreement(qA, fgA, bgA, okA);
     float mB = sample_disagreement(qB, bgB, fgB, okB);
-    if (!okA && !okB) discard;
+    if (!okA || !okB) discard;
 
-    float m = max(okA ? mA : 0.0, okB ? mB : 0.0);
-    float alpha = smoothstep(matte_lo, matte_hi * 1.15, m) * box_fade;
+    float r_jit_st = 1.5 * res_scale;
+    float ham_pad_st = 10.0 * res_scale;
+    float nA_at_A, nB_at_A, nA_at_B, nB_at_B;
+    sample_novelty(qA, matte_lo * 0.6, r_jit_st, ham_pad_st, nA_at_A, nB_at_A);
+    sample_novelty(qB, matte_lo * 0.6, r_jit_st, ham_pad_st, nA_at_B, nB_at_B);
+
+    float m_nov = max(nA_at_A, nB_at_B);
+    float sprite_diff = perceptual_diff(fgA.rgb, fgB.rgb);
+    float sprite_match = 1.0 - smoothstep(0.10, 0.28, sprite_diff);
+    float alpha = smoothstep(matte_lo, matte_hi * 1.15, m_nov) * sprite_match * box_fade;
     if (alpha <= 1.0e-3) discard;
 
     float3 sprite_rgb;
-    if (okA && okB) {
-        if (mB > mA * 1.6) {
-            sprite_rgb = fgB.rgb;
-        } else if (mA > mB * 1.6) {
-            sprite_rgb = fgA.rgb;
-        } else {
-            sprite_rgb = lerp(fgA.rgb, fgB.rgb, Fraction);
-        }
+    if (nB_at_B > nA_at_A * 1.6) {
+        sprite_rgb = fgB.rgb;
+    } else if (nA_at_A > nB_at_B * 1.6) {
+        sprite_rgb = fgA.rgb;
     } else {
-        sprite_rgb = okB ? fgB.rgb : fgA.rgb;
+        sprite_rgb = lerp(fgA.rgb, fgB.rgb, Fraction);
     }
 
     return float4(saturate(sprite_rgb), alpha);

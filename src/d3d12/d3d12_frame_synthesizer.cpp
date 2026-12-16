@@ -240,6 +240,56 @@ std::atomic<int> g_hybrid_mouse_cursor_sensitivity{50};
 std::atomic<int> g_hybrid_mouse_cursor_max_size{3};
 std::atomic<int> g_hybrid_mouse_cursor_tolerance{50};
 std::atomic<bool> g_hybrid_mouse_cursor_debug{false};
+
+struct StereoCursorHintSlot {
+    const void* owner{};
+    UINT view{};
+    float y_norm{-1.0F};
+    std::uint64_t updated_ms{};
+};
+std::mutex g_stereo_cursor_mutex;
+std::array<StereoCursorHintSlot, 4> g_stereo_cursor_slots{};
+
+void publish_stereo_cursor_y(const void* owner, UINT view, float y_norm, std::uint64_t now_ms) noexcept {
+    if (!std::isfinite(y_norm) || y_norm < 0.0F || y_norm > 1.0F) return;
+    std::scoped_lock lock(g_stereo_cursor_mutex);
+    std::size_t target = 0;
+    std::uint64_t oldest = UINT64_MAX;
+    for (std::size_t i = 0; i < g_stereo_cursor_slots.size(); ++i) {
+        if (g_stereo_cursor_slots[i].owner == owner && g_stereo_cursor_slots[i].view == view) {
+            target = i;
+            break;
+        }
+        if (g_stereo_cursor_slots[i].updated_ms < oldest) {
+            oldest = g_stereo_cursor_slots[i].updated_ms;
+            target = i;
+        }
+    }
+    g_stereo_cursor_slots[target] = {owner, view, y_norm, now_ms};
+}
+
+void clear_stereo_cursor_owner(const void* owner) noexcept {
+    std::scoped_lock lock(g_stereo_cursor_mutex);
+    for (auto& s : g_stereo_cursor_slots) {
+        if (s.owner == owner) s = {};
+    }
+}
+
+[[nodiscard]] float query_other_eye_stereo_y(const void* owner, UINT view, std::uint64_t now_ms) noexcept {
+    if (now_ms == 0ULL) return -1.0F;
+    std::scoped_lock lock(g_stereo_cursor_mutex);
+    float best_y = -1.0F;
+    std::uint64_t best_ms = 0ULL;
+    for (const auto& s : g_stereo_cursor_slots) {
+        if (!s.owner || (s.owner == owner && s.view == view)) continue;
+        if (s.updated_ms != 0ULL && now_ms >= s.updated_ms && (now_ms - s.updated_ms) <= 250ULL &&
+            s.updated_ms >= best_ms) {
+            best_ms = s.updated_ms;
+            best_y = s.y_norm;
+        }
+    }
+    return best_y;
+}
 std::atomic<bool> g_hybrid_hud_fix{false};
 std::atomic<int> g_hybrid_hud_strength{50};
 std::atomic<int> g_hybrid_hud_margin{1};
@@ -592,7 +642,7 @@ struct CursorFixConstants {
     UINT debug_flags{};
     std::array<float, 2> prev_cursor_pos{};
     float prev_cursor_weight{};
-    UINT reserved0{};
+    float stereo_hint_y{-1.0F};
 };
 constexpr UINT kCursorFixConstantCount =
     static_cast<UINT>(sizeof(CursorFixConstants) / sizeof(UINT));
@@ -1170,6 +1220,8 @@ struct D3D12FrameSynthesizer::Impl {
         bool cursor_track_readback_pending{};
         float cursor_track_readback_dx{};
         float cursor_track_readback_dy{};
+        std::array<float, kMaxReprojectionViews> cursor_track_rect_y{};
+        std::array<float, kMaxReprojectionViews> cursor_track_rect_h{};
         D3D12_RESOURCE_STATES cursor_coarse_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         D3D12_RESOURCE_STATES cursor_blobs_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         D3D12_RESOURCE_STATES cursor_track_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
@@ -5248,6 +5300,7 @@ struct D3D12FrameSynthesizer::Impl {
             c.prev_cursor_pos = last_cursor_pos[c.eye_slot];
             c.prev_cursor_weight = 1.0F;
         }
+        c.stereo_hint_y = query_other_eye_stereo_y(this, c.eye_slot, now_ms);
         return c;
     }
 
@@ -5266,6 +5319,10 @@ struct D3D12FrameSynthesizer::Impl {
                 if (high_conf) {
                     last_cursor_pos[v] = {tv.posB[0], tv.posB[1]};
                     last_cursor_pos_ms[v] = now_ms;
+                    if (tv.mode == 1U && err < 0.18F && iou > 0.40F && slot.cursor_track_rect_h[v] > 1.0F) {
+                        const float y_norm = (tv.posB[1] - slot.cursor_track_rect_y[v]) / slot.cursor_track_rect_h[v];
+                        publish_stereo_cursor_y(this, v, y_norm, now_ms);
+                    }
                 }
             }
         }
@@ -5341,6 +5398,7 @@ struct D3D12FrameSynthesizer::Impl {
         out_mouse = autonomous::sample_mouse_motion(now_ms);
         if (!out_mouse.active) {
             last_cursor_pos_ms = {};
+            clear_stereo_cursor_owner(this);
             if (cursor_fix_logged_active) {
                 cursor_fix_logged_active = false;
                 bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873,
@@ -5505,6 +5563,8 @@ struct D3D12FrameSynthesizer::Impl {
 
             const CursorFixConstants constants = build_cursor_fix_constants(
                 draw_parameters, view_guide, view_index, slice, 0U, 0.5F, out_mouse, now_ms);
+            slot.cursor_track_rect_y[constants.eye_slot] = constants.target_rect[1];
+            slot.cursor_track_rect_h[constants.eye_slot] = constants.target_rect[3];
             list->SetComputeRootDescriptorTable(0,
                 offset_gpu_handle(gpu_start, block_base, descriptor_increment));
             list->SetComputeRootDescriptorTable(1,
