@@ -987,7 +987,7 @@ void source_phase_tests() {
   const auto before=phase.trimmed();
   check(!phase.observe(base+2500*p,p,2,2,3*p,2402,0,42)); // pause invalidates stale qualification
   check(phase.trimmed()==before);
-  for(unsigned divisor:{1U,5U})check(!phase.observe(base+2600*p,p,divisor,4,4*p,2404,0,42));
+  for(unsigned divisor:{0U,7U})check(!phase.observe(base+2600*p,p,divisor,4,4*p,2404,0,42));
   check(!phase.trimmed());
   for(unsigned ready:{0U,1U}) {
    phase.reset();
@@ -1097,6 +1097,22 @@ void stereo_recovery_tests() {
   check(xrfg::independent_queue_residence(base,base+p,p,p)==0);
   check(xrfg::independent_queue_residence(base+3*p,base,p,p)==2*p);
   check(xrfg::independent_queue_residence(base+3*p,base,p)==3*p);
+  check(xrfg::independent_queue_residence(base+6*p,base,p,5*p)==p);
+  // 5X and 6X pacing helpers honour divisors up to 6.
+  {
+   xrfg::IndependentSourceClock clock;
+   const auto t0=clock.claim(base,p,6U);
+   const auto t1=clock.claim(t0,p,6U);
+   check(t1-t0==6*p);
+   xrfg::IndependentBatchDeadlines batch;
+   const auto d0=batch.claim(base,p,6U);
+   const auto d1=batch.claim(base,p,6U);
+   check(d1-d0==6*p);
+   check(xrfg::independent_recovery_delay(6,6,p,0)==0);
+   check(xrfg::independent_recovery_delay(8,6,p,0)==2*p);
+   check(xrfg::independent_delivery_budget_available(0,0,6,6,0,p));
+   check(!xrfg::independent_delivery_budget_available(0,0,7,6,0,p));
+  }
   // Preserve current-frame safety even at the faster slope: a queued late
   // frame must remain eligible, and half-rate delivery cannot qualify cuts.
   for(bool half_rate:{false,true}) {
@@ -1112,7 +1128,7 @@ void stereo_recovery_tests() {
    check(half_rate?allowance.reserve()==3*p:allowance.reserve()>3*p-p/2);
   }
   // Disabled/invalid multipliers retain the existing policy.
-  for(unsigned factor:{1U,5U}) {
+  for(unsigned factor:{1U,7U}) {
    xrfg::IndependentSourcePhase old_policy,opted;
    for(unsigned n=0;n<500;++n) {
     const auto at=base+n*factor*p;

@@ -472,7 +472,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     std::string header_status(status);
     if (aer_hybrid_fallback) header_status += " Fallback";
     if ((ofxr_active || (aer_requested && aer_active)) &&
-        r.frame_multiplier >= 1 && r.frame_multiplier <= 4) {
+        r.frame_multiplier >= 1 && r.frame_multiplier <= 6) {
         char mult_buf[16]{};
         if (r.auto_multiplier_active) {
             std::snprintf(mult_buf, sizeof(mult_buf), " Auto %dX", r.frame_multiplier);

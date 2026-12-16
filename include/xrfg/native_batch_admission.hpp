@@ -80,7 +80,7 @@ public:
     unsigned pending() const noexcept {return pending_;}
     std::int64_t budget(std::int64_t period,unsigned outputs) const noexcept {
         const auto work=(render_?render_:period/2)+(generation_?generation_:period/2)+period/8+handoff_+miss_+std::min(period/4,generation_jitter_)-gpu_overlap_allowance(period);
-        return std::clamp(work,period/4,period*std::clamp(outputs,2u,4u));
+        return std::clamp(work,period/4,period*std::clamp(outputs,2u,6u));
     }
     std::int64_t first_output_at(std::int64_t at,std::int64_t period) const noexcept {
         if(period<2'000'000 || period>50'000'000 || (!pending_ && !last_delivery_))return at;

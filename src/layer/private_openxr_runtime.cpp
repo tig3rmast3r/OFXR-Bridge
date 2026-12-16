@@ -1518,7 +1518,7 @@ struct PrivateOpenXrRuntime::Impl {
             // An optional surface's known CPU setup/retirement pause is not
             // recurring synthesis lateness. Keep stale-image expiry intact;
             // do not purchase persistent tolerance for deadlines it crossed.
-            const auto first_due=due-std::clamp(timing.scheduled_offset,std::int64_t{},physical*3);
+            const auto first_due=due-std::clamp(timing.scheduled_offset,std::int64_t{},physical*5);
             if(!optional_work_active.load() && first_due>std::max(optional_work_finished.load(),generation_initialized_at.load())) {
                 const bool sampled=reserve.observe_source(available,due,physical,timing,binding);
                 if(timing.accelerated && tracing())options.trace(105,first_due,sampled?0:timing.source_queued?1:2,available);
@@ -2034,7 +2034,7 @@ struct PrivateOpenXrRuntime::Impl {
                     if(!stale_pose && !packet->expired_by_director.load() && !packet->copy_owns_sources &&
                         !d11_binding_handoff(*packet) &&
                         packet->independent_due && packet->prepared_at>packet->independent_available_at) {
-                        const auto first_due=packet->independent_due-std::clamp(packet->recovery.scheduled_offset,std::int64_t{},physical*3);
+                        const auto first_due=packet->independent_due-std::clamp(packet->recovery.scheduled_offset,std::int64_t{},physical*5);
                         if(!optional_work_active.load() && first_due>std::max(optional_work_finished.load(),generation_initialized_at.load())) {
                             reserve.observe_delivery_expiry(packet->prepared_at,packet->independent_due,physical,packet->recovery);
                             independent_reserve=reserve.reserve();

@@ -252,6 +252,12 @@ struct D3D12ExtraSynthetic {
     std::uint32_t third_destination_index{UINT32_MAX};
     float third_fraction{.75F};
     std::span<const D3D12ReprojectionView> third_views{};
+    std::uint32_t fourth_destination_index{UINT32_MAX};
+    float fourth_fraction{.80F};
+    std::span<const D3D12ReprojectionView> fourth_views{};
+    std::uint32_t fifth_destination_index{UINT32_MAX};
+    float fifth_fraction{5.0F / 6.0F};
+    std::span<const D3D12ReprojectionView> fifth_views{};
 };
 
 class D3D12FrameSynthesizer final {

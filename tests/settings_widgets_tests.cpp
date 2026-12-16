@@ -898,7 +898,7 @@ void independent_widgets() {
         require(request(settings),"normal optical multipliers with stale hidden backend");
         view.select_tab("Frame generation");view.draw();view.draw(true);
         require(view.rendered_text.find("FidelityFX")!=std::string::npos,"Independent generator choices rendered");
-        for(int factor:{3,4,2}) {
+        for(int factor:{3,4,5,6,2}) {
             view.choose("Multiplier",factor-2,(std::to_string(factor)+"X").c_str());
             require(snapshot().desired.frame_multiplier==factor && generation_multiplier(snapshot().desired)==factor,
                 "Independent OFXR stereo multiplier reaches production settings wanted="+std::to_string(factor)+" actual="+std::to_string(snapshot().desired.frame_multiplier));

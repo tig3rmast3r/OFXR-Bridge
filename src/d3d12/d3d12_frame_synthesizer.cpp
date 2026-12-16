@@ -207,18 +207,18 @@ constexpr UINT kCursorFixFlagFoveatedInsetOnly = 16U;
 // The measurement's verdict words (frame_synthesis.hlsl, MeasureEyeOrder):
 // pixels compared, pixels for the assigned stream, for the other.
 constexpr UINT kEyeOrderVerdictBytes = 16;
-// SynthesisFlags bit 5: an eye's splat is bound; bits 25-26: synthetic output
-// count (1..3); bits 27-28: the output;
-// bit 29: eye has a foveated inset at t12/t13 + t11[16..95];
-// bit 30: t9 DepthSplat carries inset slices in its upper half;
-// bit 31: BuildDepthSplat/ClearDepthSplat is dispatching the inset slices.
+// SynthesisFlags bit 5: an eye's splat is bound; bits 24-26: synthetic output
+// count (1..5); bits 27-29: the output (0..5);
+// bit 30: eye has a foveated inset at t12/t13 + t11[16..95];
+// bit 31: t9 DepthSplat carries inset slices in its upper half (composition PS),
+// or ClearDepthSplat/BuildDepthSplat is dispatching the inset slices (compute).
 constexpr UINT kDepthSplatFlag = 32U;
-constexpr UINT kDepthSplatOutputsShift = 25U;
-constexpr UINT kDepthSplatOutputsMask = 3U << kDepthSplatOutputsShift;
+constexpr UINT kDepthSplatOutputsShift = 24U;
+constexpr UINT kDepthSplatOutputsMask = 7U << kDepthSplatOutputsShift;
 constexpr UINT kDepthSplatOutputShift = 27U;
-constexpr UINT kDepthSplatOutputMask = 3U << kDepthSplatOutputShift;
-constexpr UINT kFoveatedInsetFlag = 1U << 29U;
-constexpr UINT kDepthSplatInsetFlag = 1U << 30U;
+constexpr UINT kDepthSplatOutputMask = 7U << kDepthSplatOutputShift;
+constexpr UINT kFoveatedInsetFlag = 1U << 30U;
+constexpr UINT kDepthSplatInsetFlag = 1U << 31U;
 constexpr UINT kDepthSplatInsetPassFlag = 1U << 31U;
 // Hybrid's depth search, live for every synthesizer's next pair. On by
 // default, as the setting (0.2 V532's switch was off).
@@ -1386,18 +1386,32 @@ struct D3D12FrameSynthesizer::Impl {
     // is only correct when the application runs at exactly half the display
     // rate; away from that the synthetic belongs somewhere else between them.
     float synthetic_fraction{0.5F};
+    static constexpr UINT kMaxSyntheticOutputs = 5U;
     std::optional<D3D12ExtraSynthetic> extra_output;
-    UINT synthetic_output_count() const noexcept { return extra_output ? (extra_output->third_destination_index!=UINT32_MAX?3U:2U) : 1U; }
+    UINT synthetic_output_count() const noexcept {
+        if (!extra_output) return 1U;
+        if (extra_output->third_destination_index == UINT32_MAX) return 2U;
+        if (extra_output->fourth_destination_index == UINT32_MAX) return 3U;
+        if (extra_output->fifth_destination_index == UINT32_MAX) return 4U;
+        return 5U;
+    }
     UINT synthetic_output_destination(UINT output, UINT first) const noexcept {
-        return output==2?extra_output->third_destination_index : output ? extra_output->destination_index : first;
+        switch (output) {
+        case 0U: return first;
+        case 1U: return extra_output->destination_index;
+        case 2U: return extra_output->third_destination_index;
+        case 3U: return extra_output->fourth_destination_index;
+        case 4U: return extra_output->fifth_destination_index;
+        default: return first;
+        }
     }
     // Each synthetic output's target camera, per view, as the rotation from
     // it into the current capture's camera; set by every submit_pair beside
     // the fractions. An output whose camera is B's in every view is drawn
     // exactly as before, without the flag.
-    std::array<std::array<std::array<float, 4>, kMaxReprojectionViews>, 3>
+    std::array<std::array<std::array<float, 4>, kMaxReprojectionViews>, kMaxSyntheticOutputs>
         synthetic_camera_rotations{};
-    std::array<bool, 3> synthetic_camera_turned{};
+    std::array<bool, kMaxSyntheticOutputs> synthetic_camera_turned{};
     bool synthetic_camera_requested{}, fsr_pair_in_target_camera{};
 
     // Sets one composition draw's synthetic camera: the flag, and the rotation
@@ -1421,7 +1435,14 @@ struct D3D12FrameSynthesizer::Impl {
     }
 
     float synthetic_output_fraction(UINT output) const noexcept {
-        return output==2?extra_output->third_fraction : output ? extra_output->interpolation_fraction : synthetic_fraction;
+        switch (output) {
+        case 0U: return synthetic_fraction;
+        case 1U: return extra_output->interpolation_fraction;
+        case 2U: return extra_output->third_fraction;
+        case 3U: return extra_output->fourth_fraction;
+        case 4U: return extra_output->fifth_fraction;
+        default: return synthetic_fraction;
+        }
     }
     // The work slot whose current copy has been recorded and closed but not
     // yet submitted, and the fence value that submission will signal. The
@@ -4668,7 +4689,7 @@ struct D3D12FrameSynthesizer::Impl {
             const std::uint64_t a = (static_cast<std::uint64_t>(eye) << 48U) |
                 (static_cast<std::uint64_t>(eyes[eye].columns & 0xFFFFFU) << 20U) |
                 (eyes[eye].rows & 0xFFFFFU);
-            const std::uint64_t key = (a << 8U) | (outputs << 4U) | depth_splat_slices;
+            const std::uint64_t key = (a << 10U) | (outputs << 6U) | depth_splat_slices;
             if (depth_splat_recorded[eye].exchange(key + 1U, std::memory_order_relaxed) == key + 1U) continue;
             bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 867, a,
                 outputs, depth_splat_slices);
@@ -9327,17 +9348,44 @@ struct D3D12FrameSynthesizer::Impl {
             if (!std::isfinite(extra_synthetic->interpolation_fraction) ||
                 extra_synthetic->interpolation_fraction <= 0.05F ||
                 extra_synthetic->interpolation_fraction >= 0.95F) return refuse(4);
-            if(extra_synthetic->third_destination_index!=UINT32_MAX){
-                // A third output (4X): RIFE, panels, OFXR/Hybrid, and native
-                // DLSS-G, whose provider refuses more than the GPU generates.
-                if(extra_synthetic->third_destination_index>=synthetic_destinations.size())return refuse(6);
-                if(extra_synthetic->third_destination_index==synthetic_destination_index ||
-                    extra_synthetic->third_destination_index==extra_synthetic->destination_index)return refuse(7);
-                if(!std::isfinite(extra_synthetic->third_fraction) || extra_synthetic->third_fraction<=extra_synthetic->interpolation_fraction ||
-                    extra_synthetic->third_fraction>=.95F)return refuse(8);
-                if(!extra_synthetic->third_views.empty() && (!valid_view_layout(extra_synthetic->third_views,
-                    static_cast<UINT>(image_description.Width),image_description.Height,image_description.DepthOrArraySize) ||
-                    extra_synthetic->third_views.size()!=current_source_views.size() || !same_view_layout(current_source_views,extra_synthetic->third_views,image_description.DepthOrArraySize)))return refuse(9);
+            const bool has_third = extra_synthetic->third_destination_index != UINT32_MAX;
+            const bool has_fourth = extra_synthetic->fourth_destination_index != UINT32_MAX;
+            const bool has_fifth = extra_synthetic->fifth_destination_index != UINT32_MAX;
+            if ((has_fourth && !has_third) || (has_fifth && !has_fourth)) return refuse(5);
+            // 5X/6X (4 or 5 synthetic outputs) are supported for OpticalFlow and Hybrid only
+            // (excluded for AER, RIFE, FSR, and native DLSS-G).
+            if ((has_fourth || has_fifth) && (rife || native_dlss || nvidia_options.ofr)) return refuse(11);
+            const std::array<std::uint32_t, 3> upper_dests{
+                extra_synthetic->third_destination_index,
+                extra_synthetic->fourth_destination_index,
+                extra_synthetic->fifth_destination_index,
+            };
+            const std::array<float, 3> upper_fracs{
+                extra_synthetic->third_fraction,
+                extra_synthetic->fourth_fraction,
+                extra_synthetic->fifth_fraction,
+            };
+            const std::array<std::span<const D3D12ReprojectionView>, 3> upper_views{
+                extra_synthetic->third_views,
+                extra_synthetic->fourth_views,
+                extra_synthetic->fifth_views,
+            };
+            float prev_frac = extra_synthetic->interpolation_fraction;
+            for (std::size_t u = 0; u < upper_dests.size(); ++u) {
+                const auto dest = upper_dests[u];
+                if (dest == UINT32_MAX) break;
+                if (dest >= synthetic_destinations.size()) return refuse(6);
+                if (dest == synthetic_destination_index || dest == extra_synthetic->destination_index) return refuse(7);
+                for (std::size_t prev = 0; prev < u; ++prev) {
+                    if (dest == upper_dests[prev]) return refuse(7);
+                }
+                if (!std::isfinite(upper_fracs[u]) || upper_fracs[u] <= prev_frac ||
+                    upper_fracs[u] >= .95F) return refuse(8);
+                if (!upper_views[u].empty() && (!valid_view_layout(upper_views[u],
+                    static_cast<UINT>(image_description.Width), image_description.Height, image_description.DepthOrArraySize) ||
+                    upper_views[u].size() != current_source_views.size() ||
+                    !same_view_layout(current_source_views, upper_views[u], image_description.DepthOrArraySize))) return refuse(9);
+                prev_frac = upper_fracs[u];
             }
             if(rife && extra_synthetic->interpolation_fraction<=synthetic_fraction)return refuse(10);
             extra_output = extra_synthetic;
@@ -9411,10 +9459,12 @@ struct D3D12FrameSynthesizer::Impl {
                 image_description.DepthOrArraySize)) {
             return E_INVALIDARG;
         }
-        const std::array<std::span<const D3D12ReprojectionView>, 3> output_target_views{
+        const std::array<std::span<const D3D12ReprojectionView>, kMaxSyntheticOutputs> output_target_views{
             synthetic_target_views,
             extra_target_views,
-            extra_output && !extra_output->third_views.empty()?extra_output->third_views:current_source_views,
+            extra_output && !extra_output->third_views.empty() ? extra_output->third_views : current_source_views,
+            extra_output && !extra_output->fourth_views.empty() ? extra_output->fourth_views : current_source_views,
+            extra_output && !extra_output->fifth_views.empty() ? extra_output->fifth_views : current_source_views,
         };
         for (std::size_t view_index = 0;
              view_index < current_source_views.size();
@@ -9509,8 +9559,6 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) {
             return result;
         }
-        ID3D12Resource* const extra_destination = extra_output
-            ? synthetic_destinations[extra_output->destination_index].resource.Get() : nullptr;
         // Only S1 is written by the first list. S2 remains on this queue's
         // deferred tail, whose owner acquires S2 before submitting its writes.
         const bool per_output_reuse=defer_extra_reuse && independent_fidelity_pair &&
@@ -9535,8 +9583,13 @@ struct D3D12FrameSynthesizer::Impl {
             ID3D12Resource* const current_destination =
                 current_destinations[current_destination_index].resource.Get();
             if (repeated_resource == synthetic_destination ||
-                repeated_resource == current_destination || repeated_resource == extra_destination) {
+                repeated_resource == current_destination) {
                 return E_INVALIDARG;
+            }
+            for (UINT out = 1U; out < synthetic_output_count(); ++out) {
+                if (repeated_resource == synthetic_destinations[synthetic_output_destination(out, synthetic_destination_index)].resource.Get()) {
+                    return E_INVALIDARG;
+                }
             }
 
             WorkSlot& slot = work_slots[work_slot_index];
@@ -9624,13 +9677,21 @@ struct D3D12FrameSynthesizer::Impl {
             synthetic_destinations[synthetic_destination_index].resource.Get();
         ID3D12Resource* const current_destination =
             current_destinations[current_destination_index].resource.Get();
+        bool extra_aliases_source = false;
+        for (UINT out = 1U; out < synthetic_output_count(); ++out) {
+            ID3D12Resource* const out_res =
+                synthetic_destinations[synthetic_output_destination(out, synthetic_destination_index)].resource.Get();
+            if (previous.resource.Get() == out_res || next.resource.Get() == out_res) {
+                extra_aliases_source = true;
+                break;
+            }
+        }
         if (previous.resource.Get() == next.resource.Get() ||
             previous.resource.Get() == synthetic_destination ||
             previous.resource.Get() == current_destination ||
             next.resource.Get() == synthetic_destination ||
             next.resource.Get() == current_destination ||
-            (extra_destination && (previous.resource.Get() == extra_destination ||
-                                   next.resource.Get() == extra_destination))) {
+            extra_aliases_source) {
             cancel_next();
             return E_INVALIDARG;
         }

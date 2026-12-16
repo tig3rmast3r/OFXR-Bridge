@@ -26,10 +26,10 @@ struct GenerationPreferences {
     bool prefer_fps{true};
     bool triple_frame_gen{};
     int native_scale{100};
-    int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    int frame_multiplier{2}; // OFXR engines (non-0.2.13) & Hybrid: 2X-6X; DLSS-G/AER: 2X-4X
     bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
     bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
-    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..6 (OpticalFlow/Hybrid) or 2..4 (DLSS-G) ceiling when auto_multiplier is on
     bool operator==(const GenerationPreferences&) const = default;
 };
 constexpr std::size_t kGenerationProfileCount = 8; // four OFXR engines, FSR, DLSS-G, Hybrid, RIFE
@@ -75,10 +75,10 @@ struct Settings {
     bool prefer_fps{true};
     bool triple_frame_gen{};
     int native_scale{100};
-    int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    int frame_multiplier{2}; // OFXR engines (non-0.2.13) & Hybrid: 2X-6X; DLSS-G/AER: 2X-4X
     bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
     bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
-    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..6 (OpticalFlow/Hybrid) or 2..4 (DLSS-G) ceiling when auto_multiplier is on
     bool hybrid_depth_search{true}; // Hybrid: the game's depth keeps thin near surfaces (0.2 V505/V555)
     bool hybrid_mouse_cursor_fix{}; // Hybrid: track and interpolate baked-in VR mouse cursor (MSFS 2024, etc.)
     int hybrid_mouse_cursor_sensitivity{50}; // Cursor detection sensitivity, 0..100 (50 = default)
@@ -270,7 +270,7 @@ struct RuntimeStatus {
     unsigned independent_aer_double_state{};
     unsigned ofr_delivery{}; // 0 learning, 1 alternating, 2 paired.
     bool uevr_osr{}; // UEVR Alternating/AFR attached as OSR's eye source, as Luke Ross is
-    unsigned frame_multiplier{2}; // effective session output factor (1..4) reported by the layer, not capability/request
+    unsigned frame_multiplier{2}; // effective session output factor (1..6) reported by the layer, not capability/request
     unsigned gpu_vendor{}; // actual rendering adapter PCI vendor from DXCore, never DXGI spoofing
     std::uint64_t pacing_expired{};
     std::int64_t pacing_allowance_ns{};
@@ -469,14 +469,14 @@ constexpr int generation_from_ui(int index) noexcept { return index==1 ? 0 : ind
 void select_generation(Settings& value, int generation, int ofxr_engine) noexcept;
 Settings sanitize(Settings value) noexcept;
 // OFXR's FidelityFX, 0.2.1 and 0.3.0 engines and Hybrid: the routes whose
-// frame_multiplier (2X-4X) applies. 0.2.13 and DLSS-G keep triple_frame_gen.
+// frame_multiplier (2X-6X) applies. 0.2.13 and DLSS-G keep triple_frame_gen.
 [[nodiscard]] bool optical_multiplier_route(const Settings& s) noexcept;
 // Independent pacing routes eligible for Auto FG multiplier (excludes AER, OSR/AFW, RIFE and Serial pacing).
 [[nodiscard]] bool auto_multiplier_route(const Settings& s) noexcept;
 // The output multiplier the selected route asks for.
 [[nodiscard]] int generation_multiplier(const Settings& s) noexcept;
-// The multiplier the layer receives as rife_multiplier: RIFE's, OFXR/Hybrid's
-// 2X-4X, or DLSS-G's 4X (its 3X stays on triple_frame_gen).
+// The multiplier the layer receives as rife_multiplier: RIFE's (2X-4X),
+// OFXR/Hybrid's (2X-6X), or DLSS-G's 4X (its 3X stays on triple_frame_gen).
 [[nodiscard]] int runtime_multiplier(const Settings& s) noexcept;
 Settings parse_settings(std::string_view text);
 std::string serialize_settings(const Settings& value,bool include_global_ui=false);

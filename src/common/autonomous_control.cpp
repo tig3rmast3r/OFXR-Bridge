@@ -85,7 +85,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 133501;
+constexpr std::uint32_t kAbi = 133601;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -566,8 +566,8 @@ int generation_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return s.independent_pacing && (s.frame_generation==4?s.rife_multiplier:s.frame_multiplier)==4?4:2;
     if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s))
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, 4);
-    if (optical_multiplier_route(s)) return s.frame_multiplier;
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
+    if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     if (s.frame_generation == 2 && s.frame_multiplier == 4) return 4;
     return s.triple_frame_gen ? 3 : 2;
 }
@@ -575,9 +575,9 @@ int runtime_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return 2;
     if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s)) {
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, 4);
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
     }
-    if (optical_multiplier_route(s)) return s.frame_multiplier;
+    if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     // Serial DLSS-G 3X keeps its own triple_frame_gen route; Independent
     // pacing disables poll_djules_pipeline and carries 3X/4X via rife_multiplier.
     if (s.frame_generation == 2)
@@ -625,7 +625,9 @@ Settings sanitize(Settings value) noexcept {
     value.lower_vram = std::clamp(value.lower_vram, 0, 1);
     value.separate_synthesis = value.lower_vram;
     value.native_scale = std::clamp(value.native_scale, 25, 100);
-    value.frame_multiplier = (value.independent_pacing && value.ofr_enabled) || optical_multiplier_route(value) || value.frame_generation == 2
+    value.frame_multiplier = !value.ofr_enabled && optical_multiplier_route(value)
+        ? std::clamp(value.frame_multiplier, 2, 6)
+        : (value.independent_pacing && value.ofr_enabled) || value.frame_generation == 2
         ? std::clamp(value.frame_multiplier, 2, 4) : 2;
     if (value.advanced_mode) {
         value.hybrid_mouse_cursor_sensitivity = std::clamp(value.hybrid_mouse_cursor_sensitivity, 0, 100);
@@ -639,7 +641,8 @@ Settings sanitize(Settings value) noexcept {
     }
     value.hybrid_hud_strength = std::clamp(value.hybrid_hud_strength, 0, 100);
     value.hybrid_hud_margin = std::clamp(value.hybrid_hud_margin, 0, 3);
-    value.auto_max_multiplier = value.frame_generation == 1 ? 2 : std::clamp(value.auto_max_multiplier, 2, 4);
+    value.auto_max_multiplier = value.frame_generation == 1 ? 2
+        : std::clamp(value.auto_max_multiplier, 2, optical_multiplier_route(value) ? 6 : 4);
     if (!value.independent_pacing || value.frame_generation == 4) value.auto_multiplier = false;
     if (value.frame_generation == 1 && value.auto_multiplier) value.auto_allow_1x = true;
     // DLSS-G 4X holds 3X's switch on: a session that cannot run 4X runs 3X.
@@ -722,11 +725,14 @@ Settings sanitize(Settings value) noexcept {
         p.lower_vram = std::clamp(p.lower_vram, 0, 1);
         p.separate_synthesis = p.lower_vram;
         p.native_scale = std::clamp(p.native_scale, 25, 100);
-        // OFXR FidelityFX, 0.2.1 and 0.3.0, Hybrid, and DLSS-G's 4X. 0.2.13
-        // keeps its own 3X.
-        p.frame_multiplier = i <= 2 || i == 5 || i == 6 || (value.independent_pacing && (i==3 || value.ofr_enabled))
+        // OFXR FidelityFX, 0.2.1 and 0.3.0, and Hybrid allow 2X-6X (non-AER);
+        // DLSS-G and Independent AER stay capped at 4X. 0.2.13 keeps its own 3X.
+        const bool optical_profile = i <= 2 || i == 6 || (value.independent_pacing && i == 3);
+        p.frame_multiplier = !value.ofr_enabled && optical_profile
+            ? std::clamp(p.frame_multiplier, 2, 6)
+            : i == 5 || (value.independent_pacing && value.ofr_enabled)
             ? std::clamp(p.frame_multiplier, 2, 4) : 2;
-        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, 4);
+        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, optical_profile ? 6 : 4);
         if (!value.independent_pacing || i == 7) p.auto_multiplier = false;
         if (i == 4 && p.auto_multiplier) p.auto_allow_1x = true;
         if(!value.advanced_mode) {

@@ -189,7 +189,7 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
         : snapshot.eye_identity_source == EyeIdentitySource::both ? "BOTH" : "";
     char mult_buf[8]{};
     std::string_view mult_badge;
-    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 4U) {
+    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 6U) {
         const int n = snapshot.auto_multiplier_active
             ? std::snprintf(mult_buf, sizeof(mult_buf), "A%uX", snapshot.frame_multiplier)
             : std::snprintf(mult_buf, sizeof(mult_buf), "%uX", snapshot.frame_multiplier);

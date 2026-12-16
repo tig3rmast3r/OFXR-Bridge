@@ -424,6 +424,46 @@ void route_profiles() {
     select_generation(multiplied,0,2);require(multiplied.frame_multiplier==4 && generation_multiplier(multiplied)==4,"OFXR 0.3.0 keeps its 4X");
     select_generation(multiplied,3,2);require(multiplied.frame_multiplier==3,"Hybrid keeps its own multiplier");
     select_generation(multiplied,0,0);require(multiplied.frame_multiplier==2,"an untouched engine stays at 2X");
+    // 5X and 6X apply to Hybrid and OpticalFlow only (excluded on AER, FSR, RIFE, DLSS-G, and Serial 0.2.13).
+    {
+        Settings def_auto; def_auto.independent_pacing = true;
+        select_generation(def_auto, 3, 0); def_auto.auto_multiplier = true; def_auto = sanitize(def_auto);
+        require(def_auto.auto_max_multiplier == 4 && generation_multiplier(def_auto) == 4,
+            "Hybrid Auto keeps 4X as the default max multiplier");
+        select_generation(def_auto, 0, 1); def_auto.auto_multiplier = true; def_auto = sanitize(def_auto);
+        require(def_auto.auto_max_multiplier == 4 && generation_multiplier(def_auto) == 4,
+            "OpticalFlow Auto keeps 4X as the default max multiplier");
+        Settings hi; hi.independent_pacing = true;
+        select_generation(hi, 3, 0); hi.frame_multiplier = 6; hi.auto_max_multiplier = 6;
+        hi = parse_settings(serialize_settings(hi));
+        require(hi.frame_multiplier == 6 && generation_multiplier(hi) == 6 && runtime_multiplier(hi) == 6,
+            "Hybrid preserves 6X fixed multiplier");
+        require(hi.auto_max_multiplier == 6, "Hybrid preserves 6X Auto max multiplier");
+        hi.auto_multiplier = true; hi = sanitize(hi);
+        require(generation_multiplier(hi) == 6 && runtime_multiplier(hi) == 6,
+            "Hybrid Auto with max 6X reaches layer as 6");
+        select_generation(hi, 0, 1); hi.auto_multiplier = false; hi.frame_multiplier = 5; hi.auto_max_multiplier = 5;
+        hi = parse_settings(serialize_settings(hi));
+        require(hi.frame_multiplier == 5 && generation_multiplier(hi) == 5 && runtime_multiplier(hi) == 5,
+            "OpticalFlow preserves 5X fixed multiplier");
+        require(hi.auto_max_multiplier == 5, "OpticalFlow preserves 5X Auto max multiplier");
+        // Excluded routes stay capped at <=4 (or 2 for FSR).
+        Settings ex_dlss; ex_dlss.independent_pacing = true; select_generation(ex_dlss, 2, 0);
+        ex_dlss.frame_multiplier = 6; ex_dlss.auto_max_multiplier = 6; ex_dlss = sanitize(ex_dlss);
+        require(ex_dlss.frame_multiplier == 4 && ex_dlss.auto_max_multiplier == 4,
+            "DLSS-G clamps 5X/6X down to 4X");
+        Settings ex_rife; ex_rife.independent_pacing = true; select_generation(ex_rife, 4, 0);
+        ex_rife.rife_multiplier = 6; ex_rife = sanitize(ex_rife);
+        require(ex_rife.rife_multiplier == 4, "RIFE clamps multiplier to 4X");
+        Settings ex_fsr; ex_fsr.independent_pacing = true; select_generation(ex_fsr, 1, 0);
+        ex_fsr.frame_multiplier = 6; ex_fsr.auto_max_multiplier = 6; ex_fsr = sanitize(ex_fsr);
+        require(ex_fsr.frame_multiplier == 2 && ex_fsr.auto_max_multiplier == 2,
+            "FSR stays capped at 2X");
+        Settings ex_aer; ex_aer.independent_pacing = true; ex_aer.ofr_enabled = true;
+        select_generation(ex_aer, 3, 0); ex_aer.frame_multiplier = 6; ex_aer = sanitize(ex_aer);
+        require(ex_aer.frame_multiplier == 4 && generation_multiplier(ex_aer) == 4 && runtime_multiplier(ex_aer) == 2,
+            "AER excludes 5X/6X");
+    }
     require(Settings{}.hybrid_depth_search && parse_settings("[ofxr]\nframe_generation=3\n").hybrid_depth_search,
         "Hybrid depth search is on by default, also for profiles saved before it");
     Settings depth;select_generation(depth,3,0);depth.hybrid_depth_search=false;

@@ -377,7 +377,7 @@ namespace {
 // The 0.2 format (schema 1) plus latency_ms. Fields may be added within a
 // schema; none changes meaning or disappears without a new number.
 std::string build_status_json(const StatusInputs& inputs) {
-    const std::uint32_t configured = inputs.configured_multiplier>=2 && inputs.configured_multiplier<=4
+    const std::uint32_t configured = inputs.configured_multiplier>=2 && inputs.configured_multiplier<=6
         ? inputs.configured_multiplier : inputs.settings.triple_frame_gen ? 3U : 2U;
     const bool session = inputs.session_present;
     const StatusSession& running = inputs.session;
@@ -733,7 +733,7 @@ std::string build_runtime_ini(
     replace_value("motion_vectors", desired.motion_vectors ? "dlss" : "off");
     replace_value("dlss_flow_hybrid", desired.frame_generation==3 ? "1" : "0");
     replace_value("rife_resolution", std::to_string(desired.rife_resolution));
-    // RIFE's multiplier, or OFXR/Hybrid's 2X-4X, as autonomous_runtime passes it.
+    // RIFE's multiplier, or OFXR/Hybrid's 2X-6X, as autonomous_runtime passes it.
     const int multiplier = autonomous::runtime_multiplier(desired);
     replace_value("rife_multiplier", std::to_string(multiplier));
     replace_value("rife_model", std::to_string(desired.frame_generation==4 ? desired.rife_model : -1));

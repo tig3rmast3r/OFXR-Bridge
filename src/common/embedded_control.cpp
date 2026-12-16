@@ -63,16 +63,18 @@ struct Control {
         wchar_t generation[16]{};
         GetPrivateProfileStringW(L"ofxr", L"frame_generation", L"ofxr", generation, 16, ini().c_str());
         settings.frame_generation = _wcsicmp(generation, L"fsr3") == 0 ? 1 : _wcsicmp(generation, L"dlss") == 0 ? 2 : 0;
+        settings.rife_model=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_model",-1,ini().c_str())),-1,4);
+        settings.ofr=GetPrivateProfileIntW(L"experimental",L"ofr_enabled",0,ini().c_str())!=0;
+        const int max_optical_mult = (settings.rife_model < 0 && settings.frame_generation == 0 && !settings.ofr &&
+            (settings.independent_pacing || settings.backend != 3)) ? 6 : 4;
         settings.rife_resolution=xrfg::rife_resolution_preset(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_resolution",18,ini().c_str())));
-        settings.rife_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_multiplier",2,ini().c_str())),2,4);
+        settings.rife_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_multiplier",2,ini().c_str())),2,max_optical_mult);
         settings.auto_multiplier=GetPrivateProfileIntW(L"ofxr",L"auto_multiplier",0,ini().c_str())!=0;
         settings.auto_allow_1x=GetPrivateProfileIntW(L"ofxr",L"auto_allow_1x",0,ini().c_str())!=0;
-        settings.auto_max_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"auto_max_multiplier",4,ini().c_str())),2,4);
-        settings.ofr=GetPrivateProfileIntW(L"experimental",L"ofr_enabled",0,ini().c_str())!=0;
+        settings.auto_max_multiplier=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"auto_max_multiplier",4,ini().c_str())),2,max_optical_mult);
         settings.ofr_backend=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experimental",L"ofr_backend",0,ini().c_str())),0,1);
         settings.ofr_scale=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"experimental",L"ofr_scale",2,ini().c_str())),0,3);
         settings.ofr_swap=GetPrivateProfileIntW(L"experimental",L"ofr_swap",0,ini().c_str())!=0;
-        settings.rife_model=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_model",-1,ini().c_str())),-1,4);
         settings.hybrid = GetPrivateProfileIntW(L"ofxr",L"dlss_flow_hybrid",0,ini().c_str())!=0;
         settings.native_scale = std::clamp(GetPrivateProfileIntW(L"ofxr", L"dlssg_resolution", 100, ini().c_str()), 25u, 100u);
     }
@@ -150,10 +152,12 @@ bool request(Settings s) {
     if(s.pacing_buffer<0 || s.pacing_buffer>3)return false;
     if(s.pacing_priority<0 || s.pacing_priority>1)return false;
     if(s.ofr_backend<0 || s.ofr_backend>1 || s.ofr_scale<0 || s.ofr_scale>3) return false;
+    const int max_optical_mult = (s.rife_model < 0 && s.frame_generation == 0 && !s.ofr &&
+        (s.independent_pacing || s.backend != 3)) ? 6 : 4;
     if (s.pacing_mode < 0 || s.pacing_mode > 2 || s.backend < 0 || s.backend > 3 || s.preset < 0 || s.preset > 2 ||
         s.scale < 0 || s.scale > (s.rife_model>=0?6:3) || s.motion_vectors < 0 || s.motion_vectors > 1 ||
-        s.frame_generation < 0 || s.frame_generation > 2 || s.rife_model < -1 || s.rife_model > 4 || s.rife_resolution!=xrfg::rife_resolution_preset(s.rife_resolution) || s.rife_multiplier<2 || s.rife_multiplier>4 ||
-        s.auto_max_multiplier < 2 || s.auto_max_multiplier > 4 ||
+        s.frame_generation < 0 || s.frame_generation > 2 || s.rife_model < -1 || s.rife_model > 4 || s.rife_resolution!=xrfg::rife_resolution_preset(s.rife_resolution) || s.rife_multiplier<2 || s.rife_multiplier>max_optical_mult ||
+        s.auto_max_multiplier < 2 || s.auto_max_multiplier > max_optical_mult ||
         s.native_scale < 25 || s.native_scale > 100 ||
         s.separate_synthesis < 0 || s.separate_synthesis > 1 || s.lower_vram < 0 || s.lower_vram > 1) return false;
     auto& c = control(); std::scoped_lock lock(c.mutex);

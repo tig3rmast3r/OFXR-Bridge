@@ -461,7 +461,7 @@ void state_pill(const Panel& p,Tone tone,const char* text,float right,bool capsu
 
 // Help text, condensed from the notes the panel used to show permanently.
 constexpr Help kHelpEnable{"Frame generation","Turns generated frames on for this profile. Reconstruction and Neural Rendering stay independent."};
-constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X and 4X need a supported private SteamVR or native OpenXR session, including compatible Luke Ross OSR/AFW sessions. Pimax and VDXR support 3X/4X on compatible sessions. Other sessions stay at 2X."};
+constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X-6X are available on Hybrid and OpticalFlow (3X-4X on compatible OSR/AFW, DLSS-G, and RIFE sessions). Needs a supported private SteamVR or native OpenXR session; other sessions stay at 2X."};
 constexpr Help kHelpQuality{"Flow quality","NVIDIA optical flow preset. Slower presets cost more GPU time."};
 constexpr Help kHelpResolution{"Flow resolution","Changes motion estimation only; output stays at full resolution. At high eye resolutions, 25% reduces OFA work with a detail tradeoff."};
 constexpr Help kHelpBidirectional{"Bidirectional flow","Estimates motion in both directions."};
@@ -747,31 +747,35 @@ bool generation(Panel& p) {
     const bool djules=!draft.independent_pacing && draft.frame_generation==0 && draft.backend==3;
     const bool dlssg=draft.frame_generation==2;
     const bool fsr=draft.frame_generation==1;
-    const bool auto_eligible=auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session));
+    const bool osr_active=state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session);
+    const bool auto_eligible=auto_multiplier_route(draft) && !osr_active;
     constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (Independent pacing only; disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
     constexpr Help kHelpAutoAllow1x{"Allow 1X (passthrough)","Start at 1X and drop to warm native passthrough (no generated frames) when native FPS can hold headset Hz. When off, Auto starts at 2X and stays between 2X and Max."};
     constexpr Help kHelpAutoMax{"Max multiplier","Highest multiplier Auto is allowed to step up to when frame time exceeds the headset budget."};
-    const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap) {
+    const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap,unsigned route_max=4U) {
         if(allow_ceiling_picker) {
             if(toggle_row(p,"Allow 1X (passthrough)","Allow 1X (passthrough)",draft.auto_allow_1x,kHelpAutoAllow1x)) {
                 if(!draft.auto_allow_1x && draft.auto_max_multiplier<3) draft.auto_max_multiplier=3;
                 changed=true;
             }
             const bool two_disabled=!draft.auto_allow_1x;
-            int max_idx=std::clamp(draft.auto_max_multiplier,2,4)-2;
+            int max_idx=std::clamp(draft.auto_max_multiplier,2,static_cast<int>(route_max))-2;
             if(two_disabled && max_idx==0) { max_idx=1; draft.auto_max_multiplier=3; }
-            if(segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"}},kHelpAutoMax)) {
+            const bool max_picked=route_max>=6U
+                ? segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"},{"5X"},{"6X"}},kHelpAutoMax)
+                : segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"}},kHelpAutoMax);
+            if(max_picked) {
                 draft.auto_max_multiplier=max_idx+2;
                 changed=true;
             }
         }
         if(state.connected && state.runtime.auto_multiplier_active) {
             const unsigned min_m=(fsr || draft.auto_allow_1x) ? 1U : 2U;
-            unsigned max_m=fsr ? 2U : static_cast<unsigned>(std::clamp(draft.auto_max_multiplier,2,4));
+            unsigned max_m=fsr ? 2U : static_cast<unsigned>(std::clamp(draft.auto_max_multiplier,2,static_cast<int>(route_max)));
             if(hw_cap>=2U) max_m=std::min(max_m,hw_cap);
             char status_buf[128]{};
             std::snprintf(status_buf,sizeof(status_buf),"Auto active: currently %uX (range %uX-%uX)",
-                std::clamp(state.runtime.frame_multiplier,1U,4U),min_m,std::max(min_m,max_m));
+                std::clamp(state.runtime.frame_multiplier,1U,6U),min_m,std::max(min_m,max_m));
             reason(p,status_buf);
         } else if(dlssg && draft.auto_max_multiplier>=4) {
             reason(p,"4X requires a GPU with DLSS multi-frame generation; otherwise Auto caps at the highest multiplier the GPU supports.");
@@ -809,6 +813,7 @@ bool generation(Panel& p) {
         if(segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpRifeMultiplier)) {
             draft.rife_multiplier=multiplier+2;changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
     } else if(fsr && auto_eligible) {
         int multiplier=draft.auto_multiplier ? 0 : 1;
         if(segmented(p,"Multiplier","FSR multiplier",multiplier,{{"Auto (1X-2X)"},{"2X"}},kHelpAutoMultiplier)) {
@@ -840,17 +845,23 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
             render_auto_options(true,state.connected ? state.runtime.dlssg_max_multiplier : 0U);
         } else if(dlssg && (show_auto ? multiplier==3 : multiplier==2))
             reason(p,"4X needs a GPU with DLSS multi-frame generation and a supported session on private SteamVR or native OpenXR, including compatible Luke Ross OSR/AFW; otherwise it runs at the highest multiplier the session supports.");
     } else if(optical_multiplier_route(draft)) {
         // Saved per route: each OFXR engine and Hybrid keep their own.
+        // 5X and 6X are available on Hybrid and OpticalFlow only (excluded on OSR/AER).
+        const bool allow_high=!osr_active;
+        const int route_max=allow_high ? 6 : 4;
         const bool show_auto=auto_eligible;
         int multiplier=show_auto && draft.auto_multiplier ? 0
-            : (draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,4)-2) + (show_auto ? 1 : 0);
+            : (draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,route_max)-2) + (show_auto ? 1 : 0);
         const bool picked=show_auto
-            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"}},kHelpAutoMultiplier)
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"},{"5X"},{"6X"}},kHelpAutoMultiplier)
+            : allow_high
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled},{"5X",draft.ofr_enabled},{"6X",draft.ofr_enabled}},kHelpMultiplier)
             : segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpMultiplier);
         if(picked) {
             if(show_auto && multiplier==0) {
@@ -861,10 +872,11 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
-            render_auto_options(true,4U);
+            render_auto_options(true,6U,6U);
         } else if(!draft.independent_pacing && !draft.ofr_enabled&&draft.frame_multiplier>2)
-            reason(p,"Needs a supported session on private SteamVR or native OpenXR; compatible Luke Ross OSR/AFW sessions are included.");
+            reason(p,"Needs a supported session on private SteamVR or native OpenXR; compatible Luke Ross OSR/AFW sessions are included (up to 4X).");
     }
 
     bool show_flow=false,nvidia_flow=false;
@@ -2490,13 +2502,18 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
+        const bool osr_active=state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session);
         if(draft.ofr_enabled) {
             text+=(generation_multiplier(draft)==4) ? " / AER 2X FPS" : " / AER Stereo";
-        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
+        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !osr_active) {
             if(state.connected && state.runtime.auto_multiplier_active)
-                text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,4U))+"X)";
+                text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,6U))+"X)";
             else text+=" Auto";
-        } else if(draft.frame_generation!=1)text+=" "+std::to_string(generation_multiplier(draft))+"X";
+        } else if(draft.frame_generation!=1) {
+            int mult=generation_multiplier(draft);
+            if(osr_active && mult>4) mult=4;
+            text+=" "+std::to_string(mult)+"X";
+        }
         return text;
     }
     case 1: {

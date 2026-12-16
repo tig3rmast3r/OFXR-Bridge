@@ -1306,8 +1306,8 @@ void write_status(const AppState& state, bool final = false) {
             // As the benchmark CSV names it; the control channel carries no
             // runtime name string.
             session.runtime = runtime.vdxr_runtime ? "VDXR" : runtime.steamvr_runtime ? "SteamVR" : "Other";
-            // The layer owns capability fallback and the applied route. OSR,
-            // optical engines, Hybrid, DLSS-G and RIFE can each be 2X/3X/4X.
+            // The layer owns capability fallback and the applied route. Hybrid and
+            // optical engines can reach 2X-6X; OSR, DLSS-G, AER and RIFE stay at 2X-4X (Auto can step to 1X).
             session.multiplier = runtime.frame_multiplier;
             session.deep_pipeline = current.desired.prefer_fps;
             const bool runtime_fresh = runtime.heartbeat_ms && tick >= runtime.heartbeat_ms &&

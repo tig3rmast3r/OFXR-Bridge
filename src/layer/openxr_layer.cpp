@@ -1966,25 +1966,32 @@ private:
     }
     xrfg::constrain_radeon_routes(requested,vendor);
     requested.independent_pacing=state.independent_pacing;
+    const bool osr_session = state.luke_afw_enabled || session_afr_osr_active(state);
     if(state.independent_pacing) {
         requested.pacing_mode=0;requested.increase_buffer=false;
         requested.lower_vram=requested.separate_synthesis=0;
         if(requested.rife_model<0 && (requested.frame_generation==0 || requested.hybrid)) {
             requested.backend=requested.backend==0?0:1;
-            requested.rife_multiplier=std::clamp(requested.rife_multiplier,2,4);
+            requested.rife_multiplier=std::clamp(requested.rife_multiplier,2,(!requested.ofr && !osr_session)?6:4);
 #if defined(XRFG_SOFTWARE_OPTICAL_FIXTURE)
             // Software optical provider injection for ownership/deadline tests;
             // shipping builds always use the NVIDIA reference generator above.
             if(!requested.hybrid && !GetEnvironmentVariableW(L"XRFG_TEST_NVIDIA_OPTICAL",nullptr,0))requested.backend=0;
 #endif
         }
+    } else if (requested.rife_model < 0 && requested.frame_generation == 0 && !requested.ofr && requested.backend != 3) {
+        requested.rife_multiplier = std::clamp(requested.rife_multiplier, 2, osr_session ? 4 : 6);
+    } else {
+        requested.rife_multiplier = std::clamp(requested.rife_multiplier, 2, 4);
     }
     if(requested.ofr) requested.rife_multiplier=2;
     if(!state.independent_pacing || state.afw_only || state.luke_afw_enabled ||
         session_afr_osr_active(state) || requested.ofr || requested.rife_model>=0) {
         requested.auto_multiplier=false;
     } else if(requested.auto_multiplier) {
-        requested.auto_max_multiplier = requested.frame_generation == 1 ? 2 : std::clamp(requested.auto_max_multiplier, 2, 4);
+        const int max_auto = requested.frame_generation == 1 ? 2
+            : (requested.frame_generation == 0 && !osr_session) ? 6 : 4;
+        requested.auto_max_multiplier = std::clamp(requested.auto_max_multiplier, 2, max_auto);
         if(requested.frame_generation == 1) requested.auto_allow_1x = true;
         requested.rife_multiplier = requested.auto_max_multiplier;
     }
@@ -2215,13 +2222,26 @@ unsigned rife_benchmark_max_multiplier(const SessionState& state) noexcept {
         !state.d3d11_bridge && !state.vulkan_bridge)return 4;
     return 2;
 }
+[[nodiscard]] bool optical_high_multiplier_eligible(const SessionState& state) noexcept {
+    return state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
+        state.nvidia_options.rife_model < 0 &&
+        !state.djules_route &&
+        !state.nvidia_options.ofr &&
+        !state.afw_only &&
+        !state.luke_afw_enabled &&
+        !session_afr_osr_active(state);
+}
+[[nodiscard]] unsigned max_session_frame_multiplier(const SessionState& state) noexcept {
+    return optical_high_multiplier_eligible(state) ? 6U : 4U;
+}
 unsigned rife_frames(const SessionState& state) noexcept {
     if (!ordered_multiframe(state) || !rife_multiframe_capable(state)) return 2U;
-    unsigned factor = static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier, 2, 4));
+    const int max_factor = static_cast<int>(max_session_frame_multiplier(state));
+    unsigned factor = static_cast<unsigned>(std::clamp(state.nvidia_options.rife_multiplier, 2, max_factor));
     if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss) {
-        const unsigned max_factor = state.native_dlss_generated_frames
+        const unsigned max_dlss = state.native_dlss_generated_frames
             ? std::min(state.native_dlss_generated_frames + 1U, 4U) : 2U;
-        factor = std::min(factor, max_factor);
+        factor = std::min(factor, max_dlss);
     }
     return factor;
 }
@@ -2395,8 +2415,9 @@ unsigned native_frame_multiplier(const SessionState& state) noexcept {
 }
 [[nodiscard]] unsigned auto_multiplier_ceiling(const SessionState& state) noexcept {
     const unsigned capacity = native_frame_multiplier(state);
-    unsigned cap = state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3
-        ? 2U : std::clamp(static_cast<unsigned>(state.auto_max_multiplier_requested), 2U, 4U);
+    const unsigned route_max = state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::fsr3
+        ? 2U : max_session_frame_multiplier(state);
+    unsigned cap = std::clamp(static_cast<unsigned>(state.auto_max_multiplier_requested), 2U, route_max);
     if (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::native_dlss &&
         state.native_dlss_generated_frames > 0) {
         cap = std::min(cap, std::clamp(state.native_dlss_generated_frames + 1U, 2U, 4U));
@@ -2419,7 +2440,7 @@ void configure_auto_multiplier(SessionState& state) noexcept {
         if (active) current = state.auto_multiplier.current();
     }
     state.auto_multiplier_active.store(active, std::memory_order_release);
-    state.auto_multiplier_current.store(std::clamp(current, 1U, 4U), std::memory_order_release);
+    state.auto_multiplier_current.store(std::clamp(current, 1U, 6U), std::memory_order_release);
     state.auto_last_synth_packed.store(0, std::memory_order_relaxed);
     state.auto_last_diag_ns = 0;
     if (!active) {
@@ -2428,7 +2449,7 @@ void configure_auto_multiplier(SessionState& state) noexcept {
 }
 [[nodiscard]] unsigned active_frame_multiplier(const SessionState& state) noexcept {
     if (state.auto_multiplier_active.load(std::memory_order_acquire))
-        return std::clamp(state.auto_multiplier_current.load(std::memory_order_acquire), 1U, 4U);
+        return std::clamp(state.auto_multiplier_current.load(std::memory_order_acquire), 1U, 6U);
     return native_frame_multiplier(state);
 }
 void observe_auto_multiplier(SessionState& state) noexcept {
@@ -2498,7 +2519,7 @@ void observe_auto_multiplier(SessionState& state) noexcept {
         min_m_diag = state.auto_multiplier.min_multiplier();
         max_m_diag = state.auto_multiplier.max_multiplier();
     }
-    state.auto_multiplier_current.store(std::clamp(decision.multiplier, 1U, 4U), std::memory_order_release);
+    state.auto_multiplier_current.store(std::clamp(decision.multiplier, 1U, 6U), std::memory_order_release);
     if (decision.changed) {
         state.auto_last_synth_packed.store(0, std::memory_order_relaxed);
         const auto app_us = static_cast<std::uint64_t>(std::max(0.F, decision.p90_app_ms * 1000.F));
@@ -2561,7 +2582,7 @@ bool independent_stereo_recovery(const SessionState& state) noexcept {
         !state.vulkan_bridge && !state.djules_route &&
         !state.luke_afw_enabled && !state.nvidia_options.ofr && state.nvidia_options.rife_model<0 &&
         state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
-        native_frame_multiplier(state)>=2 && native_frame_multiplier(state)<=4;
+        native_frame_multiplier(state)>=2 && native_frame_multiplier(state)<=6;
 }
 [[nodiscard]] bool djules_triple_director(const SessionState& state) noexcept {
     return state.three_slot_director && djules_triple_active(state);
@@ -2810,6 +2831,8 @@ struct PrivateSwapchainState {
 // while the application produces independently of the OpenXR consumer.
 constexpr std::size_t kCurrentSlotCount = 2;
 constexpr std::size_t kSyntheticSlotCount = 2;
+constexpr std::size_t kMaxSyntheticOutputs = 5;
+constexpr std::size_t kMaxSyntheticRings = 2 * kMaxSyntheticOutputs;
 constexpr std::size_t kAfwScratchSlot = kCurrentSlotCount;
 
 struct CompositionCopy12 {
@@ -2842,7 +2865,7 @@ struct FrameGenerationSwapchainState {
     // Independent synthetic banks retain a complete batch per admitted source.
     std::uint32_t synthetic_batch_width{1};
     std::array<std::shared_ptr<DjulesOutputStaging>,2> current_staging;
-    std::array<std::shared_ptr<DjulesOutputStaging>,6> synthetic_staging;
+    std::array<std::shared_ptr<DjulesOutputStaging>,kMaxSyntheticRings> synthetic_staging;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> current_runtime_images, synthetic_runtime_images;
     Microsoft::WRL::ComPtr<ID3D12Fence> handover_fence;
     std::array<CompositionCopy12,8> handover_copies;
@@ -2854,9 +2877,9 @@ struct FrameGenerationSwapchainState {
     // slot s image i is s * current_images_per_slot + i.
     std::uint32_t current_images_per_slot{};
     std::size_t current_slot{};
-    std::array<PrivateSwapchainState, 6> synthetic{};
+    std::array<PrivateSwapchainState, kMaxSyntheticRings> synthetic{};
     bool direct_extra_outputs{};
-    std::array<std::shared_ptr<DirectSyntheticLease>,6> direct_synthetic_leases;
+    std::array<std::shared_ptr<DirectSyntheticLease>,kMaxSyntheticRings> direct_synthetic_leases;
     void reset_direct_extra_outputs(bool enabled) {
         decltype(direct_synthetic_leases) leases{};
         if (enabled) {
@@ -2866,7 +2889,7 @@ struct FrameGenerationSwapchainState {
         direct_extra_outputs = enabled;
     }
     std::array<std::atomic_bool,kCurrentSlotCount+1> current_publication_busy{};
-    std::array<std::atomic_bool,6> synthetic_publication_busy{};
+    std::array<std::atomic_bool,kMaxSyntheticRings> synthetic_publication_busy{};
     std::uint32_t synthetic_images_per_slot{};
     std::size_t synthetic_slot{};
     std::shared_ptr<xrfg::D3D12FrameSynthesizer> synthesizer;
@@ -4776,7 +4799,7 @@ void destroy_frame_generation_swapchains(
             return;
         }
         std::array<PrivateSwapchainState*,
-                   kCurrentSlotCount + 1 + 6> owned{};
+                   kCurrentSlotCount + 1 + kMaxSyntheticRings> owned{};
         for (std::size_t slot = 0; slot < generation->synthetic.size(); ++slot) {
             owned[slot] = &generation->synthetic[slot];
         }
@@ -4947,7 +4970,7 @@ struct CreatedPrivateSwapchain {
 }
 
 struct CreatedCurrentRing {
-    std::array<CreatedPrivateSwapchain, 6> slots{};
+    std::array<CreatedPrivateSwapchain, kMaxSyntheticRings> slots{};
     // Every slot's destination images end to end, in slot order, which is the
     // flat addressing both the synthesizer and the D3D11 interop expect.
     std::vector<ID3D12Resource*> d3d12_resources;
@@ -7974,7 +7997,7 @@ XrResult layer_create_session_impl(
     state->nvidia_options.rife_multiplier=initial_control.desired.rife_multiplier;
     state->auto_multiplier_requested=initial_control.desired.auto_multiplier;
     state->auto_allow_1x_requested=initial_control.desired.auto_allow_1x;
-    state->auto_max_multiplier_requested=std::clamp(initial_control.desired.auto_max_multiplier,2,4);
+    state->auto_max_multiplier_requested=std::clamp(initial_control.desired.auto_max_multiplier,2,6);
     state->nvidia_options.retain_native_outputs=state->auto_multiplier_requested;
     state->menu_enabled = initial_control.desired.enabled;
     state->frame_generation_mode = static_cast<xrfg::D3D12FrameGenerationMode>(initial_control.desired.frame_generation);
@@ -8910,7 +8933,7 @@ void pace_independent_source_appointment(SessionState& state,
     const bool recover_aer = ofr_enabled &&
         state.ofr_delivery.load(std::memory_order_relaxed) != 0;
     if (menu_enabled && (!ofr_enabled || recover_aer) &&
-        divisor >= 1 && divisor <= 4 && temporal_generation_requested()) {
+        divisor >= 1 && divisor <= 6 && temporal_generation_requested()) {
         const auto observed = xrfg::interface_clock_ns();
         std::int64_t prev_cushion{}, step{}, cushion{};
         {
@@ -11723,7 +11746,7 @@ struct SynthesisJob {
     xrfg::D3D12PresentationTransform presentation_transform{};
     ProjectionSnapshot snapshot;
     std::optional<ProjectionSnapshot> aer_previous;
-    std::optional<ProjectionSnapshot> synthetic_camera, extra_camera, third_camera;
+    std::optional<ProjectionSnapshot> synthetic_camera, extra_camera, third_camera, fourth_camera, fifth_camera;
     std::vector<ProjectionResourceMapping> mappings;
     std::shared_ptr<GeneratedFrameEndInfo> metadata;
     std::shared_ptr<ThreeSlotFrame> current;
@@ -11732,12 +11755,12 @@ struct SynthesisJob {
     bool stereo_recovery{};
     bool recovery_source_queued{},recovery_source_overlap_only{};
     bool pair{};
-    bool triple{},quad{};
+    bool triple{},quad{},quint{},sext{};
     unsigned effective_multiplier{2};
     bool auto_synth_uncontended{};
     std::int64_t auto_synth_submitted_ns{};
     bool deferred_real{}; // native optical compute precedes output-slot admission
-    float fraction{0.5F},extra_fraction{2.0F/3.0F},third_fraction{.75F};
+    float fraction{0.5F},extra_fraction{2.0F/3.0F},third_fraction{.75F},fourth_fraction{.80F},fifth_fraction{5.0F/6.0F};
 };
 
 bool independent_source_backlogged(const SynthesisJob& job,std::chrono::steady_clock::time_point started,
@@ -15576,14 +15599,14 @@ HRESULT acquire_optical_tail_image(const std::shared_ptr<SessionState>& owner,
 struct PreparedGeneration {
     std::shared_ptr<QueuedOpticalTail> optical_tail;
     std::shared_ptr<FrameGenerationSwapchainState> staging_generation;
-    std::shared_ptr<void> independent_current_lease, independent_synthetic_lease, independent_extra_lease, independent_third_lease;
-    std::shared_ptr<DirectSyntheticLease> direct_synthetic_lease, direct_extra_lease, direct_third_lease;
+    std::shared_ptr<void> independent_current_lease, independent_synthetic_lease, independent_extra_lease, independent_third_lease, independent_fourth_lease, independent_fifth_lease;
+    std::shared_ptr<DirectSyntheticLease> direct_synthetic_lease, direct_extra_lease, direct_third_lease, direct_fourth_lease, direct_fifth_lease;
     xrfg::D3D12FrameSynthesisTicket staging_ticket{};
     Microsoft::WRL::ComPtr<ID3D12Fence> reference_fence;
     std::uint64_t reference_synthetic_value{}, reference_current_value{};
     bool reference_requires_application_release{};
     xrfg::D3D12SynthesisInputs reference_inputs;
-    std::shared_ptr<DirectOutputPublication> direct_current_publication, direct_synthetic_publication, direct_extra_publication, direct_third_publication;
+    std::shared_ptr<DirectOutputPublication> direct_current_publication, direct_synthetic_publication, direct_extra_publication, direct_third_publication, direct_fourth_publication, direct_fifth_publication;
     std::shared_ptr<xrfg::D3D12NativeFrameResult> native_result;
     PreparedGenerationKind kind{PreparedGenerationKind::none};
     GenerationPrepareReason reason{GenerationPrepareReason::exception};
@@ -15591,20 +15614,20 @@ struct PreparedGeneration {
     XrResult failure_xr_result{XR_SUCCESS};
     XrSwapchain current_handle{XR_NULL_HANDLE};
     XrSwapchain synthetic_handle{XR_NULL_HANDLE};
-    XrSwapchain extra_handle{XR_NULL_HANDLE},third_handle{XR_NULL_HANDLE};
+    XrSwapchain extra_handle{XR_NULL_HANDLE},third_handle{XR_NULL_HANDLE},fourth_handle{XR_NULL_HANDLE},fifth_handle{XR_NULL_HANDLE};
     // The synthesizer holding this pair's deferred current copy, so the
     // presenter can submit it once the synthetic frame has gone.
     std::shared_ptr<xrfg::D3D12FrameSynthesizer> synthesizer;
     bool anchor_is_current{};
     std::shared_ptr<FrameGenerationSwapchainState> worker_generation;
     bool late_luke_publication{};
-    xrfg::D3D11PublicationReceipt worker_publication, worker_extra_publication, worker_third_publication;
+    xrfg::D3D11PublicationReceipt worker_publication, worker_extra_publication, worker_third_publication, worker_fourth_publication, worker_fifth_publication;
     Microsoft::WRL::ComPtr<ID3D12Fence> worker_fence;
     std::uint64_t worker_fence_value{},worker_synthetic_fence_value{};
     bool aer_streamed{},synthetic_released{},deferred_synthetic_reuse{};
     std::uint32_t current_destination{};
     std::uint32_t synthetic_destination{};
-    std::uint32_t extra_destination{UINT32_MAX},third_destination{UINT32_MAX};
+    std::uint32_t extra_destination{UINT32_MAX},third_destination{UINT32_MAX},fourth_destination{UINT32_MAX},fifth_destination{UINT32_MAX};
     std::size_t current_slot{};
     std::size_t synthetic_slot{};
     bool synthetics_in_target_camera{};
@@ -15655,17 +15678,22 @@ struct PreparedProjectionFrame {
 
 void attach_djules_outputs(PreparedProjectionFrame& prepared,
     GeneratedFrameEndInfo& real, GeneratedFrameEndInfo* synthetic=nullptr,
-    GeneratedFrameEndInfo* extra=nullptr, GeneratedFrameEndInfo* third=nullptr) {
+    GeneratedFrameEndInfo* extra=nullptr, GeneratedFrameEndInfo* third=nullptr,
+    GeneratedFrameEndInfo* fourth=nullptr, GeneratedFrameEndInfo* fifth=nullptr) {
     for(auto& resource:prepared.resources) {
         auto& output=resource.generation;
         auto* panel_synthetic=resource.panel&&output.kind!=PreparedGenerationKind::pair?nullptr:synthetic;
         auto* panel_extra=resource.panel&&(output.kind!=PreparedGenerationKind::pair||!output.extra_handle)?nullptr:extra;
         auto* panel_third=resource.panel&&(output.kind!=PreparedGenerationKind::pair||!output.third_handle)?nullptr:third;
+        auto* panel_fourth=resource.panel&&(output.kind!=PreparedGenerationKind::pair||!output.fourth_handle)?nullptr:fourth;
+        auto* panel_fifth=resource.panel&&(output.kind!=PreparedGenerationKind::pair||!output.fifth_handle)?nullptr:fifth;
         if(output.native_result) {
             real.native_results.push_back(output.native_result);
             if(panel_synthetic) panel_synthetic->native_results.push_back(output.native_result);
             if(panel_extra) { panel_extra->native_results.push_back(output.native_result); panel_extra->native_output=1; }
             if(panel_third){panel_third->native_results.push_back(output.native_result);panel_third->native_output=2;}
+            if(panel_fourth){panel_fourth->native_results.push_back(output.native_result);panel_fourth->native_output=3;}
+            if(panel_fifth){panel_fifth->native_results.push_back(output.native_result);panel_fifth->native_output=4;}
         }
         if (output.reference_fence) {
             real.reference_readiness.push_back({output.reference_fence, output.reference_current_value, output.reference_requires_application_release,output.reference_inputs});
@@ -15673,15 +15701,23 @@ void attach_djules_outputs(PreparedProjectionFrame& prepared,
             if (panel_extra) panel_extra->reference_readiness.push_back({output.reference_fence, output.reference_synthetic_value, output.reference_requires_application_release,output.reference_inputs});
         }
         if(panel_third && output.reference_fence)panel_third->reference_readiness.push_back({output.reference_fence,output.reference_synthetic_value,output.reference_requires_application_release,output.reference_inputs});
+        if(panel_fourth && output.reference_fence)panel_fourth->reference_readiness.push_back({output.reference_fence,output.reference_synthetic_value,output.reference_requires_application_release,output.reference_inputs});
+        if(panel_fifth && output.reference_fence)panel_fifth->reference_readiness.push_back({output.reference_fence,output.reference_synthetic_value,output.reference_requires_application_release,output.reference_inputs});
         if(panel_third && output.direct_third_lease)panel_third->direct_synthetic_leases.push_back(output.direct_third_lease);
+        if(panel_fourth && output.direct_fourth_lease)panel_fourth->direct_synthetic_leases.push_back(output.direct_fourth_lease);
+        if(panel_fifth && output.direct_fifth_lease)panel_fifth->direct_synthetic_leases.push_back(output.direct_fifth_lease);
         if(output.independent_current_lease)real.independent_output_leases.push_back(output.independent_current_lease);
         if(panel_synthetic && output.independent_synthetic_lease)panel_synthetic->independent_output_leases.push_back(output.independent_synthetic_lease);
         if(panel_extra && output.independent_extra_lease)panel_extra->independent_output_leases.push_back(output.independent_extra_lease);
         if(panel_third && output.independent_third_lease)panel_third->independent_output_leases.push_back(output.independent_third_lease);
+        if(panel_fourth && output.independent_fourth_lease)panel_fourth->independent_output_leases.push_back(output.independent_fourth_lease);
+        if(panel_fifth && output.independent_fifth_lease)panel_fifth->independent_output_leases.push_back(output.independent_fifth_lease);
         if(output.direct_current_publication) real.direct_publications.push_back(output.direct_current_publication);
         if(panel_synthetic && output.direct_synthetic_publication) panel_synthetic->direct_publications.push_back(output.direct_synthetic_publication);
         if(panel_extra && output.direct_extra_publication) panel_extra->direct_publications.push_back(output.direct_extra_publication);
         if(panel_third && output.direct_third_publication) panel_third->direct_publications.push_back(output.direct_third_publication);
+        if(panel_fourth && output.direct_fourth_publication) panel_fourth->direct_publications.push_back(output.direct_fourth_publication);
+        if(panel_fifth && output.direct_fifth_publication) panel_fifth->direct_publications.push_back(output.direct_fifth_publication);
         if(panel_synthetic && output.direct_synthetic_lease)
             panel_synthetic->direct_synthetic_leases.push_back(output.direct_synthetic_lease);
         if(panel_extra && output.direct_extra_lease)
@@ -15846,7 +15882,9 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     std::span<const xrfg::D3D12ReprojectionView> extra_views = {},
     float third_fraction=.75F, std::span<const xrfg::D3D12ReprojectionView> third_views={},
     const PanelInput* panel_input=nullptr,unsigned aer_fresh_mask=3,bool real_copy=false,
-    bool direct_aer_4x=false,unsigned requested_multiplier=0) noexcept {
+    bool direct_aer_4x=false,unsigned requested_multiplier=0,
+    float fourth_fraction=.80F, std::span<const xrfg::D3D12ReprojectionView> fourth_views={},
+    float fifth_fraction=5.0F/6.0F, std::span<const xrfg::D3D12ReprojectionView> fifth_views={}) noexcept {
     PreparedGeneration output{};
     try {
         // AFW's frozen source is transport, never a temporal OFXR prime.
@@ -15972,7 +16010,13 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         const bool aer_direct_quad = direct_aer_4x && generation->direct_extra_outputs &&
             generation->synthetic_runtime_rings >= 6;
         const unsigned active_mult = requested_multiplier ? requested_multiplier : native_frame_multiplier(*state->session);
-        const bool request_third=request_pair && ((requested_multiplier ? requested_multiplier>=4U : rife_frames(*state->session)==4U) || aer_direct_quad);
+        const bool request_fifth=request_pair && !aer_direct_quad &&
+            (requested_multiplier ? requested_multiplier>=6U : rife_frames(*state->session)>=6U) &&
+            generation->direct_extra_outputs && generation->synthetic_runtime_rings>=5;
+        const bool request_fourth=request_pair && !aer_direct_quad &&
+            (requested_multiplier ? requested_multiplier>=5U : rife_frames(*state->session)>=5U) &&
+            generation->direct_extra_outputs && generation->synthetic_runtime_rings>=4;
+        const bool request_third=request_pair && ((requested_multiplier ? requested_multiplier>=4U : rife_frames(*state->session)>=4U) || aer_direct_quad);
         const bool request_extra=request_pair && (((requested_multiplier ? requested_multiplier>=3U : djules_triple_active(*state->session)) &&
             (generation->staged_outputs || generation->direct_extra_outputs)) || aer_direct_quad);
         // A private SteamVR route handoff joins the old presenter before inline
@@ -15986,8 +16030,11 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                  !(native_runtime_multiframe(*state->session) ||
                    (state->session->private_runtime && comparison_delivery_runtime(*state->session))));
         };
-        auto& extra_image = generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot + (generation->synthetic_batch_width==1 && generation->synthetic_runtime_rings==4 ? 2 : 1)) % generation->synthetic_runtime_rings];
+        const std::size_t extra_offset = (generation->staged_outputs && generation->synthetic_batch_width==1 && generation->synthetic_runtime_rings==4) ? 2 : 1;
+        auto& extra_image = generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot + extra_offset) % generation->synthetic_runtime_rings];
         auto& third_image=generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot+2)%generation->synthetic_runtime_rings];
+        auto& fourth_image=generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot+3)%generation->synthetic_runtime_rings];
+        auto& fifth_image=generation->synthetic[generation->pooled_native_outputs ? 0 : (synthetic_slot+4)%generation->synthetic_runtime_rings];
         const bool defer_extra_acquire=request_extra && worker_submission && (!panel_input || panel_input->projection) &&
             independent_stereo_recovery(*state->session) &&
             active_mult==3U && state->session->nvidia_options.hybrid &&
@@ -15998,20 +16045,26 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
 
         output.deferred_synthetic_reuse=defer_extra_acquire;
         if(request_extra && !generation->staged_outputs) {
-            const auto lease_base=(defer_extra_acquire || generation->synthetic_batch_width>1)?synthetic_runtime_slot:0;
+            const auto slot_at=[&](std::size_t offset) noexcept {
+                return (synthetic_runtime_slot + offset) % generation->synthetic_runtime_rings;
+            };
             std::unique_lock lock(state->session->presenter_mutex);
             state->session->presenter_condition.wait(lock,[&] {
-                return (generation->direct_synthetic_leases[lease_base].use_count()==1 &&
-                    (defer_extra_acquire || generation->direct_synthetic_leases[lease_base+1].use_count()==1) &&
-                    (!request_third || generation->direct_synthetic_leases[lease_base+2].use_count()==1)) ||
+                return (generation->direct_synthetic_leases[slot_at(0)].use_count()==1 &&
+                    (defer_extra_acquire || generation->direct_synthetic_leases[slot_at(1)].use_count()==1) &&
+                    (!request_third || generation->direct_synthetic_leases[slot_at(2)].use_count()==1) &&
+                    (!request_fourth || generation->direct_synthetic_leases[slot_at(3)].use_count()==1) &&
+                    (!request_fifth || generation->direct_synthetic_leases[slot_at(4)].use_count()==1)) ||
                     publication_stopping() || XR_FAILED(state->session->presenter_failure);
             });
             if(publication_stopping() || XR_FAILED(state->session->presenter_failure)) {
                 output.reason=GenerationPrepareReason::synthesis_busy;return output;
             }
-            output.direct_synthetic_lease=generation->direct_synthetic_leases[synthetic_runtime_slot];
-            if(!defer_extra_acquire)output.direct_extra_lease=generation->direct_synthetic_leases[(synthetic_runtime_slot+1)%generation->synthetic_runtime_rings];
-            if(request_third)output.direct_third_lease=generation->direct_synthetic_leases[(synthetic_runtime_slot+2)%generation->synthetic_runtime_rings];
+            output.direct_synthetic_lease=generation->direct_synthetic_leases[slot_at(0)];
+            if(!defer_extra_acquire)output.direct_extra_lease=generation->direct_synthetic_leases[slot_at(1)];
+            if(request_third)output.direct_third_lease=generation->direct_synthetic_leases[slot_at(2)];
+            if(request_fourth)output.direct_fourth_lease=generation->direct_synthetic_leases[slot_at(3)];
+            if(request_fifth)output.direct_fifth_lease=generation->direct_synthetic_leases[slot_at(4)];
         }
         if(worker_submission && state->session->independent_pacing) {
             // Descriptor/GPU ownership, never a per-submission completion join.
@@ -16021,14 +16074,20 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             auto& synthetic_busy=generation->synthetic_publication_busy[synthetic_runtime_slot];
             const auto extra_slot=(synthetic_runtime_slot+1)%generation->synthetic_runtime_rings;
             const auto third_slot=(synthetic_runtime_slot+2)%generation->synthetic_runtime_rings;
+            const auto fourth_slot=(synthetic_runtime_slot+3)%generation->synthetic_runtime_rings;
+            const auto fifth_slot=(synthetic_runtime_slot+4)%generation->synthetic_runtime_rings;
             auto& extra_busy=generation->synthetic_publication_busy[extra_slot];
             auto& third_busy=generation->synthetic_publication_busy[third_slot];
+            auto& fourth_busy=generation->synthetic_publication_busy[fourth_slot];
+            auto& fifth_busy=generation->synthetic_publication_busy[fifth_slot];
             const bool need_extra_busy=request_extra && !defer_extra_acquire;
             state->session->presenter_condition.wait(lock,[&]{return
                 (!current_busy.load(std::memory_order_acquire) &&
                  (!request_pair || !synthetic_busy.load(std::memory_order_acquire)) &&
                  (!need_extra_busy || !extra_busy.load(std::memory_order_acquire)) &&
-                 (!request_third || !third_busy.load(std::memory_order_acquire))) ||
+                 (!request_third || !third_busy.load(std::memory_order_acquire)) &&
+                 (!request_fourth || !fourth_busy.load(std::memory_order_acquire)) &&
+                 (!request_fifth || !fifth_busy.load(std::memory_order_acquire))) ||
                 publication_stopping() || XR_FAILED(state->session->presenter_failure);});
             if(publication_stopping() || XR_FAILED(state->session->presenter_failure)) {
                 output.reason=GenerationPrepareReason::synthesis_busy;return output;
@@ -16045,6 +16104,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             if(request_pair)output.independent_synthetic_lease=retain(synthetic_busy);
             if(need_extra_busy)output.independent_extra_lease=retain(extra_busy);
             if(request_third)output.independent_third_lease=retain(third_busy);
+            if(request_fourth)output.independent_fourth_lease=retain(fourth_busy);
+            if(request_fifth)output.independent_fifth_lease=retain(fifth_busy);
         }
         if (generation->staged_outputs) {
             std::unique_lock lock(state->session->presenter_mutex);
@@ -16079,7 +16140,9 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 return (!current_busy.load(std::memory_order_acquire) &&
                     (!request_pair || !synthetic_busy.load(std::memory_order_acquire)) &&
                     (!request_extra || !generation->synthetic_publication_busy[(synthetic_runtime_slot+1)%generation->synthetic_runtime_rings].load(std::memory_order_acquire)) &&
-                    (!request_third || !generation->synthetic_publication_busy[(synthetic_runtime_slot+2)%generation->synthetic_runtime_rings].load(std::memory_order_acquire))) ||
+                    (!request_third || !generation->synthetic_publication_busy[(synthetic_runtime_slot+2)%generation->synthetic_runtime_rings].load(std::memory_order_acquire)) &&
+                    (!request_fourth || !generation->synthetic_publication_busy[(synthetic_runtime_slot+3)%generation->synthetic_runtime_rings].load(std::memory_order_acquire)) &&
+                    (!request_fifth || !generation->synthetic_publication_busy[(synthetic_runtime_slot+4)%generation->synthetic_runtime_rings].load(std::memory_order_acquire))) ||
                     publication_stopping() || XR_FAILED(state->session->presenter_failure);
             });
             if(publication_stopping() || XR_FAILED(state->session->presenter_failure)) {
@@ -16102,6 +16165,12 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             if(request_third)output.direct_third_publication=claim(third_image,
                 generation->synthetic_publication_busy[(synthetic_runtime_slot+2)%generation->synthetic_runtime_rings],true,
                 (synthetic_runtime_slot+2)%generation->synthetic_runtime_rings);
+            if(request_fourth)output.direct_fourth_publication=claim(fourth_image,
+                generation->synthetic_publication_busy[(synthetic_runtime_slot+3)%generation->synthetic_runtime_rings],true,
+                (synthetic_runtime_slot+3)%generation->synthetic_runtime_rings);
+            if(request_fifth)output.direct_fifth_publication=claim(fifth_image,
+                generation->synthetic_publication_busy[(synthetic_runtime_slot+4)%generation->synthetic_runtime_rings],true,
+                (synthetic_runtime_slot+4)%generation->synthetic_runtime_rings);
         }
         if(generation->pooled_native_outputs) {
             // The same work-slot leases still bound CPU ownership. Join only
@@ -16109,7 +16178,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             auto* queue=state->session->d3d12_synthesis_queue ? state->session->d3d12_synthesis_queue.Get()
                 : state->session->d3d12_queue.Get();
             for(const auto& publication:{output.direct_current_publication,output.direct_synthetic_publication,
-                    output.direct_extra_publication,output.direct_third_publication}) {
+                    output.direct_extra_publication,output.direct_third_publication,
+                    output.direct_fourth_publication,output.direct_fifth_publication}) {
                 if(publication && FAILED(queue->Wait(generation->handover_fence.Get(),
                         publication->staging->last_handover_copy.load(std::memory_order_acquire)))) {
                     output.reason=GenerationPrepareReason::synthesis_failed;return output;
@@ -16165,6 +16235,21 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             release_private_image(state->session.get(),state->session->dispatch,current_image);
             output.reason=GenerationPrepareReason::synthetic_private_acquire_failed;return output;
         }
+        if(request_fourth && !generation->pooled_native_outputs && !acquire_and_wait_private_image(state->session.get(),state->session->dispatch,fourth_image,&output.failure_xr_result)){
+            release_private_image(state->session.get(),state->session->dispatch,third_image);
+            release_private_image(state->session.get(),state->session->dispatch,extra_image);
+            release_private_image(state->session.get(),state->session->dispatch,synthetic_image);
+            release_private_image(state->session.get(),state->session->dispatch,current_image);
+            output.reason=GenerationPrepareReason::synthetic_private_acquire_failed;return output;
+        }
+        if(request_fifth && !generation->pooled_native_outputs && !acquire_and_wait_private_image(state->session.get(),state->session->dispatch,fifth_image,&output.failure_xr_result)){
+            release_private_image(state->session.get(),state->session->dispatch,fourth_image);
+            release_private_image(state->session.get(),state->session->dispatch,third_image);
+            release_private_image(state->session.get(),state->session->dispatch,extra_image);
+            release_private_image(state->session.get(),state->session->dispatch,synthetic_image);
+            release_private_image(state->session.get(),state->session->dispatch,current_image);
+            output.reason=GenerationPrepareReason::synthetic_private_acquire_failed;return output;
+        }
         // Private acquire already retires the exact image's endpoint readers.
         // Source history supplies its own producer fence. Joining the entire
         // native binding queue here imports unrelated compositor backlog into
@@ -16184,7 +16269,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             !state->session->vulkan_bridge &&
             !generation->d3d11_interop && !generation->panel_queue && endpoint &&
             endpoint->owns(current_image.handle) && (!request_pair || endpoint->owns(synthetic_image.handle)) &&
-            (!request_extra || endpoint->owns(extra_image.handle)) && (!request_third || endpoint->owns(third_image.handle));
+            (!request_extra || endpoint->owns(extra_image.handle)) && (!request_third || endpoint->owns(third_image.handle)) &&
+            (!request_fourth || endpoint->owns(fourth_image.handle)) && (!request_fifth || endpoint->owns(fifth_image.handle));
         const bool acquire_fix=xrfg::embedded::snapshot().desired.independent_acquire_fix;
         const bool private_acquire_complete=private_acquire_eligible && acquire_fix;
         if(state->session->independent_pacing && xrfg::bridge_flight_logger().enabled())
@@ -16309,8 +16395,13 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                                           request_extra ? std::optional<xrfg::D3D12ExtraSynthetic>{
                                               xrfg::D3D12ExtraSynthetic{generation->staged_outputs ? synthetic_destination_index+1 :
                                                   static_cast<std::uint32_t>((synthetic_runtime_slot+1)%generation->synthetic_runtime_rings) * generation->synthetic_images_per_slot + (generation->pooled_native_outputs?0:extra_image.acquired_index),
-                                                  extra_fraction, extra_views,request_third?static_cast<UINT>((synthetic_runtime_slot+2)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:third_image.acquired_index):UINT32_MAX,
-                                                  third_fraction,third_views}} : std::nullopt,
+                                                  extra_fraction, extra_views,
+                                                  request_third?static_cast<UINT>((synthetic_runtime_slot+2)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:third_image.acquired_index):UINT32_MAX,
+                                                  third_fraction,third_views,
+                                                  request_fourth?static_cast<UINT>((synthetic_runtime_slot+3)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:fourth_image.acquired_index):UINT32_MAX,
+                                                  fourth_fraction,fourth_views,
+                                                  request_fifth?static_cast<UINT>((synthetic_runtime_slot+4)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:fifth_image.acquired_index):UINT32_MAX,
+                                                  fifth_fraction,fifth_views}} : std::nullopt,
                                           !synthetic_views.empty(), aer_fresh_mask,
                                           worker_submission && state->session->independent_pacing &&
                                               state->session->nvidia_options.ofr &&
@@ -16467,7 +16558,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         // Bind every publication to this exact GPU transaction before the
         // worker return. Only the presenter releases the image named by its End.
         for(const auto& publication:{output.direct_current_publication,output.direct_synthetic_publication,
-                output.direct_extra_publication,output.direct_third_publication})
+                output.direct_extra_publication,output.direct_third_publication,
+                output.direct_fourth_publication,output.direct_fifth_publication})
             if(publication)publication->ticket=ticket;
         if (SUCCEEDED(submit_result)) {
             // The unchanged peer is a real endpoint, not a provider refusal.
@@ -16515,12 +16607,16 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             output.synthetic_destination = synthetic_destination_index;
             if(request_extra)output.extra_destination=static_cast<std::uint32_t>((synthetic_runtime_slot+1)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:extra_image.acquired_index);
             if(request_third)output.third_destination=static_cast<std::uint32_t>((synthetic_runtime_slot+2)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:third_image.acquired_index);
+            if(request_fourth)output.fourth_destination=static_cast<std::uint32_t>((synthetic_runtime_slot+3)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:fourth_image.acquired_index);
+            if(request_fifth)output.fifth_destination=static_cast<std::uint32_t>((synthetic_runtime_slot+4)%generation->synthetic_runtime_rings)*generation->synthetic_images_per_slot+(generation->pooled_native_outputs?0:fifth_image.acquired_index);
             output.current_slot = current_slot;
             output.synthetic_slot = synthetic_slot;
             output.current_handle = current_image.handle;
             output.synthetic_handle = synthetic_image.handle;
             output.extra_handle = request_extra ? extra_image.handle : XR_NULL_HANDLE;
             output.third_handle=request_third?third_image.handle:XR_NULL_HANDLE;
+            output.fourth_handle=request_fourth?fourth_image.handle:XR_NULL_HANDLE;
+            output.fifth_handle=request_fifth?fifth_image.handle:XR_NULL_HANDLE;
             output.synthesizer = synthesizer;
             output.anchor_is_current = !real_copy;
             output.kind = request_pair ? PreparedGenerationKind::pair
@@ -16541,6 +16637,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 state->session->dispatch,
                 synthetic_image);
         }
+        if(request_fifth)synthetic_released=release_private_image(state->session.get(),state->session->dispatch,fifth_image)&&synthetic_released;
+        if(request_fourth)synthetic_released=release_private_image(state->session.get(),state->session->dispatch,fourth_image)&&synthetic_released;
         if(request_third)synthetic_released=release_private_image(state->session.get(),state->session->dispatch,third_image)&&synthetic_released;
         if (request_extra && !generation->staged_outputs)
             synthetic_released = release_private_image(state->session.get(), state->session->dispatch, extra_image) && synthetic_released;
@@ -16571,6 +16669,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         output.synthetic_handle = synthetic_image.handle;
         output.extra_handle = request_extra ? extra_image.handle : XR_NULL_HANDLE;
         output.third_handle = request_third ? third_image.handle : XR_NULL_HANDLE;
+        output.fourth_handle = request_fourth ? fourth_image.handle : XR_NULL_HANDLE;
+        output.fifth_handle = request_fifth ? fifth_image.handle : XR_NULL_HANDLE;
         output.publication_deferred = defer_d3d11_publication;
         output.current_destination_index = current_destination_index;
         if (current_released && synthetic_released) {
@@ -16657,7 +16757,9 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     const ProjectionSnapshot* extra_camera = nullptr,
     float third_fraction=.75F,const ProjectionSnapshot* third_camera=nullptr,
     std::span<const std::shared_ptr<PanelInput>> frozen_sources={},bool real_copy=false,
-    bool direct_aer_4x=false,unsigned requested_multiplier=0) noexcept {
+    bool direct_aer_4x=false,unsigned requested_multiplier=0,
+    float fourth_fraction=.80F,const ProjectionSnapshot* fourth_camera=nullptr,
+    float fifth_fraction=5.0F/6.0F,const ProjectionSnapshot* fifth_camera=nullptr) noexcept {
     PreparedProjectionFrame output{};
     try {
         if (mappings.empty()) {
@@ -16693,6 +16795,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             const auto target = synthetic_camera ? build_reprojection_views(*synthetic_camera, mapping) : std::nullopt;
             const auto extra = extra_camera ? build_reprojection_views(*extra_camera, mapping) : std::nullopt;
             const auto third = third_camera ? build_reprojection_views(*third_camera,mapping) : std::nullopt;
+            const auto fourth = fourth_camera ? build_reprojection_views(*fourth_camera,mapping) : std::nullopt;
+            const auto fifth = fifth_camera ? build_reprojection_views(*fifth_camera,mapping) : std::nullopt;
             PreparedGeneration generation = prepare_frame_generation(
                 mapping.application_swapchain,
                 request_pair,
@@ -16703,7 +16807,9 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 target ? std::span<const xrfg::D3D12ReprojectionView>{*target} : std::span<const xrfg::D3D12ReprojectionView>{},
                 extra ? std::span<const xrfg::D3D12ReprojectionView>{*extra} : std::span<const xrfg::D3D12ReprojectionView>{},
                 third_fraction,third?std::span<const xrfg::D3D12ReprojectionView>{*third}:std::span<const xrfg::D3D12ReprojectionView>{},
-                [&]() -> const PanelInput* {for(const auto& input:frozen_sources)if(input->source.swapchain==mapping.application_swapchain)return input.get();return nullptr;}(),snapshot.aer_fresh_mask,real_copy,direct_aer_4x,requested_multiplier);
+                [&]() -> const PanelInput* {for(const auto& input:frozen_sources)if(input->source.swapchain==mapping.application_swapchain)return input.get();return nullptr;}(),snapshot.aer_fresh_mask,real_copy,direct_aer_4x,requested_multiplier,
+                fourth_fraction,fourth?std::span<const xrfg::D3D12ReprojectionView>{*fourth}:std::span<const xrfg::D3D12ReprojectionView>{},
+                fifth_fraction,fifth?std::span<const xrfg::D3D12ReprojectionView>{*fifth}:std::span<const xrfg::D3D12ReprojectionView>{});
             all_expected_kind =
                 all_expected_kind && generation.kind == expected_kind;
             all_anchor_current =
@@ -16788,12 +16894,15 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
 // held across a GPU fence wait; the producer may render its next frame.
 [[nodiscard]] bool fenced_optical_batch(const SessionState& state,const PreparedProjectionFrame& prepared) noexcept {
     const auto outputs=native_frame_multiplier(state);
-    if(state.independent_pacing || private_completion_recovery_enabled(state) || !optical_source_admission(state) || (outputs!=3 && outputs!=4) ||
+    if(state.independent_pacing || private_completion_recovery_enabled(state) || !optical_source_admission(state) || outputs<3 || outputs>6 ||
         prepared.kind!=PreparedGenerationKind::pair || prepared.resources.empty())return false;
     return std::all_of(prepared.resources.begin(),prepared.resources.end(),[&state,outputs](const auto& resource) {
         const auto& g=resource.generation;
         return g.worker_generation && !g.worker_generation->d3d11_interop && g.worker_fence && g.worker_fence_value &&
-            (g.staging_generation || (g.direct_current_publication && g.direct_synthetic_publication && g.direct_extra_publication && (outputs!=4 || g.direct_third_publication)));
+            (g.staging_generation || (g.direct_current_publication && g.direct_synthetic_publication && g.direct_extra_publication &&
+             (outputs<4 || g.direct_third_publication) &&
+             (outputs<5 || g.direct_fourth_publication) &&
+             (outputs<6 || g.direct_fifth_publication)));
     });
 }
 
@@ -16923,6 +17032,20 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                     state->independent_pacing && state->private_runtime && !g.staging_generation);
                 if(FAILED(third))return false;
             }
+            if(g.fourth_handle!=XR_NULL_HANDLE) {
+                const HRESULT fourth=g.worker_generation->d3d11_interop->publish_completed(
+                    g.current_destination,g.fourth_destination,g.worker_fence.Get(),g.worker_fence_value,
+                    &g.worker_fourth_publication,std::nullopt,
+                    state->independent_pacing && state->private_runtime && !g.staging_generation);
+                if(FAILED(fourth))return false;
+            }
+            if(g.fifth_handle!=XR_NULL_HANDLE) {
+                const HRESULT fifth=g.worker_generation->d3d11_interop->publish_completed(
+                    g.current_destination,g.fifth_destination,g.worker_fence.Get(),g.worker_fence_value,
+                    &g.worker_fifth_publication,std::nullopt,
+                    state->independent_pacing && state->private_runtime && !g.staging_generation);
+                if(FAILED(fifth))return false;
+            }
         }
     }
     for (auto& resource : prepared.resources) {
@@ -16932,7 +17055,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         // idle wait blocks AFW capture/publish on that same bridge and can
         // also inherit the next producer's completion cursor.
         const bool queued_private=queued_luke_rife_publication(*state) && !g.staging_generation;
-        for(const auto* receipt:{&g.worker_publication,&g.worker_extra_publication,&g.worker_third_publication})
+        for(const auto* receipt:{&g.worker_publication,&g.worker_extra_publication,&g.worker_third_publication,&g.worker_fourth_publication,&g.worker_fifth_publication})
         if (g.worker_generation->d3d11_interop && receipt->fence &&
             !private_aer_d11_readiness(*state) && !queued_private) {
             const auto publication_token = xrfg::bridge_flight_logger().begin(
@@ -16990,6 +17113,8 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
             return release_output(g.worker_generation->synthetic[slot],true,slot,
                 private_receipt && receipt.fence?&receipt:nullptr,proof.Get());
         };
+        if(g.fifth_handle!=XR_NULL_HANDLE)success=release_extra(4,g.worker_fifth_publication)&&success;
+        if(g.fourth_handle!=XR_NULL_HANDLE)success=release_extra(3,g.worker_fourth_publication)&&success;
         if(g.third_handle!=XR_NULL_HANDLE)success=release_extra(2,g.worker_third_publication)&&success;
         if(g.extra_handle!=XR_NULL_HANDLE)success=release_extra(1,g.worker_extra_publication)&&success;
         success = release_output(g.worker_generation->current[g.current_slot],false,g.current_slot,
@@ -17042,6 +17167,7 @@ void save_synthesis_failure(const std::shared_ptr<SessionState>& state,
                 if(g.failure_xr_result!=XR_SUCCESS)text << " xr_result=" << static_cast<std::int64_t>(g.failure_xr_result);
                 text << " current=" << handle_value(g.current_handle) << " synthetic=" << handle_value(g.synthetic_handle)
                     << " extra=" << handle_value(g.extra_handle) << " third=" << handle_value(g.third_handle)
+                    << " fourth=" << handle_value(g.fourth_handle) << " fifth=" << handle_value(g.fifth_handle)
                     << " current_slot=" << g.current_slot << " synthetic_slot=" << g.synthetic_slot
                     << " fence_target=" << g.worker_fence_value;
                 if(g.worker_fence)text << " fence_completed=" << g.worker_fence->GetCompletedValue();
@@ -17203,7 +17329,8 @@ std::vector<std::shared_ptr<PanelInput>> freeze_panel_inputs(const SessionState&
 }
 void prepare_panel_generation(SessionState& state,const ProjectionSnapshot& snapshot,
     std::span<const std::shared_ptr<PanelInput>> inputs,PreparedProjectionFrame& prepared,
-    float fraction,float extra_fraction,bool worker,float third_fraction=.75f) {
+    float fraction,float extra_fraction,bool worker,float third_fraction=.75f,
+    float fourth_fraction=.80f,float fifth_fraction=5.0f/6.0f,unsigned requested_multiplier=0) {
     std::vector<std::pair<XrSwapchain,XrTime>> generated;
     for(const auto& input:inputs)if(const auto chain=find_swapchain(input->source.swapchain)) {
         const auto before=std::find_if(state.panel_generated.begin(),state.panel_generated.end(),
@@ -17215,10 +17342,12 @@ void prepare_panel_generation(SessionState& state,const ProjectionSnapshot& snap
         view.image_rect={0,0,chain->create_info.width,chain->create_info.height};view.array_slice=input->source.slice;
         const xrfg::D3D12PresentationTransform identity{};
         auto result=prepare_frame_generation(input->source.swapchain,pair,std::span(&view,1),fraction,
-            worker,&identity,false,nullptr,nullptr,extra_fraction,{},{},third_fraction,{},input.get());
+            worker,&identity,false,nullptr,nullptr,extra_fraction,{},{},third_fraction,{},input.get(),3,false,false,
+            requested_multiplier,fourth_fraction,{},fifth_fraction,{});
         if(result.kind==PreparedGenerationKind::none)continue;
         if(result.kind!=PreparedGenerationKind::pair) {
             result.synthetic_handle=XR_NULL_HANDLE;result.extra_handle=XR_NULL_HANDLE;result.third_handle=XR_NULL_HANDLE;
+            result.fourth_handle=XR_NULL_HANDLE;result.fifth_handle=XR_NULL_HANDLE;
         }
         generated.emplace_back(input->source.swapchain,snapshot.display_time);
         prepared.resources.push_back({input->source.swapchain,std::move(result),true});
@@ -17353,7 +17482,7 @@ HRESULT publish_independent_optical_first(const std::shared_ptr<SessionState>& s
 }
 
 void prime_worker_source(SynthesisJob& job) noexcept {
-    job.pair = job.triple = job.quad = false;
+    job.pair = job.triple = job.quad = job.quint = job.sext = false;
     job.current->previous_sequence = 0;
 }
 
@@ -17436,7 +17565,8 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     state->synthesis_busy=true;
                 } else job = std::move(state->synthesis_job);
             }
-            audit={1,static_cast<unsigned>(job->pair)|(static_cast<unsigned>(job->triple)<<1)|(static_cast<unsigned>(job->quad)<<2),
+            audit={1,static_cast<unsigned>(job->pair)|(static_cast<unsigned>(job->triple)<<1)|(static_cast<unsigned>(job->quad)<<2)|
+                (static_cast<unsigned>(job->quint)<<3)|(static_cast<unsigned>(job->sext)<<4),
                 job->current->source_sequence,job->current->previous_sequence};
             const auto work_started=std::chrono::steady_clock::now();
             const auto admission_work_started=job->admission_outputs?std::chrono::duration_cast<std::chrono::nanoseconds>(work_started.time_since_epoch()).count():0;
@@ -17492,7 +17622,9 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                         : std::span<const PostAfwFrameInput>{},job->extra_fraction,
                     job->synthetic_camera ? &*job->synthetic_camera : nullptr,
                     job->extra_camera ? &*job->extra_camera : nullptr,job->third_fraction,job->third_camera?&*job->third_camera:nullptr,job->sources,false,job->aer_direct_4x,
-                    state->independent_pacing ? job->effective_multiplier : 0U);
+                    state->independent_pacing ? job->effective_multiplier : 0U,
+                    job->fourth_fraction,job->fourth_camera?&*job->fourth_camera:nullptr,
+                    job->fifth_fraction,job->fifth_camera?&*job->fifth_camera:nullptr);
             };
             prepared = prepare_source();
             unsigned streamed_eyes{};
@@ -17568,7 +17700,9 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 static_cast<std::uint64_t>(prepared.kind));
             audit.stage=2;
             if(prepared.kind!=PreparedGenerationKind::none && !state->nvidia_options.ofr)
-                prepare_panel_generation(*state,job->snapshot,job->panels,prepared,job->fraction,job->extra_fraction,true,job->third_fraction);
+                prepare_panel_generation(*state,job->snapshot,job->panels,prepared,job->fraction,job->extra_fraction,true,
+                    job->third_fraction,job->fourth_fraction,job->fifth_fraction,
+                    state->independent_pacing ? job->effective_multiplier : 0U);
             // All source tickets/cameras are now copied into the queued jobs.
             // Their consumer leases/fences protect the old history; the third
             // history slot can capture C while the worker finishes A/B. Keep
@@ -17664,8 +17798,8 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
             }
             if(success && delayed_completion) {
                 // Both eyes have completed and their private Releases succeeded.
-                // Publish this batch's own real image/pose, discard late S1/S2/S3.
-                job->pair=false;job->triple=false;job->quad=false;
+                // Publish this batch's own real image/pose, discard late S1..S5.
+                job->pair=false;job->triple=false;job->quad=false;job->quint=false;job->sext=false;
                 prepared.kind=PreparedGenerationKind::prime;
                 state->generation_status=xrfg::autonomous::GenerationState::recovering;
                 std::scoped_lock lock(state->presenter_mutex);
@@ -17689,7 +17823,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     {std::scoped_lock lock(state->presenter_mutex);state->independent_completion_busy=false;}
                     state->presenter_condition.notify_all();continue;
                 }
-                job->pair=false;job->triple=false;job->quad=false;
+                job->pair=false;job->triple=false;job->quad=false;job->quint=false;job->sext=false;
                 if(!completion) {
                     prepared={};
                     prepared=prepare_projection_frame(job->snapshot,job->mappings,false,.5F,true,&job->presentation_transform);
@@ -17711,7 +17845,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 }
             }
             std::shared_ptr<GeneratedFrameEndInfo> real;
-            std::shared_ptr<GeneratedFrameEndInfo> synthetic, extra_synthetic, third_synthetic;
+            std::shared_ptr<GeneratedFrameEndInfo> synthetic, extra_synthetic, third_synthetic, fourth_synthetic, fifth_synthetic;
             std::vector<std::shared_ptr<GeneratedFrameEndInfo>> direct_aer4_outputs;
             xrfg::bridge_flight_logger().end(auxiliary_token,
                 xrfg::BridgeFlightOperation::timing_aux_complete, success ? 0 : -1,
@@ -17726,7 +17860,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 success = state->independent_aer_direct_4x->process(state, *job, prepared, direct_aer4_outputs);
                 if (success && job->pair) xrfg::embedded::ofr_last_success_ms = GetTickCount64();
             } else if (success) {
-                std::vector<ProjectionResourceDestination> real_destinations, synthetic_destinations, extra_destinations, third_destinations;
+                std::vector<ProjectionResourceDestination> real_destinations, synthetic_destinations, extra_destinations, third_destinations, fourth_destinations, fifth_destinations;
                 for (const auto& resource : prepared.resources) {
                     XrSwapchain source = resource.application_swapchain;
                     if (job->post_afw_frame) {
@@ -17742,14 +17876,17 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                                                      resource.generation.synthetic_handle, resource.generation.synthetics_in_target_camera, resource.panel});
                     extra_destinations.push_back({source, resource.generation.extra_handle, resource.generation.synthetics_in_target_camera, resource.panel});
                     third_destinations.push_back({source,resource.generation.third_handle,resource.generation.synthetics_in_target_camera,resource.panel});
+                    fourth_destinations.push_back({source,resource.generation.fourth_handle,resource.generation.synthetics_in_target_camera,resource.panel});
+                    fifth_destinations.push_back({source,resource.generation.fifth_handle,resource.generation.synthetics_in_target_camera,resource.panel});
                 }
                 GeneratedFrameEndInfo real_info, synthetic_info;
                 if(success)audit.stage=4;
                 success = success && build_generated_frame_end_info(&job->metadata->info, job->snapshot,
                     false, real_destinations, &real_info);
-                GeneratedFrameEndInfo pending_synthetic,pending_extra,pending_third;
+                GeneratedFrameEndInfo pending_synthetic,pending_extra,pending_third,pending_fourth,pending_fifth;
                 attach_djules_outputs(prepared,real_info,job->pair?&pending_synthetic:nullptr,
-                    job->pair&&job->triple?&pending_extra:nullptr,job->pair&&job->quad?&pending_third:nullptr);
+                    job->pair&&job->triple?&pending_extra:nullptr,job->pair&&job->quad?&pending_third:nullptr,
+                    job->pair&&job->quint?&pending_fourth:nullptr,job->pair&&job->sext?&pending_fifth:nullptr);
                 real_info.blackbar_pose.paired=job->pair;
                 real_info.composition_images = job->metadata->composition_images;
                 if (success) real = make_presenter_owned_frame(std::move(real_info));
@@ -17772,37 +17909,40 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                     }
                     if (success) synthetic = make_presenter_owned_frame(std::move(synthetic_info));
                     success = success && synthetic != nullptr;
-                    if(success && job->triple) {
-                        audit.stage=6;
-                        GeneratedFrameEndInfo extra_info;
+                    const auto build_upper_synthetic=[&](
+                        unsigned audit_stage,
+                        const std::vector<ProjectionResourceDestination>& destinations,
+                        const std::optional<ProjectionSnapshot>& camera,
+                        float frac,
+                        GeneratedFrameEndInfo& pending_info,
+                        unsigned native_output_index,
+                        std::shared_ptr<GeneratedFrameEndInfo>& target_frame) {
+                        audit.stage=audit_stage;
+                        GeneratedFrameEndInfo info;
                         success=build_generated_frame_end_info(&job->metadata->info,job->snapshot,true,
-                            extra_destinations,&extra_info, job->extra_camera ? &*job->extra_camera : nullptr, job->extra_fraction);
-                        extra_info.pending_outputs=std::move(pending_extra.pending_outputs);
-                        extra_info.independent_output_leases=std::move(pending_extra.independent_output_leases);
-                        extra_info.native_results=std::move(pending_extra.native_results);
-                        extra_info.direct_synthetic_leases=std::move(pending_extra.direct_synthetic_leases);
-                    extra_info.direct_publications=std::move(pending_extra.direct_publications);
-                        extra_info.native_output=1;
-                        extra_info.synthetic=true;
-                        extra_info.composition_images=job->metadata->composition_images;
-                        if(success) extra_synthetic=make_presenter_owned_frame(std::move(extra_info));
-                        success=success && extra_synthetic!=nullptr;
-                        if(success && job->quad){
-                            audit.stage=7;
-                            GeneratedFrameEndInfo third_info;
-                            success=build_generated_frame_end_info(&job->metadata->info,job->snapshot,true,
-                                third_destinations,&third_info,job->third_camera?&*job->third_camera:nullptr,job->third_fraction);
-                            third_info.pending_outputs=std::move(pending_third.pending_outputs);
-                            third_info.independent_output_leases=std::move(pending_third.independent_output_leases);
-                            third_info.native_results=std::move(pending_third.native_results);
-                            third_info.direct_synthetic_leases=std::move(pending_third.direct_synthetic_leases);
-                    third_info.direct_publications=std::move(pending_third.direct_publications);
-                            third_info.native_output=2;third_info.synthetic=true;
-                            third_info.composition_images=job->metadata->composition_images;
-                            if(success)third_synthetic=make_presenter_owned_frame(std::move(third_info));
-                            success=success && third_synthetic!=nullptr;
+                            destinations,&info,camera?&*camera:nullptr,frac);
+                        info.pending_outputs=std::move(pending_info.pending_outputs);
+                        info.independent_output_leases=std::move(pending_info.independent_output_leases);
+                        info.native_results=std::move(pending_info.native_results);
+                        info.direct_synthetic_leases=std::move(pending_info.direct_synthetic_leases);
+                        info.direct_publications=std::move(pending_info.direct_publications);
+                        info.native_output=native_output_index;
+                        info.synthetic=true;
+                        info.composition_images=job->metadata->composition_images;
+                        if(success) target_frame=make_presenter_owned_frame(std::move(info));
+                        success=success && target_frame!=nullptr;
+                    };
+                    if(success && job->triple) {
+                        build_upper_synthetic(6, extra_destinations, job->extra_camera, job->extra_fraction, pending_extra, 1, extra_synthetic);
+                        if(success && job->quad) {
+                            build_upper_synthetic(7, third_destinations, job->third_camera, job->third_fraction, pending_third, 2, third_synthetic);
+                            if(success && job->quint) {
+                                build_upper_synthetic(7, fourth_destinations, job->fourth_camera, job->fourth_fraction, pending_fourth, 3, fourth_synthetic);
+                                if(success && job->sext) {
+                                    build_upper_synthetic(7, fifth_destinations, job->fifth_camera, job->fifth_fraction, pending_fifth, 4, fifth_synthetic);
+                                }
+                            }
                         }
-
                     }
                 }
             }
@@ -17815,7 +17955,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 job->current->source_sequence, job->current->previous_sequence);
             if(job->admission_outputs) {
                 std::scoped_lock lock(state->presenter_mutex);
-                const unsigned actual=job->pair?(job->quad?4:job->triple?3:2):1;
+                const unsigned actual=job->pair?(job->sext?6:job->quint?5:job->quad?4:job->triple?3:2):1;
                 if(success && actual<job->admission_outputs)
                     state->native_batch_admission.cancelled(job->admission_outputs-actual);
                 if(!deferred_completion)state->native_batch_admission.generated(xrfg::NativeBatchAdmission::now()-admission_work_started);
@@ -17855,7 +17995,7 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 if(job->osr_pair_phase && prepared.kind==PreparedGenerationKind::pair && job->pair &&
                     !job->triple && synthetic && synthetic->new_content && real && !job->first_published)
                     synthetic->independent_phase_head=true;
-                if(job->pair){if(synthetic && !job->first_published)endpoints.push_back(std::move(synthetic));if(extra_synthetic)endpoints.push_back(std::move(extra_synthetic));if(third_synthetic)endpoints.push_back(std::move(third_synthetic));}
+                if(job->pair){if(synthetic && !job->first_published)endpoints.push_back(std::move(synthetic));if(extra_synthetic)endpoints.push_back(std::move(extra_synthetic));if(third_synthetic)endpoints.push_back(std::move(third_synthetic));if(fourth_synthetic)endpoints.push_back(std::move(fourth_synthetic));if(fifth_synthetic)endpoints.push_back(std::move(fifth_synthetic));}
                 if(real)endpoints.push_back(std::move(real));
                 unsigned output_index=job->first_published?1U:0U;
                 auto d11_copy=xrfg::IndependentD3D11Copy::synchronous;
@@ -17929,6 +18069,8 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                 if(synthetic){synthetic->batch_admission_credit=true;synthetic->first_output_target=job->first_output_target;}
                 if(extra_synthetic)extra_synthetic->batch_admission_credit=true;
                 if(third_synthetic)third_synthetic->batch_admission_credit=true;
+                if(fourth_synthetic)fourth_synthetic->batch_admission_credit=true;
+                if(fifth_synthetic)fifth_synthetic->batch_admission_credit=true;
             }
             const auto publication_started=deferred_completion?xrfg::NativeBatchAdmission::now():0;
             const bool overlap_source = (state->nvidia_options.rife_model >= 0 || job->deferred_real) &&
@@ -17997,7 +18139,21 @@ void synthesis_worker_main(const std::shared_ptr<SessionState>& state, bool comp
                             auto third=std::make_shared<ThreeSlotFrame>();third->queued_at=job->current->queued_at;
                             third->source_sequence=midpoint->source_sequence;third->previous_sequence=midpoint->previous_sequence;
                             third->frame=std::move(third_synthetic);
-                            if(!state->three_slots.push_synthetic_triple(std::move(midpoint),std::move(extra),std::move(third)))throw std::runtime_error("RIFE4X buffer admission failed");
+                            if(job->quint){
+                                auto fourth=std::make_shared<ThreeSlotFrame>();fourth->queued_at=job->current->queued_at;
+                                fourth->source_sequence=midpoint->source_sequence;fourth->previous_sequence=midpoint->previous_sequence;
+                                fourth->frame=std::move(fourth_synthetic);
+                                if(job->sext){
+                                    auto fifth=std::make_shared<ThreeSlotFrame>();fifth->queued_at=job->current->queued_at;
+                                    fifth->source_sequence=midpoint->source_sequence;fifth->previous_sequence=midpoint->previous_sequence;
+                                    fifth->frame=std::move(fifth_synthetic);
+                                    if(!state->three_slots.push_synthetic_quint(std::move(midpoint),std::move(extra),std::move(third),std::move(fourth),std::move(fifth)))throw std::runtime_error("6X buffer admission failed");
+                                } else {
+                                    if(!state->three_slots.push_synthetic_quad(std::move(midpoint),std::move(extra),std::move(third),std::move(fourth)))throw std::runtime_error("5X buffer admission failed");
+                                }
+                            } else {
+                                if(!state->three_slots.push_synthetic_triple(std::move(midpoint),std::move(extra),std::move(third)))throw std::runtime_error("RIFE4X buffer admission failed");
+                            }
                         }else static_cast<void>(state->three_slots.push_synthetic_pair(std::move(midpoint),std::move(extra)));
                     } else static_cast<void>(state->three_slots.push_synthetic(std::move(midpoint)));
                     state->generation_steady_state_established = true;
@@ -18901,12 +19057,18 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
     job->fraction=job->aer_direct_4x ? .25F : state->nvidia_options.ofr ? .5F : synthetic_interpolation_fraction(state,previous,job->snapshot,0,fraction_frames);
     job->extra_fraction=job->aer_direct_4x ? .50F : synthetic_interpolation_fraction(state,previous,job->snapshot,1,fraction_frames);
     job->third_fraction=job->aer_direct_4x ? .75F : synthetic_interpolation_fraction(state,previous,job->snapshot,2,fraction_frames);
+    job->fourth_fraction=synthetic_interpolation_fraction(state,previous,job->snapshot,3,fraction_frames);
+    job->fifth_fraction=synthetic_interpolation_fraction(state,previous,job->snapshot,4,fraction_frames);
     job->mappings.assign(mappings.begin(), mappings.end());
     if (previous && synthetic_pose_interpolation_active(*state)) {
         const auto camera_scene = state->nvidia_options.ofr ? ofr_scene_projection(job->snapshot, job->mappings) : std::nullopt;
         job->synthetic_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->fraction,camera_scene);
         job->extra_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->extra_fraction,camera_scene);
         job->third_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->third_fraction,camera_scene);
+        if (fraction_frames >= 5U)
+            job->fourth_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->fourth_fraction,camera_scene);
+        if (fraction_frames >= 6U)
+            job->fifth_camera=synthetic_camera_snapshot(*previous,job->snapshot,job->fifth_fraction,camera_scene);
     }
     job->post_afw_frame = std::move(post_afw_frame);
     job->osr_pair_phase=job->post_afw_frame && independent_osr_optical_pair(*state);
@@ -18952,6 +19114,8 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
          job->pair=metadata_pairable && state->director_anchor_sequence!=0 && (job_multiplier>=2U || job->aer_direct_4x);
          job->triple=job->pair && (job_multiplier>=3U || job->aer_direct_4x);
          job->quad=job->pair && (job_multiplier>=4U || job->aer_direct_4x);
+         job->quint=job->pair && !job->aer_direct_4x && job_multiplier>=5U;
+         job->sext=job->pair && !job->aer_direct_4x && job_multiplier>=6U;
          if(claim_batch_deadlines) {
              const unsigned batch_outputs=!job->pair?1U:state->nvidia_options.ofr
                  ? (job->aer_direct_4x?4U:(job->snapshot.aer_fresh_mask==3?2U:1U)*
@@ -19048,8 +19212,11 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
             : !state->three_slots.empty();
         const bool pressure_bypass=optical_pressure_real_only(*state);
         if(pressure_bypass)job->pair=false;
+        const unsigned serial_frames = rife_frames(*state);
         job->triple=djules_triple_director(*state);
-        job->quad=job->triple && rife_frames(*state)==4;
+        job->quad=job->triple && serial_frames>=4U;
+        job->quint=job->triple && serial_frames>=5U;
+        job->sext=job->triple && serial_frames>=6U;
         job->current->source_sequence = state->next_source_sequence++;
         job->current->previous_sequence = job->pair
             ? independent_synthesis_anchor(*state) ? state->director_anchor_sequence
@@ -20705,7 +20872,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
             // and same-capacity Auto multiplier policy live without draining generation.
             state->auto_multiplier_requested=control.desired.auto_multiplier;
             state->auto_allow_1x_requested=control.desired.auto_allow_1x;
-            state->auto_max_multiplier_requested=std::clamp(control.desired.auto_max_multiplier,2,4);
+            state->auto_max_multiplier_requested=std::clamp(control.desired.auto_max_multiplier,2,6);
             configure_auto_multiplier(*state);
             state->applied_generation_settings=control.desired;
             state->control_revision=control.revision;
@@ -21215,7 +21382,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     state->independent_pacing_priority.store(control.desired.pacing_priority, std::memory_order_release);
     state->auto_multiplier_requested = control.desired.auto_multiplier;
     state->auto_allow_1x_requested = control.desired.auto_allow_1x;
-    state->auto_max_multiplier_requested = std::clamp(control.desired.auto_max_multiplier, 2, 4);
+    state->auto_max_multiplier_requested = std::clamp(control.desired.auto_max_multiplier, 2, 6);
     configure_auto_multiplier(*state);
     if(state->private_runtime) {
         state->private_runtime->set_ready_clock(state->menu_enabled && ordered_multiframe(*state));
@@ -23176,6 +23343,8 @@ XrResult layer_end_frame_impl(
         resource_mappings.mappings.size());
     const auto extra_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,1);
     const auto third_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,2);
+    const auto fourth_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,3);
+    const auto fifth_fraction=synthetic_interpolation_fraction(state,previous_snapshot,current_snapshot,4);
     const bool r19_camera=synthetic_pose_interpolation_active(*state);
     const auto synthetic_camera=previous_snapshot && r19_camera ? synthetic_camera_snapshot(*previous_snapshot,current_snapshot,interpolation_fraction,state->nvidia_options.ofr?aer_scene:std::nullopt) : std::nullopt;
     const auto extra_camera=previous_snapshot && r19_camera ? synthetic_camera_snapshot(*previous_snapshot,current_snapshot,extra_fraction,state->nvidia_options.ofr?aer_scene:std::nullopt) : std::nullopt;
@@ -23202,7 +23371,7 @@ XrResult layer_end_frame_impl(
     }
     if(prepared.kind!=PreparedGenerationKind::none && !state->nvidia_options.ofr) {
         const auto panel_inputs=freeze_panel_inputs(*state,current_snapshot,mapping_span);
-        prepare_panel_generation(*state,current_snapshot,panel_inputs,prepared,interpolation_fraction,extra_fraction,false,third_fraction);
+        prepare_panel_generation(*state,current_snapshot,panel_inputs,prepared,interpolation_fraction,extra_fraction,false,third_fraction,fourth_fraction,fifth_fraction);
     }
     state->generation_status = prepared.kind == PreparedGenerationKind::pair
         ? xrfg::autonomous::GenerationState::ready : prepared.kind == PreparedGenerationKind::prime

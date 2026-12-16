@@ -65,9 +65,10 @@ inline void apply_runtime_settings() {
     latched_settings.independent_pacing = independent;
     e.rife_multiplier=runtime_multiplier(latched_settings);
     const bool auto_eligible=independent && !s.ofr_enabled && s.frame_generation!=4;
+    const bool high_mult_route=!s.ofr_enabled && optical_multiplier_route(latched_settings);
     e.auto_multiplier=auto_eligible && s.auto_multiplier;
     e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
-    e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,4);
+    e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,high_mult_route?6:4);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
     set_hybrid_mouse_cursor_fix(s.frame_generation==3 && s.hybrid_mouse_cursor_fix);
     set_hybrid_mouse_cursor_tuning(
@@ -176,7 +177,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
     RuntimeStatus out{};out.rife_max_multiplier=rife_max_multiplier;
-    out.frame_multiplier=std::clamp(frame_multiplier,1U,4U);
+    out.frame_multiplier=std::clamp(frame_multiplier,1U,6U);
     out.auto_multiplier_active=auto_multiplier_active;
     out.aer_input_warning=aer_input_warning;
     out.uevr_blocker_mask=uevr_blocker_mask;
