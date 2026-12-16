@@ -4,7 +4,8 @@
 
 OFXR-BRIDGE adds extra frames between the ones your game draws, helping VR feel
 smoother when your game runs below the headset refresh rate. Frame delivery
-adjusts automatically. Version 0.5.0 supports SteamVR, VDXR and Pimax OpenXR.
+adjusts automatically. Version 0.5.1 supports SteamVR, VDXR, Pimax OpenXR and
+other OpenXR runtimes.
 
 OFXR Stereo Reconstruction (OSR) fills in the eye the game skips each frame in
 compatible Luke Ross R.E.A.L. VR and UEVR games. See the setup for [Luke Ross
@@ -28,9 +29,9 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 4. **Press F10 in the headset** (or open **Settings...** from the tray) to adjust settings live.
 
 **Next steps:**
-- Adjust your **Multiplier** (**Auto**, **2X**, **3X**, or **4X**) in the **Frame generation** tab.
+- Adjust your **Multiplier** (**Auto**, **2X–4X**, or **5X–6X** on **Hybrid** and **OpticalFlow**) in the **Frame generation** tab.
 - Enable [**Foveated rendering**](docs/FOVEATED.md) for extra GPU headroom (works with or without eye tracking).
-- Try [**Neural Rendering (DLSS 5)**](docs/NEURAL_RENDERING.md) for sharper detail and lighting (place `nvngx_dlssnr.dll` in `ofxr\` first).
+- Try [**Neural Rendering (DLSS 5)**](docs/NEURAL_RENDERING.md) for sharper detail and lighting (add `nvngx_dlssnr.dll`, or hosted FP8/INT8 `nvfp4` Pass-in-one models, first).
 - Playing with **Luke Ross**, **UEVR**, **REFramework**, **MSFS 2024**, or **Star Citizen**? See the [**Game and mod guides**](docs/GAMES_AND_MODS.md).
 
 ## Quick links
@@ -81,8 +82,11 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 >   [Foveated rendering](docs/FOVEATED.md). Disable external foveated DLSS mods
 >   when using OFXR's built-in Foveated DLSS.
 > - **DLSS 5 Neural Rendering:** requires an **NVIDIA GPU** and works on both
->   DLSS and non-DLSS OpenXR games (via Post-tonemap by default). Its model DLL
->   is not included and must be added manually; see
+>   DLSS and non-DLSS OpenXR games (via Post-tonemap by default). Supports
+>   NVIDIA's `nvngx_dlssnr.dll` **or** hosted FP8/INT8 Pass-in-one models on
+>   RTX 30/40/50 GPUs (using user-supplied `nvfp4` files from
+>   [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases),
+>   no `nvngx_dlssnr.dll` required). Neither is included in the ZIP; see
 >   [Neural Rendering installation](#neural-rendering-installation) and the
 >   [Neural Rendering guide](docs/NEURAL_RENDERING.md).
 > - The [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
@@ -100,10 +104,15 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
   at 25% flow resolution).
 - **RIFE** frame generation on NVIDIA and experimental support on Radeon.
 - **FSR 3.1** and **DLSS-G** frame generation in compatible games.
-- **Auto**, **2X**, **3X**, and **4X** multipliers on supported setups, with
-  lower video memory use at higher multipliers.
+- **Auto** and **2X–6X** multipliers (**5X** and **6X** on **Hybrid** and
+  **OpticalFlow**; **Auto** can scale up to 6X on those routes, defaulting to 4X
+  max), with lower video memory use at higher multipliers.
+- **Smooth head movement** with synthetic pose interpolation enabled by default
+  (configurable under **Frame generation → Advanced**).
+- **Mouse cursor fix** *(Hybrid)* keeps in-game VR mouse cursors (such as MSFS
+  2024) moving smoothly at full refresh rate.
 - **HUD fix** (with adjustable strength and edge margin) to keep cockpit and
-  on-screen HUDs steady at 3X and 4X.
+  on-screen HUDs steady at higher multipliers.
 - **AER Frame Gen** fills in the missing eye in alternate-eye games. Choose
   **Stereo only (1X FPS)** to fill in the missing eye at native FPS, or
   **Stereo + 2X FPS** to also add an extra stereo frame between pairs on
@@ -156,8 +165,9 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 
 1. Extract the complete archive to a writable folder. For an Easy Anti-Cheat
    game, choose the **signed** ZIP from the release assets.
-2. If you want DLSS 5 Neural Rendering on NVIDIA, add its model DLL to the
-   `ofxr` folder as described below.
+2. If you want DLSS 5 Neural Rendering on NVIDIA, add `nvngx_dlssnr.dll` (in
+   `ofxr` or the game folder) or the hosted `nvfp4` model pack as described
+   below.
 3. Run `OFXRBridgeTray.exe` and select **Enable**. To use RIFE, complete
    [RIFE installation](#rife-installation) before starting the game.
 4. Optional: select **Configure keybinds...** in the tray to change the shortcuts.
@@ -217,15 +227,24 @@ For further installation and cache guidance, see the [RIFE guide](docs/RIFE.md).
 
 ### Neural Rendering installation
 
-Place your own **`nvngx_dlssnr.dll`** model in the extracted package's **`ofxr`**
-folder **before opening OFXR**. Turn on Neural Rendering in the settings when
-you want to use it.
+You can use either NVIDIA's standard model DLL or the hosted FP8 / INT8
+Pass-in-one alternative (neither is included in the ZIP):
 
-The model is not included in the ZIP. It is different from the included
-**`nvngx.dll_dlssnr.dll`** forwarder; keep that file in place.
+- **NVIDIA NGX (`nvngx_dlssnr.dll`):** Place your own **`nvngx_dlssnr.dll`** in
+  the extracted package's **`ofxr`** folder **before opening OFXR**, **or** in
+  the **game folder** (next to the game's `.exe`). It is different from the
+  included **`nvngx.dll_dlssnr.dll`** forwarder; keep that file in place.
+- **Hosted FP8 / INT8 Pass-in-one models (RTX 30/40/50, no `nvngx_dlssnr.dll`
+  required):** Download the **`nvfp4`** model pack from
+  [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases)
+  and copy the `nvfp4` folder into **`%LOCALAPPDATA%\ofxr-bridge\nvfp4`**
+  *(recommended)* or into **`ofxr\nvfp4`**, then choose an **FP8** or **INT8**
+  option under **Neural Rendering → Model**.
 
-See the [Neural Rendering guide](docs/NEURAL_RENDERING.md) for usage,
-non-DLSS game support, and [Foveated NR](docs/FOVEATED.md) performance tips.
+Turn on Neural Rendering in Settings when you want to use it. See the
+[Neural Rendering guide](docs/NEURAL_RENDERING.md) for how the hosted
+Pass-in-one models work, full setup details, non-DLSS game support, and
+[Foveated NR](docs/FOVEATED.md) performance tips.
 
 ## Usage
 
@@ -238,10 +257,11 @@ headset refresh rate before increasing image quality.
 Turn off your VR software's own frame interpolation, such as SteamVR Motion
 Smoothing, Meta ASW, Virtual Desktop SSW, Pimax Smart Smoothing or Pico Frame
 Interpolation, while using OFXR. Pick **Auto** under **Multiplier** to let OFXR
-adjust between 1X and 4X automatically, or choose a fixed multiplier your game
-and generator can sustain: ordinary 2X needs roughly half the headset frame rate
-from the game, 3X roughly a third and 4X roughly a quarter. AER framegen has a
-different role; see the [Game and mod guides](docs/GAMES_AND_MODS.md).
+adjust automatically, or choose a fixed multiplier your game and generator can
+sustain (2X needs roughly half the headset refresh rate, 3X a third, 4X a
+quarter; **5X** and **6X** are also available on **Hybrid** and
+**OpticalFlow**). AER framegen has a different role; see the [Game and mod
+guides](docs/GAMES_AND_MODS.md).
 
 If a multi-threaded game (such as MSFS 2024) has CPU stutters, try switching
 **Pacing Priority** to **Smooth CPU**. If you accidentally click outside the
@@ -284,7 +304,7 @@ All shortcuts can be changed via **Configure keybinds...** in the tray.
 | Key | Action |
 | --- | --- |
 | **F10** | Open or close in-headset Settings |
-| **F7** | Pause or resume frame generation |
+| **F7** | Toggle frame generation on or off (live) |
 | **F11** | Toggle DLSS 5 Neural Rendering |
 | **F6** | Show or hide the FPS counter / information overlay |
 | **F9** | Toggle diagnostic logging |
@@ -374,7 +394,7 @@ The combined standalone distribution is licensed under [GPL-3.0](LICENSE). Origi
 - **Djules:** 3X frame generation, Auto multiplier, SteamVR behaviour, Vulkan support, expanded Luke Ross guide/camera handling, OSR (OFXR Stereo Reconstruction), Foveated DLSS, Foveated Neural Rendering and general contributions to stability and performance.
 - **Elliottate:** hybrid frame generation, DLSS-G integration and the on-screen information meter.
 - **PureDark:** AFW provider.
-- **OptiScaler and RenoDX contributors:** components used by the capture and integration paths.
+- **OptiScaler, wilsjo2, and RenoDX contributors:** components used by the capture, Neural Rendering, and integration paths.
 - **Khronos, NVIDIA, AMD and Dear ImGui contributors:** APIs, SDKs and libraries used by the project.
 
 See the attribution file for component details and licensing notices.

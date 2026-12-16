@@ -16,6 +16,8 @@
 #include "nr_command_list_state.hpp"
 #include "NrSecondPassChain.h"
 #include "NrFoveatedCrop.h"
+#include "NrHost.h"
+#include "NrHostedModels.h"
 
 
 #include "nr_codec.hpp"
@@ -34,6 +36,7 @@
 
 
 
+#include <deque>
 #include <mutex>
 #include <algorithm>
 #include <atomic>
@@ -134,6 +137,16 @@ struct NrRuntime
     // turns a failure into a crash. Per-handle feature state lives separately below.
     bool failed = false;
     const char* reason = "";
+    std::string ownedReason;
+};
+
+struct NrRetirementToken;
+
+struct NrEvaluateParamSlot
+{
+    NVSDK_NGX_Parameter* params = nullptr;
+    ID3D12GraphicsCommandList* lastList = nullptr;
+    std::shared_ptr<NrRetirementToken> retirement;
 };
 
 // One independent model feature and scratch set per source DLSS handle. The signed feature keeps
@@ -142,15 +155,18 @@ struct NrRuntime
 struct NrModelFeature
 {
     void* feature = nullptr;
+    std::shared_ptr<NrHost::Host> host;
+    bool HasModel() const noexcept { return feature != nullptr || host != nullptr; }
 
     // Creation state stays owned by the feature for its complete lifetime.
     NVSDK_NGX_Parameter* params = nullptr;
 
-    // NGX evaluate parameters are mutable call state. Per-handle ownership fixed cross-eye
-    // mutation, but still reused one table while several command lists from the same eye were in
-    // flight. Command-list identity alone is NOT a retirement proof (Reset can use another
-    // allocator). Reuse is protected by the source handle's exact submission receipt and fence.
-    std::unordered_map<ID3D12GraphicsCommandList*, NVSDK_NGX_Parameter*> evaluateParams;
+    // NGX evaluate parameters are mutable call state. Pool them by exact
+    // submission retirement token rather than keying forever by raw command-list
+    // pointers (engines like UE5 recycle/reallocate RHI command lists thousands
+    // of times per session). Post-tonemap paths without a retirement token reuse
+    // their fixed per-slot command-list identity.
+    std::vector<NrEvaluateParamSlot> evaluateParams;
 
     ID3D12Resource* output = nullptr;
     bool reset = true;
@@ -282,8 +298,15 @@ struct NrPerHandle : NrModelFeature
 };
 
 NrRuntime g_runtime;
+void SetRuntimeFailure(std::string message)
+{
+    g_runtime.failed = true;
+    g_runtime.ownedReason = std::move(message);
+    g_runtime.reason = g_runtime.ownedReason.c_str();
+}
 int g_capabilityFloatSlot = -1;
 std::unordered_map<unsigned int, NrPerHandle> g_nrByHandle;
+std::unordered_set<ID3D12Device*> g_hostedDevices;
 int g_nrNextAutoEye = 0;
 std::uint64_t g_successfulEvaluations = 0;
 std::atomic_bool g_postTonemapActive{false};
@@ -383,9 +406,24 @@ struct NrRetirementToken
     unsigned long long fenceValue = 0;
 };
 
+struct NrSubmittedFlight
+{
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    unsigned long long fenceValue = 0;
+    bool mustRetire = false;
+    std::shared_ptr<NrRetirementToken> retirement;
+};
+
 struct NrHandleFlight
 {
+    // Allow up to 2 submitted evaluations in flight per handle (matching Post-tonemap's
+    // multi-slot command ring) so frame N+1 can record without blocking the CPU on frame N's
+    // GPU completion. Feature creation recordings still set mustRetire so creation finishes
+    // on the GPU before the first evaluation.
+    static constexpr std::size_t kMaxInFlightEvaluations = 2;
+
     bool awaitingSubmission = false;
+    bool recordingRequiresRetire = false;
     ID3D12GraphicsCommandList* recordedList = nullptr;
     unsigned long long recording = 0;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
@@ -393,6 +431,7 @@ struct NrHandleFlight
     // A retired feature/capture keeps this exact recording's completion even
     // when its native SR handle is destroyed or a later recording replaces it.
     std::shared_ptr<NrRetirementToken> retirement;
+    std::deque<NrSubmittedFlight> submitted;
 };
 
 struct NrQueueFence
@@ -410,7 +449,8 @@ std::unordered_map<ID3D12CommandQueue*, NrQueueFence> g_nrQueueFences;
 std::atomic<unsigned long long> g_nrRetirementSkips { 0 };
 std::atomic<bool> g_nrRetirementSignalFailed { false };
 
-void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* commandList)
+void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* commandList,
+                    bool requireImmediateRetire = false)
 {
     // OFXR-BRIDGE ingress observes actual native queue submissions in every lane.
     if (commandList == nullptr)
@@ -420,8 +460,13 @@ void MarkNrRecorded(unsigned int sourceHandleId, ID3D12GraphicsCommandList* comm
     NrHandleFlight& flight = g_nrFlights[sourceHandleId];
     // Feature creation and codec dispatch belong to one exact recording. The
     // second marker must not replace the first token and strand retired state.
-    if(flight.awaitingSubmission&&flight.recordedList==commandList)return;
+    if(flight.awaitingSubmission&&flight.recordedList==commandList)
+    {
+        flight.recordingRequiresRetire = flight.recordingRequiresRetire || requireImmediateRetire;
+        return;
+    }
     flight.awaitingSubmission = true;
+    flight.recordingRequiresRetire = requireImmediateRetire;
     flight.recordedList = commandList;
     flight.retirement = std::make_shared<NrRetirementToken>();
     flight.recording = g_nrSubmissionLedger.Record(sourceHandleId, commandList,flight.retirement).recording;
@@ -499,11 +544,41 @@ struct NrRetirementObservation
     }
 };
 
+bool PruneRetiredSubmittedFlightsLocked(NrHandleFlight& flight, bool& deviceRemoved)
+{
+    bool pruned = false;
+    while (!flight.submitted.empty())
+    {
+        const auto& front = flight.submitted.front();
+        if (front.fence == nullptr || front.fenceValue == 0)
+        {
+            flight.submitted.pop_front();
+            pruned = true;
+            continue;
+        }
+        const auto completed = front.fence->GetCompletedValue();
+        if (completed == UINT64_MAX)
+        {
+            deviceRemoved = true;
+            return pruned;
+        }
+        if (DlssNr::NrFenceRetired(completed, front.fenceValue))
+        {
+            flight.submitted.pop_front();
+            pruned = true;
+            continue;
+        }
+        break;
+    }
+    return pruned;
+}
+
 bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
 {
     NrRetirementObservation observation(sourceHandleId);
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     unsigned long long fenceValue = 0;
+    bool deviceRemoved = false;
 
     {
         std::lock_guard<std::mutex> lock(g_nrFlightMutex);
@@ -511,7 +586,8 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
         if (found == g_nrFlights.end())
             return observation.admitted = true;
 
-        if (found->second.awaitingSubmission)
+        auto& flight = found->second;
+        if (flight.awaitingSubmission)
         {
             observation.pending = true;
             // A second observation can arrive while feature initialization or
@@ -525,8 +601,40 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
             return false;
         }
 
-        fence = found->second.fence;
-        fenceValue = found->second.fenceValue;
+        PruneRetiredSubmittedFlightsLocked(flight, deviceRemoved);
+        if (!deviceRemoved && !flight.submitted.empty())
+        {
+            // Feature creation recordings (mustRetire) must finish on the GPU before
+            // the first evaluation uses the new vendor feature.
+            const NrSubmittedFlight* target = nullptr;
+            for (auto it = flight.submitted.rbegin(); it != flight.submitted.rend(); ++it)
+            {
+                if (it->mustRetire)
+                {
+                    target = &(*it);
+                    break;
+                }
+            }
+            // Normal evaluations allow up to kMaxInFlightEvaluations = 2 submitted
+            // frames per handle (using pooled NGX parameters and the codec constant ring).
+            // Only retire the oldest in-flight evaluation once the ring is full.
+            if (target == nullptr && flight.submitted.size() >= NrHandleFlight::kMaxInFlightEvaluations)
+            {
+                target = &flight.submitted.front();
+            }
+            if (target != nullptr)
+            {
+                fence = target->fence;
+                fenceValue = target->fenceValue;
+            }
+        }
+    }
+
+    if (deviceRemoved)
+    {
+        g_runtime.failed = true;
+        g_runtime.reason = "NR device was removed while retiring its previous evaluation";
+        return false;
     }
 
     const auto completed = fence == nullptr ? 0 : fence->GetCompletedValue();
@@ -540,25 +648,35 @@ bool RetirePreviousNrEvaluate(unsigned int sourceHandleId)
     if (fence == nullptr || fenceValue == 0 || DlssNr::NrFenceRetired(completed, fenceValue))
         return observation.admitted = true;
 
-    // Same-eye evaluates are normally about two game frames apart, so the fence is already complete.
-    // Retire the real evaluation before reusing it: bypass/resume was visibly toggling NR.
-    // The 100ms limit is a safety watchdog, not an added delay. A failed watchdog latches NR
-    // unavailable instead of repeatedly alternating unprocessed/processed frames.
+    // Retire the blocking flight before admitting another evaluation: bypass/resume was visibly
+    // toggling NR. The 100ms limit is a safety watchdog, not an added delay. A failed watchdog
+    // latches NR unavailable instead of repeatedly alternating unprocessed/processed frames.
     observation.waited = true;
-    HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    struct ReusableWaitEvent
+    {
+        HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~ReusableWaitEvent() { if (handle != nullptr) CloseHandle(handle); }
+    };
+    thread_local ReusableWaitEvent waitEvent;
+    HANDLE eventHandle = waitEvent.handle;
     if (eventHandle != nullptr)
     {
+        ResetEvent(eventHandle);
         const HRESULT setResult = fence->SetEventOnCompletion(fenceValue, eventHandle);
         if (SUCCEEDED(setResult))
         {
             const DWORD waitResult = WaitForSingleObject(eventHandle, 100);
-            CloseHandle(eventHandle);
             if (waitResult == WAIT_OBJECT_0 && DlssNr::NrFenceRetired(fence->GetCompletedValue(), fenceValue))
+            {
+                std::lock_guard<std::mutex> lock(g_nrFlightMutex);
+                const auto found = g_nrFlights.find(sourceHandleId);
+                if (found != g_nrFlights.end())
+                {
+                    bool removedAfterWait = false;
+                    PruneRetiredSubmittedFlightsLocked(found->second, removedAfterWait);
+                }
                 return observation.admitted = true;
-        }
-        else
-        {
-            CloseHandle(eventHandle);
+            }
         }
     }
 
@@ -756,9 +874,30 @@ NVSDK_NGX_Parameter* EvaluateParamsForCommandList(
     if (commandList == nullptr || device == nullptr)
         return nullptr;
 
-    const auto found = nr.evaluateParams.find(commandList);
-    if (found != nr.evaluateParams.end())
-        return found->second;
+    const auto currentToken = CurrentRetirement();
+    if (currentToken != nullptr)
+    {
+        for (auto& slot : nr.evaluateParams)
+        {
+            if (slot.params == nullptr) continue;
+            if (slot.retirement == currentToken)
+                return slot.params;
+            if (TokenRetired(slot.retirement))
+            {
+                slot.lastList = commandList;
+                slot.retirement = currentToken;
+                return slot.params;
+            }
+        }
+    }
+    else
+    {
+        for (auto& slot : nr.evaluateParams)
+        {
+            if (slot.params != nullptr && slot.lastList == commandList)
+                return slot.params;
+        }
+    }
 
     if (!NrNgxCore::IsDx12Inited() && !NrNgxCore::InitDx12(device))
     {
@@ -789,9 +928,9 @@ NVSDK_NGX_Parameter* EvaluateParamsForCommandList(
         return nullptr;
     }
 
-    nr.evaluateParams.emplace(commandList, params);
-    LOG_INFO("OFXR-BRIDGE V449 DLSS-NR acquired params {:X} for command list {:X}",
-             (size_t) params, (size_t) commandList);
+    nr.evaluateParams.push_back({ params, commandList, currentToken });
+    LOG_INFO("OFXR-BRIDGE V449 DLSS-NR acquired params {:X} for command list {:X} (pool {})",
+             (size_t) params, (size_t) commandList, nr.evaluateParams.size());
     return params;
 }
 
@@ -843,6 +982,7 @@ void DiscoverFloatSlot(NVSDK_NGX_Parameter* params)
 struct NrRetired
 {
     void* feature = nullptr;
+    std::shared_ptr<NrHost::Host> host;
     ID3D12Resource* resource = nullptr;
     NVSDK_NGX_Parameter* params = nullptr;
     std::shared_ptr<NrRetirementToken> retirement;
@@ -860,7 +1000,18 @@ void ParkNrFeature(void*& feature)
     r.feature = feature;
     r.retirement = CurrentRetirement();
     feature = nullptr;
-    g_nrRetired.push_back(r);
+    g_nrRetired.push_back(std::move(r));
+}
+
+void ParkNrHost(std::shared_ptr<NrHost::Host>& host)
+{
+    if (!host)
+        return;
+
+    NrRetired r;
+    r.host = std::move(host);
+    r.retirement = CurrentRetirement();
+    g_nrRetired.push_back(std::move(r));
 }
 
 void ParkNrResource(ID3D12Resource*& res)
@@ -889,10 +1040,14 @@ void ParkNrParams(NVSDK_NGX_Parameter*& params)
 
 void ParkNrEvaluateParams(NrModelFeature& nr)
 {
-    for (auto& [unusedCommandList, params] : nr.evaluateParams)
+    for (auto& slot : nr.evaluateParams)
     {
-        (void) unusedCommandList;
-        ParkNrParams(params);
+        if (slot.params == nullptr) continue;
+        NrRetired r;
+        r.params = slot.params;
+        r.retirement = slot.retirement ? std::move(slot.retirement) : CurrentRetirement();
+        slot.params = nullptr;
+        g_nrRetired.push_back(std::move(r));
     }
     nr.evaluateParams.clear();
 }
@@ -903,6 +1058,7 @@ void ParkSecondPass(NrPerHandle& nr)
     const bool hadSecond = nr.second != nullptr || nr.secondClamp != nullptr;
     if (nr.second) {
         ParkNrFeature(nr.second->feature);
+        ParkNrHost(nr.second->host);
         ParkNrParams(nr.second->params);
         ParkNrEvaluateParams(*nr.second);
         ParkNrResource(nr.second->output);
@@ -935,7 +1091,7 @@ void BindNrDevice(NrPerHandle& nr,ID3D12Device* device)
     // D3D11/Vulkan handle can survive a recreated OpenXR D3D12 transport owner.
     ParkSecondPass(nr);
     ResetPostTonemapQueue(nr);
-    ParkNrFeature(nr.feature);ParkNrParams(nr.params);ParkNrEvaluateParams(nr);ParkNrCodec(nr.compose);
+    ParkNrFeature(nr.feature);ParkNrHost(nr.host);ParkNrParams(nr.params);ParkNrEvaluateParams(nr);ParkNrCodec(nr.compose);
     for(ID3D12Resource** resource:{&nr.output,&nr.colorCopy,&nr.hdrCopy,&nr.colorSmall,
         &nr.resolveCopy,&nr.depthClone,&nr.motionClone,&nr.colorRegion,&nr.foveaFeatherCopy,&nr.depthSmall,&nr.motionSmall,&nr.prevColor,&nr.flowCoarse,&nr.exposure})ParkNrResource(*resource);
     const bool source_reset=nr.sourceReset;nr={};nr.device=device;nr.sourceReset=source_reset;
@@ -983,6 +1139,7 @@ void ReleaseSurfacesIfFormatChanged(NrPerHandle& nr, DXGI_FORMAT needed)
              (int) nr.output->GetDesc().Format, (int) needed);
 
     ParkNrFeature(nr.feature);
+    ParkNrHost(nr.host);
     ParkNrParams(nr.params);
     ParkNrEvaluateParams(nr);
 
@@ -1247,12 +1404,13 @@ void ApplyNrCompareParams(
     resolveParams.CompareSwap = cfg.DlssNrCompareSwap.value_or_default() ? 1u : 0u;
 }
 
-bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCommandList* list,
+ bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCommandList* list,
  const NVSDK_NGX_Parameter* params,unsigned renderWidth,unsigned renderHeight,
  unsigned outputWidth,unsigned outputHeight,unsigned workWidth,unsigned workHeight,unsigned flags,
  bool reduced,ID3D12Resource*& depth,ID3D12Resource*& motion,unsigned& suppliedWidth,unsigned& suppliedHeight,
  float& scaleX,float& scaleY,MatchedNrGuides& restore,
- const DlssNr::GuideRegion* overrideDepth=nullptr,const DlssNr::GuideRegion* overrideMotion=nullptr) {
+ const DlssNr::GuideRegion* overrideDepth=nullptr,const DlssNr::GuideRegion* overrideMotion=nullptr,
+ bool requireTightMotion=false) {
  const auto get=[&](const char* name){unsigned v{};params->Get(name,&v);return v;};
  const bool low=(flags&NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)!=0;
  const unsigned referenceW=overrideMotion ? overrideMotion->width : (low?renderWidth:outputWidth);
@@ -1264,7 +1422,8 @@ bool MatchPrivateNrGuides(NrPerHandle& nr,ID3D12Device* device,ID3D12GraphicsCom
  const auto dd=depth->GetDesc(),md=motion->GetDesc();
  if(!DlssNr::GuideFits(d,dd.Width,dd.Height)||!DlssNr::GuideFits(m,md.Width,md.Height))return false;
  suppliedWidth=m.width;suppliedHeight=m.height;
- if(reduced || overrideDepth || overrideMotion || d.x || d.y || m.x || m.y) {
+ const bool motionPadded = requireTightMotion && (md.Width != m.width || md.Height != m.height);
+ if(reduced || overrideDepth || overrideMotion || d.x || d.y || m.x || m.y || motionPadded) {
   const DXGI_FORMAT motion_small_format =
       (md.Format == DXGI_FORMAT_R16G16_FLOAT || md.Format == DXGI_FORMAT_R16G16_TYPELESS ||
        md.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || md.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
@@ -1412,15 +1571,80 @@ bool TuningMatchesFeature(const NrModelFeature& nr, const NrConfiguration& cfg, 
            nr.builtAutoMask == t.autoMask;
 }
 
+bool AnyPassNeedsNgx(const NrConfiguration& cfg)
+{
+    if (!xrfg::neural_hosted::is_hosted_preset(cfg.DlssNrPreset.value_or_default()))
+        return true;
+    if (cfg.DlssNrSecondPass.value_or_default() &&
+        cfg.DlssNrSecondPassCustom.value_or_default() &&
+        !xrfg::neural_hosted::is_hosted_preset(cfg.DlssNrPass2Preset.value_or_default()))
+        return true;
+    return false;
+}
+
+bool CreateHostedFeature(NrModelFeature& target, ID3D12Device* device,
+                         unsigned int workWidth, unsigned int workHeight,
+                         unsigned int preset, std::string& outError)
+{
+    static std::once_flag logInit;
+    std::call_once(logInit, []() {
+        NrHost::SetLog([](const char* line) {
+            if (line && *line) LOG_INFO("{}", line);
+        });
+    });
+    if (g_dllDir.empty())
+        g_dllDir = Util::DllPath().remove_filename();
+    const auto exeDir = Util::ExePath().remove_filename();
+    const auto assetsRoot = xrfg::neural_hosted::find_assets_root_for_preset(preset, g_dllDir, exeDir);
+    if (!assetsRoot) {
+        outError = std::string(xrfg::neural_hosted::preset_name(preset)) +
+            " files not found in %LOCALAPPDATA%\\ofxr-bridge\\nvfp4, OFXR\\ofxr\\nvfp4, or the game folder";
+        return false;
+    }
+    const unsigned set = xrfg::neural_hosted::hosted_set_number(preset);
+    try {
+        auto options = xrfg::neural_hosted::is_hosted_fp8(preset)
+            ? NrHost::Fp8Options(*assetsRoot / L"fp8")
+            : NrHost::Int8Options(*assetsRoot / L"int8");
+        options.callerTracksGpuLifetime = true;
+        auto created = NrHost::Host::Create(device, options, workWidth, workHeight, set);
+        target.host = std::shared_ptr<NrHost::Host>(std::move(created));
+        g_hostedDevices.insert(device);
+        return true;
+    } catch (const std::exception& e) {
+        outError = e.what();
+        return false;
+    } catch (...) {
+        outError = "unknown error creating hosted Neural Rendering model";
+        return false;
+    }
+}
+
 // Returns true when tuning differs from the built feature AND has settled
 // (or changed on a discrete button like Preset/Style/AutoMask, which rebuilds immediately).
 bool ShouldRebuildForTuning(NrModelFeature& nr, const NrConfiguration& cfg, bool isSecondPass = false)
 {
+    const auto t = DesiredPassTuning(cfg, isSecondPass);
+    if (nr.host != nullptr) {
+        if (nr.builtPreset != t.preset) {
+            nr.pendingTuningValid = false;
+            return true;
+        }
+        // Hosted FP8/INT8 passes read style/intensity/structure/tone/skin/automask dynamically per frame.
+        nr.builtIntensity = t.intensity;
+        nr.builtStyle = t.style;
+        nr.builtLocalStructure = t.localStructure;
+        nr.builtLocalTone = t.localTone;
+        nr.builtGlobalTone = t.globalTone;
+        nr.builtSkinStructure = t.skinStructure;
+        nr.builtAutoMask = t.autoMask;
+        nr.pendingTuningValid = false;
+        return false;
+    }
     if (TuningMatchesFeature(nr, cfg, isSecondPass)) {
         nr.pendingTuningValid = false;
         return false;
     }
-    const auto t = DesiredPassTuning(cfg, isSecondPass);
     const bool discreteChanged =
         nr.builtPreset != t.preset ||
         nr.builtStyle != t.style ||
@@ -1511,8 +1735,21 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
         FailSecondPass(nr, "working texture allocation failed");
         return SecondPassPreparation::failed;
     }
-    if (second.feature) return SecondPassPreparation::ready;
+    if (second.HasModel()) return SecondPassPreparation::ready;
     RecordBuiltTuning(second, cfg, true); // retain the failed key, never retry it every frame
+    if (xrfg::neural_hosted::is_hosted_preset(second.builtPreset)) {
+        std::string hostError;
+        if (!CreateHostedFeature(second, device, workWidth, workHeight, second.builtPreset, hostError)) {
+            FailSecondPass(nr, std::move(hostError));
+            return SecondPassPreparation::failed;
+        }
+        second.reset = true;
+        nr.secondSucceeded = false;
+        LOG_INFO("DLSS-NR hosted second pass created handle {} model '{}' ({}) at {}x{}; independent history",
+            sourceHandleId, xrfg::neural_hosted::preset_name(second.builtPreset),
+            second.builtPreset, workWidth, workHeight);
+        return SecondPassPreparation::ready;
+    }
     if (!EnsureHandleParams(second, device)) {
         FailSecondPass(nr, g_runtime.reason);
         return SecondPassPreparation::failed;
@@ -1526,7 +1763,7 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
     g_runtime.setContract(second.params, workWidth, workHeight, workWidth, workHeight,
                           createFlags, hdr ? 1 : 0, 0);
     SetExtras(second.params, cfg, nullptr, nullptr, 0, 0, 0, 0, second.builtGlobalTone);
-    MarkNrRecorded(sourceHandleId, submissionList);
+    MarkNrRecorded(sourceHandleId, submissionList, /*requireImmediateRetire=*/true);
     second.feature = g_runtime.create(snippet->wstring().c_str(), NrApplicationDataPath().c_str(),
         device, cmdList, second.params, workWidth, workHeight,
         (int)second.builtPreset, second.builtIntensity,
@@ -1590,42 +1827,73 @@ bool PrepareNrExposure(NrPerHandle& nr,unsigned handle,ID3D12Device* device,
 }
 int EvaluateNrCaptured(std::uint64_t serial,unsigned handle,bool before,unsigned pass,
     const NrConfiguration& cfg,ID3D12Device* device,bool hdr,
-    ID3D12GraphicsCommandList* list,void* feature,NVSDK_NGX_Parameter* parameters,
+    ID3D12GraphicsCommandList* list,NrModelFeature& model,NVSDK_NGX_Parameter* parameters,
     ID3D12Resource* color,ID3D12Resource* depth,ID3D12Resource* motion,ID3D12Resource* output,
     unsigned width,unsigned height,unsigned guideWidth,unsigned guideHeight,int inverted,int reset,
-    float intensity,int style,float structure,float tone,float skin,int mask,float scaleX,float scaleY)
+    float intensity,int style,float structure,float tone,float skin,int mask,float scaleX,float scaleY,
+    std::string* hostedError = nullptr)
 {
     const auto readable=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     NrCaptureImage(serial,handle,pass==1?"nr_pass1_color":"nr_pass2_color",device,list,color,readable);
     NrCaptureImage(serial,handle,pass==1?"nr_pass1_depth":"nr_pass2_depth",device,list,depth,readable);
     NrCaptureImage(serial,handle,pass==1?"nr_pass1_motion":"nr_pass2_motion",device,list,motion,readable);
-    const int result=g_runtime.evaluate(list,feature,parameters,color,depth,motion,output,width,height,
-        guideWidth,guideHeight,inverted,reset,intensity,style,structure,tone,skin,mask,scaleX,scaleY);
+    int result = NVSDK_NGX_Result_Fail;
+    if (model.host != nullptr) {
+        try {
+            NrHost::Settings hs{};
+            hs.style = static_cast<unsigned>(std::clamp(style, 0, 2));
+            hs.intensity = intensity;
+            hs.structure = structure;
+            hs.tone = tone;
+            hs.skin = skin;
+            hs.autoMask = mask != 0;
+            const float rx = guideWidth ? (static_cast<float>(width) / static_cast<float>(guideWidth)) : 1.0f;
+            const float ry = guideHeight ? (static_cast<float>(height) / static_cast<float>(guideHeight)) : 1.0f;
+            hs.mvScaleX = scaleX * rx;
+            hs.mvScaleY = scaleY * ry;
+            model.host->Evaluate(list, color, motion, output, hs, reset != 0);
+            result = NVSDK_NGX_Result_Success;
+        } catch (const std::exception& e) {
+            if (hostedError) *hostedError = e.what();
+            LOG_ERROR("DLSS-NR hosted evaluation failed (handle {}, pass {}): {}", handle, pass, e.what());
+            result = static_cast<int>(NVSDK_NGX_Result_FAIL_PlatformError);
+        } catch (...) {
+            if (hostedError) *hostedError = "unknown hosted evaluation error";
+            LOG_ERROR("DLSS-NR hosted evaluation failed (handle {}, pass {}): unknown exception", handle, pass);
+            result = static_cast<int>(NVSDK_NGX_Result_FAIL_PlatformError);
+        }
+    } else {
+        result = g_runtime.evaluate(list,model.feature,parameters,color,depth,motion,output,width,height,
+            guideWidth,guideHeight,inverted,reset,intensity,style,structure,tone,skin,mask,scaleX,scaleY);
+    }
     if(serial) {
         if(result==NVSDK_NGX_Result_Success)
             NrCaptureImage(serial,handle,pass==1?"nr_pass1_output":"nr_pass2_output",device,list,output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         xrfg::TwoFrameNrEvaluation info{};info.serial=serial;info.handle=handle;info.pass=pass;
-        info.before_sr=before;info.feature=reinterpret_cast<std::uint64_t>(feature);info.parameters=reinterpret_cast<std::uint64_t>(parameters);
+        info.before_sr=before;info.feature=reinterpret_cast<std::uint64_t>(model.host ? static_cast<void*>(model.host.get()) : model.feature);
+        info.parameters=reinterpret_cast<std::uint64_t>(parameters);
         info.width=width;info.height=height;info.guide_width=guideWidth;info.guide_height=guideHeight;
-        unsigned flags{};parameters->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&flags);info.flags=flags;
+        unsigned flags{};if(parameters)parameters->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&flags);info.flags=flags;
         info.hdr=hdr;
         info.result=static_cast<unsigned>(result);info.reset=reset!=0;info.depth_inverted=inverted!=0;
         info.resources={reinterpret_cast<std::uint64_t>(color),reinterpret_cast<std::uint64_t>(depth),reinterpret_cast<std::uint64_t>(motion),reinterpret_cast<std::uint64_t>(output)};
         const char* names[]={"DLSSNR.Color","DLSSNR.Depth","DLSSNR.MVec","DLSSNR.Output"};
         const char* tuning[]={"DLSSNR.Intensity","DLSSNR.LocalStructureStrength","DLSSNR.LocalToneStrength","DLSSNR.SkinStructureStrength"};
         info.tuning={intensity,structure,tone,skin};
-        for(unsigned i=0;i<4;++i) {
-            ID3D12Resource* resource{};auto readResult=parameters->Get(names[i],&resource);
-            if(readResult==NVSDK_NGX_Result_Success)info.parameter_resources[i]=reinterpret_cast<std::uint64_t>(resource);
-            else {void* pointer{};readResult=parameters->Get(names[i],&pointer);
-                if(readResult==NVSDK_NGX_Result_Success)info.parameter_resources[i]=reinterpret_cast<std::uint64_t>(pointer);
-                else {unsigned long long value{};readResult=parameters->Get(names[i],&value);info.parameter_resources[i]=value;}}
-            info.parameter_resource_results[i]=static_cast<unsigned>(readResult);
-            info.parameter_tuning_results[i]=static_cast<unsigned>(parameters->Get(tuning[i],&info.parameter_tuning[i]));
+        if(parameters) {
+            for(unsigned i=0;i<4;++i) {
+                ID3D12Resource* resource{};auto readResult=parameters->Get(names[i],&resource);
+                if(readResult==NVSDK_NGX_Result_Success)info.parameter_resources[i]=reinterpret_cast<std::uint64_t>(resource);
+                else {void* pointer{};readResult=parameters->Get(names[i],&pointer);
+                    if(readResult==NVSDK_NGX_Result_Success)info.parameter_resources[i]=reinterpret_cast<std::uint64_t>(pointer);
+                    else {unsigned long long value{};readResult=parameters->Get(names[i],&value);info.parameter_resources[i]=value;}}
+                info.parameter_resource_results[i]=static_cast<unsigned>(readResult);
+                info.parameter_tuning_results[i]=static_cast<unsigned>(parameters->Get(tuning[i],&info.parameter_tuning[i]));
+            }
         }
         info.motion_scale_x=scaleX;info.motion_scale_y=scaleY;info.working_scale=cfg.DlssNrWorkingScale.value_or_default();
         info.white_point=cfg.DlssNrWhitePointScale.value_or_default();info.transfer=cfg.DlssNrTransferStrength.value_or_default();
-        info.colour=cfg.DlssNrColourStrength.value_or_default();info.preset=cfg.DlssNrPreset.value_or_default();info.style=style;
+        info.colour=cfg.DlssNrColourStrength.value_or_default();info.preset=model.builtPreset;info.style=style;
         info.debug_view=cfg.DlssNrDebugView.value_or_default();info.compare=cfg.DlssNrCompare.value_or_default();
         info.auto_mask=mask!=0;info.second_pass=cfg.DlssNrSecondPass.value_or_default();
         xrfg::two_frame_capture_nr_evaluation(info);
@@ -1641,11 +1909,14 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
     float mvScaleX, float mvScaleY, const NrConfiguration& cfg)
 {
     auto& second = *nr.second;
-    auto* parameters = EvaluateParamsForCommandList(second, list, device);
-    if (!parameters) return FailSecondPass(nr, g_runtime.reason);
-    g_runtime.setContract(parameters, workWidth, workHeight, workWidth, workHeight,
-                          createFlags, hdr ? 1 : 0, 0);
-    SetExtras(parameters, cfg, nullptr, nullptr, 0, 0, 0, 0);
+    NVSDK_NGX_Parameter* parameters = nullptr;
+    if (second.host == nullptr) {
+        parameters = EvaluateParamsForCommandList(second, list, device);
+        if (!parameters) return FailSecondPass(nr, g_runtime.reason);
+        g_runtime.setContract(parameters, workWidth, workHeight, workWidth, workHeight,
+                              createFlags, hdr ? 1 : 0, 0);
+        SetExtras(parameters, cfg, nullptr, nullptr, 0, 0, 0, 0);
+    }
     second.reset = second.reset || nr.reset;
     struct Operations {
         NrPerHandle& nr;
@@ -1689,21 +1960,22 @@ bool EvaluateSecondPass(NrPerHandle& nr, unsigned int sourceHandleId,
             if (NrFlightTrace::RecordingEnabled()) {
                 wchar_t receipt[256]{};
                 swprintf_s(receipt, L"NR_MODEL_PASS2 handle=%u feature=%p params=%p color=%p depth=%p motion=%p output=%p reset=%u",
-                    handle, second.feature, parameters, nr.secondClamp, depth, motion, second.output,
+                    handle, second.host ? static_cast<void*>(second.host.get()) : second.feature, parameters, nr.secondClamp, depth, motion, second.output,
                     second.reset ? 1u : 0u);
                 NrFlightTrace::Write("NR_MODEL_PASS2", list, receipt);
             }
             DredScope stage(list, L"OFXR NR independent second model");
+            std::string hostErr;
             const auto result = EvaluateNrCaptured(nr.captureSerial,handle,nr.captureBeforeSr,2,cfg,device,hdr,
-                list, second.feature, parameters, nr.secondClamp,
+                list, second, parameters, nr.secondClamp,
                 depth, motion, second.output, width, height, guideWidth, guideHeight,
                 nr.guideDepthInverted ? 1 : 0, second.reset ? 1 : 0,
                 second.builtIntensity, (int)second.builtStyle,
                 second.builtLocalStructure, second.builtLocalTone,
                 second.builtSkinStructure, second.builtAutoMask ? 1 : 0,
-                mvScaleX, mvScaleY);
+                mvScaleX, mvScaleY, &hostErr);
             if (result != NVSDK_NGX_Result_Success)
-                return FailSecondPass(nr, std::format("model evaluation failed (0x{:X}, {})",
+                return FailSecondPass(nr, !hostErr.empty() ? hostErr : std::format("model evaluation failed (0x{:X}, {})",
                     static_cast<unsigned>(result), NgxResultName(static_cast<unsigned>(result))));
             second.reset = false;
             return true;
@@ -1727,6 +1999,7 @@ void RetryAfterFailure()
 {
     g_runtime.failed = false;
     g_runtime.reason = "";
+    g_runtime.ownedReason.clear();
 
     for (auto& [handleId, nr] : g_nrByHandle) {
         nr.reset = true;
@@ -1832,11 +2105,24 @@ void CompleteCommandListSubmission(ID3D12CommandQueue* queue,
         found->second.recordedList = nullptr;
         found->second.fence = queueFence.fence;
         found->second.fenceValue = fenceValue;
+        const bool mustRetire = found->second.recordingRequiresRetire;
+        found->second.recordingRequiresRetire = false;
         if (found->second.retirement)
         {
             found->second.retirement->awaitingSubmission = false;
             found->second.retirement->fence = queueFence.fence;
             found->second.retirement->fenceValue = fenceValue;
+        }
+        found->second.submitted.push_back(NrSubmittedFlight{
+            queueFence.fence, fenceValue, mustRetire, found->second.retirement
+        });
+        while (found->second.submitted.size() > NrHandleFlight::kMaxInFlightEvaluations + 2)
+        {
+            const auto& front = found->second.submitted.front();
+            if (front.fence && front.fenceValue != 0 &&
+                !DlssNr::NrFenceRetired(front.fence->GetCompletedValue(), front.fenceValue))
+                break;
+            found->second.submitted.pop_front();
         }
         if (NrFlightTrace::RecordingEnabled()) {
             wchar_t label[220] {};
@@ -1950,6 +2236,11 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     }
 
     BindNrDevice(nr,device);
+
+    if (!DlssNr::CommandListStateTracker::instance().ensure_ready(submissionList.Get())) {
+        device->Release();
+        return;
+    }
 
     DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
     struct NrStateRestoreLogger {
@@ -2126,7 +2417,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     }
 
 
-    if (!EnsureForwarder())
+    if (AnyPassNeedsNgx(cfg) && !EnsureForwarder())
     {
         g_runtime.failed = true;
         LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
@@ -2152,11 +2443,12 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // else -- a resolution change -- happened to force a rebuild by accident.
     const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
-    if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
+    if (nr.HasModel() && (resolutionChanged || tuningChanged))
     {
         // Parked rather than released: with frame generation the GPU can still be several frames
         // deep in work that references all of it.
         ParkNrFeature(nr.feature);
+        ParkNrHost(nr.host);
         ParkNrParams(nr.params);
         ParkNrEvaluateParams(nr);
         ParkSecondPass(nr);
@@ -2169,7 +2461,6 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
             ParkNrResource(nr.colorCopy);
             ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.hdrCopy);
-            ParkNrResource(nr.colorRegion);
             ParkNrResource(nr.resolveCopy);
             ParkNrResource(nr.foveaFeatherCopy);
             ParkNrResource(nr.colorSmall);
@@ -2210,7 +2501,9 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         return;
     }
 
-    if (!EnsureHandleParams(nr, device))
+    const unsigned int pass1Preset = cfg.DlssNrPreset.value_or_default();
+    const bool pass1Hosted = xrfg::neural_hosted::is_hosted_preset(pass1Preset);
+    if (!pass1Hosted && !EnsureHandleParams(nr, device))
     {
         g_runtime.failed = true;
         LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
@@ -2218,80 +2511,101 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         return;
     }
 
-    if (nr.feature == nullptr && nr.output != nullptr && nr.colorCopy != nullptr &&
+    if (!nr.HasModel() && nr.output != nullptr && nr.colorCopy != nullptr &&
         nr.hdrCopy != nullptr)
     {
-        auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
-            snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
+        if (pass1Hosted)
         {
-            g_runtime.failed = true;
-            g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
-            LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+            std::string hostError;
+            if (!CreateHostedFeature(nr, device, workWidth, workHeight, pass1Preset, hostError))
+            {
+                SetRuntimeFailure(std::move(hostError));
+                LOG_ERROR("DLSS-NR hosted create failed: {}", g_runtime.reason);
+                device->Release();
+                return;
+            }
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LOG_INFO("OFXR-BRIDGE DLSS-NR BEFORE SR hosted handle {} model '{}' ({}) at {}x{} (work {}x{})",
+                     sourceHandleId, xrfg::neural_hosted::preset_name(nr.builtPreset),
+                     nr.builtPreset, width, height, workWidth, workHeight);
+        }
+        else
+        {
+            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+
+            if (!snippet.has_value())
+                snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+
+            if (!snippet.has_value())
+            {
+                g_runtime.failed = true;
+                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+                device->Release();
+                return;
+            }
+
+            // The stable ReShade route invokes NR natively: model input and output have the same
+            // dimensions, even when NR has first reduced both with WorkingScale. UI correction
+            // is disabled because this path supplies no separate UI layer, matching the tested add-on.
+            constexpr unsigned int uiCorrection = 0;
+            g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
+                                  isHdrBuffer ? 1 : 0, uiCorrection);
+            SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
+            MarkNrRecorded(sourceHandleId, submissionList.Get(), /*requireImmediateRetire=*/true);
+            nr.feature = g_runtime.create(
+                snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
+                cmdList, nr.params, workWidth, workHeight,
+                (int) cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
+                (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
+                cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
+                cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, (int) uiCorrection);
+
+            if (nr.feature == nullptr)
+            {
+                g_runtime.failed = true;
+                g_runtime.reason = "the model would not initialise";
+                const auto initResult =
+                    (unsigned int) (g_runtime.lastInit != nullptr ? *g_runtime.lastInit : 0);
+                const auto createResult =
+                    (unsigned int) (g_runtime.lastCreate != nullptr ? *g_runtime.lastCreate : 0);
+
+                // Cast before formatting. These are ints, and "0x{:X}" on a negative int prints
+                // 0x-452FFFFF, which no one can decode back to 0xBAD00001.
+                LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
+                          NgxResultName(initResult), createResult, NgxResultName(createResult));
+                device->Release();
+                return;
+            }
+
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LogCreatePresetReadback(nr.params, nr.builtPreset);
+            if (cfg.DlssNrSecondPass.value_or_default())
+                static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
+                    submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
+            LOG_INFO("OFXR-BRIDGE V449 DLSS-NR BEFORE SR handle {} running at {}x{}, guides {}x{} (preset {}, intensity {}, style {})",
+                     sourceHandleId, width, height, guideWidth, guideHeight, nr.builtPreset,
+                     nr.builtIntensity, nr.builtStyle);
+            LOG_INFO("OFXR-BRIDGE V449 pre-SR allocation {}x{}, SR output {}x{}, copy resolve {}, create params {:X}, game params {:X}",
+                     desc.Width, desc.Height, outputDesc.Width, outputDesc.Height, !targetSupportsUav,
+                     (size_t) nr.params, (size_t) params);
+            LOG_INFO("DLSS-NR contract: input/output {}x{}, native scale 1, upscaling off, create flags "
+                     "0x{:X}, HDR {}, pre-exposure 1, exposure scale 1, UI correction off",
+                     workWidth, workHeight, createFlags, isHdrBuffer ? "on" : "off");
+
+            // Feature creation owns this recording; evaluate begins after it actually retires.
             device->Release();
             return;
         }
-
-        // The stable ReShade route invokes NR natively: model input and output have the same
-        // dimensions, even when NR has first reduced both with WorkingScale. UI correction
-        // is disabled because this path supplies no separate UI layer, matching the tested add-on.
-        constexpr unsigned int uiCorrection = 0;
-        g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
-                              isHdrBuffer ? 1 : 0, uiCorrection);
-        SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
-        MarkNrRecorded(sourceHandleId, submissionList.Get());
-        nr.feature = g_runtime.create(
-            snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
-            cmdList, nr.params, workWidth, workHeight,
-            (int) cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, (int) uiCorrection);
-
-        if (nr.feature == nullptr)
-        {
-            g_runtime.failed = true;
-            g_runtime.reason = "the model would not initialise";
-            const auto initResult =
-                (unsigned int) (g_runtime.lastInit != nullptr ? *g_runtime.lastInit : 0);
-            const auto createResult =
-                (unsigned int) (g_runtime.lastCreate != nullptr ? *g_runtime.lastCreate : 0);
-
-            // Cast before formatting. These are ints, and "0x{:X}" on a negative int prints
-            // 0x-452FFFFF, which no one can decode back to 0xBAD00001.
-            LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
-                      NgxResultName(initResult), createResult, NgxResultName(createResult));
-            device->Release();
-            return;
-        }
-
-        nr.width = width;
-        nr.height = height;
-        nr.reset = true;
-        RecordBuiltTuning(nr, cfg);
-        LogCreatePresetReadback(nr.params, nr.builtPreset);
-        if (cfg.DlssNrSecondPass.value_or_default())
-            static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
-                submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
-        LOG_INFO("OFXR-BRIDGE V449 DLSS-NR BEFORE SR handle {} running at {}x{}, guides {}x{} (preset {}, intensity {}, style {})",
-                 sourceHandleId, width, height, guideWidth, guideHeight, nr.builtPreset,
-                 nr.builtIntensity, nr.builtStyle);
-        LOG_INFO("OFXR-BRIDGE V449 pre-SR allocation {}x{}, SR output {}x{}, copy resolve {}, create params {:X}, game params {:X}",
-                 desc.Width, desc.Height, outputDesc.Width, outputDesc.Height, !targetSupportsUav,
-                 (size_t) nr.params, (size_t) params);
-        LOG_INFO("DLSS-NR contract: input/output {}x{}, native scale 1, upscaling off, create flags "
-                 "0x{:X}, HDR {}, pre-exposure 1, exposure scale 1, UI correction off",
-                 workWidth, workHeight, createFlags, isHdrBuffer ? "on" : "off");
-
-        // Feature creation owns this recording; evaluate begins after it actually retires.
-        device->Release();
-        return;
     }
 
-    if (nr.feature == nullptr)
+    if (!nr.HasModel())
     {
         device->Release();
         return;
@@ -2454,44 +2768,51 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,display.width,display.height,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
         modelScaleX,modelScaleY,matchedGuides,
-        fovea.active ? &foveaDepth : nullptr, fovea.active ? &foveaMotion : nullptr)) {
+        fovea.active ? &foveaDepth : nullptr, fovea.active ? &foveaMotion : nullptr,
+        nr.host != nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
     }
 
-    NVSDK_NGX_Parameter* const evaluateParams =
-        EvaluateParamsForCommandList(nr, cmdList, device);
-    if (evaluateParams == nullptr)
+    NVSDK_NGX_Parameter* evaluateParams = nullptr;
+    if (nr.host == nullptr)
     {
-        g_runtime.failed = true;
-        LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
-        device->Release();
-        return;
+        evaluateParams = EvaluateParamsForCommandList(nr, cmdList, device);
+        if (evaluateParams == nullptr)
+        {
+            g_runtime.failed = true;
+            LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+            device->Release();
+            return;
+        }
+
+        g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags,
+                              isHdrBuffer ? 1 : 0, 0);
+        SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0);
     }
 
-    g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags,
-                          isHdrBuffer ? 1 : 0, 0);
-    SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0);
-
     int result = 0;
+    std::string hostedEvalError;
     {
         if (NrFlightTrace::RecordingEnabled()) {
         wchar_t modelReceipt[256] {};
         swprintf_s(modelReceipt, L"NR_MODEL handle=%u feature=%p params=%p color=%p depth=%p motion=%p output=%p reset=%u source=%u",
-                   sourceHandleId, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
+                   sourceHandleId, nr.host ? static_cast<void*>(nr.host.get()) : nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
                    nr.reset ? 1u : 0u, nr.sourceReset ? 1u : 0u);
         NrFlightTrace::Write("NR_MODEL", cmdList, modelReceipt);
         }
         DredScope stage(cmdList, L"OFXR-BRIDGE V449 DLSS-NR pre-SR model");
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
-            cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
+            cmdList, nr, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
             nr.reset ? 1 : 0, nr.builtIntensity,
             (int) nr.builtStyle, nr.builtLocalStructure,
             nr.builtLocalTone, nr.builtSkinStructure,
-            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY, &hostedEvalError);
     }
+    if (result != NVSDK_NGX_Result_Success && !hostedEvalError.empty())
+        SetRuntimeFailure(std::move(hostedEvalError));
 
 
     bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
@@ -2507,7 +2828,7 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
     // Once, a few seconds in, so it lands after the values have been written at least once.
     static bool tuningReported = false;
 
-    if (!tuningReported && g_frames > 240)
+    if (!tuningReported && g_frames > 240 && evaluateParams != nullptr)
     {
         tuningReported = true;
 
@@ -2751,6 +3072,11 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
 
     BindNrDevice(nr,device);
 
+    if (!DlssNr::CommandListStateTracker::instance().ensure_ready(submissionList.Get())) {
+        device->Release();
+        return;
+    }
+
     DlssNr::CommandListStateTracker::RestoreSummary restoreSummary{};
     struct NrStateRestoreLogger {
         DlssNr::CommandListStateTracker::RestoreSummary& summary;
@@ -2921,7 +3247,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     }
 
 
-    if (!EnsureForwarder())
+    if (AnyPassNeedsNgx(cfg) && !EnsureForwarder())
     {
         g_runtime.failed = true;
         LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
@@ -2948,11 +3274,12 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     // else -- a resolution change -- happened to force a rebuild by accident.
     const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
 
-    if (nr.feature != nullptr && (resolutionChanged || tuningChanged))
+    if (nr.HasModel() && (resolutionChanged || tuningChanged))
     {
         // Parked rather than released: with frame generation the GPU can still be several frames
         // deep in work that references all of it.
         ParkNrFeature(nr.feature);
+        ParkNrHost(nr.host);
         ParkNrParams(nr.params);
         ParkNrEvaluateParams(nr);
         ParkSecondPass(nr);
@@ -2990,7 +3317,9 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     if((stagedOutput && (!nr.colorRegion || !nr.resolveCopy)) || (fovea.active && !nr.foveaFeatherCopy)){FailNrStage("output staging allocation",sourceHandleId);device->Release();return;}
 
 
-    if (nr.output != nullptr && nr.colorCopy != nullptr && nr.hdrCopy != nullptr &&
+    const unsigned int pass1Preset = cfg.DlssNrPreset.value_or_default();
+    const bool pass1Hosted = xrfg::neural_hosted::is_hosted_preset(pass1Preset);
+    if (!pass1Hosted && nr.output != nullptr && nr.colorCopy != nullptr && nr.hdrCopy != nullptr &&
         !EnsureHandleParams(nr, device))
     {
         g_runtime.failed = true;
@@ -2999,77 +3328,98 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         return;
     }
 
-    if (nr.feature == nullptr && nr.output != nullptr && nr.colorCopy != nullptr &&
+    if (!nr.HasModel() && nr.output != nullptr && nr.colorCopy != nullptr &&
         nr.hdrCopy != nullptr)
     {
-        auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
-            snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
-
-        if (!snippet.has_value())
+        if (pass1Hosted)
         {
-            g_runtime.failed = true;
-            g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
-            LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+            std::string hostError;
+            if (!CreateHostedFeature(nr, device, workWidth, workHeight, pass1Preset, hostError))
+            {
+                SetRuntimeFailure(std::move(hostError));
+                LOG_ERROR("DLSS-NR hosted create failed: {}", g_runtime.reason);
+                device->Release();
+                return;
+            }
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LOG_INFO("OFXR-BRIDGE DLSS-NR AFTER SR hosted handle {} model '{}' ({}) at {}x{} (work {}x{})",
+                     sourceHandleId, xrfg::neural_hosted::preset_name(nr.builtPreset),
+                     nr.builtPreset, width, height, workWidth, workHeight);
+        }
+        else
+        {
+            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+
+            if (!snippet.has_value())
+                snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+
+            if (!snippet.has_value())
+            {
+                g_runtime.failed = true;
+                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+                device->Release();
+                return;
+            }
+
+            // The stable ReShade route invokes NR natively: model input and output have the same
+            // dimensions, even when NR has first reduced both with WorkingScale. UI correction
+            // is disabled because this path supplies no separate UI layer, matching the tested add-on.
+            constexpr unsigned int uiCorrection = 0;
+            g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
+                                  isHdrBuffer ? 1 : 0, uiCorrection);
+            SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
+            MarkNrRecorded(sourceHandleId, submissionList.Get(), /*requireImmediateRetire=*/true);
+            nr.feature = g_runtime.create(
+                snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
+                cmdList, nr.params, workWidth, workHeight,
+                (int) cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
+                (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
+                cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
+                cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, (int) uiCorrection);
+
+            if (nr.feature == nullptr)
+            {
+                g_runtime.failed = true;
+                g_runtime.reason = "the model would not initialise";
+                const auto initResult =
+                    (unsigned int) (g_runtime.lastInit != nullptr ? *g_runtime.lastInit : 0);
+                const auto createResult =
+                    (unsigned int) (g_runtime.lastCreate != nullptr ? *g_runtime.lastCreate : 0);
+
+                // Cast before formatting. These are ints, and "0x{:X}" on a negative int prints
+                // 0x-452FFFFF, which no one can decode back to 0xBAD00001.
+                LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
+                          NgxResultName(initResult), createResult, NgxResultName(createResult));
+                device->Release();
+                return;
+            }
+
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LogCreatePresetReadback(nr.params, nr.builtPreset);
+            if (cfg.DlssNrSecondPass.value_or_default())
+                static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
+                    submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
+            LOG_INFO("OFXR-BRIDGE V449 DLSS-NR AFTER SR handle {} running at {}x{}, guides {}x{} (preset {}, intensity {}, style {})",
+                     sourceHandleId, width, height, guideWidth, guideHeight, nr.builtPreset,
+                     nr.builtIntensity, nr.builtStyle);
+            LOG_INFO("DLSS-NR contract: input/output {}x{}, native scale 1, upscaling off, create flags "
+                     "0x{:X}, HDR {}, pre-exposure 1, exposure scale 1, UI correction off",
+                     workWidth, workHeight, createFlags, isHdrBuffer ? "on" : "off");
+
+            // Feature creation owns this recording; evaluate begins after it actually retires.
             device->Release();
             return;
         }
-
-        // The stable ReShade route invokes NR natively: model input and output have the same
-        // dimensions, even when NR has first reduced both with WorkingScale. UI correction
-        // is disabled because this path supplies no separate UI layer, matching the tested add-on.
-        constexpr unsigned int uiCorrection = 0;
-        g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight, createFlags,
-                              isHdrBuffer ? 1 : 0, uiCorrection);
-        SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0);
-        MarkNrRecorded(sourceHandleId, submissionList.Get());
-        nr.feature = g_runtime.create(
-            snippet->wstring().c_str(), NrApplicationDataPath().c_str(), device,
-            cmdList, nr.params, workWidth, workHeight,
-            (int) cfg.DlssNrPreset.value_or_default(), cfg.DlssNrIntensity.value_or_default(),
-            (int) cfg.DlssNrStyle.value_or_default(), cfg.DlssNrLocalStructure.value_or_default(),
-            cfg.DlssNrLocalTone.value_or_default(), cfg.DlssNrSkinStructure.value_or_default(),
-            cfg.DlssNrAutoMask.value_or_default() ? 1 : 0, (int) uiCorrection);
-
-        if (nr.feature == nullptr)
-        {
-            g_runtime.failed = true;
-            g_runtime.reason = "the model would not initialise";
-            const auto initResult =
-                (unsigned int) (g_runtime.lastInit != nullptr ? *g_runtime.lastInit : 0);
-            const auto createResult =
-                (unsigned int) (g_runtime.lastCreate != nullptr ? *g_runtime.lastCreate : 0);
-
-            // Cast before formatting. These are ints, and "0x{:X}" on a negative int prints
-            // 0x-452FFFFF, which no one can decode back to 0xBAD00001.
-            LOG_ERROR("DLSS-NR create failed: init 0x{:X} ({}), create 0x{:X} ({})", initResult,
-                      NgxResultName(initResult), createResult, NgxResultName(createResult));
-            device->Release();
-            return;
-        }
-
-        nr.width = width;
-        nr.height = height;
-        nr.reset = true;
-        RecordBuiltTuning(nr, cfg);
-        LogCreatePresetReadback(nr.params, nr.builtPreset);
-        if (cfg.DlssNrSecondPass.value_or_default())
-            static_cast<void>(PrepareSecondPass(nr, sourceHandleId, device, cmdList,
-                submissionList.Get(), desc.Format, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
-        LOG_INFO("OFXR-BRIDGE V449 DLSS-NR AFTER SR handle {} running at {}x{}, guides {}x{} (preset {}, intensity {}, style {})",
-                 sourceHandleId, width, height, guideWidth, guideHeight, nr.builtPreset,
-                 nr.builtIntensity, nr.builtStyle);
-        LOG_INFO("DLSS-NR contract: input/output {}x{}, native scale 1, upscaling off, create flags "
-                 "0x{:X}, HDR {}, pre-exposure 1, exposure scale 1, UI correction off",
-                 workWidth, workHeight, createFlags, isHdrBuffer ? "on" : "off");
-
-        // Feature creation owns this recording; evaluate begins after it actually retires.
-        device->Release();
-        return;
     }
 
-    if (nr.feature == nullptr)
+    if (!nr.HasModel())
     {
         device->Release();
         return;
@@ -3249,44 +3599,51 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     if(!MatchPrivateNrGuides(nr,device,cmdList,params,guideWidth,guideHeight,fullOutWidth,fullOutHeight,
         workWidth,workHeight,createFlags,reduced,depthIn,motionIn,modelGuideWidth,modelGuideHeight,
         modelScaleX,modelScaleY,matchedGuides,
-        fovea.active ? &afterFoveaDepth : nullptr, fovea.active ? &afterFoveaMotion : nullptr)) {
+        fovea.active ? &afterFoveaDepth : nullptr, fovea.active ? &afterFoveaMotion : nullptr,
+        nr.host != nullptr)) {
         g_runtime.reason="the private NR guide regions could not be matched";
         if(NrFlightTrace::Enabled())LOG_INFO("NR_VIEW guide refusal handle={} render={}x{} work={}x{}",sourceHandleId,guideWidth,guideHeight,workWidth,workHeight);
         device->Release();return;
     }
 
-    NVSDK_NGX_Parameter* const evaluateParams =
-        EvaluateParamsForCommandList(nr, cmdList, device);
-    if (evaluateParams == nullptr)
+    NVSDK_NGX_Parameter* evaluateParams = nullptr;
+    if (nr.host == nullptr)
     {
-        g_runtime.failed = true;
-        LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
-        device->Release();
-        return;
+        evaluateParams = EvaluateParamsForCommandList(nr, cmdList, device);
+        if (evaluateParams == nullptr)
+        {
+            g_runtime.failed = true;
+            LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
+            device->Release();
+            return;
+        }
+
+        g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags,
+                              isHdrBuffer ? 1 : 0, 0);
+        SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0);
     }
 
-    g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags,
-                          isHdrBuffer ? 1 : 0, 0);
-    SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0);
-
     int result = 0;
+    std::string hostedEvalError;
     {
         if (NrFlightTrace::RecordingEnabled()) {
         wchar_t modelReceipt[256] {};
         swprintf_s(modelReceipt, L"NR_MODEL handle=%u feature=%p params=%p color=%p depth=%p motion=%p output=%p reset=%u source=%u",
-                   sourceHandleId, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
+                   sourceHandleId, nr.host ? static_cast<void*>(nr.host.get()) : nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
                    nr.reset ? 1u : 0u, nr.sourceReset ? 1u : 0u);
         NrFlightTrace::Write("NR_MODEL", cmdList, modelReceipt);
         }
         DredScope stage(cmdList, L"OFXR-BRIDGE V449 DLSS-NR post-SR model");
         result = EvaluateNrCaptured(nr.captureSerial,sourceHandleId,nr.captureBeforeSr,1,cfg,device,isHdrBuffer,
-            cmdList, nr.feature, evaluateParams, modelInput, depthIn, motionIn, nr.output,
+            cmdList, nr, evaluateParams, modelInput, depthIn, motionIn, nr.output,
             workWidth, workHeight, modelGuideWidth, modelGuideHeight, nr.guideDepthInverted ? 1 : 0,
             nr.reset ? 1 : 0, nr.builtIntensity,
             (int) nr.builtStyle, nr.builtLocalStructure,
             nr.builtLocalTone, nr.builtSkinStructure,
-            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
+            nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY, &hostedEvalError);
     }
+    if (result != NVSDK_NGX_Result_Success && !hostedEvalError.empty())
+        SetRuntimeFailure(std::move(hostedEvalError));
 
 
     bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
@@ -3302,7 +3659,7 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
     // Once, a few seconds in, so it lands after the values have been written at least once.
     static bool tuningReported = false;
 
-    if (!tuningReported && g_frames > 240)
+    if (!tuningReported && g_frames > 240 && evaluateParams != nullptr)
     {
         tuningReported = true;
 
@@ -3568,7 +3925,7 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     }
     const std::int64_t tAfterFence = qpcNow();
 
-    if (!EnsureForwarder()) {
+    if (AnyPassNeedsNgx(cfg) && !EnsureForwarder()) {
         g_runtime.failed = true;
         LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
         return false;
@@ -3614,8 +3971,9 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     const bool resolutionChanged = nr.width != width || nr.height != height ||
                                    nr.workWidth != workWidth || nr.workHeight != workHeight;
     const bool tuningChanged = ShouldRebuildForTuning(nr, cfg);
-    if (nr.feature != nullptr && (resolutionChanged || tuningChanged)) {
+    if (nr.HasModel() && (resolutionChanged || tuningChanged)) {
         ParkNrFeature(nr.feature);
+        ParkNrHost(nr.host);
         ParkNrParams(nr.params);
         ParkNrEvaluateParams(nr);
         ParkSecondPass(nr);
@@ -3635,8 +3993,16 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         }
     }
 
-    const unsigned int flowW = std::max(32u, (workWidth + 3u) / 4u);
-    const unsigned int flowH = std::max(32u, (workHeight + 3u) / 4u);
+    unsigned int flowW = std::max(32u, (workWidth + 3u) / 4u);
+    unsigned int flowH = std::max(32u, (workHeight + 3u) / 4u);
+    constexpr unsigned int kMaxFlowDim = 320u;
+    const unsigned int flowMax = std::max(flowW, flowH);
+    if (flowMax > kMaxFlowDim) {
+        flowW = std::max(32u, static_cast<unsigned int>(
+            (static_cast<std::uint64_t>(flowW) * kMaxFlowDim + flowMax / 2u) / flowMax));
+        flowH = std::max(32u, static_cast<unsigned int>(
+            (static_cast<std::uint64_t>(flowH) * kMaxFlowDim + flowMax / 2u) / flowMax));
+    }
     const bool directTargetRead = !fovea.active && !targetSubrect && !isHdrBuffer &&
         (reduced || targetDesc.Format == scratchFormat) &&
         (targetDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
@@ -3734,52 +4100,72 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
         return true;
     };
 
-    if (!EnsureHandleParams(nr, req.device)) {
+    const unsigned int pass1Preset = cfg.DlssNrPreset.value_or_default();
+    const bool pass1Hosted = xrfg::neural_hosted::is_hosted_preset(pass1Preset);
+    if (!pass1Hosted && !EnsureHandleParams(nr, req.device)) {
         cmdList->Close();
         return false;
     }
 
-    if (nr.feature == nullptr) {
-        auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-        if (!snippet) snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
-        if (!snippet) {
-            g_runtime.failed = true;
-            g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
-            LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
-            cmdList->Close();
-            return false;
+    if (!nr.HasModel()) {
+        if (pass1Hosted) {
+            std::string hostError;
+            if (!CreateHostedFeature(nr, req.device, workWidth, workHeight, pass1Preset, hostError)) {
+                SetRuntimeFailure(std::move(hostError));
+                LOG_ERROR("DLSS-NR post-tonemap hosted create failed: {}", g_runtime.reason);
+                cmdList->Close();
+                return false;
+            }
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LOG_INFO("DLSS-NR POST-TONEMAP hosted view {:X} eye {} model '{}' ({}) at {}x{} (work {}x{}, fmt {}, HDR {})",
+                     sourceHandleId, req.physical_eye, xrfg::neural_hosted::preset_name(nr.builtPreset),
+                     nr.builtPreset, width, height, workWidth, workHeight, (int)targetDesc.Format,
+                     isHdrBuffer ? "on" : "off");
+        } else {
+            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
+            if (!snippet) snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+            if (!snippet) {
+                g_runtime.failed = true;
+                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
+                cmdList->Close();
+                return false;
+            }
+            constexpr unsigned int uiCorrection = 0;
+            const auto pass1 = DesiredPassTuning(cfg, false);
+            g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight,
+                                  createFlags, isHdrBuffer ? 1 : 0, uiCorrection);
+            SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0, pass1.globalTone);
+            nr.feature = g_runtime.create(
+                snippet->wstring().c_str(), NrApplicationDataPath().c_str(), req.device,
+                cmdList, nr.params, workWidth, workHeight,
+                (int)pass1.preset, pass1.intensity, (int)pass1.style,
+                pass1.localStructure, pass1.localTone, pass1.skinStructure,
+                pass1.autoMask ? 1 : 0, (int)uiCorrection);
+            if (!nr.feature) {
+                g_runtime.failed = true;
+                g_runtime.reason = "the model would not initialise (post-tonemap)";
+                LOG_ERROR("DLSS-NR post-tonemap create failed");
+                cmdList->Close();
+                return false;
+            }
+            nr.width = width;
+            nr.height = height;
+            nr.reset = true;
+            RecordBuiltTuning(nr, cfg);
+            LogCreatePresetReadback(nr.params, nr.builtPreset);
+            if (cfg.DlssNrSecondPass.value_or_default()) {
+                static_cast<void>(PrepareSecondPass(nr, sourceHandleId, req.device, cmdList, cmdList,
+                    scratchFormat, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
+            }
+            LOG_INFO("DLSS-NR POST-TONEMAP view {:X} eye {} running at {}x{} (full {}x{}, fmt {}, HDR {}, preset {}, intensity {}, style {})",
+                     sourceHandleId, req.physical_eye, width, height, fullW, fullH, (int)targetDesc.Format,
+                     isHdrBuffer ? "on" : "off", nr.builtPreset, nr.builtIntensity, nr.builtStyle);
+            return submitPostList(false);
         }
-        constexpr unsigned int uiCorrection = 0;
-        const auto pass1 = DesiredPassTuning(cfg, false);
-        g_runtime.setContract(nr.params, workWidth, workHeight, workWidth, workHeight,
-                              createFlags, isHdrBuffer ? 1 : 0, uiCorrection);
-        SetExtras(nr.params, cfg, nullptr, nullptr, 0, 0, 0, 0, pass1.globalTone);
-        nr.feature = g_runtime.create(
-            snippet->wstring().c_str(), NrApplicationDataPath().c_str(), req.device,
-            cmdList, nr.params, workWidth, workHeight,
-            (int)pass1.preset, pass1.intensity, (int)pass1.style,
-            pass1.localStructure, pass1.localTone, pass1.skinStructure,
-            pass1.autoMask ? 1 : 0, (int)uiCorrection);
-        if (!nr.feature) {
-            g_runtime.failed = true;
-            g_runtime.reason = "the model would not initialise (post-tonemap)";
-            LOG_ERROR("DLSS-NR post-tonemap create failed");
-            cmdList->Close();
-            return false;
-        }
-        nr.width = width;
-        nr.height = height;
-        nr.reset = true;
-        RecordBuiltTuning(nr, cfg);
-        LogCreatePresetReadback(nr.params, nr.builtPreset);
-        if (cfg.DlssNrSecondPass.value_or_default()) {
-            static_cast<void>(PrepareSecondPass(nr, sourceHandleId, req.device, cmdList, cmdList,
-                scratchFormat, workWidth, workHeight, createFlags, isHdrBuffer, cfg));
-        }
-        LOG_INFO("DLSS-NR POST-TONEMAP view {:X} eye {} running at {}x{} (full {}x{}, fmt {}, HDR {}, preset {}, intensity {}, style {})",
-                 sourceHandleId, req.physical_eye, width, height, fullW, fullH, (int)targetDesc.Format,
-                 isHdrBuffer ? "on" : "off", nr.builtPreset, nr.builtIntensity, nr.builtStyle);
-        return submitPostList(false);
     }
 
     if (cfg.DlssNrSecondPass.value_or_default()) {
@@ -3992,20 +4378,26 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
     }
     const std::int64_t tAfterPre = qpcNow();
 
-    NVSDK_NGX_Parameter* const evaluateParams = EvaluateParamsForCommandList(nr, cmdList, req.device);
-    if (!evaluateParams) {
-        cmdList->Close();
-        return false;
+    NVSDK_NGX_Parameter* evaluateParams = nullptr;
+    if (nr.host == nullptr) {
+        evaluateParams = EvaluateParamsForCommandList(nr, cmdList, req.device);
+        if (!evaluateParams) {
+            cmdList->Close();
+            return false;
+        }
+        g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags, isHdrBuffer ? 1 : 0, 0);
+        SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0, nr.builtGlobalTone);
     }
-    g_runtime.setContract(evaluateParams, workWidth, workHeight, workWidth, workHeight, createFlags, isHdrBuffer ? 1 : 0, 0);
-    SetExtras(evaluateParams, cfg, nullptr, nullptr, 0, 0, 0, 0, nr.builtGlobalTone);
 
+    std::string hostedEvalError;
     const int result = EvaluateNrCaptured(0, sourceHandleId, false, 1, cfg, req.device, isHdrBuffer,
-        cmdList, nr.feature, evaluateParams, modelInput, modelDepth, modelMotion, nr.output,
+        cmdList, nr, evaluateParams, modelInput, modelDepth, modelMotion, nr.output,
         workWidth, workHeight, workWidth, workHeight, depthInverted ? 1 : 0,
         nr.reset ? 1 : 0, nr.builtIntensity, (int)nr.builtStyle,
         nr.builtLocalStructure, nr.builtLocalTone, nr.builtSkinStructure,
-        nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY);
+        nr.builtAutoMask ? 1 : 0, modelScaleX, modelScaleY, &hostedEvalError);
+    if (result != NVSDK_NGX_Result_Success && !hostedEvalError.empty())
+        SetRuntimeFailure(std::move(hostedEvalError));
     const std::int64_t tAfterEval1 = qpcNow();
 
     bool secondAccepted = !cfg.DlssNrSecondPass.value_or_default();
@@ -4153,23 +4545,40 @@ bool IsRunning()
             [](const auto& entry) { return entry.second.secondFailed; })) return false;
     return std::any_of(g_nrByHandle.begin(), g_nrByHandle.end(), [second](const auto& entry) {
         const auto& nr = entry.second;
-        return nr.feature != nullptr && (!second || (nr.second && nr.second->feature && nr.secondSucceeded));
+        return nr.HasModel() && (!second || (nr.second && nr.second->HasModel() && nr.secondSucceeded));
     });
 }
 
 // Whether the file is there, not whether NR got as far as asking for it: NR
 // waiting on its first frames, or failing earlier, says nothing about the file.
-// Asked for every status, so looked up every two seconds, and it clears itself
-// once the file is added.
+// Asked for every status, so looked up every two seconds (or immediately on
+// preset/pass change), and it clears itself once the file is added.
 bool ModelMissing() {
     static ULONGLONG next_check = 0;
     static bool missing = false;
+    static uint32_t last_preset = UINT32_MAX;
+    static uint32_t last_pass2_preset = UINT32_MAX;
+    static bool last_second_pass = false;
+    const auto& cfg = *NrConfiguration::Instance();
+    const uint32_t preset = cfg.DlssNrPreset.value_or_default();
+    const bool second = cfg.DlssNrSecondPass.value_or_default();
+    const uint32_t pass2Preset = (second && cfg.DlssNrSecondPassCustom.value_or_default())
+        ? cfg.DlssNrPass2Preset.value_or_default() : preset;
     const ULONGLONG now = GetTickCount64();
-    if (now >= next_check) {
+    if (now >= next_check || preset != last_preset || pass2Preset != last_pass2_preset || second != last_second_pass) {
         next_check = now + 2000;
+        last_preset = preset;
+        last_pass2_preset = pass2Preset;
+        last_second_pass = second;
         if (g_dllDir.empty()) g_dllDir = Util::DllPath().remove_filename();
-        missing = !Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll").has_value() &&
-            !Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll").has_value();
+        const auto exeDir = Util::ExePath().remove_filename();
+        auto presetMissing = [&](uint32_t p) -> bool {
+            if (xrfg::neural_hosted::is_hosted_preset(p))
+                return !xrfg::neural_hosted::find_assets_root_for_preset(p, g_dllDir, exeDir).has_value();
+            return !Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll").has_value() &&
+                   !Util::FindFilePath(exeDir, "nvngx_dlssnr.dll").has_value();
+        };
+        missing = presetMissing(preset) || (second && presetMissing(pass2Preset));
     }
     return missing;
 }
@@ -4207,6 +4616,7 @@ void ReleaseForHandleLocked(unsigned int sourceHandleId)
     ResetPostTonemapQueue(nr);
     ParkSecondPass(nr);
     ParkNrFeature(nr.feature);
+    ParkNrHost(nr.host);
     ParkNrParams(nr.params);
     ParkNrEvaluateParams(nr);
     ParkNrCodec(nr.compose);
@@ -4252,12 +4662,17 @@ void AbandonCommandListSubmission(const std::vector<NrSubmissionReceipt>& receip
 void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
 {
     if (!list) return;
+    auto& tracker = CommandListStateTracker::instance();
+    if (!tracker.tracking_enabled()) {
+        tracker.note_disabled_observe();
+        return;
+    }
     try {
         auto native = NrNativeCommandList(list);
         if (!native) return;
-        const auto mask = CommandListStateTracker::instance().observe(native.Get());
+        const auto mask = tracker.observe(native.Get());
         static std::atomic_bool logged{false};
-        if (!logged.exchange(true, std::memory_order_acq_rel))
+        if (mask && !logged.exchange(true, std::memory_order_acq_rel))
             LOG_INFO("DLSS-NR command-list state hooks installed mask=0x{:X}", mask);
     } catch (...) {}
 }
@@ -4265,9 +4680,11 @@ void ObserveCommandList(ID3D12GraphicsCommandList* list) noexcept
 void OnCommandListReset(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initialState) noexcept
 {
     if (!list) return;
+    auto& tracker = CommandListStateTracker::instance();
+    if (!tracker.tracking_enabled()) return;
     try {
         auto native = NrNativeCommandList(list);
-        if (native) CommandListStateTracker::instance().on_reset(native.Get(), initialState);
+        if (native) tracker.on_reset(native.Get(), initialState);
     } catch (...) {}
 }
 
@@ -4286,6 +4703,11 @@ void Shutdown()
         {
             (void) handle;
             pending.push_back(flight.retirement);
+            for (const auto& entry : flight.submitted)
+            {
+                if (entry.retirement)
+                    pending.push_back(entry.retirement);
+            }
         }
     }
     if (!std::all_of(pending.begin(), pending.end(), TokenRetired) ||
@@ -4328,11 +4750,10 @@ void Shutdown()
 
         if (NrNgxCore::D3D12_DestroyParameters() != nullptr)
         {
-            for (auto& [unusedCommandList, params] : nr.evaluateParams)
+            for (auto& slot : nr.evaluateParams)
             {
-                (void) unusedCommandList;
-                if (params != nullptr)
-                    NrNgxCore::D3D12_DestroyParameters()(params);
+                if (slot.params != nullptr)
+                    NrNgxCore::D3D12_DestroyParameters()(slot.params);
             }
         }
 
@@ -4346,6 +4767,10 @@ void Shutdown()
 
     g_nrByHandle.clear();
     g_nrNextAutoEye = 0;
+    for (ID3D12Device* dev : g_hostedDevices) {
+        if (dev) NrHost::ReleaseDevice(dev);
+    }
+    g_hostedDevices.clear();
 
     {
         std::lock_guard<std::mutex> flightLock(g_nrFlightMutex);
@@ -4365,9 +4790,13 @@ namespace xrfg::neural_rendering {
 void configure(const Settings& settings) {
     std::scoped_lock lock(DlssNr::g_nrMutex);
     auto& c=*NrConfiguration::Instance();
-    if(settings.enabled && !c.DlssNrEnabled.value_or_default() && g_runtime.failed) {
-        // Explicit OFF->ON retry creates fresh scratch in known states. Park old
-        // resources on their exact GPU receipts; never release in-flight work.
+    const bool presetChanged =
+        c.DlssNrPreset.value_or_default() != settings.preset ||
+        c.DlssNrPass2Preset.value_or_default() != settings.pass2_preset ||
+        c.DlssNrSecondPass.value_or_default() != settings.second_pass ||
+        c.DlssNrSecondPassCustom.value_or_default() != settings.second_pass_custom;
+    if (settings.enabled && g_runtime.failed && (!c.DlssNrEnabled.value_or_default() || presetChanged)) {
+        // Explicit OFF->ON or model switch clears latched failures cleanly.
         while(!g_nrByHandle.empty())DlssNr::ReleaseForHandleLocked(g_nrByHandle.begin()->first);
         DlssNr::RetryAfterFailure();g_nrLastSubmittedMs.store(0,std::memory_order_release);
     }
@@ -4445,6 +4874,7 @@ void configure(const Settings& settings) {
     NrFlightTrace::SetCrashEnabled(settings.crash_debug);
     if(settings.crash_debug)static_cast<void>(NrFlightTrace::GetState()); // preallocate before a fault
     DeviceRemovalDred::EnableDiagnosticsOnce();
+    if (settings.enabled) DlssNr::CommandListStateTracker::instance().set_tracking_enabled(true);
 }
 void before_sr(unsigned int handle,ID3D12GraphicsCommandList* list,
     const NVSDK_NGX_Parameter* parameters,ID3D12CommandQueue* queue,int explicit_eye) {
@@ -4515,6 +4945,9 @@ Status status() {
         c.DlssNrEnabled.value_or_default() && DlssNr::IsRunning() &&
             g_postTonemapFallbackActive.load(std::memory_order_acquire)};
 }
+void set_command_list_tracking_enabled(bool enabled) noexcept {
+    DlssNr::CommandListStateTracker::instance().set_tracking_enabled(enabled);
+}
 void observe_command_list(ID3D12GraphicsCommandList* list) noexcept {
     DlssNr::ObserveCommandList(list);
 }
@@ -4529,7 +4962,8 @@ bool run_with_preserved_command_list_state(
     if (!list) return fn(context);
     try {
         auto native = DlssNr::NrNativeCommandList(list);
-        if (native) DlssNr::CommandListStateTracker::instance().observe(native.Get());
+        if (native && !DlssNr::CommandListStateTracker::instance().ensure_ready(native.Get()))
+            return false;
         DlssNr::CommandListStateTracker::Scope guard(list, native.Get(), nullptr);
         return fn(context);
     } catch (...) {

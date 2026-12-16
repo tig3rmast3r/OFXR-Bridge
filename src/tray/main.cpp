@@ -43,27 +43,21 @@ constexpr wchar_t kWindowClass[] = L"OFXRBridgeTrayWindow";
 #define XRFG_STRING(x) XRFG_STRING_IMPL(x)
 #define XRFG_WIDE_IMPL(x) L##x
 #define XRFG_WIDE(x) XRFG_WIDE_IMPL(x)
-constexpr wchar_t kApplicationName[] = L"OFXR-BRIDGE 0.5.0 (v" XRFG_WIDE(XRFG_STRING(XRFG_IMPLEMENTATION_VERSION)) L")";
+constexpr wchar_t kApplicationName[] = L"OFXR-BRIDGE 0.5.1 (v" XRFG_WIDE(XRFG_STRING(XRFG_IMPLEMENTATION_VERSION)) L")";
 constexpr wchar_t kCleanupArgument[] = L"--cleanup-manual-arm";
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT_PTR kTrayId = 1;
 constexpr UINT_PTR kBenchmarkTimer = 558;
 constexpr UINT_PTR kStatusTimer = 559;
 constexpr UINT_PTR kRifeSetupTimer = 837;
-constexpr int kPauseHotkeyId = 1;
 constexpr UINT kArmPollMilliseconds = 250;
 constexpr std::uint32_t kImplementationVersion = XRFG_IMPLEMENTATION_VERSION;
 // One Donate entry each, creator first, as in the About box and the README.
 constexpr wchar_t kDonateCreatorUrl[] = L"https://ko-fi.com/tig3rmast3r";
 constexpr wchar_t kDonateMaintainerUrl[] = L"https://ko-fi.com/djules";
-// The pause symbol beside the menu's "Resume frame generation", orange so a
-// glance at the menu says generation is off. The FPS overlay's pause symbol
-// is the same colour.
-constexpr COLORREF kPausedColor = RGB(230, 115, 0);
 
 enum MenuCommand : UINT {
     toggle_arm = 90,
-    toggle_pause = 91,
     configure_keybinds = 92,
     check_rife = 95,
     reinstall_rife = 112,
@@ -101,12 +95,6 @@ struct AppState {
     xrfg::implicit_layer::RegistryScope armed_scope{
         xrfg::implicit_layer::RegistryScope::current_user};
     HANDLE arm_signal{};
-    // Set while "Pause frame generation" is on. Made with the arm and closed
-    // with it, so every arm starts resumed; null if it could not be made.
-    HANDLE pause_signal{};
-    bool paused{};
-    // The `pause_hotkey` of tray.ini is held system-wide, while armed only.
-    bool pause_hotkey_registered{};
     // Alternate namespace used by lifecycle tests, never read from user INI.
     std::wstring registry_subkey{xrfg::implicit_layer::kRegistrySubkey};
     HICON armed_icon{};
@@ -351,17 +339,10 @@ void log_lifecycle(const std::filesystem::path& local_directory,
         *manifest = generated_manifest;
         state.arm_signal = xrfg::implicit_layer::create_arm_signal(generated_manifest, error);
         if (!state.arm_signal) return false;
-        // Not worth refusing the arm over: without it the menu entry is grey.
-        std::wstring pause_error;
-        state.pause_signal = xrfg::implicit_layer::create_pause_signal(
-            generated_manifest, &pause_error);
-        state.paused = false;
-        if (!state.pause_signal)
-            log_lifecycle(state.local_directory, L"pause-control", pause_error);
         if (!write_text_atomic(
                 generated_manifest,
                 xrfg::standalone::build_implicit_layer_manifest(
-                    runtime_dll, kImplementationVersion),
+                    runtime_dll, kImplementationVersion, /*is_32bit=*/false),
                 error) ||
             !write_runtime_configuration(state, error, generated_manifest)) {
             remove_manifest_file(generated_manifest);
@@ -419,7 +400,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                     last_error_message(L"Installing the 32-bit layer"));
             } else if (!write_text_atomic(generated_x86_manifest,
                            xrfg::standalone::build_implicit_layer_manifest(
-                               runtime_x86_dll, kImplementationVersion),
+                               runtime_x86_dll, kImplementationVersion, /*is_32bit=*/true),
                            &x86_error)) {
                 log_lifecycle(state.local_directory, L"x86-layer", x86_error);
             } else {
@@ -662,8 +643,8 @@ void register_x86_manifest(
 }
 
 [[nodiscard]] std::wstring tray_tooltip(const AppState& state) {
-    std::wstring tooltip = std::wstring(kApplicationName) + (state.paused ? L" - paused"
-        : state.armed ? L" - active" : L" - inactive");
+    std::wstring tooltip = std::wstring(kApplicationName) +
+        (state.armed ? L" - active" : L" - inactive");
     const auto desired = xrfg::autonomous::snapshot().desired;
     if (desired.frame_generation == 2) tooltip += L" - DLSS FG";
     else if (desired.frame_generation == 1) tooltip += L" - FSR 3.1";
@@ -709,40 +690,6 @@ void show_balloon(
     return Shell_NotifyIconW(NIM_ADD, &state.icon) != FALSE;
 }
 
-// Takes tray.ini's `pause_hotkey` for as long as the bridge is armed. The key
-// is the tray's and not the layer's: nothing is added to the game, and the
-// same chord works in every title. A key another program already holds is
-// left to it; the menu entry still works.
-void register_pause_hotkey(AppState& state) {
-    if (state.pause_hotkey_registered || state.window == nullptr ||
-        state.pause_signal == nullptr) return;
-    const auto hotkey = xrfg::standalone::runtime_keybinds(state.settings)[xrfg::KeybindAction::framegen];
-    if (!hotkey.key) return;
-    state.pause_hotkey_registered = RegisterHotKey(
-        state.window, kPauseHotkeyId, hotkey.modifiers | MOD_NOREPEAT,
-        hotkey.key) != FALSE;
-    if (!state.pause_hotkey_registered)
-        log_lifecycle(state.local_directory, L"pause-hotkey",
-            last_error_message(L"Registering the pause key"));
-}
-
-void unregister_pause_hotkey(AppState& state) {
-    if (!state.pause_hotkey_registered) return;
-    UnregisterHotKey(state.window, kPauseHotkeyId);
-    state.pause_hotkey_registered = false;
-}
-
-// Ends the pause with the arm it belonged to. A running session keeps its own
-// handle, and by now the arm signal has stopped it for good.
-void close_pause_signal(AppState& state) {
-    unregister_pause_hotkey(state);
-    if (state.pause_signal) {
-        CloseHandle(state.pause_signal);
-        state.pause_signal = nullptr;
-    }
-    state.paused = false;
-}
-
 [[nodiscard]] bool disarm_bridge(
     AppState& state,
     std::wstring* error) {
@@ -766,7 +713,6 @@ void close_pause_signal(AppState& state) {
         CloseHandle(state.arm_signal);
         state.arm_signal = nullptr;
     }
-    close_pause_signal(state);
     state.armed = false;
     state.armed_manifest.clear();
     state.armed_vulkan_manifest.clear();
@@ -818,7 +764,6 @@ void close_pause_signal(AppState& state) {
             CloseHandle(state.arm_signal);
             state.arm_signal = nullptr;
         }
-        close_pause_signal(state);
         return false;
     }
     // The 32-bit and foveated manifests are registered only once the helper
@@ -839,7 +784,6 @@ void close_pause_signal(AppState& state) {
             CloseHandle(state.arm_signal);
             state.arm_signal = nullptr;
         }
-        close_pause_signal(state);
         return false;
     }
     register_x86_manifest(state, x86_manifest, scope);
@@ -858,7 +802,6 @@ void close_pause_signal(AppState& state) {
         state.foveated_arm_retry_attempts = 0;
     }
     state.armed = true;
-    register_pause_hotkey(state);
     state.armed_manifest = manifest;
     state.armed_scope = scope;
     log_lifecycle(state.local_directory,
@@ -868,7 +811,7 @@ void close_pause_signal(AppState& state) {
     refresh_tray_icon(state);
     show_balloon(
         state,
-        L"OFXR 0.5.0 armed",
+        L"OFXR 0.5.1 armed",
         L"The bridge will remain enabled for OpenXR applications until you disarm it or exit the tray.");
     return true;
 }
@@ -1005,14 +948,12 @@ bool apply_keybinds(AppState& state,const std::array<std::string,xrfg::kKeybindC
     state.settings=std::move(updated);log_lifecycle(state.local_directory,L"keybinds-changed");return true;
 }
 void change_keybinds(AppState& state) {
-    unregister_pause_hotkey(state);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_HOTKEY_CLASS};InitCommonControlsEx(&controls);
     KeybindDialog dialog;const auto fields=xrfg::standalone::keybind_settings(state.settings);
     for(unsigned i=0;i<xrfg::kKeybindCount;++i)dialog.settings[i]=*fields[i];
     const auto answer=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_KEYBINDS),state.window,keybind_dialog_procedure,reinterpret_cast<LPARAM>(&dialog));
     xrfg::autonomous::suspend_keybinds(false);
     if(answer==IDOK && !apply_keybinds(state,dialog.settings))show_error(state.window,L"Unable to save the keybinds. The previous bindings are still active.");
-    if(state.armed)register_pause_hotkey(state);
 }
 
 struct RifeInstallDialog {
@@ -1333,7 +1274,6 @@ void write_status(const AppState& state, bool final = false) {
         if(!xrfg::autonomous::snapshot().desired.status_json && !(final&&state.status_export_active))return;
         xrfg::standalone::StatusInputs inputs;
         inputs.armed = state.armed;
-        inputs.paused = state.paused;
         inputs.build = kImplementationVersion;
         inputs.settings = state.settings;
         SYSTEMTIME now{};
@@ -1346,6 +1286,7 @@ void write_status(const AppState& state, bool final = false) {
         const auto current = xrfg::autonomous::snapshot();
         inputs.configured_multiplier=xrfg::autonomous::generation_multiplier(current.desired);
         if (!final && current.connected && current.runtime.process_id) {
+            inputs.paused = !current.desired.enabled;
             const auto& runtime = current.runtime;
             const auto& m = runtime.telemetry;
             const auto tick = GetTickCount64();
@@ -1365,8 +1306,8 @@ void write_status(const AppState& state, bool final = false) {
             // As the benchmark CSV names it; the control channel carries no
             // runtime name string.
             session.runtime = runtime.vdxr_runtime ? "VDXR" : runtime.steamvr_runtime ? "SteamVR" : "Other";
-            // The layer owns capability fallback and the applied route. OSR,
-            // optical engines, Hybrid, DLSS-G and RIFE can each be 2X/3X/4X.
+            // The layer owns capability fallback and the applied route. Hybrid and
+            // optical engines can reach 2X-6X; OSR, DLSS-G, AER and RIFE stay at 2X-4X (Auto can step to 1X).
             session.multiplier = runtime.frame_multiplier;
             session.deep_pipeline = current.desired.prefer_fps;
             const bool runtime_fresh = runtime.heartbeat_ms && tick >= runtime.heartbeat_ms &&
@@ -1422,30 +1363,6 @@ void handle_command(AppState& state, UINT command) {
             if (!arm_bridge(state, &error)) {
                 show_error(state.window, error);
             }
-        }
-        write_status(state);
-        break;
-    case toggle_pause:
-        if (!state.armed || !state.pause_signal) break;
-        if (state.paused ? ResetEvent(state.pause_signal)
-                         : SetEvent(state.pause_signal)) {
-            state.paused = !state.paused;
-            log_lifecycle(state.local_directory, state.paused ? L"pause" : L"resume");
-            refresh_tray_icon(state);
-            if (state.paused) {
-                show_balloon(
-                    state,
-                    L"Frame generation paused",
-                    L"Running games still go through the bridge. To rule OFXR out, disarm and restart the game.");
-            } else {
-                show_balloon(
-                    state,
-                    L"Frame generation resumed",
-                    L"Running games generate frames again.");
-            }
-        } else {
-            show_error(
-                state.window, last_error_message(L"Switching the frame generation pause"));
         }
         write_status(state);
         break;
@@ -1525,7 +1442,7 @@ void handle_command(AppState& state, UINT command) {
         break;
     case show_about: {
         wchar_t version_label[64]{};
-        swprintf_s(version_label, L"OFXR-BRIDGE 0.5.0 (v%03u)", kImplementationVersion);
+        swprintf_s(version_label, L"OFXR-BRIDGE 0.5.1 (v%03u)", kImplementationVersion);
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
         dialog.hwndParent = state.window;
@@ -1660,7 +1577,7 @@ LRESULT CALLBACK window_procedure(
                         state->foveated_arm_retry_pending = false;
                         show_balloon(
                             *state,
-                            L"OFXR 0.5.0 warning",
+                            L"OFXR 0.5.1 warning",
                             L"The foveated companion layer could not be armed. Check tray-lifecycle.log or disable and re-enable OFXR.",
                             NIIF_WARNING);
                     }
@@ -1703,9 +1620,6 @@ LRESULT CALLBACK window_procedure(
     case WM_COMMAND:
         handle_command(*state, LOWORD(wparam));
         return 0;
-    case WM_HOTKEY:
-        if (wparam == kPauseHotkeyId) handle_command(*state, toggle_pause);
-        return 0;
     case WM_CLOSE: {
         std::wstring error;
         if (!disarm_bridge(*state, &error)) {
@@ -1718,7 +1632,7 @@ LRESULT CALLBACK window_procedure(
     case WM_QUERYENDSESSION: {
         std::wstring error;
         if (!disarm_bridge(*state, &error)) {
-            ShutdownBlockReasonCreate(window, L"OFXR 0.5.0 could not disable its OpenXR registrations.");
+            ShutdownBlockReasonCreate(window, L"OFXR 0.5.1 could not disable its OpenXR registrations.");
             return FALSE;
         }
         ShutdownBlockReasonDestroy(window);
@@ -1930,7 +1844,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.5.0 is already running in the notification area.",
+            L"OFXR 0.5.1 is already running in the notification area.",
             kApplicationName,
             MB_OK | MB_ICONINFORMATION);
         CloseHandle(single_instance);
@@ -1964,7 +1878,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     } catch (...) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.5.0 could not initialize its local configuration.",
+            L"OFXR 0.5.1 could not initialize its local configuration.",
             kApplicationName,
             MB_OK | MB_ICONERROR);
         CloseHandle(single_instance);
@@ -1977,7 +1891,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     if (state.armed_icon == nullptr || state.disarmed_icon == nullptr) {
         MessageBoxW(
             nullptr,
-            L"OFXR 0.5.0 could not load its notification icons.",
+            L"OFXR 0.5.1 could not load its notification icons.",
             kApplicationName,
             MB_OK | MB_ICONERROR);
         CloseHandle(single_instance);

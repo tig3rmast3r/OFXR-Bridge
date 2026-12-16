@@ -124,7 +124,24 @@ int main() {
         check(xrfg::luke_world_scale_from_ini(ini) == 0.0F,
             "Malformed/out-of-range scale must reject");
     }
+    write("[RVR]\nRenderMode2=6\n");
+    check(xrfg::luke_render_mode_from_ini(ini) == xrfg::kLukeRenderModeLegacyAer,
+        "Legacy AER RenderMode2=6 parses");
+    write("[RVR]\nRenderMode2=0\n");
+    check(xrfg::luke_render_mode_from_ini(ini) == 0, "AER v2 RenderMode2=0 parses");
+    write("\xEF\xBB\xBF[rvr]\r\n  rendermode2 = 1 ; 1/2 rate\r\n");
+    check(xrfg::luke_render_mode_from_ini(ini) == 1, "BOM, case-insensitive key and inline comment parse");
+    write("[CP2077]\nRenderMode2=1\n[RVR]\nAutoStartVR=1\n");
+    check(xrfg::luke_render_mode_from_ini(ini) == xrfg::kLukeRenderModeUnknown,
+        "RenderMode2 outside [RVR] is ignored");
+    for (const char* invalid : {"", "-1", "8", "6abc", "Legacy"}) {
+        write((std::string("[RVR]\nRenderMode2=") + invalid + "\n").c_str());
+        check(xrfg::luke_render_mode_from_ini(ini) == xrfg::kLukeRenderModeUnknown,
+            "Invalid or out-of-range RenderMode2 returns unknown");
+    }
     std::filesystem::remove(ini);
+    check(xrfg::luke_render_mode_from_ini(ini) == xrfg::kLukeRenderModeUnknown,
+        "Missing RealVR.ini returns unknown");
     const auto host=std::filesystem::temp_directory_path()/
         (L"ofxr-luke-host-"+std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(host/L"game");

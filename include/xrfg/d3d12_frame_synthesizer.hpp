@@ -226,6 +226,16 @@ struct D3D12NvidiaOpticalFlowOptions {
 // every synthesizer's next pair. On by default (0.2's menu switch was off).
 void set_hybrid_depth_search(bool enabled) noexcept;
 [[nodiscard]] bool hybrid_depth_search_enabled() noexcept;
+// Hybrid's mouse cursor fix, live for every synthesizer's next pair: tracks
+// and interpolates a baked-in VR mouse cursor across generated frames when
+// mouse movement is detected. Off by default; off, none of its passes run.
+void set_hybrid_mouse_cursor_fix(bool enabled) noexcept;
+[[nodiscard]] bool hybrid_mouse_cursor_fix_enabled() noexcept;
+void set_hybrid_mouse_cursor_tuning(int sensitivity, int max_size, int tolerance, bool debug) noexcept;
+[[nodiscard]] int hybrid_mouse_cursor_sensitivity() noexcept;
+[[nodiscard]] int hybrid_mouse_cursor_max_size() noexcept;
+[[nodiscard]] int hybrid_mouse_cursor_tolerance() noexcept;
+[[nodiscard]] bool hybrid_mouse_cursor_debug() noexcept;
 // Hybrid's HUD fix (0.2 V559-V563, V573), live for every synthesizer's next
 // pair: head-locked HUD strokes and cockpit instruments held by the still
 // mask. Off by default; off, none of its passes run.
@@ -242,6 +252,12 @@ struct D3D12ExtraSynthetic {
     std::uint32_t third_destination_index{UINT32_MAX};
     float third_fraction{.75F};
     std::span<const D3D12ReprojectionView> third_views{};
+    std::uint32_t fourth_destination_index{UINT32_MAX};
+    float fourth_fraction{.80F};
+    std::span<const D3D12ReprojectionView> fourth_views{};
+    std::uint32_t fifth_destination_index{UINT32_MAX};
+    float fifth_fraction{5.0F / 6.0F};
+    std::span<const D3D12ReprojectionView> fifth_views{};
 };
 
 class D3D12FrameSynthesizer final {

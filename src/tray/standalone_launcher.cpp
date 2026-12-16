@@ -377,7 +377,7 @@ namespace {
 // The 0.2 format (schema 1) plus latency_ms. Fields may be added within a
 // schema; none changes meaning or disappears without a new number.
 std::string build_status_json(const StatusInputs& inputs) {
-    const std::uint32_t configured = inputs.configured_multiplier>=2 && inputs.configured_multiplier<=4
+    const std::uint32_t configured = inputs.configured_multiplier>=2 && inputs.configured_multiplier<=6
         ? inputs.configured_multiplier : inputs.settings.triple_frame_gen ? 3U : 2U;
     const bool session = inputs.session_present;
     const StatusSession& running = inputs.session;
@@ -593,7 +593,7 @@ std::string build_vulkan_layer_manifest(
            "    \"api_version\": \"1.3.296\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
            "): serialises Vulkan queue submissions while the bridge is armed\",\n"
            "    \"functions\": {\n"
@@ -610,7 +610,8 @@ std::string build_vulkan_layer_manifest(
 
 std::string build_implicit_layer_manifest(
     const std::filesystem::path& layer_dll,
-    std::uint32_t implementation_version) {
+    std::uint32_t implementation_version,
+    bool is_32bit) {
     const std::string escaped_path = escape_json(wide_to_utf8(
         std::filesystem::absolute(layer_dll).lexically_normal().native()));
     return "{\n"
@@ -621,10 +622,14 @@ std::string build_implicit_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
-           ") manual persistent implicit layer\",\n"
-           "    \"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"\n"
+           (is_32bit ? ") 32-bit implicit layer\",\n"
+                     : ") 64-bit implicit layer\",\n") +
+           "    \"disable_environment\": \"" +
+           (is_32bit ? "XRFG_DISABLE_OFXR_BRIDGE_X86"
+                     : "XRFG_DISABLE_OFXR_BRIDGE") +
+           "\"\n"
            "  }\n"
            "}\n";
 }
@@ -642,7 +647,7 @@ std::string build_foveated_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.0 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
            std::to_string(implementation_version) +
            ") companion foveated DLSS layer\",\n"
            "    \"disable_environment\": \"OFXR_DISABLE_FOVEATED_LAYER\"\n"
@@ -658,7 +663,7 @@ std::string build_runtime_ini(
            "\r\nframe_generation=" + (settings.frame_generation == FrameGeneration::native_dlss ? "dlss" : "ofxr") +
            "\r\ndlssg_resolution=" + std::to_string(settings.native_scale) +
            "\r\nmotion_vectors=dlss" +
-           "\r\ndlss_flow_hybrid=0\r\nr19_camera=0" +
+           "\r\ndlss_flow_hybrid=0\r\nr19_camera=0\r\nsynthetic_camera=1" +
            "\r\nnvidia_preset=" +
            nvidia_preset_ini_value(settings.nvidia_preset) +
            "\r\nnvidia_input_scale=" +
@@ -728,11 +733,12 @@ std::string build_runtime_ini(
     replace_value("motion_vectors", desired.motion_vectors ? "dlss" : "off");
     replace_value("dlss_flow_hybrid", desired.frame_generation==3 ? "1" : "0");
     replace_value("rife_resolution", std::to_string(desired.rife_resolution));
-    // RIFE's multiplier, or OFXR/Hybrid's 2X-4X, as autonomous_runtime passes it.
+    // RIFE's multiplier, or OFXR/Hybrid's 2X-6X, as autonomous_runtime passes it.
     const int multiplier = autonomous::runtime_multiplier(desired);
     replace_value("rife_multiplier", std::to_string(multiplier));
     replace_value("rife_model", std::to_string(desired.frame_generation==4 ? desired.rife_model : -1));
     replace_value("r19_camera", desired.r19_camera ? "1" : "0");
+    replace_value("synthetic_camera", desired.synthetic_camera ? "1" : "0");
     if (desired.frame_generation == 1) replace_value("frame_generation", "fsr3");
     const auto route = engine == 3 ? "djules" : engine == 2 ? "new" : "legacy";
     const auto first_section = result.find("\r\n\r\n[diagnostics]");
@@ -870,6 +876,21 @@ bool stage_runtime_support_files(
             !install_runtime_layer_dll(vendor, destination_directory / vendor.filename())) {
             if (error) *error = L"Could not prepare the supplied Neural Rendering runtime:\r\n" + vendor.wstring();
             return false;
+        }
+        // Record a zero-copy path hint when the user drops nvfp4/ beside ofxr\
+        // so the versioned runtime layer can load Pass-in-one weights in place.
+        const auto nvfp4_dir = source_directory / L"nvfp4";
+        const auto appdata_dir = destination_directory.parent_path().parent_path();
+        if (!appdata_dir.empty() && std::filesystem::is_directory(appdata_dir)) {
+            const auto hint_file = appdata_dir / L"nvfp4_path.txt";
+            std::error_code ec;
+            if (std::filesystem::is_directory(nvfp4_dir, ec)) {
+                const auto u8 = nvfp4_dir.u8string();
+                std::ofstream out(hint_file, std::ios::binary | std::ios::trunc);
+                if (out) out.write(reinterpret_cast<const char*>(u8.data()), static_cast<std::streamsize>(u8.size()));
+            } else {
+                std::filesystem::remove(hint_file, ec);
+            }
         }
         return true;
     } catch (...) {

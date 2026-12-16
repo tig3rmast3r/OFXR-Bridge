@@ -1041,8 +1041,8 @@ struct OpenXrFpsOverlay::Impl {
         const auto clock = interface_clock_ns();
         if (clock < next_telemetry) return;
         next_telemetry = clock + 250'000'000;
+        poll_native_counts(now_ns());
         const auto now = now_ns();
-        poll_native_counts(now);
         const auto fps = counter.snapshot(now);
         InterfaceTelemetry out{};
         poll_presented_output(delivery, now, out);
@@ -1199,15 +1199,18 @@ struct OpenXrFpsOverlay::Impl {
         if (!refresh_fps || position == FpsOverlayPosition::off || elliott_mode()) return;
         quad.pose.position = {placement.x, placement.y, placement.z};
         quad.size = {placement.width, placement.height};
-        poll_native_counts(now);
-        auto snapshot = counter.snapshot(now);
+        poll_native_counts(now_ns());
+        const auto sample_now = now_ns();
+        auto snapshot = counter.snapshot(sample_now);
         snapshot.afw_active = afw_active;
         snapshot.eye_identity_source = recent_eye_identity();
         {
             const auto ui_state = autonomous::snapshot();
             const auto& rt = ui_state.runtime;
             const auto& ds = ui_state.desired;
-            if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 4) {
+            const bool luke_needs_legacy_aer = (ds.enabled && ds.ofr_enabled) || ds.afw_mode != 0;
+            snapshot.warning = luke_needs_legacy_aer && autonomous::luke_non_legacy_aer(rt);
+            if (ds.enabled && !rt.provider_error && rt.frame_multiplier >= 1 && rt.frame_multiplier <= 6) {
                 const bool hybrid_guide_fallback = rt.generation_mode == 3 && rt.motion_source == 1 &&
                     autonomous::is_guide_fallback_state(rt.generation_state);
                 const bool auto_1x = !ds.ofr_enabled && rt.auto_multiplier_active &&
@@ -1237,17 +1240,17 @@ struct OpenXrFpsOverlay::Impl {
             }
         }
         if (delivery && !luke_scene_measurement) {
-            if (const auto measured = delivery->delivered_fps(now)) {
+            if (const auto measured = delivery->delivered_fps(sample_now)) {
                 // A compositor also counts copied B slots. Its delivery rate
                 // can cap confirmed unique native content, never inflate it.
                 snapshot.delivered_fps = *measured;
                 snapshot.delivered_valid = true;
             }
         }
-        if(const auto accepted=runtime_rate(now)){snapshot.delivered_fps=*accepted;snapshot.delivered_valid=true;}
+        if(const auto accepted=runtime_rate(sample_now)){snapshot.delivered_fps=*accepted;snapshot.delivered_valid=true;}
         if(luke_scene_measurement) {
             snapshot.delivered_valid=false;
-            if(const auto scene=accepted_scenes.rate(now)) {
+            if(const auto scene=accepted_scenes.rate(sample_now)) {
                 snapshot.delivered_fps=scene->output;snapshot.delivered_valid=true;
             }
         }
@@ -1398,8 +1401,8 @@ std::optional<std::array<XrSwapchain,3>> OpenXrFpsOverlay::swapchain_handles() c
 
 FpsSnapshot OpenXrFpsOverlay::metrics() const noexcept {
     std::scoped_lock lock(impl_->mutex);
+    impl_->poll_native_counts(now_ns());
     const auto now=now_ns();
-    impl_->poll_native_counts(now);
     auto result=impl_->counter.snapshot(now);
     if(impl_->luke_scene_measurement && !impl_->native_confirmation) {
         result.delivered_valid=false;

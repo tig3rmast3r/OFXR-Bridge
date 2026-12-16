@@ -421,20 +421,29 @@ HRESULT snapshot_resource(
     }
 
     D3D12_RESOURCE_DESC description = source->GetDesc();
+    const D3D12_RESOURCE_FLAGS source_flags = description.Flags;
     const bool copy_mip0_only =
         description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         description.DepthOrArraySize == 1 &&
         description.SampleDesc.Count == 1 &&
         description.MipLevels > 1 &&
-        !(description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        !(source_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     if (copy_mip0_only) {
         description.MipLevels = 1;
     }
-    // Snapshots are read-only copies (SRV / copy source); never allocate
-    // unnecessary RT/UAV metadata or compression tables, while preserving
-    // ALLOW_DEPTH_STENCIL required by D3D12 for depth-stencil formats.
-    description.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // Snapshots are private committed default-heap read-only copies (SRV /
+    // copy source). Reset source-specific placement alignment, layout (e.g.
+    // tiled/reserved or row-major cross-adapter), and incompatible flags (such
+    // as USE_TIGHT_ALIGNMENT, ALLOW_CROSS_ADAPTER, DENY_SHADER_RESOURCE,
+    // ALLOW_SIMULTANEOUS_ACCESS, RT/UAV), preserving only ALLOW_DEPTH_STENCIL
+    // for depth formats (or ALLOW_RENDER_TARGET for non-depth MSAA textures).
+    description.Alignment = 0;
+    description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    description.Flags = (source_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        : (description.SampleDesc.Count > 1
+            ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            : D3D12_RESOURCE_FLAG_NONE);
     // The observed NGX SR/RR MotionVectors input has the documented float-XY
     // contract. Dead Space allocates that field as RG16_TYPELESS. Preserve its
     // bits in the existing owned copy using the compatible RG16_FLOAT format;
@@ -442,7 +451,7 @@ HRESULT snapshot_resource(
     if (dlss_float_motion && description.Format == DXGI_FORMAT_R16G16_TYPELESS &&
         description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         description.DepthOrArraySize == 1 && description.SampleDesc.Count == 1 &&
-        !(description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+        !(source_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
         description.Format = dlss_motion_snapshot_format(description.Format, true);
     }
     // Ordinary producers keep four slots; direct receipts and Luke use their
@@ -517,7 +526,22 @@ HRESULT snapshot_resource(
             D3D12_RESOURCE_STATE_COMMON,
             nullptr,
             IID_PPV_ARGS(resource.GetAddressOf()));
-        if (FAILED(result)) return result;
+        if (FAILED(result)) {
+            if (bridge_flight_logger().enabled() || bridge_flight_logger().ram_enabled()) {
+                static std::atomic<unsigned> failures{};
+                if (failures.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    const auto src = source->GetDesc();
+                    bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
+                        static_cast<std::int64_t>(static_cast<std::uint32_t>(result)), 1365,
+                        (static_cast<std::uint64_t>(src.Format) << 32) |
+                            static_cast<std::uint32_t>(src.Flags),
+                        (static_cast<std::uint64_t>(src.Layout) << 48) |
+                            (static_cast<std::uint64_t>(src.MipLevels & 0xFFFFU) << 32) |
+                            (src.Alignment & 0xFFFFFFFFULL));
+                }
+            }
+            return result;
+        }
         if(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled()) {
             const auto bytes=allocation_device->GetResourceAllocationInfo(0,1,&description).SizeInBytes;
             bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,description.Format,1364,

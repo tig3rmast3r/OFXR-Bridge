@@ -63,6 +63,7 @@ public:
         ID3D12Device* device12{};
         ID3D12CommandQueue* queue12{}; // the actual runtime binding queue
         ID3D12CommandQueue* producer_queue12{}; // private writes, never future work on queue12
+        ID3D12CommandQueue* fg_copy_queue12{}; // optional HIGH-priority copy queue for FG-ON final copies
         ID3D11Device* device11{};
         ID3D11DeviceContext* context11{};
         // Native D11 runtime/copies may use a separate device on the same
@@ -154,9 +155,11 @@ public:
         // Share each eligible application color swapchain's native sink across
         // both real and generated publication lanes so OFXR adds zero native sinks.
         bool share_source_native_sink{};
-        // Pimax OpenXR recycles the just-released image index if Acquire runs
-        // before EndFrame consumes it. Hold endpoint.pending_target until
-        // retire() (after real.end() returns) and skip early head release.
+        // Runtimes such as Pimax OpenXR and Somnium VR1 recycle or reject
+        // xrEndFrame (XR_ERROR_CALL_ORDER_INVALID) if Acquire runs before
+        // EndFrame consumes the just-released shared image. Hold
+        // endpoint.pending_target until retire() (after real.end() returns)
+        // and skip early head release.
         bool hold_shared_sink_until_end{};
     };
     explicit PrivateOpenXrRuntime(Options);
@@ -289,6 +292,8 @@ public:
     struct SwapchainMapping { XrSwapchain handle{}, native{}; };
     // CPU-only inventory; busy transport returns no partial snapshot.
     [[nodiscard]] std::optional<std::vector<SwapchainMapping>> native_swapchain_mapping() const;
+    struct FailureDiagnostic { XrResult result{XR_SUCCESS}; const char* site{}; };
+    [[nodiscard]] FailureDiagnostic last_failure() const noexcept;
 private:
     XrResult create_swapchain_impl(const XrSwapchainCreateInfo*,XrSwapchain*,
         D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false);

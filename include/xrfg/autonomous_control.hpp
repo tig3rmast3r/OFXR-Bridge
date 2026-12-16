@@ -26,10 +26,10 @@ struct GenerationPreferences {
     bool prefer_fps{true};
     bool triple_frame_gen{};
     int native_scale{100};
-    int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    int frame_multiplier{2}; // OFXR engines (non-0.2.13) & Hybrid: 2X-6X; DLSS-G/AER: 2X-4X
     bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
     bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
-    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..6 (OpticalFlow/Hybrid) or 2..4 (DLSS-G) ceiling when auto_multiplier is on
     bool operator==(const GenerationPreferences&) const = default;
 };
 constexpr std::size_t kGenerationProfileCount = 8; // four OFXR engines, FSR, DLSS-G, Hybrid, RIFE
@@ -75,11 +75,16 @@ struct Settings {
     bool prefer_fps{true};
     bool triple_frame_gen{};
     int native_scale{100};
-    int frame_multiplier{2}; // OFXR engines but 0.2.13, and Hybrid: 2X, 3X or 4X
+    int frame_multiplier{2}; // OFXR engines (non-0.2.13) & Hybrid: 2X-6X; DLSS-G/AER: 2X-4X
     bool auto_multiplier{}; // Independent pacing only (non-AER, non-OSR, non-RIFE)
     bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
-    int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
+    int auto_max_multiplier{4}; // 2..6 (OpticalFlow/Hybrid) or 2..4 (DLSS-G) ceiling when auto_multiplier is on
     bool hybrid_depth_search{true}; // Hybrid: the game's depth keeps thin near surfaces (0.2 V505/V555)
+    bool hybrid_mouse_cursor_fix{}; // Hybrid: track and interpolate baked-in VR mouse cursor (MSFS 2024, etc.)
+    int hybrid_mouse_cursor_sensitivity{50}; // Cursor detection sensitivity, 0..100 (50 = default)
+    int hybrid_mouse_cursor_max_size{3}; // Max cursor size in % of eye width, 1..10 (3 = default)
+    int hybrid_mouse_cursor_tolerance{50}; // Sprite match & direction tolerance, 0..100 (50 = default)
+    bool hybrid_mouse_cursor_debug{}; // Visual debug boxes & status pip for live cursor tuning
     bool hybrid_hud_fix{}; // Hybrid: hold a HUD and cockpit instruments still (0.2 V559-V563, V573)
     int hybrid_hud_strength{50}; // Hybrid HUD fix detection strength, 0..100 (50 = default)
     int hybrid_hud_margin{1}; // Hybrid HUD fix outer exclude margin: 0 Tight, 1 Balanced, 2 Wide, 3 Max
@@ -103,7 +108,7 @@ struct Settings {
     bool nr_before_sr{false};
     int nr_inject_point{2}; // 0=Before SR, 1=After SR, 2=Post-tonemap (OpenXR, default)
     float nr_intensity{1.F};
-    int nr_preset{};
+    int nr_preset{}; // 0=Default, 1=A, 2=B, 3=C
     int nr_style{};
     float nr_local_structure{1.F};
     float nr_local_tone{1.F};
@@ -119,7 +124,7 @@ struct Settings {
     float nr_compare_split{.5F};
     float nr_compare_zoom{1.F};
     bool nr_compare_swap{};
-    bool r19_camera{}; // opt-in own camera for every FG route; live pair snapshot
+    bool r19_camera{}; // opt-in R20/R21 adaptive display-time prediction shift to reduce black bars
     bool diagnostics{};
     bool status_json{true}; // external telemetry/export request; per profile, default on
     bool benchmark_csv{true}; // automatic suite CSV; independent of the flight log
@@ -135,7 +140,7 @@ struct Settings {
     bool luke_shared_swapchains{true}; // INI-only startup policy: share compatible final native outputs
     bool nr_second_pass{}; // optional second NR evaluation, sharing the current model settings
     bool nr_second_pass_custom{}; // independent Pass 2 preset/style/intensity/structure/tone
-    int nr_pass2_preset{}; // 0..3
+    int nr_pass2_preset{}; // 0=Default, 1=A, 2=B, 3=C
     int nr_pass2_style{}; // 0..2
     float nr_pass2_intensity{1.F};
     float nr_pass2_local_structure{1.F};
@@ -161,6 +166,7 @@ struct Settings {
     bool foveated_elliptical_mask{}; // elliptical feathered lens mask instead of sharp rectangular corners
     bool foveated_nr{false}; // crop Neural Rendering (DLSS NR) to the foveal region (works even when Foveated DLSS is off)
     bool foveated_synthesis{false}; // simplify Hybrid depth search and OSR warp filtering outside the fovea (works even when Foveated DLSS is off)
+    bool synthetic_camera{true}; // generate synthetic frames in their interpolated camera pose and submit that pose to OpenXR (default on; disable only in AdvancedMode=1)
     bool operator==(const Settings&) const = default;
 };
 
@@ -264,7 +270,7 @@ struct RuntimeStatus {
     unsigned independent_aer_double_state{};
     unsigned ofr_delivery{}; // 0 learning, 1 alternating, 2 paired.
     bool uevr_osr{}; // UEVR Alternating/AFR attached as OSR's eye source, as Luke Ross is
-    unsigned frame_multiplier{2}; // effective session output factor (1..4) reported by the layer, not capability/request
+    unsigned frame_multiplier{2}; // effective session output factor (1..6) reported by the layer, not capability/request
     unsigned gpu_vendor{}; // actual rendering adapter PCI vendor from DXCore, never DXGI spoofing
     std::uint64_t pacing_expired{};
     std::int64_t pacing_allowance_ns{};
@@ -299,6 +305,7 @@ struct RuntimeStatus {
     bool reframework_osr{}; // stock REFramework AFR attached as OSR's eye source
     std::uint32_t eye_width{}; // active OpenXR primary stereo per-eye width (pixels)
     std::uint32_t eye_height{}; // active OpenXR primary stereo per-eye height (pixels)
+    int luke_render_mode{-1}; // [RVR] RenderMode2 from RealVR.ini when Luke Ross is active (-1 unknown, 6 Legacy AER)
 };
 inline constexpr std::uint32_t kUevrBlockerGhostingFix = 1U << 0;
 inline constexpr std::uint32_t kUevrBlockerSplitScreen = 1U << 1;
@@ -307,6 +314,14 @@ inline constexpr std::uint32_t kUevrBlockerSyncNotVeryLate = 1U << 3;
 inline constexpr std::uint32_t kUevrBlockerSyncEarly = 1U << 4;
 std::string uevr_blocker_warning(std::uint32_t mask);
 std::string uevr_blocker_summary(std::uint32_t mask);
+inline constexpr int kLukeRenderModeUnknown = -1;
+inline constexpr int kLukeRenderModeLegacyAer = 6;
+inline bool luke_non_legacy_aer(const RuntimeStatus& r) noexcept {
+    return r.luke_detected && r.luke_render_mode >= 0 && r.luke_render_mode != kLukeRenderModeLegacyAer;
+}
+std::string_view luke_render_mode_name(int mode) noexcept;
+std::string luke_non_legacy_aer_warning(int mode, bool aer_framegen);
+std::string luke_non_legacy_aer_summary(int mode);
 inline bool pacing_comparison_runtime(const RuntimeStatus& r) noexcept {
     return !r.vdxr_legacy;
 }
@@ -454,16 +469,26 @@ constexpr int generation_from_ui(int index) noexcept { return index==1 ? 0 : ind
 void select_generation(Settings& value, int generation, int ofxr_engine) noexcept;
 Settings sanitize(Settings value) noexcept;
 // OFXR's FidelityFX, 0.2.1 and 0.3.0 engines and Hybrid: the routes whose
-// frame_multiplier (2X-4X) applies. 0.2.13 and DLSS-G keep triple_frame_gen.
+// frame_multiplier (2X-6X) applies. 0.2.13 and DLSS-G keep triple_frame_gen.
 [[nodiscard]] bool optical_multiplier_route(const Settings& s) noexcept;
 // Independent pacing routes eligible for Auto FG multiplier (excludes AER, OSR/AFW, RIFE and Serial pacing).
 [[nodiscard]] bool auto_multiplier_route(const Settings& s) noexcept;
 // The output multiplier the selected route asks for.
 [[nodiscard]] int generation_multiplier(const Settings& s) noexcept;
-// The multiplier the layer receives as rife_multiplier: RIFE's, OFXR/Hybrid's
-// 2X-4X, or DLSS-G's 4X (its 3X stays on triple_frame_gen).
+// The multiplier the layer receives as rife_multiplier: RIFE's (2X-4X),
+// OFXR/Hybrid's (2X-6X), or DLSS-G's 4X (its 3X stays on triple_frame_gen).
 [[nodiscard]] int runtime_multiplier(const Settings& s) noexcept;
 Settings parse_settings(std::string_view text);
 std::string serialize_settings(const Settings& value,bool include_global_ui=false);
+
+struct MouseMotionSample {
+    bool active{};
+    bool has_delta{};
+    float dx{};
+    float dy{};
+};
+void note_mouse_motion(float dx, float dy, bool raw_source = true) noexcept;
+void reset_mouse_motion() noexcept;
+[[nodiscard]] MouseMotionSample sample_mouse_motion(std::uint64_t now_ms) noexcept;
 
 } // namespace xrfg::autonomous

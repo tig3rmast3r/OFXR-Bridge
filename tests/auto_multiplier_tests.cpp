@@ -466,6 +466,43 @@ void test_3x_pdh_wobble_pauses_instead_of_resetting() {
     check(stepped_to_2, "single 500 ms PDH wobble pauses hold instead of resetting 3X->2X for 30 s");
 }
 
+void test_5x_and_6x_step_up_and_down() {
+    Sim sim;
+    sim.ctrl.configure({.enabled = true, .min_multiplier = 2, .max_multiplier = 6});
+    sim.step(2 * k90Hz, 0, 2, 0, 95.F, true, 5.0F, true);
+    // Escalate 2X -> 3X -> 4X -> 5X -> 6X under heavy load.
+    for (int i = 0; i < 200 && sim.ctrl.current() == 2U; ++i)
+        sim.step(28 * kMs, 0, 2, 1, 99.F, true, 5.0F, true);
+    check(sim.ctrl.current() == 3U, "5X/6X test stepped 2X -> 3X");
+    for (int i = 0; i < 120 && sim.ctrl.current() == 3U; ++i)
+        sim.step(40 * kMs, 0, 3, 1, 99.F, true, 8.0F, true);
+    check(sim.ctrl.current() == 4U, "5X/6X test stepped 3X -> 4X");
+    for (int i = 0; i < 120 && sim.ctrl.current() == 4U; ++i)
+        sim.step(52 * kMs, 0, 4, 1, 99.F, true, 11.0F, true);
+    check(sim.ctrl.current() == 5U, "5X/6X test stepped 4X -> 5X");
+    for (int i = 0; i < 120 && sim.ctrl.current() == 5U; ++i)
+        sim.step(64 * kMs, 0, 5, 1, 99.F, true, 14.0F, true);
+    check(sim.ctrl.current() == 6U, "5X/6X test stepped 5X -> 6X");
+    // Stay clamped at 6X even if load remains above 6X budget.
+    for (int i = 0; i < 60; ++i) {
+        const auto d = sim.step(75 * kMs, 0, 6, 1, 99.F, true, 17.0F, true);
+        check(d.multiplier == 6U, "Auto stays clamped at max 6X");
+    }
+    // Headroom returns at 6X -> steps down 6X -> 5X -> 4X.
+    bool stepped_to_5 = false;
+    for (int i = 0; i < 200; ++i) {
+        const auto d = sim.step(6 * k90Hz, 40 * kMs, 6, 0, 65.F, true, 17.0F, true);
+        if (d.changed && d.multiplier == 5U) { stepped_to_5 = true; break; }
+    }
+    check(stepped_to_5, "Auto steps down 6X -> 5X when headroom returns");
+    bool stepped_to_4 = false;
+    for (int i = 0; i < 200; ++i) {
+        const auto d = sim.step(5 * k90Hz, 32 * kMs, 5, 0, 60.F, true, 14.0F, true);
+        if (d.changed && d.multiplier == 4U) { stepped_to_4 = true; break; }
+    }
+    check(stepped_to_4, "Auto steps down 5X -> 4X when headroom returns");
+}
+
 } // namespace
 
 int main() {
@@ -484,6 +521,7 @@ int main() {
     test_poisoned_lower_synth_does_not_delay_step_down();
     test_pid3024_contended_2x_full_sample_does_not_stick_3x();
     test_3x_pdh_wobble_pauses_instead_of_resetting();
+    test_5x_and_6x_step_up_and_down();
     if (failures == 0) {
         std::printf("auto_multiplier_tests: ALL PASSED\n");
         return 0;

@@ -109,7 +109,7 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     options.director_enabled=state->menu_enabled && xrfg::embedded::snapshot().desired.pacing_mode!=0;
     options.clean_bypass=all_image_effects_off(*state);
     options.share_source_native_sink=true;
-    options.hold_shared_sink_until_end=original->pimax_runtime;
+    options.hold_shared_sink_until_end=!(original->steamvr_runtime || original->virtual_desktop_runtime || original->strandxr_runtime);
     options.capacity=xrfg::embedded::snapshot().desired.increase_buffer?3:2;
     options.adaptive_buffer=original->steamvr_runtime;
     options.native_frame_contract=original->steamvr_runtime;
@@ -137,6 +137,7 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
         options.device12=state->d3d12_device.Get();
         options.producer_queue12=runtime_queue(*state);
         options.queue12=state->private_delivery_queue?state->private_delivery_queue.Get():options.producer_queue12;
+        options.fg_copy_queue12=state->private_copy_queue.Get();
         // Session creation binds every private D12 endpoint to this exact
         // queue. Queue ordering proves runtime reads follow our final copies;
         // a runtime name must not add a CPU fence round trip to that contract.
@@ -169,7 +170,7 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
             const auto period=s->steamvr_delivery->cached_display_period();
             if(anchor && period)return xrfg::PrivatePhysicalClock{
                 std::chrono::duration_cast<std::chrono::nanoseconds>(anchor->at.time_since_epoch()).count(),
-                period->count(),anchor->frame_counter};
+                period->count(),anchor->frame_counter,anchor->streaming_vsync};
         }
         return {};
     };

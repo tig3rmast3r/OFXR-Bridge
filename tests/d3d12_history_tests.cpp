@@ -5495,6 +5495,132 @@ void test_dlss_motion_vector_stereo_stream_pairing(D3D12WarpFixture& fixture) {
             alternating_cd->eyes[0]->previous_serial == 1 &&
             alternating_cd->eyes[1]->previous_serial == 2,
         "single alternating DLSS stream lost per-eye temporal continuity");
+
+    // Snapshot allocation must sanitize source-specific flags, layout, and
+    // alignment (e.g. RE Engine tight alignment / simultaneous access /
+    // DENY_SHADER_RESOURCE / cross-adapter row-major) so CreateCommittedResource
+    // never fails with E_INVALIDARG (1187 b=5 c=0x80070057).
+    {
+        const D3D12_HEAP_PROPERTIES default_heap = heap_properties(D3D12_HEAP_TYPE_DEFAULT);
+        D3D12_RESOURCE_DESC mv_desc{};
+        mv_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        mv_desc.Width = width / 2;
+        mv_desc.Height = height / 2;
+        mv_desc.DepthOrArraySize = 1;
+        mv_desc.MipLevels = 2;
+        mv_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+        mv_desc.SampleDesc.Count = 1;
+        mv_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        mv_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        ComPtr<ID3D12Resource> special_mv;
+        require_hresult(fixture.device()->CreateCommittedResource(
+            &default_heap, D3D12_HEAP_FLAG_NONE, &mv_desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(special_mv.GetAddressOf())),
+            "failed to create simultaneous-access multi-mip motion texture");
+
+        D3D12_RESOURCE_DESC depth_desc{};
+        depth_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        depth_desc.Width = width / 2;
+        depth_desc.Height = height / 2;
+        depth_desc.DepthOrArraySize = 1;
+        depth_desc.MipLevels = 1;
+        depth_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        depth_desc.SampleDesc.Count = 1;
+        depth_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        depth_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+            D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        ComPtr<ID3D12Resource> deny_srv_depth;
+        require_hresult(fixture.device()->CreateCommittedResource(
+            &default_heap, D3D12_HEAP_FLAG_NONE, &depth_desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(deny_srv_depth.GetAddressOf())),
+            "failed to create DENY_SHADER_RESOURCE depth texture");
+
+        std::shared_ptr<const xrfg::DlssMotionVectorFrame> sanitized_frame;
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* command_list) {
+            xrfg::DlssMotionVectorPublication pub{};
+            pub.stream = 606;
+            pub.output = left_output.Get();
+            pub.motion_vectors = special_mv.Get();
+            pub.depth = deny_srv_depth.Get();
+            pub.producer_queue = fixture.queue();
+            pub.producer_command_list = command_list;
+            pub.verified_producer_device = fixture.device();
+            pub.output_width = width;
+            pub.output_height = height;
+            pub.motion_width = width / 2;
+            pub.motion_height = height / 2;
+            pub.depth_width = width / 2;
+            pub.depth_height = height / 2;
+            pub.scale_x = 1.0F;
+            pub.scale_y = 1.0F;
+            pub.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            pub.depth_resource_state = D3D12_RESOURCE_STATE_COMMON;
+            pub.frame_time_delta_ms = 16.6667F;
+            pub.camera_near = 0.1F;
+            pub.camera_far = 1000.0F;
+            sanitized_frame = xrfg::publish_dlss_motion_vectors(pub);
+        });
+        require(sanitized_frame && sanitized_frame->motion_vectors && sanitized_frame->depth,
+            "snapshot sanitization publication failed");
+        const auto mv_snap = sanitized_frame->motion_vectors->GetDesc();
+        const auto dz_snap = sanitized_frame->depth->GetDesc();
+        require(mv_snap.MipLevels == 1 &&
+                mv_snap.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+                mv_snap.Flags == D3D12_RESOURCE_FLAG_NONE,
+            "motion snapshot did not sanitize mip levels, layout, or flags");
+        require(dz_snap.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+                dz_snap.Flags == D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            "depth snapshot did not preserve ALLOW_DEPTH_STENCIL while stripping DENY_SHADER_RESOURCE");
+
+        D3D12_RESOURCE_DESC cross_desc{};
+        cross_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        cross_desc.Width = width / 2;
+        cross_desc.Height = height / 2;
+        cross_desc.DepthOrArraySize = 1;
+        cross_desc.MipLevels = 1;
+        cross_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        cross_desc.SampleDesc.Count = 1;
+        cross_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        cross_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        ComPtr<ID3D12Resource> cross_mv;
+        if (SUCCEEDED(fixture.device()->CreateCommittedResource(
+                &default_heap,
+                D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
+                &cross_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(cross_mv.GetAddressOf())))) {
+            std::shared_ptr<const xrfg::DlssMotionVectorFrame> cross_frame;
+            fixture.execute_and_wait([&](ID3D12GraphicsCommandList* command_list) {
+                xrfg::DlssMotionVectorPublication pub{};
+                pub.stream = 607;
+                pub.output = left_output.Get();
+                pub.motion_vectors = cross_mv.Get();
+                pub.producer_queue = fixture.queue();
+                pub.producer_command_list = command_list;
+                pub.verified_producer_device = fixture.device();
+                pub.output_width = width;
+                pub.output_height = height;
+                pub.motion_width = width / 2;
+                pub.motion_height = height / 2;
+                pub.scale_x = 1.0F;
+                pub.scale_y = 1.0F;
+                pub.resource_state = D3D12_RESOURCE_STATE_COMMON;
+                cross_frame = xrfg::publish_dlss_motion_vectors(pub);
+            });
+            require(cross_frame && cross_frame->motion_vectors,
+                "cross-adapter row-major motion texture failed snapshot allocation");
+            const auto snap = cross_frame->motion_vectors->GetDesc();
+            require(snap.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN &&
+                    snap.Flags == D3D12_RESOURCE_FLAG_NONE,
+                "cross-adapter row-major motion snapshot retained incompatible layout or flags");
+            xrfg::retire_dlss_motion_vector_stream(607);
+        }
+        xrfg::retire_dlss_motion_vector_stream(606);
+    }
+
     xrfg::configure_dlss_motion_vector_tracking(false);
     xrfg::retire_disabled_dlss_motion_vector_resources();
     xrfg::retire_dlss_motion_vector_stream(101);

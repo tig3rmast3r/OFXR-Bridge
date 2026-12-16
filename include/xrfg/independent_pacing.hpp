@@ -11,7 +11,7 @@ class IndependentSourceClock {
 public:
     std::int64_t claim(std::int64_t now,std::int64_t physical,unsigned divisor) noexcept {
         physical=std::clamp<std::int64_t>(physical,2'000'000,50'000'000);
-        const auto interval=physical*std::clamp(divisor,1U,4U);
+        const auto interval=physical*std::clamp(divisor,1U,6U);
         if(!next_) {
             interval_=interval;next_=now;
         } else if(interval_!=interval) {
@@ -99,7 +99,7 @@ struct IndependentRecoveryTiming {
 inline std::int64_t independent_phase_source_due(std::int64_t due,const IndependentRecoveryTiming& timing) noexcept {
     return timing.source_queued && !timing.source_overlap_only?0:due;
 }
-inline constexpr unsigned kIndependentOutputCredits=8;
+inline constexpr unsigned kIndependentOutputCredits=12;
 // Acquire phase from distinct, completed source heads, never the smoothed
 // residence of both outputs. Corrections consume only observed ready slack;
 // native submission, prediction and GPU ownership do not wait for acquisition.
@@ -310,7 +310,7 @@ public:
         std::uint64_t expired,std::uint64_t idle,bool split_aer=false,
         const IndependentPairHead* head=nullptr,bool stereo_recovery=false,
         std::uint64_t starved=0,std::size_t pending=0) noexcept {
-        if((divisor<1 || divisor>4) || physical<2'000'000 || physical>50'000'000 || now<=0){reset();return 0;}
+        if((divisor<1 || divisor>6) || physical<2'000'000 || physical>50'000'000 || now<=0){reset();return 0;}
         const bool paired=head && divisor==2 && !split_aer && !stereo_recovery;
         const bool stereo=stereo_recovery && divisor>=2 && !split_aer && !paired;
         const bool one_ready=split_aer || stereo;
@@ -463,7 +463,7 @@ public:
         const IndependentRecoveryTiming& timing,bool fine_grained=false) noexcept {
         if(!timing.accelerated){observe(available,due+reserve_,period,2U,fine_grained);return true;}
         if(!due || period<=0)return false;
-        const auto first=due-std::clamp(timing.scheduled_offset,std::int64_t{},3*period);
+        const auto first=due-std::clamp(timing.scheduled_offset,std::int64_t{},5*period);
         if(source_period_!=period){source_period_=period;source_due_=0;late_=window_=0;peak_=0;}
         if(first<=source_due_)return false;
         source_due_=first;
@@ -480,7 +480,7 @@ public:
     bool observe_delivery_expiry(std::int64_t prepared,std::int64_t due,std::int64_t period,
         const IndependentRecoveryTiming& timing) noexcept {
         if(!limit_ || period<=0 || !due || !prepared)return false;
-        const auto first=timing.accelerated?due-std::clamp(timing.scheduled_offset,std::int64_t{},3*period):due;
+        const auto first=timing.accelerated?due-std::clamp(timing.scheduled_offset,std::int64_t{},5*period):due;
         if(delivery_source_period_!=period) {
             delivery_source_period_=period;delivery_source_due_=0;
             delivery_late_=delivery_window_=0;delivery_peak_=0;
@@ -528,7 +528,7 @@ public:
 inline std::int64_t independent_queue_residence(std::int64_t entered,std::int64_t ready,
     std::int64_t period,std::int64_t scheduled_offset=0) noexcept {
     const auto age=std::max(std::int64_t{},entered-ready);
-    return std::clamp(age-std::clamp(scheduled_offset,std::int64_t{},period*3),
+    return std::clamp(age-std::clamp(scheduled_offset,std::int64_t{},period*5),
         std::int64_t{},period*4);
 }
 // A binding-queue write that straddles a gap in accepted native delivery is
@@ -585,7 +585,7 @@ public:
         if(candidate<=0 || period<=0){reset();return candidate;}
         if(period_!=period){reset();period_=period;}
         const auto first=std::max(candidate,next_);
-        next_=first+std::clamp(outputs,1U,4U)*period;
+        next_=first+std::clamp(outputs,1U,6U)*period;
         return first;
     }
     void reset() noexcept {*this={};}
@@ -638,7 +638,7 @@ public:
     std::int64_t sync_physical_clock(std::int64_t vsync_at,std::int64_t period) noexcept {
         if(!delivered_ || !target_ || vsync_at<=0 || period<2'000'000 || period>50'000'000)return 0;
         period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
-        const auto anchor_lead=std::min<std::int64_t>(2'000'000,period/4);
+        const auto anchor_lead=std::min<std::int64_t>(3'000'000,period/3);
         const auto anchor=vsync_at-anchor_lead;
         auto rem=(target_-anchor)%period;
         if(rem>period/2)rem-=period;
@@ -744,7 +744,7 @@ inline std::int64_t smooth_independent_anchor_offset(
 // The new source will add the next batch; allocated capacity is never a target.
 inline std::int64_t independent_recovery_delay(unsigned work,unsigned divisor,
                                                std::int64_t period,std::int64_t reserve) noexcept {
-    const auto baseline=std::clamp(divisor,1U,4U);
+    const auto baseline=std::clamp(divisor,1U,6U);
     const auto excess=static_cast<std::int64_t>(work)-baseline;
     return std::max(std::int64_t{},excess*period-std::max(std::int64_t{},reserve));
 }
@@ -754,8 +754,8 @@ inline constexpr unsigned kIndependentQueuedSources=6;
 // the source being rendered. Ready outputs awaiting XR are not GPU work.
 inline constexpr unsigned kIndependentGpuBatches=2;
 inline bool independent_source_budget_available(std::size_t sources,bool submitting,
-    std::size_t completions,bool completing) noexcept {
-    return sources+unsigned(submitting)+completions+unsigned(completing)<kIndependentGpuBatches;
+    std::size_t completions,bool completing,unsigned extra_batches=0) noexcept {
+    return sources+unsigned(submitting)+completions+unsigned(completing)<kIndependentGpuBatches+extra_batches;
 }
 // Bound work BEFORE rendering, including already-ready output ownership. Two
 // source batches cover generation/native overlap; only measured availability
@@ -763,7 +763,7 @@ inline bool independent_source_budget_available(std::size_t sources,bool submitt
 inline bool independent_delivery_budget_available(std::size_t gpu_batches,
     std::size_t outputs,std::size_t native_pending,unsigned divisor,
     std::int64_t reserve,std::int64_t period) noexcept {
-    const auto factor=std::clamp(divisor,1U,4U);
+    const auto factor=std::clamp(divisor,1U,6U);
     const auto extra=period>0 ? std::clamp<std::int64_t>(
         (std::max<std::int64_t>(0,reserve)+period-1)/period,0,kIndependentMaximumReserveFrames) : 0;
     const auto used=gpu_batches*factor+outputs+native_pending;

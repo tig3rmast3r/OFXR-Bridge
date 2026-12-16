@@ -303,6 +303,19 @@ int main(int argc, char** argv) {
                     "counter shortcut hides/restores real OpenXR meter submission");
             };
             toggle_counter(false);toggle_counter(true);
+            {
+                const bool initial_enabled=xrfg::autonomous::snapshot().desired.enabled;
+                xrfg::autonomous::apply_toggle_shortcuts(false,false,false,true);
+                xrfg::autonomous::apply_runtime_settings();
+                check(xrfg::autonomous::snapshot().desired.enabled==!initial_enabled &&
+                    xrfg::embedded::snapshot().desired.enabled==!initial_enabled,
+                    "F7 shortcut toggles frame generation live");
+                xrfg::autonomous::apply_toggle_shortcuts(false,false,false,true);
+                xrfg::autonomous::apply_runtime_settings();
+                check(xrfg::autonomous::snapshot().desired.enabled==initial_enabled &&
+                    xrfg::embedded::snapshot().desired.enabled==initial_enabled,
+                    "F7 shortcut restores frame generation live");
+            }
             check(!overlay.marker_placement(),"panel is not corner diagnostic marker");
             xrfg::InterfaceFrameStamp meter_stamp{471,xrfg::interface_clock_ns(),0};
             check(overlay.end_frame(&info,false,true,{},0,meter_stamp)==XR_SUCCESS&&clock_conversions>0,

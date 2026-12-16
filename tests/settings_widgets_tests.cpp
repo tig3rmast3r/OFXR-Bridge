@@ -96,7 +96,12 @@ struct Context {
     // model stays a dropdown, reached through its popup.
     void choose(const char* label, int index, const char* item, const char* child = "/Generation_") {
         ImGui::SetCurrentContext(context);
-        if (std::strcmp(label, "RIFE model") != 0 && std::strcmp(label,"Pacing buffer") != 0) {
+        const bool is_combo =
+            std::strcmp(label, "RIFE model") == 0 ||
+            std::strcmp(label, "Pacing buffer") == 0 ||
+            std::strcmp(label, "Model preset") == 0 ||
+            std::strcmp(label, "Pass 2 model preset") == 0;
+        if (!is_combo) {
             for (auto* window : context->Windows) {
                 if (std::strstr(window->Name, child)) {
                     ImGui::ActivateItemByID(ImHashStr(item, 0, window->GetID(label)));
@@ -107,7 +112,12 @@ struct Context {
             }
             throw std::runtime_error("expected settings child was not rendered");
         }
-        activate(child, std::strcmp(label,"Pacing buffer")==0 ? "##Pacing buffer" : "##RIFE model");
+        const char* combo_id =
+            std::strcmp(label, "Pacing buffer") == 0 ? "##Pacing buffer" :
+            std::strcmp(label, "Model preset") == 0 ? "##Model preset" :
+            std::strcmp(label, "Pass 2 model preset") == 0 ? "##Pass 2 model preset" :
+            "##RIFE model";
+        activate(child, combo_id);
         draw();
         draw();
         ImGui::SetCurrentContext(context);
@@ -311,10 +321,37 @@ void release_controls() {
     desktop.select_tab("Neural Rendering");desktop.draw(true);
     require(desktop.rendered_text.find("2x NR")!=std::string::npos,
         "basic Neural Rendering UI exposes one second-pass checkbox");
+    desktop.choose("Model preset",1,"NVIDIA Original (A)","/Neural_");
+    require(snapshot().desired.nr_preset==1,"Neural Rendering Preset A maps to NGX preset 1");
+    desktop.choose("Model preset",2,"NVIDIA Optimized (B)","/Neural_");
+    require(snapshot().desired.nr_preset==2,"Neural Rendering Preset B maps to NGX preset 2");
+    desktop.choose("Model preset",3,"NVIDIA C","/Neural_");
+    require(snapshot().desired.nr_preset==3,"Neural Rendering Preset C maps to NGX preset 3");
+    desktop.choose("Model preset",4,"FP8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_preset==23,"Neural Rendering FP8 2xPass-in-one maps to hosted preset 23");
+    desktop.choose("Model preset",7,"INT8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_preset==26,"Neural Rendering INT8 2xPass-in-one maps to hosted preset 26");
+    desktop.choose("Model preset",0,"NVIDIA Default","/Neural_");
+    require(snapshot().desired.nr_preset==0,"Neural Rendering Preset Default maps to NGX preset 0");
     desktop.activate("/Neural_","2x NR");desktop.draw();
     auto double_pass=single_pass;double_pass.nr_second_pass=true;
     require(snapshot().desired==double_pass,
         "second-pass checkbox is editable with NR off and changes no shared NR parameters");
+    desktop.activate("/Neural_","Second pass options");desktop.draw();
+    desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
+    require(snapshot().desired.nr_second_pass_custom,"custom pass 2 toggle publishes hot setting");
+    desktop.choose("Pass 2 model preset",1,"NVIDIA Original (A)","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==1,"Pass 2 Preset A maps to NGX preset 1");
+    desktop.choose("Pass 2 model preset",2,"NVIDIA Optimized (B)","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==2,"Pass 2 Preset B maps to NGX preset 2");
+    desktop.choose("Pass 2 model preset",3,"NVIDIA C","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==3,"Pass 2 Preset C maps to NGX preset 3");
+    desktop.choose("Pass 2 model preset",4,"FP8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==23,"Pass 2 FP8 2xPass-in-one maps to hosted preset 23");
+    desktop.choose("Pass 2 model preset",0,"NVIDIA Default","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==0,"Pass 2 Preset Default maps to NGX preset 0");
+    desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
+    desktop.activate("/Neural_","Second pass options");desktop.draw();
     desktop.activate("/Neural_","2x NR");desktop.draw();
     require(snapshot().desired==single_pass,"second-pass checkbox returns to the unchanged single-pass settings");
     desktop.select_tab("Overlay");desktop.draw(true);
@@ -430,12 +467,19 @@ void actual_widgets() {
     headset.draw();
     require(snapshot().desired.diagnostics != enabled.desired.diagnostics,
         "real diagnostics checkbox publishes setting");
-    headset.select_tab("Overlay");
-    headset.activate("/Overlay_", "Experimental");headset.draw();headset.draw();
-    const bool previous_camera=snapshot().desired.r19_camera;
-    headset.activate("/Overlay_", "R19 synthetic camera (experimental)");headset.draw();headset.draw();
-    require(snapshot().desired.r19_camera!=previous_camera,"experimental camera setting remains live in Display");
     headset.select_tab("Frame generation");
+    headset.activate("/Generation_", "Advanced");headset.draw();headset.draw();
+    const bool previous_camera=snapshot().desired.r19_camera;
+    headset.activate("/Generation_", "Advance pose prediction");headset.draw();headset.draw();
+    require(snapshot().desired.r19_camera!=previous_camera,"Advanced Frame generation toggle updates pose prediction lead");
+    headset.activate("/Generation_", "Advance pose prediction");headset.draw();headset.draw();
+    require(snapshot().desired.r19_camera==previous_camera,"Advanced Frame generation toggle restores pose prediction lead");
+    const bool previous_synth_pose=snapshot().desired.synthetic_camera;
+    require(previous_synth_pose,"synthetic pose interpolation defaults on");
+    headset.activate("/Generation_", "Interpolate synthetic pose");headset.draw();headset.draw();
+    require(!snapshot().desired.synthetic_camera,"Advanced Frame generation toggle disables synthetic pose interpolation");
+    headset.activate("/Generation_", "Interpolate synthetic pose");headset.draw();headset.draw();
+    require(snapshot().desired.synthetic_camera,"Advanced Frame generation toggle restores synthetic pose interpolation");
     tray.select_tab("Neural Rendering");
     tray.select_tab("Reconstruction");
     tray.select_tab("Logging");
@@ -870,7 +914,7 @@ void independent_widgets() {
         require(request(settings),"normal optical multipliers with stale hidden backend");
         view.select_tab("Frame generation");view.draw();view.draw(true);
         require(view.rendered_text.find("FidelityFX")!=std::string::npos,"Independent generator choices rendered");
-        for(int factor:{3,4,2}) {
+        for(int factor:{3,4,5,6,2}) {
             view.choose("Multiplier",factor-2,(std::to_string(factor)+"X").c_str());
             require(snapshot().desired.frame_multiplier==factor && generation_multiplier(snapshot().desired)==factor,
                 "Independent OFXR stereo multiplier reaches production settings wanted="+std::to_string(factor)+" actual="+std::to_string(snapshot().desired.frame_multiplier));
@@ -1051,6 +1095,39 @@ void aer_framegen_widgets() {
         sample.runtime.uevr_blocker_mask=0;view.draw(true);
         require(view.rendered_text.find("Enable Ghosting Fix in UEVR")==std::string::npos,
             "clearing UEVR blockers hides the warning");
+        sample.runtime.luke_detected=true;
+        sample.runtime.luke_render_mode=1; // 1/2 rate (not Legacy AER)
+        sample.runtime.aer_input_warning=true; // suppressed when more specific Luke warning is active
+        view.draw(true);
+        require(view.rendered_text.find("Luke Ross is set to 1/2 rate (not Legacy AER)")!=std::string::npos &&
+            view.rendered_text.find("set Render mode to Legacy AER for AER Frame Gen")!=std::string::npos &&
+            view.rendered_text.find("AER input not detected")==std::string::npos,
+            "desktop and VR show Luke non-Legacy AER warning under AER Frame Gen");
+        require(interface_status_text(sample,true).find("Luke Ross: set Render mode to Legacy AER (currently 1/2 rate)")!=std::string::npos,
+            "status line surfaces Luke non-Legacy AER warning under AER Frame Gen");
+        sample.runtime.luke_render_mode=kLukeRenderModeLegacyAer;
+        sample.runtime.aer_input_warning=false;
+        view.draw(true);
+        require(view.rendered_text.find("not Legacy AER")==std::string::npos,
+            "Legacy AER clears the Luke render mode warning");
+        // Reconstruction (OSR/AFW) tab warning when AER Frame Gen is off and OSR is on.
+        sample.desired.ofr_enabled=false;sample.desired.afw_mode=3;sample.desired.luke_osr=2;
+        ++sample.revision;sample.runtime.applied_revision=sample.revision;
+        sample.runtime.luke_render_mode=2; // 1/3 rate
+        view.select_tab("Reconstruction");view.draw(true);
+        require(view.rendered_text.find("Luke Ross is set to 1/3 rate (not Legacy AER)")!=std::string::npos &&
+            view.rendered_text.find("set Render mode to Legacy AER for OSR/AFW reconstruction")!=std::string::npos,
+            "desktop and VR show Luke non-Legacy AER warning under Reconstruction when OSR is on");
+        require(interface_status_text(sample,true).find("Luke Ross: set Render mode to Legacy AER (currently 1/3 rate)")!=std::string::npos,
+            "status line surfaces Luke non-Legacy AER warning when OSR is on");
+        sample.desired.afw_mode=0;++sample.revision;sample.runtime.applied_revision=sample.revision;
+        view.draw(true);
+        require(view.rendered_text.find("not Legacy AER")==std::string::npos &&
+            interface_status_text(sample,true).find("set Render mode to Legacy AER")==std::string::npos,
+            "turning off both AER Frame Gen and OSR hides the Luke non-Legacy AER warning");
+        view.select_tab("Frame generation");
+        sample.desired.ofr_enabled=true;sample.runtime.luke_detected=false;sample.runtime.luke_render_mode=kLukeRenderModeUnknown;
+        ++sample.revision;sample.runtime.applied_revision=sample.revision;
         Snapshot aer_sample=sample;
         aer_sample.desired.independent_pacing=true;
         aer_sample.desired.frame_generation=3;
@@ -1108,6 +1185,14 @@ void aer_framegen_widgets() {
         require(view.rendered_text.find("OFR")==std::string::npos && view.rendered_text.find("OFR size")==std::string::npos,"Reconstruction no longer contains separate OFR method");
         require(view.rendered_text.find("OSR/AFW off, using AER Frame Gen")!=std::string::npos,
             "desktop and VR explain why reconstruction is disabled");
+        view.activate("/Framewarp_","Setup: Luke Ross");view.draw(true);
+        require(view.rendered_text.find("Legacy AER")!=std::string::npos,
+            "Setup: Luke Ross remains expandable while AER Frame Gen is enabled");
+        view.activate("/Framewarp_","Setup: Luke Ross");view.draw(true);
+        view.activate("/Framewarp_","Setup: UEVR");view.draw(true);
+        require(view.rendered_text.find("Synchronization on Very Late")!=std::string::npos,
+            "Setup: UEVR remains expandable while AER Frame Gen is enabled");
+        view.activate("/Framewarp_","Setup: UEVR");view.draw(true);
         view.choose("Reconstruction",0,"Off","/Framewarp_");
         view.activate("/Framewarp_","Frame Reconstruction only");view.draw();view.draw();
         require(snapshot().desired.afw_mode==3 && snapshot().desired.luke_osr==2 &&
@@ -1218,7 +1303,7 @@ void release_040_widgets() {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
         view.widgets.section=7;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
-        require(view.rendered_text.find("0.5.0")!=std::string::npos &&
+        require(view.rendered_text.find("0.5.1")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
             "new product and generator labels appear on both surfaces");
         require(view.rendered_text.find("Without vectors")==std::string::npos,"Basic never renders test controls");

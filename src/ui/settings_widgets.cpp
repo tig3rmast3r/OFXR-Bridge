@@ -12,6 +12,7 @@
 #include "imgui_internal.h"
 #include "xrfg/rife_model_catalog.hpp"
 #include "xrfg/rife_runtime_locator.hpp"
+#include "xrfg/nr_hosted_models.hpp"
 #include <windows.h>
 
 #include <algorithm>
@@ -461,7 +462,7 @@ void state_pill(const Panel& p,Tone tone,const char* text,float right,bool capsu
 
 // Help text, condensed from the notes the panel used to show permanently.
 constexpr Help kHelpEnable{"Frame generation","Turns generated frames on for this profile. Reconstruction and Neural Rendering stay independent."};
-constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X and 4X need a supported private SteamVR or native OpenXR session, including compatible Luke Ross OSR/AFW sessions. Pimax and VDXR support 3X/4X on compatible sessions. Other sessions stay at 2X."};
+constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X-6X are available on Hybrid and OpticalFlow (3X-4X on compatible OSR/AFW, DLSS-G, and RIFE sessions). Needs a supported private SteamVR or native OpenXR session; other sessions stay at 2X."};
 constexpr Help kHelpQuality{"Flow quality","NVIDIA optical flow preset. Slower presets cost more GPU time."};
 constexpr Help kHelpResolution{"Flow resolution","Changes motion estimation only; output stays at full resolution. At high eye resolutions, 25% reduces OFA work with a detail tradeoff."};
 constexpr Help kHelpBidirectional{"Bidirectional flow","Estimates motion in both directions."};
@@ -475,6 +476,11 @@ constexpr Help kHelpRifeQuality{"Quality","Motion inference uses this preset; ou
 constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
+constexpr Help kHelpMouseCursor{"Mouse cursor fix","Tracks and interpolates the in-game VR mouse cursor across generated frames so it moves smoothly at full refresh rate instead of stepping at game FPS. Designed for the MSFS 2024 cursor, and may be useful in other games with similar behavior. Active only while moving the mouse; uses a small amount of GPU time. Live."};
+constexpr Help kHelpMouseCursorSensitivity{"Cursor sensitivity","Controls how easily cursor pixels are separated from the background (50% default). Increase if a small or dim cursor is missed; decrease if cockpit noise creates false boxes. Live."};
+constexpr Help kHelpMouseCursorMaxSize{"Cursor max size","Maximum cursor diameter as a percentage of eye width (3% default). Increase if a large pointer/hand is clipped or rejected as too wide; decrease for a small dot. Live."};
+constexpr Help kHelpMouseCursorTolerance{"Cursor match tolerance","How much shape, color, and mouse-direction variation is allowed when pairing the cursor between frames (50% default). Increase if fast sweeps, reversals, or hover-icon changes drop tracking. Live."};
+constexpr Help kHelpMouseCursorDebug{"Cursor debug overlay","Draws live tracking boxes on generated frames while moving the mouse: red = Frame A erase, blue = Frame B erase, green = interpolated cursor, top-center pip = status (orange: 0-1 blobs, yellow: pair rejected, green: locked), cyan/yellow = candidate blobs when unlocked. Live."};
 constexpr Help kHelpHud{"HUD fix","Keeps a HUD and cockpit instruments steady in generated frames, instead of smearing or doubling with the scene when you turn. The effect depends on the game: designed first for Star Citizen, and most useful at 3X and 4X. Uses additional GPU time."};
 constexpr Help kHelpHudStrength{"HUD strength","Controls how aggressively faint, translucent, or daylight HUD lines are detected and held (50% default). Increase for dim or daylight cockpit HUDs (e.g. DCS); decrease if world edges briefly stick during turns. Live."};
 constexpr Help kHelpHudMargin{"HUD edge margin","How far around detected HUD lines background warping is blocked (Exclude-only; does not freeze surrounding scenery). Tight: +-2 px. Balanced: +-4 px on bright HUDs (default). Wide: +-4 px on all detected HUD strokes (helps dim/daylight AA fringes). Max: +-6 px on bright bloom + +-4 px on all strokes. Live."};
@@ -482,7 +488,15 @@ constexpr Help kHelpPreset{"DLSS-G preset","C uses Lite blending; A uses Full qu
 constexpr Help kHelpGenerated{"Generated resolution","Resolution of DLSS-G generated frames. Requires compatible NVIDIA DLSS-G hardware and runtime."};
 constexpr Help kHelpMethod{"Reconstruction","Rebuilds the eye the game skipped this frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled. Applies live; frame generation and Neural Rendering stay independent."};
 constexpr Help kHelpOsr{"OSR","OFXR Stereo Reconstruction. OFXR renders the missing eye itself from the real eye's colour and depth, the camera of both eyes, and that eye's own previous frame. Supported with compatible Luke Ross mods and UEVR (Alternating/AFR) with DLSS enabled."};
-constexpr Help kHelpOfr{"AER Frame Gen","Works best with Luke Ross, UEVR (Alternating/AFR) and Mutar mods, and may also work with other alternate-eye games. These games render one eye at a time; AER Frame Gen generates the missing eye for quality approaching full stereo.\n\nModes:\n- Stereo only (1X FPS): fills the missing eye at native FPS (no FPS boost).\n- Stereo + 2X FPS: fills the missing eye and inserts an extra stereo frame to double FPS.\n\nGame (AER):     L | R | L | R\nStereo (1X):    L+gR | gL+R | L+gR | gL+R\nStereo+2X FPS:  L+gR | gL+gR | gL+R | gL+gR\n\nUEVR (Alternating/AFR): use the latest UEVR nightly and enable Ghosting Fix for Hybrid and DLSS-G. With OpticalFlow-only it is optional, and turning it off avoids single-eye DLSS shimmer on stock UEVR in some games.\n\nIf one eye still resets or shimmers with Ghosting Fix on (e.g. Atomic Heart), use PureDark's UEVR fork with Ghosting Fix and Bootstrap Separate View States enabled, save config, and restart."};
+constexpr Help kHelpOfr{"AER Frame Gen",
+    "For alternate-eye games (Luke Ross, UEVR Alternating/AFR, Mutar mods). Generates the missing eye for full stereo.\n\n"
+    "Modes:\n"
+    "- Stereo only (1X FPS): builds the missing eye at native FPS.\n"
+    "- Stereo + 2X FPS: builds full stereo and doubles FPS.\n\n"
+    "Key mod settings:\n"
+    "- Luke Ross: set render mode to Legacy AER and turn off Camera rotation compensation.\n"
+    "- UEVR: set Rendering Method to Alternating / AFR (Synchronization: Very Late). Enable Ghosting Fix for Hybrid / DLSS-G (optional with OpticalFlow).\n"
+    "- Mutar mods: works out of the box (ignore any 'AER input not detected' notice)."};
 constexpr Help kHelpOfrSwap{"Swap","Reverses which eye is assumed older. Does not exchange left and right images. Re-primes both histories."};
 constexpr Help kHelpAfw{"AFW","Legacy. Reconstructs the missing eye with the AFW provider. Luke Ross only."};
 constexpr Help kHelpOnly{"Frame Reconstruction only","Removes frame generation from the pipeline. Each application frame goes straight to the headset, and only the missing eye is reconstructed. The best choice for latency."};
@@ -682,15 +696,17 @@ bool generation(Panel& p) {
         notice(p,Tone::idle,"AER Frame Gen replaces OSR/AFW by generating the missing eye for full stereo. Select Stereo + 2X FPS below if you also want to double FPS.");
         if(state.connected) {
             const auto now=GetTickCount64();
-            if(state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision &&
-                state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
+            const bool fresh_report=state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000;
+            const bool luke_mode_warn=luke_non_legacy_aer(state.runtime) && state.runtime.applied_revision==state.revision && fresh_report;
+            if(luke_mode_warn)
+                notice(p,Tone::warn,luke_non_legacy_aer_warning(state.runtime.luke_render_mode,true).c_str());
+            if(!luke_mode_warn && state.runtime.aer_input_warning && state.runtime.applied_revision==state.revision && fresh_report)
                 notice(p,Tone::warn,"AER input not detected\nAER Frame Gen is enabled. Turn it off if your game uses normal stereo rendering. You can ignore this warning for Mutar mods or when you know AER is active, as detection may fail in some situations.");
-            if(state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision &&
-                state.runtime.heartbeat_ms && now>=state.runtime.heartbeat_ms && now-state.runtime.heartbeat_ms<2000)
+            if(state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision && fresh_report)
                 notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
             const char* delivery=state.runtime.ofr_delivery==1?"Alternating eye releases":state.runtime.ofr_delivery==2?"Paired releases (phase assumed)":"Learning release cadence";
             reason(p,delivery);
-            notice(p,interface_aer_active(state,GetTickCount64())?Tone::ok:Tone::warn,
+            notice(p,(interface_aer_active(state,GetTickCount64()) && !luke_mode_warn)?Tone::ok:Tone::warn,
                 interface_aer_text(state,GetTickCount64()).c_str());
             // Passive SR/RR observations are sufficient to offer a method, not
             // proof that this eye's released colour owns compatible guides.
@@ -725,38 +741,42 @@ bool generation(Panel& p) {
     if(draft.frame_generation==3 && state.connected && state.runtime.generation_mode==3 && !state.runtime.provider_error &&
         (interface_state_text(state)=="Fallback" ||
          (draft.ofr_enabled && interface_aer_active(state,GetTickCount64()) &&
-          state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready))) {
+          state.runtime.motion_source==1 && is_guide_fallback_state(state.runtime.generation_state)))) {
         notice(p,Tone::warn,"DLSS vectors missing - Hybrid is using optical flow fallback.");
     }
 
     const bool djules=!draft.independent_pacing && draft.frame_generation==0 && draft.backend==3;
     const bool dlssg=draft.frame_generation==2;
     const bool fsr=draft.frame_generation==1;
-    const bool auto_eligible=auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session));
+    const bool osr_active=state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session);
+    const bool auto_eligible=auto_multiplier_route(draft) && !osr_active;
     constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (Independent pacing only; disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
     constexpr Help kHelpAutoAllow1x{"Allow 1X (passthrough)","Start at 1X and drop to warm native passthrough (no generated frames) when native FPS can hold headset Hz. When off, Auto starts at 2X and stays between 2X and Max."};
     constexpr Help kHelpAutoMax{"Max multiplier","Highest multiplier Auto is allowed to step up to when frame time exceeds the headset budget."};
-    const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap) {
+    const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap,unsigned route_max=4U) {
         if(allow_ceiling_picker) {
             if(toggle_row(p,"Allow 1X (passthrough)","Allow 1X (passthrough)",draft.auto_allow_1x,kHelpAutoAllow1x)) {
                 if(!draft.auto_allow_1x && draft.auto_max_multiplier<3) draft.auto_max_multiplier=3;
                 changed=true;
             }
             const bool two_disabled=!draft.auto_allow_1x;
-            int max_idx=std::clamp(draft.auto_max_multiplier,2,4)-2;
+            int max_idx=std::clamp(draft.auto_max_multiplier,2,static_cast<int>(route_max))-2;
             if(two_disabled && max_idx==0) { max_idx=1; draft.auto_max_multiplier=3; }
-            if(segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"}},kHelpAutoMax)) {
+            const bool max_picked=route_max>=6U
+                ? segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"},{"5X"},{"6X"}},kHelpAutoMax)
+                : segmented(p,"Max multiplier","Auto max multiplier",max_idx,{{"2X",two_disabled},{"3X"},{"4X"}},kHelpAutoMax);
+            if(max_picked) {
                 draft.auto_max_multiplier=max_idx+2;
                 changed=true;
             }
         }
         if(state.connected && state.runtime.auto_multiplier_active) {
             const unsigned min_m=(fsr || draft.auto_allow_1x) ? 1U : 2U;
-            unsigned max_m=fsr ? 2U : static_cast<unsigned>(std::clamp(draft.auto_max_multiplier,2,4));
+            unsigned max_m=fsr ? 2U : static_cast<unsigned>(std::clamp(draft.auto_max_multiplier,2,static_cast<int>(route_max)));
             if(hw_cap>=2U) max_m=std::min(max_m,hw_cap);
             char status_buf[128]{};
             std::snprintf(status_buf,sizeof(status_buf),"Auto active: currently %uX (range %uX-%uX)",
-                std::clamp(state.runtime.frame_multiplier,1U,4U),min_m,std::max(min_m,max_m));
+                std::clamp(state.runtime.frame_multiplier,1U,6U),min_m,std::max(min_m,max_m));
             reason(p,status_buf);
         } else if(dlssg && draft.auto_max_multiplier>=4) {
             reason(p,"4X requires a GPU with DLSS multi-frame generation; otherwise Auto caps at the highest multiplier the GPU supports.");
@@ -794,6 +814,7 @@ bool generation(Panel& p) {
         if(segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpRifeMultiplier)) {
             draft.rife_multiplier=multiplier+2;changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
     } else if(fsr && auto_eligible) {
         int multiplier=draft.auto_multiplier ? 0 : 1;
         if(segmented(p,"Multiplier","FSR multiplier",multiplier,{{"Auto (1X-2X)"},{"2X"}},kHelpAutoMultiplier)) {
@@ -825,17 +846,23 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
             render_auto_options(true,state.connected ? state.runtime.dlssg_max_multiplier : 0U);
         } else if(dlssg && (show_auto ? multiplier==3 : multiplier==2))
             reason(p,"4X needs a GPU with DLSS multi-frame generation and a supported session on private SteamVR or native OpenXR, including compatible Luke Ross OSR/AFW; otherwise it runs at the highest multiplier the session supports.");
     } else if(optical_multiplier_route(draft)) {
         // Saved per route: each OFXR engine and Hybrid keep their own.
+        // 5X and 6X are available on Hybrid and OpticalFlow only (excluded on OSR/AER).
+        const bool allow_high=!osr_active;
+        const int route_max=allow_high ? 6 : 4;
         const bool show_auto=auto_eligible;
         int multiplier=show_auto && draft.auto_multiplier ? 0
-            : (draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,4)-2) + (show_auto ? 1 : 0);
+            : (draft.ofr_enabled?0:std::clamp(draft.frame_multiplier,2,route_max)-2) + (show_auto ? 1 : 0);
         const bool picked=show_auto
-            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"}},kHelpAutoMultiplier)
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"},{"5X"},{"6X"}},kHelpAutoMultiplier)
+            : allow_high
+            ? segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled},{"5X",draft.ofr_enabled},{"6X",draft.ofr_enabled}},kHelpMultiplier)
             : segmented(p,"Multiplier","Multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpMultiplier);
         if(picked) {
             if(show_auto && multiplier==0) {
@@ -846,10 +873,11 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
+        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
-            render_auto_options(true,4U);
+            render_auto_options(true,6U,6U);
         } else if(!draft.independent_pacing && !draft.ofr_enabled&&draft.frame_multiplier>2)
-            reason(p,"Needs a supported session on private SteamVR or native OpenXR; compatible Luke Ross OSR/AFW sessions are included.");
+            reason(p,"Needs a supported session on private SteamVR or native OpenXR; compatible Luke Ross OSR/AFW sessions are included (up to 4X).");
     }
 
     bool show_flow=false,nvidia_flow=false;
@@ -924,6 +952,13 @@ bool generation(Panel& p) {
         }
         show_flow=true;nvidia_flow=draft.hybrid_backend!=0;
         changed|=toggle_row(p,"Thin object fix","Thin object fix",draft.hybrid_depth_search,kHelpDepth);
+        changed|=toggle_row(p,"Mouse cursor fix","Mouse cursor fix",draft.hybrid_mouse_cursor_fix,kHelpMouseCursor);
+        if(draft.hybrid_mouse_cursor_fix && draft.advanced_mode) {
+            changed|=slider_int(p,"Cursor sensitivity","Cursor sensitivity",draft.hybrid_mouse_cursor_sensitivity,0,100,"%d%%",kHelpMouseCursorSensitivity);
+            changed|=slider_int(p,"Cursor max size","Cursor max size",draft.hybrid_mouse_cursor_max_size,1,10,"%d%%",kHelpMouseCursorMaxSize);
+            changed|=slider_int(p,"Cursor match tolerance","Cursor match tolerance",draft.hybrid_mouse_cursor_tolerance,0,100,"%d%%",kHelpMouseCursorTolerance);
+            changed|=toggle_row(p,"Cursor debug overlay","Cursor debug overlay",draft.hybrid_mouse_cursor_debug,kHelpMouseCursorDebug);
+        }
         changed|=toggle_row(p,"HUD fix","HUD fix",draft.hybrid_hud_fix,kHelpHud);
         if(draft.hybrid_hud_fix) {
             changed|=slider_int(p,"HUD strength","HUD strength",draft.hybrid_hud_strength,0,100,"%d%%",kHelpHudStrength);
@@ -1006,6 +1041,18 @@ bool generation(Panel& p) {
             disclosure_end();
         }
     }
+    if(draft.advanced_mode) {
+        const char* advanced_summary = draft.synthetic_camera
+            ? (draft.r19_camera ? "Pose interpolation + lead" : "Pose interpolation on")
+            : (draft.r19_camera ? "Pose lead on" : "Pose interpolation off");
+        if(disclosure(p,"Advanced",advanced_summary)) {
+            changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
+                {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtimes such as StrandXR). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
+            changed|=toggle_row(p,"Advance pose prediction","Advance pose prediction",draft.r19_camera,
+                {"Advance pose prediction","Experimental. Adaptively shifts OpenXR predicted display time forward to compensate for frame generation latency (non-Independent pacing only). Can reduce trailing black bars during fast head turns, but may cause overshoot on some headsets."});
+            disclosure_end();
+        }
+    }
     if(dlssg)dlssg_preset_details(p);
     generation_details(p);
     ImGui::EndDisabled();
@@ -1071,32 +1118,38 @@ bool framewarp(Panel& p) {
     const bool active=!aer && state.connected && fresh && draft.afw_mode!=0 && r.afw_running && !r.afw_flat_scene;
     const char* activity=aer ? "Off (AER Frame Gen)" : draft.afw_mode==0 ? "Off" : active ? "Active" :
         state.connected&&fresh&&r.afw_flat_scene ? "2D scene (no stereo source)" : reconstruction_source(r)?"Waiting":"N/A";
+    const bool luke_recon_warn=(!aer || state.runtime.pacing_mode==kAfwOnlyPacingMode) && draft.afw_mode!=0 &&
+        state.connected && fresh && state.runtime.applied_revision==state.revision &&
+        luke_non_legacy_aer(state.runtime);
     const float right=right_edge();
-    title(p,"Reconstruction");state_pill(p,active?Tone::ok:Tone::idle,activity,right);
+    title(p,"Reconstruction");state_pill(p,luke_recon_warn?Tone::warn:active?Tone::ok:Tone::idle,activity,right);
     row(p,"Source",{},text_width(face_sans,p.m.body,source));
     ImGui::AlignTextToFramePadding();ImGui::TextDisabled("%s",source);
     bool changed=false;
     if(aer)notice(p,Tone::idle,"OSR/AFW off, using AER Frame Gen. Saved reconstruction preferences resume when AER Frame Gen is off.");
     if(!aer && state.connected && fresh && state.runtime.uevr_blocker_mask && state.runtime.applied_revision==state.revision)
         notice(p,Tone::warn,uevr_blocker_warning(state.runtime.uevr_blocker_mask).c_str());
+    if(luke_recon_warn)
+        notice(p,Tone::warn,luke_non_legacy_aer_warning(state.runtime.luke_render_mode,false).c_str());
     ImGui::BeginDisabled(aer);
     int reconstruction=draft.afw_mode==0?0:osr?1:2;
-    if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod)) {
+    if(segmented(p,"Method","Reconstruction",reconstruction,{{"Off",false,kHelpMethod},{"OSR",false,kHelpOsr},{"AFW",false,kHelpAfw}},kHelpMethod,aer)) {
         if(reconstruction==0)draft.afw_mode=0;
         else {draft.luke_osr=reconstruction==1?2:0;if(draft.afw_mode==0)draft.afw_mode=3;}
         changed=true;
     }
-    changed|=toggle_row(p,"Frame Reconstruction only","Frame Reconstruction only",draft.afw_only,kHelpOnly,false,"Restart game");
+    changed|=toggle_row(p,"Frame Reconstruction only","Frame Reconstruction only",draft.afw_only,kHelpOnly,aer,"Restart game");
     if(state.connected && (state.runtime.pacing_mode==kIndependentPacingMode)!=draft.independent_pacing)
         notice(p,Tone::warn,"Restart the game to apply the selected delivery route.");
     if(state.connected && (state.runtime.pacing_mode==kAfwOnlyPacingMode)!=draft.afw_only)
         reason(p,"Frame Reconstruction only change saved. Restart the game to apply it.");
     if(draft.afw_mode!=0 && draft.luke_osr==2) {
         int quality=draft.luke_osr_lower_quality ? 1 : 0;
-        if(segmented(p,"OSR quality","OSR quality",quality,{{"Normal"},{"Faster"}},kHelpOsrQuality)) {
+        if(segmented(p,"OSR quality","OSR quality",quality,{{"Normal"},{"Faster"}},kHelpOsrQuality,aer)) {
             draft.luke_osr_lower_quality=quality!=0;changed=true;
         }
     }
+    ImGui::EndDisabled();
     reconstruction_setup(p,"Setup: Luke Ross",r.luke_detected,{
         "In the mod menu, set the render mode to Legacy AER.",
         "Turn off Camera rotation compensation where offered. With it on, turns in vehicles happen in steps."});
@@ -1114,22 +1167,23 @@ bool framewarp(Panel& p) {
         constexpr const char* afw_modes[]{"Alternate","Previous","Combined"};
         const char* summary=full_osr ? (draft.afw_mode==1 ? "Debug: other eye only" : "") : afw_modes[std::clamp(draft.afw_mode-1,0,2)];
         const bool was_open=draft.luke_advanced;
-        if(disclosure(p,"Advanced",summary,{},&draft.luke_advanced)) {
+        if(disclosure(p,"Advanced",summary,{},aer ? nullptr : &draft.luke_advanced)) {
+            ImGui::BeginDisabled(aer);
             if(full_osr) {
                 bool previous_frame=draft.afw_mode!=1;
-                if(toggle_row(p,"Use previous frame (debug only)","Use previous frame",previous_frame,kHelpPreviousFrame)) {
+                if(toggle_row(p,"Use previous frame (debug only)","Use previous frame",previous_frame,kHelpPreviousFrame,aer)) {
                     draft.afw_mode=previous_frame ? 3 : 1;changed=true;
                 }
                 if(draft.afw_mode==1)notice(p,Tone::warn,"Debugging view: the eye is rebuilt from the other eye alone. Turn this back on for normal play.");
             } else {
                 int selected=std::clamp(draft.afw_mode-1,0,2);
-                if(segmented(p,"Framewarp mode","Framewarp mode",selected,{{"Alternate"},{"Previous"},{"Combined"}},kHelpFramewarp)) {
+                if(segmented(p,"Framewarp mode","Framewarp mode",selected,{{"Alternate"},{"Previous"},{"Combined"}},kHelpFramewarp,aer)) {
                     draft.afw_mode=selected+1;changed=true;
                 }
             }
             if(draft.afw_mode==3 && !full_osr) {
                 int selected=draft.afw_shading_rate==4 ? 1 : 0;
-                if(segmented(p,"AFW shading rate","AFW shading rate",selected,{{"1x1"},{"2x2"}},kHelpShading)) {
+                if(segmented(p,"AFW shading rate","AFW shading rate",selected,{{"1x1"},{"2x2"}},kHelpShading,aer)) {
                     draft.afw_shading_rate=selected==1 ? 4 : 0;changed=true;
                 }
                 if(state.connected && state.runtime.afw_shading_rate>=0 &&
@@ -1139,12 +1193,13 @@ bool framewarp(Panel& p) {
                     reason(p,line);
                 }
             }
-            changed|=toggle_row(p,"Debug framewarp","Debug framewarp",draft.afw_debug,kHelpDebug);
+            changed|=toggle_row(p,"Debug framewarp","Debug framewarp",draft.afw_debug,kHelpDebug,aer);
             if(!full_osr) {
-                if(draft.advanced_mode)changed|=toggle_row(p,"Clear before framewarp","Clear before framewarp",draft.afw_clear_before_warping,{"Clear before framewarp","Clears the output before warping."});
+                if(draft.advanced_mode)changed|=toggle_row(p,"Clear before framewarp","Clear before framewarp",draft.afw_clear_before_warping,{"Clear before framewarp","Clears the output before warping."},aer);
                 changed|=slider(p,"Ignore motion","Ignore motion",draft.afw_ignore_motion_threshold,0,16,"%.2f",kHelpIgnore);
-                changed|=segmented(p,"Depth dilation","Depth dilation",draft.afw_depth_dilate_mode,{{"Off"},{"Horizontal"},{"Square"}},kHelpDilation);
+                changed|=segmented(p,"Depth dilation","Depth dilation",draft.afw_depth_dilate_mode,{{"Off"},{"Horizontal"},{"Square"}},kHelpDilation,aer);
             }
+            ImGui::EndDisabled();
             disclosure_end();
         }
         changed|=was_open!=draft.luke_advanced;
@@ -1156,10 +1211,53 @@ bool framewarp(Panel& p) {
             static_cast<unsigned long long>(state.runtime.afw_projection_frames));
         reason(p,line);
     }
-    ImGui::EndDisabled();
     // Ignore queued navigation activations as well as ordinary disabled input.
     if(aer)return false;
     p.ui.draft=draft;
+    return changed;
+}
+
+void open_nr_models_folder() {
+    auto dir = xrfg::neural_hosted::default_appdata_models_root();
+    if (dir.empty()) dir = global_configuration_path().parent_path() / L"nvfp4";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (HMODULE shell = LoadLibraryW(L"shell32.dll")) {
+        using PfnShellExecuteW = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+        if (auto exec = reinterpret_cast<PfnShellExecuteW>(GetProcAddress(shell, "ShellExecuteW"))) {
+            exec(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        FreeLibrary(shell);
+    }
+}
+
+bool nr_model_combo(Panel& p, const char* label, const char* combo_id, int& preset, Help help) {
+    const float width = p.compact ? 220.F : std::round(240.F * p.scale);
+    row(p, label, help, width);
+    ImGui::SetNextItemWidth(width);
+    bool changed = false;
+    const char* current_name = xrfg::neural_hosted::preset_name(static_cast<uint32_t>(std::max(0, preset)));
+    if (ImGui::BeginCombo(combo_id, current_name, ImGuiComboFlags_HeightLarge)) {
+        int idx = 0;
+        bool drew_separator = false;
+        for (const auto& choice : xrfg::neural_hosted::kModelChoices) {
+            if (choice.hosted && !drew_separator) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Pass-in-one / Custom Host (RTX 30/40/50)");
+                drew_separator = true;
+            }
+            ImGui::PushID(idx++);
+            const bool selected = (preset == static_cast<int>(choice.id));
+            if (ImGui::Selectable(choice.name, selected)) {
+                preset = static_cast<int>(choice.id);
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    hover_help(p, help);
     return changed;
 }
 
@@ -1167,6 +1265,10 @@ bool neural(Panel& p) {
     auto& ui=p.ui;
     auto& draft=ui.draft;
     const auto& state=p.state;
+    const bool pass1_hosted = xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(std::max(0, draft.nr_preset)));
+    const bool pass2_hosted = draft.nr_second_pass && draft.nr_second_pass_custom &&
+        xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(std::max(0, draft.nr_pass2_preset)));
+    const bool any_hosted = pass1_hosted || pass2_hosted;
     bool changed=false;
     const float right=right_edge();
     title(p,"Neural Rendering");
@@ -1175,9 +1277,20 @@ bool neural(Panel& p) {
     changed|=switch_control(p,"Enable Neural Rendering",draft.nr_enabled,kHelpNeural);
     if(state.connected && state.runtime.vulkan_capture_suspended)
         notice(p,Tone::warn,"Vulkan Neural Rendering input capture is suspended.");
-    if(draft.nr_enabled && state.connected && state.runtime.nr_model_missing)
-        notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
-            "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
+    if(draft.nr_enabled && state.connected && state.runtime.nr_model_missing) {
+        if (any_hosted) {
+            notice(p,Tone::danger,"Pass-in-one model files are missing. Copy the nvfp4 folder from OptiScaler NR "
+                "into %LOCALAPPDATA%\\ofxr-bridge\\nvfp4 (or OFXR's ofxr\\nvfp4 folder), then toggle NR off/on.");
+            if (!p.compact) {
+                if (ImGui::Button("Open models folder##nr_open_nvfp4", ImVec2(std::round(176.F * p.scale), p.m.control)))
+                    open_nr_models_folder();
+                ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+            }
+        } else {
+            notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
+                "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
+        }
+    }
     else if(draft.nr_enabled && !state.runtime.nr_running)
         notice(p,Tone::idle,draft.nr_inject_point==2
             ? "Waiting for compatible OpenXR frames and the Neural Rendering runtime"
@@ -1191,7 +1304,21 @@ bool neural(Panel& p) {
     changed|=slider(p,"Colour","Colour strength",draft.nr_colour_strength,0,1,"%.2f",{"Colour strength","How much model colour is transferred."});
     changed|=slider(p,"Intensity","Intensity",draft.nr_intensity,0,2,"%.2f",{"Intensity","Overall strength of the effect."});
     group_title(p,"Model");
-    changed|=segmented(p,"Preset","Model preset",draft.nr_preset,{{"Default"},{"1"},{"2"},{"3"}},{"Model preset","Which NVIDIA model preset to run."});
+    changed|=nr_model_combo(p,"Model","##Model preset",draft.nr_preset,
+        {"Model","NVIDIA presets use nvngx_dlssnr.dll. FP8/INT8 Pass-in-one models run natively on RTX 30/40/50 using user-supplied nvfp4 files (no nvngx_dlssnr.dll required; suggested start: Cinematic, structure 0.5, tone 0.8)."});
+    if (pass1_hosted && !p.compact && !(draft.nr_enabled && state.connected && state.runtime.nr_model_missing)) {
+        const auto appdata_root = xrfg::neural_hosted::default_appdata_models_root();
+        const auto hint_root = xrfg::neural_hosted::read_staged_models_hint();
+        const bool found_local =
+            xrfg::neural_hosted::assets_folder_has_preset(appdata_root, static_cast<uint32_t>(draft.nr_preset)) ||
+            (hint_root && xrfg::neural_hosted::assets_folder_has_preset(*hint_root, static_cast<uint32_t>(draft.nr_preset)));
+        if (!found_local) {
+            notice(p, Tone::warn, "Drop OptiScaler NR's nvfp4 folder into %LOCALAPPDATA%\\ofxr-bridge\\nvfp4 (or OFXR's ofxr\\nvfp4) to use this model.");
+            if (ImGui::Button("Open models folder##nr_open_nvfp4_idle", ImVec2(std::round(176.F * p.scale), p.m.control)))
+                open_nr_models_folder();
+            ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+        }
+    }
     changed|=segmented(p,"Style","Style",draft.nr_style,{{"Standard"},{"Natural"},{"Cinematic"}},{"Style","Standard, Natural or Cinematic."});
     int scale=static_cast<int>(draft.nr_working_scale*100.F+.5F);
     if(slider_int(p,"Resolution","Model resolution",scale,25,100,"%d%%",{"Model resolution","Working resolution of the model."})) {
@@ -1237,11 +1364,15 @@ bool neural(Panel& p) {
         ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
     }
     changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
+    if (draft.nr_second_pass && xrfg::neural_hosted::is_pass_in_one(static_cast<uint32_t>(std::max(0, draft.nr_preset)))) {
+        notice(p, Tone::warn, "Selected model already replicates multiple passes in a single pass. Turn off 2x NR to keep the performance gain.");
+    }
     if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
-            {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
+            {"Custom pass 2 settings","Use an independent model, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
         if(draft.nr_second_pass_custom) {
-            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"1"},{"2"},{"3"}},{});
+            changed|=nr_model_combo(p,"Pass 2 model","##Pass 2 model preset",draft.nr_pass2_preset,
+                {"Pass 2 model","Independent model for Pass 2."});
             changed|=segmented(p,"Pass 2 style","Pass 2 style",draft.nr_pass2_style,{{"Standard"},{"Natural"},{"Cinematic"}},{});
             changed|=slider(p,"Pass 2 intensity","Pass 2 intensity",draft.nr_pass2_intensity,0,2,"%.2f",{});
             changed|=slider(p,"Pass 2 structure","Pass 2 local structure",draft.nr_pass2_local_structure,0,2,"%.2f",{});
@@ -1701,10 +1832,6 @@ bool overlay(Panel& p) {
     ImGui::PopID();
     group_title(p,"Mouse");
     changed|=toggle_row(p,"Confine mouse to game window","Confine mouse to game window",draft.confine_cursor,kHelpConfineCursor);
-    if(draft.advanced_mode && disclosure(p,"Experimental","")) {
-        changed|=toggle_row(p,"Reduce black bars during headset rotation","R19 synthetic camera (experimental)",draft.r19_camera,{"Reduce black bars","Experimental. Reduces black bars during headset rotation."});
-        disclosure_end();
-    }
     return changed;
 }
 
@@ -2453,13 +2580,18 @@ std::string section_summary(const Panel& p,int index,bool& live,bool& alert) {
         if(!draft.enabled)return "Off";
         constexpr const char* names[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
         std::string text=names[std::clamp(draft.frame_generation,0,4)];
+        const bool osr_active=state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session);
         if(draft.ofr_enabled) {
             text+=(generation_multiplier(draft)==4) ? " / AER 2X FPS" : " / AER Stereo";
-        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !(state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session))) {
+        } else if(draft.auto_multiplier && auto_multiplier_route(draft) && !osr_active) {
             if(state.connected && state.runtime.auto_multiplier_active)
-                text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,4U))+"X)";
+                text+=" Auto ("+std::to_string(std::clamp(state.runtime.frame_multiplier,1U,6U))+"X)";
             else text+=" Auto";
-        } else if(draft.frame_generation!=1)text+=" "+std::to_string(generation_multiplier(draft))+"X";
+        } else if(draft.frame_generation!=1) {
+            int mult=generation_multiplier(draft);
+            if(osr_active && mult>4) mult=4;
+            text+=" "+std::to_string(mult)+"X";
+        }
         return text;
     }
     case 1: {
@@ -2571,6 +2703,8 @@ void rail(Panel& p,float width,float full_width) {
 
 Tone state_tone(const Snapshot& state,std::string_view text) {
     if(state.desired.enabled && state.desired.frame_generation==4 && state.runtime.rife_error)return Tone::danger;
+    if(state.connected && ((state.desired.enabled && state.desired.ofr_enabled) || state.desired.afw_mode!=0) &&
+       luke_non_legacy_aer(state.runtime))return Tone::warn;
     if(state.desired.enabled && state.desired.ofr_enabled && state.runtime.generation_mode==3 &&
        state.runtime.motion_source==1 && state.runtime.generation_state!=GenerationState::ready &&
        !state.runtime.provider_error && interface_aer_active(state,GetTickCount64()))return Tone::warn;
@@ -2592,7 +2726,7 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
     {
         FaceScope scope(face_sans,p.m.label);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("0.5.0 (v%d)",XRFG_IMPLEMENTATION_VERSION);
+        ImGui::TextDisabled("0.5.1 (v%d)",XRFG_IMPLEMENTATION_VERSION);
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+10.F*p.scale,rail_width+kPad));

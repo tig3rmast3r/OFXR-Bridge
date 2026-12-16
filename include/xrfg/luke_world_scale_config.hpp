@@ -1,11 +1,18 @@
 #pragma once
 #include "xrfg/luke_pose_camera.hpp"
 #include <Windows.h>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
 
 namespace xrfg {
+inline constexpr int kLukeRenderModeUnknown = -1;
+inline constexpr int kLukeRenderModeLegacyAer = 6;
 struct LukeGameCameraConfig {
     float world_scale{};
     LukeProducerCameraAxes axes{LukeProducerCameraAxes::view};
@@ -62,5 +69,78 @@ inline LukeGameCameraConfig luke_game_camera_config_from_ini(
 }
 inline float luke_world_scale_from_ini(const std::filesystem::path& ini) noexcept {
     return luke_game_camera_config_from_ini(ini).world_scale;
+}
+// Reads [RVR] RenderMode2 from Luke Ross's RealVR.ini directly (avoiding the
+// Win32 profile cache so live changes from the mod overlay are seen at once).
+// Enum in RealVR64.dll: 0=AER v2, 1=1/2 rate, 2=1/3 rate, 3=1/4 rate,
+// 4=1/5 rate, 5=1/6 rate, 6=Legacy AER, 7=Mono.
+inline int luke_render_mode_from_ini(const std::filesystem::path& ini) noexcept {
+    try {
+        if (ini.empty()) return kLukeRenderModeUnknown;
+        std::ifstream file(ini);
+        if (!file.is_open()) return kLukeRenderModeUnknown;
+        const auto trim = [](std::string_view s) {
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+            return s;
+        };
+        const auto iequals = [](std::string_view a, std::string_view b) {
+            if (a.size() != b.size()) return false;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) return false;
+            }
+            return true;
+        };
+        bool in_rvr = false;
+        bool first_line = true;
+        int result = kLukeRenderModeUnknown;
+        std::string line;
+        while (std::getline(file, line)) {
+            std::string_view view(line);
+            if (first_line) {
+                first_line = false;
+                if (view.size() >= 3 && static_cast<unsigned char>(view[0]) == 0xEF &&
+                    static_cast<unsigned char>(view[1]) == 0xBB &&
+                    static_cast<unsigned char>(view[2]) == 0xBF) {
+                    view.remove_prefix(3);
+                }
+            }
+            if (!view.empty() && view.back() == '\r') view.remove_suffix(1);
+            view = trim(view);
+            if (view.empty() || view.front() == ';' || view.front() == '#') continue;
+            if (view.front() == '[') {
+                const auto close = view.find(']');
+                if (close == std::string_view::npos) {
+                    in_rvr = false;
+                    continue;
+                }
+                in_rvr = iequals(trim(view.substr(1, close - 1)), "RVR");
+                continue;
+            }
+            if (!in_rvr) continue;
+            const auto eq = view.find('=');
+            if (eq == std::string_view::npos) continue;
+            if (!iequals(trim(view.substr(0, eq)), "RenderMode2")) continue;
+            auto val = view.substr(eq + 1);
+            if (const auto comment = val.find_first_of(";#"); comment != std::string_view::npos)
+                val = val.substr(0, comment);
+            val = trim(val);
+            if (val.empty()) {
+                result = kLukeRenderModeUnknown;
+                continue;
+            }
+            std::string owned(val);
+            char* end{};
+            const long parsed = std::strtol(owned.c_str(), &end, 10);
+            if (end != owned.c_str() && *end == '\0' && parsed >= 0 && parsed <= 7)
+                result = static_cast<int>(parsed);
+            else
+                result = kLukeRenderModeUnknown;
+        }
+        return result;
+    } catch (...) {
+        return kLukeRenderModeUnknown;
+    }
 }
 } // namespace xrfg

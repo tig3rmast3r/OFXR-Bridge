@@ -71,7 +71,7 @@ static void osr_pair_phase_tests() {
 }
 static void physical_clock_lock_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
-  const auto anchor_lead=std::min<std::int64_t>(2'000'000,p/4);
+  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
   const auto max_step=std::min<std::int64_t>(150'000,p/64);
   constexpr std::int64_t base=10'000'000'000LL;
   // 1. Bad post-VSync seeds (+0.54ms like pid48192, +1.1ms like pid34392, +5.2ms menu)
@@ -112,8 +112,35 @@ static void physical_clock_lock_tests() {
    drifted.finish(t);
   }
   check(max_abs_err<=200'000);
+  // 3. Steam Link / Steam Frame style negative GetTimeSinceLastVsync offsets
+  // (-1 to -2 refreshes ahead of wall-clock) folded back by whole periods (or
+  // even passed directly in the future) must lock to the identical pre-VSync phase.
+  {
+   xrfg::IndependentDeliveryClock folded;
+   const auto bad_seed=base+1'500'000;
+   folded.claim(bad_seed,p);folded.finish(bad_seed);
+   std::int64_t prev=bad_seed;
+   for(int i=1;i<=80;++i) {
+    // Simulate negative seconds (-12.43ms / -22.22ms) -> vsync 1-2 refreshes ahead.
+    const auto future_vsync=base+(i+(i%2==0?1:2))*p;
+    const auto ahead=future_vsync-(prev+1);
+    const auto back_steps=(ahead+p-1)/p;
+    const auto wrapped_vsync=future_vsync-back_steps*p;
+    check(wrapped_vsync<=prev+1);
+    const auto step=folded.sync_physical_clock(wrapped_vsync,p);
+    check(step>=-max_step && step<=max_step);
+    const auto t=folded.claim(prev+1,p);
+    check(t-prev>=p/2+folded.lead());
+    folded.finish(t);
+    prev=t;
+   }
+   auto err=(folded.target()-(base-anchor_lead))%p;
+   if(err>p/2)err-=p;
+   if(err<=-p/2)err+=p;
+   check(err>=-100'000 && err<=100'000);
+  }
  }
- std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery and 10k-frame crystal drift lock PASS");
+ std::puts("PHYSICAL_CLOCK_LOCK post-VSync recovery, negative-offset Steam Link wrap, and 10k-frame crystal drift lock PASS");
 }
 static void wait_boundary_phase_lock_tests() {
  for(const std::int64_t p:{6'944'444LL,11'111'111LL,13'888'888LL}) {
@@ -338,7 +365,7 @@ static void osr_binding_slot_phase_tests() {
 static void physical_replay_cutoff_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
   constexpr std::int64_t base=2'000'000'000LL;
-  const auto anchor_lead=std::min<std::int64_t>(2'000'000,p/4);
+  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
   xrfg::IndependentDeliveryClock grid;
   grid.claim(base-anchor_lead,p);grid.finish(base-anchor_lead);
   // Consecutive empty-queue heartbeat replays at the physical replay cutoff
@@ -794,9 +821,12 @@ int main(){
   check(captured.reserve()==0 && !captured.take_refill());
  }
  for(unsigned queued=0;queued<4;++queued)for(bool submit:{false,true})
-  for(unsigned ready_queue=0;ready_queue<4;++ready_queue)for(bool completing:{false,true})
+  for(unsigned ready_queue=0;ready_queue<4;++ready_queue)for(bool completing:{false,true}) {
    check(xrfg::independent_source_budget_available(queued,submit,ready_queue,completing)==
        (queued+unsigned(submit)+ready_queue+unsigned(completing)<2));
+   check(xrfg::independent_source_budget_available(queued,submit,ready_queue,completing,1)==
+       (queued+unsigned(submit)+ready_queue+unsigned(completing)<3));
+  }
  xrfg::IndependentSourceClock clock;check(clock.claim(base,p,2)==base);
  clock.defer_to(base+6*p);check(clock.claim(base+6*p+1,p,2)==base+8*p);
  check(xrfg::independent_recovery_delay(2,2,p,0)==0);
@@ -957,7 +987,7 @@ void source_phase_tests() {
   const auto before=phase.trimmed();
   check(!phase.observe(base+2500*p,p,2,2,3*p,2402,0,42)); // pause invalidates stale qualification
   check(phase.trimmed()==before);
-  for(unsigned divisor:{1U,5U})check(!phase.observe(base+2600*p,p,divisor,4,4*p,2404,0,42));
+  for(unsigned divisor:{0U,7U})check(!phase.observe(base+2600*p,p,divisor,4,4*p,2404,0,42));
   check(!phase.trimmed());
   for(unsigned ready:{0U,1U}) {
    phase.reset();
@@ -1067,6 +1097,22 @@ void stereo_recovery_tests() {
   check(xrfg::independent_queue_residence(base,base+p,p,p)==0);
   check(xrfg::independent_queue_residence(base+3*p,base,p,p)==2*p);
   check(xrfg::independent_queue_residence(base+3*p,base,p)==3*p);
+  check(xrfg::independent_queue_residence(base+6*p,base,p,5*p)==p);
+  // 5X and 6X pacing helpers honour divisors up to 6.
+  {
+   xrfg::IndependentSourceClock clock;
+   const auto t0=clock.claim(base,p,6U);
+   const auto t1=clock.claim(t0,p,6U);
+   check(t1-t0==6*p);
+   xrfg::IndependentBatchDeadlines batch;
+   const auto d0=batch.claim(base,p,6U);
+   const auto d1=batch.claim(base,p,6U);
+   check(d1-d0==6*p);
+   check(xrfg::independent_recovery_delay(6,6,p,0)==0);
+   check(xrfg::independent_recovery_delay(8,6,p,0)==2*p);
+   check(xrfg::independent_delivery_budget_available(0,0,6,6,0,p));
+   check(!xrfg::independent_delivery_budget_available(0,0,7,6,0,p));
+  }
   // Preserve current-frame safety even at the faster slope: a queued late
   // frame must remain eligible, and half-rate delivery cannot qualify cuts.
   for(bool half_rate:{false,true}) {
@@ -1082,7 +1128,7 @@ void stereo_recovery_tests() {
    check(half_rate?allowance.reserve()==3*p:allowance.reserve()>3*p-p/2);
   }
   // Disabled/invalid multipliers retain the existing policy.
-  for(unsigned factor:{1U,5U}) {
+  for(unsigned factor:{1U,7U}) {
    xrfg::IndependentSourcePhase old_policy,opted;
    for(unsigned n=0;n<500;++n) {
     const auto at=base+n*factor*p;

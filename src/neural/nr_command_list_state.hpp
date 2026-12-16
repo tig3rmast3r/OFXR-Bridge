@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -35,8 +36,8 @@ class CommandListStateTracker {
     struct RootArg {
         RootArgKind kind = RootArgKind::none;
         std::uint64_t gpu_value = 0;
-        std::array<std::uint32_t, 64> constants{};
         std::uint64_t constant_mask = 0;
+        std::array<std::uint32_t, 64> constants;
     };
 
     struct Snapshot {
@@ -46,7 +47,42 @@ class CommandListStateTracker {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> graphics_root_sig;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_state;
         std::uint64_t valid_root_args = 0;
-        std::array<RootArg, 64> root_args{};
+        std::array<RootArg, 64> root_args;
+
+        void reset_fast() noexcept {
+            heap_count = 0;
+            heaps[0].Reset();
+            heaps[1].Reset();
+            compute_root_sig.Reset();
+            graphics_root_sig.Reset();
+            pipeline_state.Reset();
+            valid_root_args = 0;
+        }
+
+        void copy_active_from(const Snapshot& src) noexcept {
+            heap_count = src.heap_count;
+            heaps[0] = src.heaps[0];
+            heaps[1] = src.heaps[1];
+            compute_root_sig = src.compute_root_sig;
+            graphics_root_sig = src.graphics_root_sig;
+            pipeline_state = src.pipeline_state;
+            valid_root_args = src.valid_root_args;
+            std::uint64_t m = valid_root_args;
+            for (UINT i = 0; m != 0 && i < 64; ++i, m >>= 1) {
+                if ((m & 1ull) == 0) continue;
+                const auto& sa = src.root_args[i];
+                auto& da = root_args[i];
+                da.kind = sa.kind;
+                da.gpu_value = sa.gpu_value;
+                da.constant_mask = sa.constant_mask;
+                if (sa.kind == RootArgKind::constants32) {
+                    std::uint64_t cm = sa.constant_mask;
+                    for (UINT j = 0; cm != 0 && j < 64; ++j, cm >>= 1) {
+                        if (cm & 1ull) da.constants[j] = sa.constants[j];
+                    }
+                }
+            }
+        }
     };
 
     struct DirtyFlags {
@@ -71,10 +107,53 @@ class CommandListStateTracker {
         return *tracker;
     }
 
+    void set_tracking_enabled(bool enabled) noexcept {
+        const bool was = tracking_enabled_.exchange(enabled, std::memory_order_acq_rel);
+        if (enabled && !was) {
+            warmup_deadline_ms_.store(GetTickCount64() + 100ull, std::memory_order_release);
+            needs_warmup_.store(true, std::memory_order_release);
+        } else if (!enabled && was) {
+            needs_warmup_.store(false, std::memory_order_release);
+            clear_all();
+        }
+    }
+
+    bool tracking_enabled() const noexcept {
+        return tracking_enabled_.load(std::memory_order_acquire);
+    }
+
+    // Returns true when hooks are active and at least one command-list boundary
+    // has passed since tracking was enabled (or the 100 ms fallback elapsed).
+    // On a hot-toggle from OFF -> ON, installs hooks lazily and asks the caller
+    // to defer by one frame so the first modified command list is tracked from Reset.
+    bool ensure_ready(ID3D12GraphicsCommandList* native_list) noexcept {
+        if (!tracking_enabled_.load(std::memory_order_acquire)) {
+            set_tracking_enabled(true);
+        }
+        const bool mid_session = had_disabled_observe_.load(std::memory_order_acquire);
+        const bool was_installed = installed_.load(std::memory_order_acquire);
+        if (!was_installed && native_list) {
+            observe(native_list);
+            if (mid_session) return false; // hot-toggle mid-recording; let next frame record cleanly
+        }
+        if (mid_session && needs_warmup_.load(std::memory_order_acquire)) {
+            if (GetTickCount64() < warmup_deadline_ms_.load(std::memory_order_acquire))
+                return false;
+            needs_warmup_.store(false, std::memory_order_release);
+        }
+        return true;
+    }
+
+    void note_disabled_observe() noexcept {
+        if (!had_disabled_observe_.load(std::memory_order_relaxed))
+            had_disabled_observe_.store(true, std::memory_order_release);
+    }
+
     // Idempotent, safe to call on every observed direct command list.
-    // Returns the bitmask of installed vtable hooks.
+    // Returns the bitmask of installed vtable hooks (0 when tracking is disabled).
     std::uint32_t observe(ID3D12GraphicsCommandList* native_list) noexcept {
-        if (!native_list) return hook_mask_.load(std::memory_order_acquire);
+        if (!native_list || !tracking_enabled_.load(std::memory_order_acquire))
+            return hook_mask_.load(std::memory_order_acquire);
         if (installed_.load(std::memory_order_acquire))
             return hook_mask_.load(std::memory_order_acquire);
 
@@ -142,13 +221,15 @@ class CommandListStateTracker {
     }
 
     void on_reset(ID3D12GraphicsCommandList* native_list, ID3D12PipelineState* initial_pso) noexcept {
-        if (!native_list || suppress_depth_ > 0) return;
+        if (!native_list || suppress_depth_ > 0 || !tracking_enabled_.load(std::memory_order_relaxed)) return;
+        if (needs_warmup_.load(std::memory_order_relaxed))
+            needs_warmup_.store(false, std::memory_order_release);
         auto& shard = shard_for(native_list);
         AcquireSRWLockExclusive(&shard.lock);
         if (initial_pso) {
-            auto& entry = shard.find_or_create(native_list);
-            entry.state = Snapshot{};
-            entry.state.pipeline_state = initial_pso;
+            auto& st = shard.find_or_create(native_list);
+            st.reset_fast();
+            st.pipeline_state = initial_pso;
         } else {
             shard.erase(native_list);
         }
@@ -156,7 +237,9 @@ class CommandListStateTracker {
     }
 
     void on_close(ID3D12GraphicsCommandList* native_list) noexcept {
-        if (!native_list) return;
+        if (!native_list || !tracking_enabled_.load(std::memory_order_relaxed)) return;
+        if (needs_warmup_.load(std::memory_order_relaxed))
+            needs_warmup_.store(false, std::memory_order_release);
         auto& shard = shard_for(native_list);
         AcquireSRWLockExclusive(&shard.lock);
         shard.erase(native_list);
@@ -166,24 +249,30 @@ class CommandListStateTracker {
     void clear_all() noexcept {
         for (auto& shard : shards_) {
             AcquireSRWLockExclusive(&shard.lock);
+            for (auto& e : shard.entries) {
+                if (e.state) {
+                    e.state->reset_fast();
+                    if (shard.free_pool.size() < kMaxEntriesPerShard)
+                        shard.free_pool.push_back(std::move(e.state));
+                }
+            }
             shard.entries.clear();
             ReleaseSRWLockExclusive(&shard.lock);
         }
     }
 
-    Snapshot snapshot(ID3D12GraphicsCommandList* native_list) noexcept {
-        Snapshot out{};
-        if (!native_list) return out;
+    void snapshot_into(ID3D12GraphicsCommandList* native_list, Snapshot& out) noexcept {
+        out.reset_fast();
+        if (!native_list || !tracking_enabled_.load(std::memory_order_acquire)) return;
         auto& shard = shard_for(native_list);
         AcquireSRWLockShared(&shard.lock);
         for (const auto& entry : shard.entries) {
-            if (entry.list == native_list) {
-                out = entry.state;
+            if (entry.list == native_list && entry.state) {
+                out.copy_active_from(*entry.state);
                 break;
             }
         }
         ReleaseSRWLockShared(&shard.lock);
-        return out;
     }
 
     class Scope {
@@ -194,7 +283,7 @@ class CommandListStateTracker {
             : invoke_list_(invoke_list), summary_(summary) {
             auto& tracker = CommandListStateTracker::instance();
             tracker.observe(native_list);
-            saved_ = tracker.snapshot(native_list);
+            tracker.snapshot_into(native_list, saved_);
             prev_dirty_ = active_dirty_;
             active_dirty_ = &dirty_;
             ++suppress_depth_;
@@ -309,28 +398,44 @@ class CommandListStateTracker {
 
     struct Entry {
         ID3D12GraphicsCommandList* list = nullptr;
-        Snapshot state{};
+        std::unique_ptr<Snapshot> state;
     };
 
     struct Shard {
         SRWLOCK lock = SRWLOCK_INIT;
         std::vector<Entry> entries;
+        std::vector<std::unique_ptr<Snapshot>> free_pool;
 
-        Entry& find_or_create(ID3D12GraphicsCommandList* list) {
+        Snapshot& find_or_create(ID3D12GraphicsCommandList* list) {
             for (auto& e : entries) {
-                if (e.list == list) return e;
+                if (e.list == list) return *e.state;
             }
+            std::unique_ptr<Snapshot> snap;
             if (entries.size() >= kMaxEntriesPerShard) {
-                entries.erase(entries.begin());
+                snap = std::move(entries[0].state);
+                entries[0] = std::move(entries.back());
+                entries.pop_back();
+            } else if (!free_pool.empty()) {
+                snap = std::move(free_pool.back());
+                free_pool.pop_back();
+            } else {
+                snap = std::make_unique<Snapshot>();
             }
-            entries.push_back(Entry{list, Snapshot{}});
-            return entries.back();
+            snap->reset_fast();
+            entries.push_back(Entry{list, std::move(snap)});
+            return *entries.back().state;
         }
 
         void erase(ID3D12GraphicsCommandList* list) {
             for (auto it = entries.begin(); it != entries.end(); ++it) {
                 if (it->list == list) {
-                    entries.erase(it);
+                    if (it->state) {
+                        it->state->reset_fast();
+                        if (free_pool.size() < kMaxEntriesPerShard)
+                            free_pool.push_back(std::move(it->state));
+                    }
+                    if (it + 1 != entries.end()) *it = std::move(entries.back());
+                    entries.pop_back();
                     return;
                 }
             }
@@ -355,7 +460,7 @@ class CommandListStateTracker {
     static HRESULT STDMETHODCALLTYPE detour_close(ID3D12GraphicsCommandList* self) {
         auto& t = instance();
         const HRESULT hr = t.orig_close_(self);
-        if (suppress_depth_ == 0) t.on_close(self);
+        if (suppress_depth_ == 0 && t.tracking_enabled_.load(std::memory_order_relaxed)) t.on_close(self);
         return hr;
     }
 
@@ -369,7 +474,7 @@ class CommandListStateTracker {
                 active_dirty_->pipeline_state = true;
                 active_dirty_->compute_root_args = true;
             }
-        } else if (self) {
+        } else if (self && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             t.on_reset(self, pso);
         }
         t.orig_clear_state_(self, pso);
@@ -379,10 +484,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->pipeline_state = true;
-        } else if (self) {
+        } else if (self && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            shard.find_or_create(self).state.pipeline_state = pso;
+            shard.find_or_create(self).pipeline_state = pso;
             ReleaseSRWLockExclusive(&shard.lock);
         }
         t.orig_set_pso_(self, pso);
@@ -393,11 +498,11 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->heaps = true;
-        } else if (self) {
+        } else if (self && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             const UINT clamped = (heaps && count > 0) ? (count > 2 ? 2u : count) : 0u;
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             st.heap_count = clamped;
             st.heaps[0] = clamped >= 1 ? heaps[0] : nullptr;
             st.heaps[1] = clamped >= 2 ? heaps[1] : nullptr;
@@ -410,10 +515,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_sig = true;
-        } else if (self) {
+        } else if (self && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             if (st.compute_root_sig.Get() != rs) {
                 st.compute_root_sig = rs;
                 st.valid_root_args = 0;
@@ -427,10 +532,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->graphics_root_sig = true;
-        } else if (self) {
+        } else if (self && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            shard.find_or_create(self).state.graphics_root_sig = rs;
+            shard.find_or_create(self).graphics_root_sig = rs;
             ReleaseSRWLockExclusive(&shard.lock);
         }
         t.orig_set_graphics_rs_(self, rs);
@@ -441,10 +546,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64) {
+        } else if (self && idx < 64 && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             arg.kind = RootArgKind::descriptor_table;
             arg.gpu_value = handle.ptr;
@@ -459,10 +564,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64 && dest_offset < 64) {
+        } else if (self && idx < 64 && dest_offset < 64 && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             if ((st.valid_root_args & (1ull << idx)) == 0 || arg.kind != RootArgKind::constants32) {
                 arg.kind = RootArgKind::constants32;
@@ -481,10 +586,11 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64 && src_data && num_values > 0 && dest_offset < 64) {
+        } else if (self && idx < 64 && src_data && num_values > 0 && dest_offset < 64 &&
+                   t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             if ((st.valid_root_args & (1ull << idx)) == 0 || arg.kind != RootArgKind::constants32) {
                 arg.kind = RootArgKind::constants32;
@@ -507,10 +613,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64) {
+        } else if (self && idx < 64 && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             arg.kind = RootArgKind::cbv;
             arg.gpu_value = addr;
@@ -525,10 +631,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64) {
+        } else if (self && idx < 64 && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             arg.kind = RootArgKind::srv;
             arg.gpu_value = addr;
@@ -543,10 +649,10 @@ class CommandListStateTracker {
         auto& t = instance();
         if (suppress_depth_ > 0) {
             if (active_dirty_) active_dirty_->compute_root_args = true;
-        } else if (self && idx < 64) {
+        } else if (self && idx < 64 && t.tracking_enabled_.load(std::memory_order_relaxed)) {
             auto& shard = t.shard_for(self);
             AcquireSRWLockExclusive(&shard.lock);
-            auto& st = shard.find_or_create(self).state;
+            auto& st = shard.find_or_create(self);
             auto& arg = st.root_args[idx];
             arg.kind = RootArgKind::uav;
             arg.gpu_value = addr;
@@ -557,6 +663,10 @@ class CommandListStateTracker {
     }
 
     std::mutex install_mutex_;
+    std::atomic_bool tracking_enabled_{false};
+    std::atomic_bool had_disabled_observe_{false};
+    std::atomic_bool needs_warmup_{false};
+    std::atomic_uint64_t warmup_deadline_ms_{0};
     std::atomic_bool installed_{false};
     std::atomic_uint32_t hook_mask_{0};
     std::vector<void*> hooked_addresses_;

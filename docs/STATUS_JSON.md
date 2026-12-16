@@ -41,7 +41,7 @@ A game running in 3X:
   "display_hz": 90.0,
   "latency_ms": 41.3,
   "updated": "2026-10-28T09:12:03.512Z",
-  "ofxr": { "build": 1301 },
+  "ofxr": { "build": 1344 },
   "session": {
     "process": "FlightSimulator2024.exe",
     "pid": 23456,
@@ -65,7 +65,7 @@ With no game running, the game's fields are `null`:
   "display_hz": null,
   "latency_ms": null,
   "updated": "2026-10-28T09:15:41.007Z",
-  "ofxr": { "build": 1301 },
+  "ofxr": { "build": 1344 },
   "session": null
 }
 ```
@@ -79,8 +79,8 @@ should read those and ignore everything else.
 |---|---|---|
 | `schema` | number | Format version, currently `1`. Fields may be added within a version; a key will not change meaning or disappear without a new number. |
 | `armed` | bool | The tray has OFXR armed: games started now load it. |
-| `paused` | bool | Frame generation is paused from the tray (menu or pause key). |
-| `multiplier` | number | Effective session output factor: `2`, `3`, or `4`, as reported by the layer, including capability fallback and OSR/AFW. Without a game, the configured per-route multiplier. This is a mode value, not measured scanout delivery. |
+| `paused` | bool | Frame generation is off/paused for the active game session (UI switch or toggle framegen keybind). |
+| `multiplier` | number | Effective session output factor: `1`–`6` (`5` and `6` on Hybrid and OpticalFlow; `2`–`4` on DLSS-G, RIFE, OSR/AFW, and AER; `1` during Auto passthrough), as reported by the layer, including capability fallback and OSR/AFW. Without a game, the configured per-route multiplier (`2`–`6`). This is a mode value, not measured scanout delivery. |
 | `generating` | bool or null | Frames were generated in the last second, by OFXR or by AFW alone. `false` while paused and while waiting (loading, focus loss, settings being applied). `null` without a game. |
 | `app_fps` | number or null | The game's own frames per second, one-second average: the settings window's "Real submitted". `null` until measured. |
 | `output_fps` | number or null | The same valid measured Output FPS as the on-screen meter. SteamVR uses observed compositor presents excluding repeats; other runtimes use the available native output receipt. Unknown is `null`, never the sum of real and generated counters. |

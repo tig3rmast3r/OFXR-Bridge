@@ -22,7 +22,7 @@ in the headset or **Settings...** in the tray.
 | 1 | With ordinary frame generation, choose **Auto** or **2X** if the game can sustain at least half your headset refresh rate. |
 | 2 | With **OpticalFlow** or **Hybrid**, lower **Flow resolution** under **Flow tuning**. |
 | 3 | Try **OpticalFlow** to reduce the GPU load from frame generation, or enable [Foveated DLSS](FOVEATED.md) for extra GPU headroom. |
-| 4 | With **Neural Rendering**, turn on **Foveated NR** (or lower NR **Resolution** to **50–70%**) before turning Neural Rendering off. |
+| 4 | With **Neural Rendering**, turn on **Foveated NR** (or lower NR **Resolution** to **50–70%**) before turning Neural Rendering off. If using a hosted **Pass-in-one** model, make sure **2x NR** is **off**. |
 | 5 | Lower the per-eye resolution in your VR software |
 
 Still not right? Use **Reset defaults** at the bottom of desktop Settings,
@@ -41,7 +41,7 @@ a corner counter, controller overlay or bottom overlay and stays selected while 
 | No overlay or counter with **On-screen FPS counter** enabled | OFXR may not be loaded in the game | [A](#a-ofxr-is-not-loaded) |
 | Numbers in **red**, or a **red** corner counter | OFXR is loaded but not generating frames | [B](#b-ofxr-is-loaded-but-not-generating), or [C](#c-luke-ross-games) in a Luke Ross game |
 | Numbers in **green**, or a **green** or **blue** corner counter | OFXR is working. A blue counter indicates stereo reconstruction. | [D](#d-ofxr-works-but-it-does-not-feel-better) |
-| **Paused** in the top right corner | Frame generation is paused | Press the pause key again (**F7** unless you changed it; the tray menu shows it), or tick **Enable frame generation** in Settings |
+| **Paused** in the top right corner | Frame generation is off | Press **F7** (or your configured keybind), or tick **Enable frame generation** in Settings |
 
 The information overlay says what OFXR is doing:
 
@@ -87,6 +87,7 @@ Find the words shown after **Status:** on the information overlay.
 | **FSR provider missing** | A file is missing from the `ofxr` folder. Extract the complete archive again. |
 | **Swapchain allocation refused**, **Overlay swapchain limit reached** | SteamVR ran out of OpenXR swapchains. Turn off OpenXR overlays you don't need (OpenKneeboard, toolkits) and, in UEVR, depth submission. Open **Logging / Swapchains** for the swapchain details. |
 | **Vulkan game-vector capture suspended** | In this Vulkan game, OFXR cannot use the game's vectors at the moment. Use **OpticalFlow** or **Hybrid**, which can run from optical flow. FSR 3.1 and DLSS-G show real frames only. |
+| **Pass-in-one model files are missing** (Neural Rendering) | Copy the `nvfp4` folder from [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass Releases](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases) into `%LOCALAPPDATA%\ofxr-bridge\nvfp4` (click **Open models folder** in desktop Settings) or `ofxr\nvfp4`, then toggle Neural Rendering off and back on. Requires an RTX 30/40/50 GPU and a recent NVIDIA driver; see the [Neural Rendering guide](NEURAL_RENDERING.md#option-b-hosted-fp8--int8-pass-in-one-models). |
 | **Paused** | See [Step 1](#step-1-is-ofxr-running-in-your-game). If it pauses and resumes by itself, your game or a mod uses the same key: choose another with **Configure keybinds...** in the tray menu. |
 | Anything else | [Send a log](#still-stuck-send-a-log). |
 
@@ -114,9 +115,9 @@ For OSR with UEVR, see the [UEVR setup](GAMES_AND_MODS.md#uevr).
 | Cause | What to do |
 | --- | --- |
 | The game already runs near your headset's refresh rate | In a Luke Ross game, try **Frame Reconstruction only** for OSR/AFW, or compare **AER framegen** when starting from plain Legacy AER. |
-| The game runs **below half** your refresh rate (under 45 FPS at 90 Hz) | Lower the refresh rate (72 Hz needs 36 FPS) or the game's settings until it holds half, or choose **Auto** under **Multiplier** to let OFXR adjust automatically. For ordinary frame generation around a third of the refresh rate, try **3X** where supported. **AER Frame Gen** offers **Stereo only (1X FPS)** and **Stereo + 2X FPS**. |
-| **3X** is on for a game that can hold half your refresh rate | Try **2X** (or **Auto**) for more real frames and compare the result in the same scene. |
-| CPU stutters in multi-threaded games (such as MSFS 2024) | Switch **Pacing Priority** to **Smooth CPU** under Frame generation. |
+| The game runs **below half** your refresh rate (under 45 FPS at 90 Hz) | Lower the refresh rate (72 Hz needs 36 FPS) or the game's settings until it holds half, or choose **Auto** under **Multiplier** to let OFXR adjust automatically. Try **3X–6X** where supported (**5X–6X** on Hybrid and OpticalFlow). **AER Frame Gen** offers **Stereo only (1X FPS)** and **Stereo + 2X FPS**. |
+| **3X** or higher is on for a game that can hold half your refresh rate | Try **2X** (or **Auto**) for more real frames and compare the result in the same scene. |
+| CPU stutters or stepping VR mouse cursor in **MSFS 2024** | In MSFS 2024 VR settings, set **NVIDIA Reflex Low Latency** to **Off** and **Reprojection Mode** to **Depth**. In OFXR, switch **Pacing Priority** to **Smooth CPU** and enable **Mouse cursor fix** under **Hybrid**. |
 | Your VR software's own frame smoothing is on | Turn it off, it fights OFXR: **SteamVR** Motion Smoothing and "fixed frame rate at half" (per-application video settings), **Meta** ASW, **Virtual Desktop** SSW, **Pimax Play** Smart Smoothing, **Pico Streaming Assistant** Frame Interpolation. |
 | Frames feel uneven although the number is high | Check that the game holds a steady input FPS. Reduce the game's graphics settings or headset resolution and compare the same scene. |
 | Your GPU runs out of VRAM | Signs include stutter, sudden drops or a crash after a few minutes. Watch VRAM at the top of the information overlay and lower the game's settings or the per-eye resolution. See [VRAM](#vram). |

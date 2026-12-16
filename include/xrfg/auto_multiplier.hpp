@@ -20,7 +20,7 @@ enum class AutoMultiplierReason : std::uint32_t {
 struct AutoMultiplierConfig {
     bool enabled{};
     unsigned min_multiplier{2}; // 1 (optional warm passthrough) or 2
-    unsigned max_multiplier{4}; // 2..4 (clamped >= min_multiplier)
+    unsigned max_multiplier{4}; // 2..6 (clamped >= min_multiplier)
     std::int64_t step_up_window_ns{1'500'000'000LL};
     std::int64_t step_up_cooldown_ns{1'500'000'000LL};
     std::int64_t step_up_after_down_cooldown_ns{800'000'000LL};
@@ -90,8 +90,8 @@ public:
     }
 
     void configure(AutoMultiplierConfig cfg) noexcept {
-        cfg.min_multiplier = std::clamp(cfg.min_multiplier, 1U, 4U);
-        cfg.max_multiplier = std::clamp(cfg.max_multiplier, cfg.min_multiplier, 4U);
+        cfg.min_multiplier = std::clamp(cfg.min_multiplier, 1U, kMaxMultiplier);
+        cfg.max_multiplier = std::clamp(cfg.max_multiplier, cfg.min_multiplier, kMaxMultiplier);
         const bool newly_enabled = cfg.enabled && !config_.enabled;
         const bool min_changed = cfg.min_multiplier != config_.min_multiplier;
         const bool max_changed = cfg.max_multiplier != config_.max_multiplier;
@@ -135,17 +135,17 @@ public:
     [[nodiscard]] unsigned min_multiplier() const noexcept { return config_.min_multiplier; }
     [[nodiscard]] unsigned max_multiplier() const noexcept { return config_.max_multiplier; }
     [[nodiscard]] float learned_synth_ms(unsigned m) const noexcept {
-        return m >= 1U && m <= 4U ? learned_synth_ms_[m] : 0.F;
+        return m >= 1U && m <= kMaxMultiplier ? learned_synth_ms_[m] : 0.F;
     }
     [[nodiscard]] float learned_tail_ms(unsigned m) const noexcept {
-        return m >= 1U && m <= 4U ? learned_tail_ms_[m] : 0.F;
+        return m >= 1U && m <= kMaxMultiplier ? learned_tail_ms_[m] : 0.F;
     }
     [[nodiscard]] std::int64_t boundary_backoff_ns(unsigned lower_multiplier) const noexcept {
-        return lower_multiplier >= 1U && lower_multiplier <= 3U
+        return lower_multiplier >= 1U && lower_multiplier < kMaxMultiplier
             ? boundary_backoff_ns_[lower_multiplier] : config_.step_down_base_ns;
     }
     [[nodiscard]] float boundary_gpu_ratio(unsigned lower_multiplier) const noexcept {
-        return lower_multiplier >= 1U && lower_multiplier <= 3U
+        return lower_multiplier >= 1U && lower_multiplier < kMaxMultiplier
             ? boundary_gpu_ratio_[lower_multiplier] : config_.step_down_gpu_ratio;
     }
 
@@ -266,7 +266,7 @@ public:
         // bounce_window_ns without bouncing: recover its backoff and GPU ceiling.
         if (last_step_down_ns_ > 0 && last_step_down_from_ == current_ + 1U &&
             s.now_ns - last_step_down_ns_ > config_.bounce_window_ns) {
-            if (current_ >= 1U && current_ <= 3U) {
+            if (current_ >= 1U && current_ < kMaxMultiplier) {
                 boundary_backoff_ns_[current_] = std::max(
                     config_.step_down_base_ns, boundary_backoff_ns_[current_] / 2LL);
                 boundary_gpu_ratio_[current_] = std::min(
@@ -281,7 +281,7 @@ public:
             last_backoff_decay_ns_ = last_transition_ns_;
         }
         if (last_backoff_decay_ns_ > 0 && s.now_ns - last_backoff_decay_ns_ >= config_.backoff_decay_ns) {
-            for (unsigned b = 1U; b <= 3U; ++b) {
+            for (unsigned b = 1U; b < kMaxMultiplier; ++b) {
                 if (boundary_backoff_ns_[b] > config_.step_down_base_ns) {
                     boundary_backoff_ns_[b] = std::max(config_.step_down_base_ns, boundary_backoff_ns_[b] / 2LL);
                 }
@@ -437,6 +437,7 @@ public:
     }
 
 private:
+    static constexpr unsigned kMaxMultiplier = 6U;
     static constexpr std::size_t kAppHistory = 48;
     static constexpr std::size_t kDeliveryHistory = 64;
 
@@ -537,10 +538,10 @@ private:
     }
 
     float estimate_synth_savings_ms(unsigned cur, unsigned lower) const noexcept {
-        const float cur_full = learned_synth_ms_[cur];
-        const float lower_full = lower >= 1U && lower <= 4U ? learned_synth_ms_[lower] : 0.F;
-        const float cur_tail = learned_tail_ms_[cur];
-        const float lower_tail = lower >= 1U && lower <= 4U ? learned_tail_ms_[lower] : 0.F;
+        const float cur_full = cur >= 1U && cur <= kMaxMultiplier ? learned_synth_ms_[cur] : 0.F;
+        const float lower_full = lower >= 1U && lower <= kMaxMultiplier ? learned_synth_ms_[lower] : 0.F;
+        const float cur_tail = cur >= 1U && cur <= kMaxMultiplier ? learned_tail_ms_[cur] : 0.F;
+        const float lower_tail = lower >= 1U && lower <= kMaxMultiplier ? learned_tail_ms_[lower] : 0.F;
 
         if (lower <= 1U) {
             if (cur_full > 0.F) return cur_full; // 2X -> 1X eliminates all synthesis GPU work.
@@ -549,14 +550,20 @@ private:
         }
         // 1. Exact full-batch difference only when lower_full is plausibly smaller than cur_full
         //    (noisy wall-clock contention on lower tiers can inflate lower_full close to cur_full).
-        const float max_sane_lower_ratio = (cur == 3U && lower == 2U) ? 0.65F : 0.78F;
+        const float max_sane_lower_ratio =
+            (cur == 3U && lower == 2U) ? 0.65F :
+            (cur == 4U && lower == 3U) ? 0.78F :
+            (cur == 5U && lower == 4U) ? 0.85F : 0.88F;
         if (cur_full > 0.F && lower_full > 0.F && lower_full < cur_full * max_sane_lower_ratio) {
             return std::max(0.F, cur_full - lower_full);
         }
         // 2. Full-batch measurement of current tier (or 4X full-batch for 3X -> 2X).
         float best = 0.F;
         if (cur_full > 0.F) {
-            const float savings_fraction = (cur == 3U && lower == 2U) ? 0.45F : 0.30F;
+            const float savings_fraction =
+                (cur == 3U && lower == 2U) ? 0.45F :
+                (cur == 4U && lower == 3U) ? 0.30F :
+                (cur == 5U && lower == 4U) ? 0.22F : 0.18F;
             best = std::max(best, cur_full * savings_fraction);
         }
         if (cur == 3U && lower == 2U && learned_synth_ms_[4] > 0.F) {
@@ -567,13 +574,19 @@ private:
         //    On isolated per-eye queues, 3X's post-S1 tail (S2+B) overlaps S1 so true
         //    3X -> 2X savings scale closely with the measured 3X tail.
         if (cur_tail > 0.F) {
-            const float scale = (cur == 3U && lower == 2U) ? 1.15F : 0.40F;
+            const float scale =
+                (cur == 3U && lower == 2U) ? 1.15F :
+                (cur == 4U && lower == 3U) ? 0.40F :
+                (cur == 5U && lower == 4U) ? 0.28F : 0.22F;
             const float tail_diff = lower_tail > 0.F ? std::max(0.F, cur_tail - lower_tail) : 0.F;
             return std::max(tail_diff, cur_tail * scale);
         }
         // 4. Current tier unmeasured: extrapolate from known lower tier.
         if (lower_full > 0.F) {
-            const float extra_fraction = (cur == 4U && lower == 3U) ? 0.35F : 0.45F;
+            const float extra_fraction =
+                (cur == 3U && lower == 2U) ? 0.45F :
+                (cur == 4U && lower == 3U) ? 0.35F :
+                (cur == 5U && lower == 4U) ? 0.25F : 0.20F;
             return lower_full * extra_fraction;
         }
         if (lower_tail > 0.F) {
@@ -612,10 +625,10 @@ private:
     std::int64_t last_transition_ns_{};
     std::int64_t last_backoff_decay_ns_{};
 
-    std::array<float, 5> learned_synth_ms_{};
-    std::array<float, 5> learned_tail_ms_{};
-    std::array<std::int64_t, 5> boundary_backoff_ns_{};
-    std::array<float, 5> boundary_gpu_ratio_{};
+    std::array<float, kMaxMultiplier + 1> learned_synth_ms_{};
+    std::array<float, kMaxMultiplier + 1> learned_tail_ms_{};
+    std::array<std::int64_t, kMaxMultiplier + 1> boundary_backoff_ns_{};
+    std::array<float, kMaxMultiplier + 1> boundary_gpu_ratio_{};
     std::array<TimedValue, kAppHistory> app_samples_{};
     std::size_t app_head_{}, app_count_{};
     std::array<DeliveryTick, kDeliveryHistory> deliv_samples_{};

@@ -66,7 +66,10 @@ FpsSnapshot FpsCounter::snapshot(std::int64_t now) const noexcept {
     }
     // Hysteresis across alternating S/B slots; no green merely because armed,
     // initialized, primed, repeated, or because an attempted S failed.
-    result.active = last_synthetic_ns_ >= 0 && now >= last_synthetic_ns_ &&
+    // Allow minor negative skew when an async delivery receipt is stamped
+    // slightly after the caller sampled `now`.
+    result.active = last_synthetic_ns_ >= 0 &&
+        last_synthetic_ns_ - now <= 50'000'000 &&
         now - last_synthetic_ns_ < 500'000'000;
     result.aer_eye_equivalents = mixed != 0;
     result.aer_all_mixed = result.active && mixed && mixed == outputs && seconds >= 0.5f;
@@ -80,10 +83,14 @@ float displayed_rate(float rate, float refresh_hz) noexcept {
 }
 
 FpsDisplayRates displayed_fps_rates(FpsDisplayRates measured, float refresh_hz, bool aer_all_mixed) noexcept {
-    // The measurement window can straddle a submission. At steady AER cadence
-    // an admitted output contributes one eye to each rate. Require all three
-    // measurements to be close before presenting the nominal cadence.
-    if (!aer_all_mixed || !std::isfinite(refresh_hz) || refresh_hz <= 0.0f) return measured;
+    // The measurement window can straddle a submission. Snap output FPS to the
+    // nominal refresh rate within the rounding band so steady delivery does not
+    // oscillate +/-1 FPS. At steady AER cadence an admitted output contributes
+    // one eye to each rate; require all three measurements to be close before
+    // presenting the nominal real/generated rates as well.
+    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0f) return measured;
+    if (!aer_all_mixed)
+        return {displayed_rate(measured.output, refresh_hz), measured.real, measured.generated};
     const float half = refresh_hz * 0.5f;
     if (displayed_rate(measured.output, refresh_hz) == refresh_hz &&
         displayed_rate(measured.real, half) == half &&
@@ -167,7 +174,8 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
     // Premultiplied alpha: transparent black outside opaque digit strokes.
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height, 0);
     const bool reconstructing = snapshot.afw_active && (snapshot.active || snapshot.real_fps > 0);
-    const auto status = reconstructing ? color(50, 140, 255)
+    const auto status = snapshot.warning ? color(255, 192, 72)
+        : reconstructing ? color(50, 140, 255)
         : snapshot.active ? color(64, 235, 112) : color(255, 80, 80);
     const unsigned scale = std::min(width / 24, height / 12);
     const float measured = snapshot.delivered_fps;
@@ -181,7 +189,7 @@ std::vector<std::uint32_t> rasterize_fps_overlay(
         : snapshot.eye_identity_source == EyeIdentitySource::both ? "BOTH" : "";
     char mult_buf[8]{};
     std::string_view mult_badge;
-    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 4U) {
+    if (snapshot.frame_multiplier >= 1U && snapshot.frame_multiplier <= 6U) {
         const int n = snapshot.auto_multiplier_active
             ? std::snprintf(mult_buf, sizeof(mult_buf), "A%uX", snapshot.frame_multiplier)
             : std::snprintf(mult_buf, sizeof(mult_buf), "%uX", snapshot.frame_multiplier);

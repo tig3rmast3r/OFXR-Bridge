@@ -663,28 +663,30 @@ void PackNvidiaFlowInput(uint3 thread_id : SV_DispatchThreadID) {
     // pair's vectors (temporal hints) stay small and correlated. The
     // composition reads the previous endpoint through the same mapping, so
     // the two agree by construction. Where this camera sees beyond the
-    // previous frame the input is black; the composition already treats
-    // those pixels as uncovered.
+    // previous frame, fill previous_color from current_color (zero residual)
+    // instead of leaving a solid-black cliff that corrupts NVIDIA OFA's
+    // pyramid and bleeds bogus vectors inward across the periphery/corners;
+    // the composition already skips flow where previous_coverage.valid < 0.5.
     if ((SynthesisFlags & 4u) != 0u && slice < ArraySize) {
         float2 target_coordinate = downscaled
             ? (float2(thread_id.xy) + 0.5) / flow_input_scale() - 0.5
             : float2(thread_id.xy);
         if (target_coordinate.x < float(Width) &&
             target_coordinate.y < float(Height)) {
+            current_color = downscaled
+                ? bilinear_current_source(target_coordinate, slice)
+                : CurrentFrame.Load(int4(int2(thread_id.xy), int(slice), 0));
             uint view_index = pack_view_for_pixel(target_coordinate, slice);
             if (view_index < 2u) {
                 CameraSample previous = sample_previous_target(
                     target_coordinate, slice, view_index);
-                if (previous.valid >= 0.5) {
-                    previous_color = previous.color;
-                }
+                previous_color = previous.valid >= 0.5
+                    ? previous.color
+                    : current_color;
             } else {
                 previous_color =
                     bilinear_previous_source(target_coordinate, slice);
             }
-            current_color = downscaled
-                ? bilinear_current_source(target_coordinate, slice)
-                : CurrentFrame.Load(int4(int2(thread_id.xy), int(slice), 0));
         }
     } else if (slice < ArraySize && downscaled) {
         float2 source_coordinate =
@@ -879,15 +881,15 @@ float4 game_motion_output_rect() {
 }
 
 // Optional eye-tracked foveated inset guide (e.g. MSFS 2024 Quad Views):
-// SynthesisFlags bit 29 signals t12/t13 and t11 bytes 16..95 are populated;
-// bit 30 signals DepthSplat (t9) carries an inset slice bank in its upper half;
-// bit 31 selects the inset slice bank during ClearDepthSplat/BuildDepthSplat.
+// SynthesisFlags bit 30 signals t12/t13 and t11 bytes 16..95 are populated;
+// bit 31 signals DepthSplat (t9) carries an inset slice bank in its upper half (PS)
+// or selects the inset slice bank during ClearDepthSplat/BuildDepthSplat (CS).
 #ifdef XRFG_HYBRID_NO_FOVEATED_INSET
 bool foveated_inset_available() { return false; }
 bool depth_splat_inset_available() { return false; }
 #else
-bool foveated_inset_available() { return hybrid_layout && (SynthesisFlags & (1u << 29u)) != 0u; }
-bool depth_splat_inset_available() { return (SynthesisFlags & (1u << 30u)) != 0u; }
+bool foveated_inset_available() { return hybrid_layout && (SynthesisFlags & (1u << 30u)) != 0u; }
+bool depth_splat_inset_available() { return (SynthesisFlags & (1u << 31u)) != 0u; }
 #endif
 bool depth_splat_inset_pass() { return (SynthesisFlags & (1u << 31u)) != 0u; }
 
@@ -1093,15 +1095,16 @@ bool hybrid_motion_invalid_at(float2 pixel) {
 // ---- Hybrid's depth search, 0.2's (V505, V544, V555) at its built-in
 // values. GameMotionPadding bit 15: the guide's depth is at t8; bit 31: it
 // is inverted, larger nearer. SynthesisFlags bit 5: this eye's splat is at
-// t9; bits 27-28: which synthetic output this draw or splat pass is.
+// t9; bits 24-26: synthetic output count (1..5); bits 27-29: which synthetic
+// output this draw or splat pass is.
 bool game_depth_available() { return (GameMotionPadding & 0x8000u) != 0u; }
 #ifdef XRFG_HYBRID_NO_DEPTH_SEARCH
 bool depth_splat_available() { return false; }
 #else
 bool depth_splat_available() { return (SynthesisFlags & 32u) != 0u; }
 #endif
-uint depth_splat_outputs() { return (SynthesisFlags >> 25u) & 3u; }
-uint depth_splat_output() { return (SynthesisFlags >> 27u) & 3u; }
+uint depth_splat_outputs() { return (SynthesisFlags >> 24u) & 7u; }
+uint depth_splat_output() { return (SynthesisFlags >> 27u) & 7u; }
 // A surface is nearer than another by this factor, and its own samples in
 // A and B must agree within this (0.2's Nearer and Depth agreement).
 static const float kDepthNearerFactor = 1.5;
@@ -2679,7 +2682,7 @@ float4 synthesize_midpoint(
 #ifdef XRFG_HYBRID_NO_FOVEATED_INSET
                         const float2 hybrid_out_ext = game_motion_output_rect().zw;
                         const bool high_res_foveated_periph =
-                            (SynthesisFlags & (1u << 29u)) != 0u &&
+                            (SynthesisFlags & (1u << 30u)) != 0u &&
                             (hybrid_out_ext.x * hybrid_out_ext.y) >= 16000000.0;
 #else
                         const bool high_res_foveated_periph = false;
@@ -3156,8 +3159,7 @@ float4 synthesize_midpoint(
                             splat_base_disagreement = splat_pair_p;
                         }
                     }
-                    } else if (((use_game_motion_pipeline && length(raw_backward) > 0.1) ||
-                                (!use_game_motion_pipeline && input_pose_compensated && length(raw_backward) > 16.0)) &&
+                    } else if (use_game_motion_pipeline && length(raw_backward) > 0.1 &&
                                current_sample.valid >= 0.5) {
                         // Newly revealed viewport border (off-screen in Frame A,
                         // valid warped endpoint in Frame B): warp Frame B cleanly
@@ -3176,8 +3178,7 @@ float4 synthesize_midpoint(
                             }
                             last_disagreement = border_escaped_fg ? 2.0 : 0.0;
                         }
-                    } else if (((use_game_motion_pipeline && length(raw_backward) > 0.1) ||
-                                (!use_game_motion_pipeline && input_pose_compensated && length(raw_backward) > 16.0)) &&
+                    } else if (use_game_motion_pipeline && length(raw_backward) > 0.1 &&
                                previous_sample.valid >= 0.5) {
                         // Departing viewport border (scrolled off Frame B, valid
                         // warped endpoint in Frame A): keep warped Frame A only
@@ -3196,6 +3197,14 @@ float4 synthesize_midpoint(
                             }
                             last_disagreement = border_escaped_fg ? 2.0 : 0.0;
                         }
+                    } else if (!use_game_motion_pipeline && input_pose_compensated) {
+                        // Do not stamp an unverified single-endpoint optical-flow
+                        // warp when one endpoint leaves the viewport; fall back
+                        // cleanly to head-pose reprojection at this pixel.
+                        float4 stable_previous =
+                            sample_previous_target(pixel, Slice, ViewIndex).color;
+                        output_color = saturate(lerp(
+                            stable_previous, current_fallback.color, synthesis_fraction()));
                     }
                 } else if (use_game_motion_pipeline && hybrid_layout) {
                     // Signal direct optical-flow fallback (without blending) if

@@ -55,14 +55,22 @@ HRESULT WINAPI create_factory(UINT flags,REFIID iid,void** output) {
     return result;
 }
 }
+bool reshade_openxr_layer_loaded() noexcept {
+    static std::atomic_bool detected{false};
+    if(detected.load(std::memory_order_acquire))return true;
+    for(const auto* name:{L"ReShade64.dll",L"ReShade32.dll",L"dxgi.dll",L"d3d12.dll",L"d3d11.dll"}) {
+        if(reshade_module(GetModuleHandleW(name))) {
+            detected.store(true,std::memory_order_release);
+            return true;
+        }
+    }
+    return false;
+}
 bool ensure_reshade_dxgi_compat() noexcept {
     try {
         static std::mutex mutex;std::scoped_lock lock(mutex);
         if(factory_hook)return true;
-        bool found=false;
-        for(const auto* name:{L"ReShade64.dll",L"ReShade32.dll",L"dxgi.dll",L"d3d12.dll",L"d3d11.dll"})
-            if(reshade_module(GetModuleHandleW(name))){found=true;break;}
-        if(!found||!GetModuleHandleW(L"d3d11.dll"))return false;
+        if(!reshade_openxr_layer_loaded()||!GetModuleHandleW(L"d3d11.dll"))return false;
         const auto dxgi=GetModuleHandleW(L"dxgi.dll");
         const auto entry=dxgi?GetProcAddress(dxgi,"CreateDXGIFactory2"):nullptr;
         if(!entry)return false;

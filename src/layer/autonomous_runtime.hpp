@@ -21,19 +21,22 @@
 namespace xrfg::autonomous {
 inline std::atomic_uint64_t applied_runtime_revision{};
 inline std::atomic_bool r19_camera_enabled{};
-inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed) {
-    if(!log_pressed && !nr_pressed && !counter_pressed)return;
+inline std::atomic_bool synthetic_camera_enabled{true};
+inline void apply_toggle_shortcuts(bool log_pressed,bool nr_pressed,bool counter_pressed,
+                                   bool framegen_pressed=false) {
+    if(!log_pressed && !nr_pressed && !counter_pressed && !framegen_pressed)return;
     const auto base = snapshot().desired;
     auto edited = base;
     if(log_pressed)edited.diagnostics=!base.diagnostics;
     if(nr_pressed)edited.nr_enabled=!base.nr_enabled;
     if(counter_pressed)edited.overlay_enabled=!base.overlay_enabled;
+    if(framegen_pressed && !base.afw_only)edited.enabled=!base.enabled;
     request_changes(base, edited);
 }
 inline void poll_diagnostic_logging_key() {
-    static DiagnosticKeyEdge logging,nr,counter;
+    static DiagnosticKeyEdge logging,nr,counter,framegen;
     apply_toggle_shortcuts(logging.poll(KeybindAction::logging),nr.poll(KeybindAction::nr),
-        counter.poll(KeybindAction::fps_counter));
+        counter.poll(KeybindAction::fps_counter),framegen.poll(KeybindAction::framegen));
 }
 inline void apply_runtime_settings() {
     static std::mutex mutex;
@@ -62,10 +65,17 @@ inline void apply_runtime_settings() {
     latched_settings.independent_pacing = independent;
     e.rife_multiplier=runtime_multiplier(latched_settings);
     const bool auto_eligible=independent && !s.ofr_enabled && s.frame_generation!=4;
+    const bool high_mult_route=!s.ofr_enabled && optical_multiplier_route(latched_settings);
     e.auto_multiplier=auto_eligible && s.auto_multiplier;
     e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
-    e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,4);
+    e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,high_mult_route?6:4);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
+    set_hybrid_mouse_cursor_fix(s.frame_generation==3 && s.hybrid_mouse_cursor_fix);
+    set_hybrid_mouse_cursor_tuning(
+        s.advanced_mode ? s.hybrid_mouse_cursor_sensitivity : 50,
+        s.advanced_mode ? s.hybrid_mouse_cursor_max_size : 3,
+        s.advanced_mode ? s.hybrid_mouse_cursor_tolerance : 50,
+        s.advanced_mode && s.hybrid_mouse_cursor_debug);
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;
@@ -128,6 +138,7 @@ inline void apply_runtime_settings() {
     n.foveated_debug_box = s.foveated_debug_box;
     n.foveated_swap_eyes = s.foveated_swap_eyes;
     neural_rendering::configure(n);
+    neural_rendering::set_command_list_tracking_enabled(s.nr_enabled || s.foveated_enabled);
     foveated::RuntimeConfig fv{};
     fv.enabled = s.foveated_enabled;
     fv.mode = s.foveated_mode;
@@ -153,6 +164,7 @@ inline void apply_runtime_settings() {
     foveated::configure_if_loaded(fv);
     foveated::set_synthesis_enabled(s.foveated_synthesis);
     r19_camera_enabled.store(s.r19_camera,std::memory_order_release);
+    synthetic_camera_enabled.store(s.synthetic_camera,std::memory_order_release);
     applied=incoming.revision;
     applied_runtime_revision.store(applied,std::memory_order_release);
 }
@@ -160,15 +172,16 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
     GenerationState generation=GenerationState::waiting, HRESULT initialization_result=S_OK,
     bool vulkan_detected=false, std::uint32_t provider_error=0,
     const SwapchainBudgetStatus* swapchains=nullptr,int pacing_mode=-1,bool steamvr=false,bool afw_only=false,
-    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0) {
+    bool luke_shared=false,bool luke_shared_forced=false,bool vdxr=false,bool legacy_vdxr=true,unsigned eye_long_side=0,bool shared_queue=false,unsigned buffer_capacity=0,unsigned rife_max_multiplier=2,std::uint64_t rife_after_ms=0,std::uint64_t consumer_guides_ms=0,std::uint64_t pacing_expired=0,std::int64_t pacing_allowance_ns=0,unsigned frame_multiplier=2,bool aer_input_warning=false,std::uint32_t uevr_blocker_mask=0,unsigned app_thread_model=0,bool auto_multiplier_active=false,std::uint32_t eye_width=0,std::uint32_t eye_height=0,int luke_render_mode=kLukeRenderModeUnknown) {
     const auto control=embedded::snapshot();
     const auto afw=embedded::afw_snapshot();
     const auto nr=neural_rendering::status();
     RuntimeStatus out{};out.rife_max_multiplier=rife_max_multiplier;
-    out.frame_multiplier=std::clamp(frame_multiplier,1U,4U);
+    out.frame_multiplier=std::clamp(frame_multiplier,1U,6U);
     out.auto_multiplier_active=auto_multiplier_active;
     out.aer_input_warning=aer_input_warning;
     out.uevr_blocker_mask=uevr_blocker_mask;
+    out.luke_render_mode=luke_render_mode;
     out.app_thread_model=app_thread_model;
     out.dlssg_max_multiplier=native_generated_frames?std::min(native_generated_frames+1,4U):0;
     out.afw_only_session=afw_only;

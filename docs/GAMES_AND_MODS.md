@@ -169,10 +169,20 @@ turning the camera makes the temporal alignment easier to judge.
 
 ## Microsoft Flight Simulator 2024
 
-MSFS 2024 supports frame generation and Neural Rendering with compatible
-DLSS settings, including the simulator's foveated rendering and ReShade
-compatibility for the settings overlay and DLSS Frame Generation. If you
-experience CPU stutters, switch **Pacing Priority** to **Smooth CPU**.
+MSFS 2024 supports frame generation (including **5X / 6X** on Hybrid and
+OpticalFlow) and Neural Rendering with compatible DLSS settings, including the
+simulator's foveated rendering and ReShade compatibility.
+
+Recommended MSFS 2024 VR Graphics settings:
+
+- **NVIDIA Reflex Low Latency:** **Off**
+- **Reprojection Mode:** **Depth**
+
+Recommended OFXR settings for MSFS 2024:
+
+- Turn on **Mouse cursor fix** under **Hybrid** for smooth cockpit mouse
+  movement at full headset refresh rate.
+- If you experience CPU stutters, switch **Pacing Priority** to **Smooth CPU**.
 
 ### OpenKneeboard
 

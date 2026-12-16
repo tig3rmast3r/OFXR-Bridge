@@ -1,5 +1,6 @@
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/elliott_meter.hpp"
+#include "xrfg/nr_hosted_models.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/benchmark_suite.hpp"
 #include "xrfg/fps_overlay_model.hpp"
@@ -381,10 +382,17 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     const bool rife_error=state.desired.enabled && state.desired.frame_generation==4 && r.rife_error;
     const bool foveated_only_active=!state.desired.enabled && state.desired.foveated_enabled &&
         fresh && r.foveated_active && !r.foveated_fallback;
+    const bool luke_legacy_aer_warning=state.connected && fresh &&
+        (aer_requested || state.desired.afw_mode!=0) &&
+        autonomous::luke_non_legacy_aer(r);
     const bool healthy=(!aer_requested || aer_active) && current && !rife_error &&
         (ofxr_active || autonomous::interface_afw_only_active(state,now_ms) || foveated_only_active) && optional_ready;
-    const auto tone=healthy ? PanelTone::good : PanelTone::bad;
-    const auto metric_tone=[&](bool valid){return healthy && valid ? PanelTone::good : PanelTone::bad;};
+    const auto tone=luke_legacy_aer_warning ? PanelTone::warn : (healthy ? PanelTone::good : PanelTone::bad);
+    const auto metric_tone=[&](bool valid){
+        if(!valid)return PanelTone::bad;
+        if(luke_legacy_aer_warning)return PanelTone::warn;
+        return healthy ? PanelTone::good : PanelTone::bad;
+    };
     const auto value=[](float v,bool valid,bool rate){
         char b[64]="N/A";
         if(valid && std::isfinite(v))std::snprintf(b,sizeof(b),rate?"%.0f":"%.1f ms",v);
@@ -448,15 +456,16 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
         }
         foveated_banner = fb;
     }
+    const int luke_band_h = luke_legacy_aer_warning ? 40 : 0;
     const int foveated_band_h = show_foveated_gain ? 40 : 0;
-    const int rows_top=214+(benchmark.empty()?0:28)+foveated_band_h, line_height=22;
+    const int rows_top=214+(benchmark.empty()?0:28)+luke_band_h+foveated_band_h, line_height=22;
     const int count=std::min<int>(int(vector_rows.size()+status_rows.size()+1+aer_rows.size()+
         !aer_source.empty()+!identity_source.empty()+!resolution.empty()+(nr_model_missing?1:0)+(hybrid_fallback?1:0)),
         (h-rows_top-8)/line_height);
     const int used=rows_top+count*line_height+8;
     if(used_height)*used_height=unsigned(used);
     Canvas c(w,h,bgra,linear);c.panel(used,16,2);
-    c.text(margin,18,"OFXR 0.5.0",body,PanelTone::accent);
+    c.text(margin,18,"OFXR 0.5.1",body,PanelTone::accent);
     const auto vram=autonomous::interface_vram_text(state);
     const auto gpu=autonomous::interface_gpu_text(state,now_ms);
     const auto gpu_memory=vram+"  "+gpu;
@@ -464,7 +473,7 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     std::string header_status(status);
     if (aer_hybrid_fallback) header_status += " Fallback";
     if ((ofxr_active || (aer_requested && aer_active)) &&
-        r.frame_multiplier >= 1 && r.frame_multiplier <= 4) {
+        r.frame_multiplier >= 1 && r.frame_multiplier <= 6) {
         char mult_buf[16]{};
         if (r.auto_multiplier_active) {
             std::snprintf(mult_buf, sizeof(mult_buf), " Auto %dX", r.frame_multiplier);
@@ -503,6 +512,18 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
     c.rule(margin,w-margin,124,2);c.rule(margin,w-margin,206,2);
     int banner_y = 214;
     if(!benchmark.empty()){c.text(margin,banner_y,benchmark,body,PanelTone::accent);banner_y+=28;}
+    if(luke_legacy_aer_warning) {
+        const auto mode_name = autonomous::luke_render_mode_name(r.luke_render_mode);
+        const std::string luke_banner = mode_name.empty()
+            ? "Warning: Luke Ross not on Legacy AER - switch to Legacy AER"
+            : "Warning: Luke Ross is on " + std::string(mode_name) + " - switch to Legacy AER";
+        c.badge_box(margin, banner_y, w - margin, banner_y + 34, Rgba{64, 46, 16, 240}, Rgba{255, 192, 72, 255});
+        const int max_cols_body = (w - 2 * margin - 24) / (8 * body);
+        const int lscale = int(luke_banner.size()) <= max_cols_body ? body : 1;
+        const int text_y = banner_y + (34 - 8 * lscale) / 2;
+        c.text(margin + 12, text_y, luke_banner, lscale, PanelTone::warn);
+        banner_y += 40;
+    }
     if(show_foveated_gain && !foveated_banner.empty()) {
         const Rgba fill = foveated_positive ? Rgba{14, 52, 44, 240} : Rgba{64, 46, 16, 240};
         const Rgba edge = foveated_positive ? Rgba{92, 224, 142, 255} : Rgba{255, 192, 72, 255};
@@ -519,11 +540,18 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
         c.text(margin,y,label,body,PanelTone::dim);
         for(const auto& text:pieces){if(drawn++>=count)break;c.text(184,y,text,body,PanelTone::normal);y+=line_height;}
     };
-    if(nr_model_missing){c.text(margin,y,"Neural Rendering: nvngx_dlssnr.dll missing",body,PanelTone::bad);++drawn;y+=line_height;}
+    if(nr_model_missing){
+        const bool hosted_missing =
+            xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(state.desired.nr_preset)) ||
+            (state.desired.nr_second_pass && state.desired.nr_second_pass_custom &&
+             xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(state.desired.nr_pass2_preset)));
+        c.text(margin,y,hosted_missing ? "Neural Rendering: nvfp4 model files missing" : "Neural Rendering: nvngx_dlssnr.dll missing",body,PanelTone::bad);
+        ++drawn;y+=line_height;
+    }
     if(hybrid_fallback && drawn<count){c.text(margin,y,"Warning: DLSS vectors missing (optical flow fallback)",body,PanelTone::warn);++drawn;y+=line_height;}
-    if(drawn<count){c.text(margin,y,reconstruction,body,PanelTone::good);++drawn;y+=line_height;}
+    if(drawn<count){c.text(margin,y,reconstruction,body,luke_legacy_aer_warning?PanelTone::warn:PanelTone::good);++drawn;y+=line_height;}
     for(const auto& text:aer_rows)if(drawn<count) {
-        c.text(margin,y,text,body,aer_requested?(aer_active?PanelTone::good:PanelTone::warn):PanelTone::dim);++drawn;y+=line_height;
+        c.text(margin,y,text,body,aer_requested?(aer_active && !luke_legacy_aer_warning?PanelTone::good:PanelTone::warn):PanelTone::dim);++drawn;y+=line_height;
     }
     if(!aer_source.empty() && drawn<count) {
         c.text(margin,y,aer_source,body,PanelTone::dim);++drawn;y+=line_height;

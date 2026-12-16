@@ -147,6 +147,8 @@ struct Fixture {
     std::atomic_uint source_ready_events{},pending_source_events{};
     std::int64_t physical_origin{};
     std::atomic_bool physical_clock_enabled{true};
+    std::atomic_bool physical_clock_streaming{false};
+    std::atomic_uint overlapped_wait_count{};
     std::shared_ptr<xrfg::PrivateOpenXrRuntime> transport;
     explicit Fixture(bool d12,bool split=true,std::function<int(unsigned)> variable_wait={},bool physical_clock=false,bool diagnostics=true,bool release_readiness=false,std::size_t capacity=3,bool adaptive_buffer=false,bool d11_pair_copies=false):native12(d12),frame_wait_us(std::move(variable_wait)) {
         current=this;
@@ -195,7 +197,7 @@ struct Fixture {
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
                 if(!physical_clock_enabled)return {};
                 const auto n=std::max(std::int64_t{},(ns()-physical_origin)/period);
-                return xrfg::PrivatePhysicalClock{physical_origin+n*period,period,1000+static_cast<std::uint64_t>(n)};
+                return xrfg::PrivatePhysicalClock{physical_origin+n*period,period,1000+static_cast<std::uint64_t>(n),physical_clock_streaming.load()};
             };
         }
         options.trace=[this](int stage,std::uint64_t seq,std::int64_t at,std::int64_t margin){if(stage==5)copy_ready_times[seq]=ns();if(stage==7)native_wait_entries[seq]=at;if(stage==10){if(margin)++pending_source_events;++source_ready_events;}if(stage==19)work_margins.push_back(margin);if(stage==11)refill_margins.push_back(margin);if(stage==17)native_margins.push_back(margin);if(stage==18)wait_input_ordinal=seq;if(stage==25)++window_renewals[seq];if(stage==45)++stalled_traces;if(stage==4) {preparation_thread=GetCurrentThreadId();if(after_head_ready)after_head_ready();if(preparation_callback)preparation_callback(seq);}if(stage==5 && prepared_callback)prepared_callback(seq);};
@@ -266,6 +268,7 @@ struct Fixture {
         if(delay){LARGE_INTEGER due{};due.QuadPart=-delay*10LL;check(f.frame_wait_timer && SetWaitableTimer(f.frame_wait_timer,&due,0,nullptr,nullptr,FALSE),"precise runtime delay");check(WaitForSingleObject(f.frame_wait_timer,1000)==WAIT_OBJECT_0,"runtime delay completed");}
         std::scoped_lock protocol(f.protocol);
         check(!f.cycle_waited && f.real_begins==f.successful_waits,"one real Wait, after prior Begin; it may overlap prior End");++f.successful_waits;f.cycle_waited=true;
+        if(f.cycle_begun)++f.overlapped_wait_count;
         // Vary the runtime horizon while retaining the monotonic prediction
         // required by OpenXR. XR time deliberately has another epoch than QPC.
         if(f.expired_until_end.load()) {
@@ -569,6 +572,8 @@ void failure_wakeup() {
     for(int n=0;n<3;++n){f.begin_virtual();xr_ok(f.submit(chain,n),"failure test accept");if(!n)f.wait_entered();}
     f.begin_virtual();auto pending=std::async(std::launch::async,[&]{return f.submit(chain,4);});check(pending.wait_for(50ms)==std::future_status::timeout,"failure test full");
     f.fail_end=true;f.unblock();check(pending.wait_for(3s)==std::future_status::ready,"runtime failure wakes blocked producer");check(pending.get()==XR_ERROR_RUNTIME_FAILURE,"runtime error propagated, no fabricated success after failure");
+    const auto diag=f.transport->last_failure();
+    check(diag.result==XR_ERROR_RUNTIME_FAILURE,"last_failure exposes exact XrResult");
     std::puts("Runtime failure propagation and cancellation PASS");
 }
 // V417 in the consumer: one frame refused for its contents (OpenComposite's
@@ -2156,6 +2161,49 @@ void independent_clean_admission_test(bool d12) {
     check(blocked,"independent all-off backpressure belongs before next game render");
     check(f.pixels==std::vector<unsigned>({91,92}),"independent clean admission keeps exact FIFO images");
 }
+void independent_clean_subcap_admission_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111;
+    independent_fixture_mode=true;
+    Fixture f(d12,true,{},false,true,false,8,false);
+    auto chain=f.make_chain();f.transport->set_clean_bypass(true);
+    // Deliver one initial frame so startup wait is distinguished from steady-state sub-cap starvation.
+    f.unblock();
+    f.write(chain,90);f.begin_virtual();xr_ok(f.submit(chain,0),"independent clean subcap warmup input");
+    f.wait_count(1);
+    const auto idle_before=f.transport->independent_load().idle;
+    const auto idle_deadline=std::chrono::steady_clock::now()+2s;
+    while(f.transport->independent_load().idle==idle_before && std::chrono::steady_clock::now()<idle_deadline)
+        std::this_thread::sleep_for(5ms);
+    check(f.transport->independent_load().idle>idle_before,"independent clean subcap observed idle native delivery");
+    // Park the next delivered frame inside real.end() so pending stays at 1.
+    {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+    f.write(chain,91);f.begin_virtual();xr_ok(f.submit(chain,1),"independent clean subcap first input");f.wait_entered();
+    // While sub-cap starved, a second frame must be admitted without stalling at pending==1.
+    auto second_wait=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
+        return f.transport->wait_frame(nullptr,&prediction);});
+    check(second_wait.wait_for(200ms)==std::future_status::ready,"independent clean subcap overlaps second frame");
+    xr_ok(second_wait.get(),"independent clean subcap second Wait");
+    xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap second Begin");
+    f.write(chain,92);xr_ok(f.submit(chain,2),"independent clean subcap second input");
+    // Below cap the game is never held by our queue, even with two frames pending.
+    auto third_wait=std::async(std::launch::async,[&]{XrFrameState prediction{XR_TYPE_FRAME_STATE};
+        return f.transport->wait_frame(nullptr,&prediction);});
+    check(third_wait.wait_for(200ms)==std::future_status::ready,"independent clean subcap never holds the game at pending==2");
+    xr_ok(third_wait.get(),"independent clean subcap third Wait");
+    xr_ok(f.transport->begin_frame(nullptr),"independent clean subcap third Begin");
+    f.write(chain,93);xr_ok(f.submit(chain,3),"independent clean subcap third input");
+    std::this_thread::sleep_for(50ms); // let 92 and 93 both become prepared behind 91
+    f.unblock();
+    f.wait_count(3);
+    std::this_thread::sleep_for(30ms);
+    xr_ok(f.transport->drain(),"independent clean subcap drain");
+    xr_ok(f.transport->destroy_swapchain(chain),"independent clean subcap destroy");
+    f.transport->stop();
+    independent_fixture_mode=false;period=saved_period;
+    // Mailbox: 92 was superseded by the newer 93; delivered images stay ordered.
+    check(f.pixels==std::vector<unsigned>({90,91,93}),"independent clean subcap delivers the newest frame and retires the superseded one");
+}
 void independent_clean_source_test(bool d12) {
     const auto saved_period=period;
     period=11'111'111;
@@ -2194,7 +2242,12 @@ void independent_clean_source_test(bool d12) {
     xr_ok(f.transport->drain(),"clean Independent drain");
     check(f.pixels==std::vector<unsigned>({40,80,120}) && f.positions==std::vector<float>({1,2,3}),
         "clean Independent source pixels and poses remain ordered");
-    check(f.replayed_ends>0,"clean sparse producer retains a scene between real frames");
+    const auto active_replays=f.replayed_ends.load();
+    check(active_replays<=1,"clean active subcap gameplay avoids full-rate idle replays");
+    const auto heartbeat_deadline=std::chrono::steady_clock::now()+1500ms;
+    while(f.replayed_ends.load()<=active_replays && std::chrono::steady_clock::now()<heartbeat_deadline)
+        std::this_thread::sleep_for(10ms);
+    check(f.replayed_ends.load()>active_replays,"clean stalled producer still sends keep-alive replay to retain scene");
     xr_ok(f.transport->destroy_swapchain(chain),"clean Independent source destroy");
     f.transport->stop();
     independent_fixture_mode=false;period=saved_period;
@@ -3329,7 +3382,42 @@ void independent_d11_depth_swapchain_test() {
     std::puts("Independent split D3D11 depth swapchain creation and delivery PASS");
 }
 
+void independent_steamlink_serial_pacing_test() {
+    independent_fixture_mode=true;
+    {
+        Fixture f(true,true,[](unsigned n){return n>1?9000:0;},true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        std::atomic_bool saw_streaming_latch{false};
+        std::atomic_bool saw_physical_slew{false};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && seq==2)saw_streaming_latch=true;
+            if(stage==107 && seq==0)saw_physical_slew=true;
+        };
+        const auto color=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned i=1;i<=6;++i) {
+            const unsigned v=40+i*10;
+            expected.push_back(v);
+            f.write(color,v);
+            f.begin_virtual();
+            xr_ok(f.submit(color,float(i)),"submit streaming serial frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"steamlink serial pacing drains");
+        check(saw_streaming_latch.load(),"streaming physical clock latched via trace(107,2)");
+        check(!saw_physical_slew.load(),"streaming physical clock skips vsync-3ms slew");
+        check(f.overlapped_wait_count.load()==0,"streaming physical clock runs xrWaitFrame strictly after xrEndFrame");
+        check(f.pixels==expected,"all streaming serial frames delivered cleanly in order");
+        xr_ok(f.transport->destroy_swapchain(color),"destroy color");
+    }
+    independent_fixture_mode=false;
+    std::puts("Independent Steam Link serial pacing PASS");
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
@@ -3395,7 +3483,7 @@ int main(int argc,char** argv){
         for(bool d12:{true,false})for(bool paced:{true,false})aer_optical_handoff_test(d12,paced);
         return 0;
     }
-    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_admission_test(true);independent_clean_admission_test(false);independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
+    if(const auto r=rife_aer_handoff_test(argc,argv);r>=0)return r;if(argc>1 && std::string_view(argv[1])=="rife-handoff"){rife_handoff_matrix();return 0;}if(argc>1 && std::string_view(argv[1])=="held-aer"){held_aer_virtual_cycles(true);held_aer_virtual_cycles(false);return 0;}if(argc>1 && std::string_view(argv[1])=="clean-bypass"){independent_clean_admission_test(true);independent_clean_admission_test(false);independent_clean_subcap_admission_test(true);independent_clean_subcap_admission_test(false);independent_clean_source_test(true);independent_clean_source_test(false);stale_native_clock(true,true,true);stale_native_clock(false,true,true);clean_bypass_roundtrip(true);clean_bypass_roundtrip(false);clean_bypass_admission(true);clean_bypass_admission(false);clean_bypass_admission(true,true);clean_bypass_admission(false,true);clean_bypass_admission(true,false,true);clean_bypass_admission(true,true,true);return 0;}if(argc>1 && std::string_view(argv[1])=="ui-destroy"){optional_overlay_destroy(true);optional_overlay_destroy(false);return 0;}
 if(argc>1 && std::string_view(argv[1])=="content-refusal"){content_refusal_paths();return 0;}
 if(argc>1 && std::string_view(argv[1])=="begin-renewal"){
     for(bool native:{false,true})for(bool director_only:{false,true}) {

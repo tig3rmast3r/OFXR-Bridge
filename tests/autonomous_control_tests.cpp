@@ -262,6 +262,23 @@ void codec() {
     r19_edit.r19_camera=false; concurrent.enabled=false;
     const auto merged=xrfg::autonomous::merge_changes(concurrent,r19_base,r19_edit);
     require(!merged.r19_camera && !merged.enabled,"R19 live edit preserves concurrent FG edit");
+    {
+        auto sc = xrfg::autonomous::parse_settings("[ofxr]\n");
+        require(sc.synthetic_camera, "Synthetic pose interpolation defaults on");
+        sc.synthetic_camera = false;
+        require(xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(sc)).synthetic_camera,
+            "Basic mode forces synthetic pose interpolation on");
+        auto adv_sc = sc;
+        adv_sc.advanced_mode = true;
+        require(!xrfg::autonomous::parse_settings(xrfg::autonomous::serialize_settings(adv_sc, true)).synthetic_camera,
+            "Advanced mode retains synthetic pose interpolation off");
+        auto sc_base = adv_sc, sc_edit = adv_sc, sc_concurrent = adv_sc;
+        sc_edit.synthetic_camera = true;
+        sc_concurrent.enabled = false;
+        const auto sc_merged = xrfg::autonomous::merge_changes(sc_concurrent, sc_base, sc_edit);
+        require(sc_merged.synthetic_camera && !sc_merged.enabled,
+            "Synthetic pose live edit preserves concurrent FG edit");
+    }
     const auto old_memory = xrfg::autonomous::parse_settings("[ofxr]\nlower_vram=-1\n");
     require(old_memory.lower_vram == 0, "legacy route default migrates to Lower VRAM off");
     const auto explicit_memory = xrfg::autonomous::parse_settings("[ofxr]\nlower_vram=1\n");
@@ -407,6 +424,46 @@ void route_profiles() {
     select_generation(multiplied,0,2);require(multiplied.frame_multiplier==4 && generation_multiplier(multiplied)==4,"OFXR 0.3.0 keeps its 4X");
     select_generation(multiplied,3,2);require(multiplied.frame_multiplier==3,"Hybrid keeps its own multiplier");
     select_generation(multiplied,0,0);require(multiplied.frame_multiplier==2,"an untouched engine stays at 2X");
+    // 5X and 6X apply to Hybrid and OpticalFlow only (excluded on AER, FSR, RIFE, DLSS-G, and Serial 0.2.13).
+    {
+        Settings def_auto; def_auto.independent_pacing = true;
+        select_generation(def_auto, 3, 0); def_auto.auto_multiplier = true; def_auto = sanitize(def_auto);
+        require(def_auto.auto_max_multiplier == 4 && generation_multiplier(def_auto) == 4,
+            "Hybrid Auto keeps 4X as the default max multiplier");
+        select_generation(def_auto, 0, 1); def_auto.auto_multiplier = true; def_auto = sanitize(def_auto);
+        require(def_auto.auto_max_multiplier == 4 && generation_multiplier(def_auto) == 4,
+            "OpticalFlow Auto keeps 4X as the default max multiplier");
+        Settings hi; hi.independent_pacing = true;
+        select_generation(hi, 3, 0); hi.frame_multiplier = 6; hi.auto_max_multiplier = 6;
+        hi = parse_settings(serialize_settings(hi));
+        require(hi.frame_multiplier == 6 && generation_multiplier(hi) == 6 && runtime_multiplier(hi) == 6,
+            "Hybrid preserves 6X fixed multiplier");
+        require(hi.auto_max_multiplier == 6, "Hybrid preserves 6X Auto max multiplier");
+        hi.auto_multiplier = true; hi = sanitize(hi);
+        require(generation_multiplier(hi) == 6 && runtime_multiplier(hi) == 6,
+            "Hybrid Auto with max 6X reaches layer as 6");
+        select_generation(hi, 0, 1); hi.auto_multiplier = false; hi.frame_multiplier = 5; hi.auto_max_multiplier = 5;
+        hi = parse_settings(serialize_settings(hi));
+        require(hi.frame_multiplier == 5 && generation_multiplier(hi) == 5 && runtime_multiplier(hi) == 5,
+            "OpticalFlow preserves 5X fixed multiplier");
+        require(hi.auto_max_multiplier == 5, "OpticalFlow preserves 5X Auto max multiplier");
+        // Excluded routes stay capped at <=4 (or 2 for FSR).
+        Settings ex_dlss; ex_dlss.independent_pacing = true; select_generation(ex_dlss, 2, 0);
+        ex_dlss.frame_multiplier = 6; ex_dlss.auto_max_multiplier = 6; ex_dlss = sanitize(ex_dlss);
+        require(ex_dlss.frame_multiplier == 4 && ex_dlss.auto_max_multiplier == 4,
+            "DLSS-G clamps 5X/6X down to 4X");
+        Settings ex_rife; ex_rife.independent_pacing = true; select_generation(ex_rife, 4, 0);
+        ex_rife.rife_multiplier = 6; ex_rife = sanitize(ex_rife);
+        require(ex_rife.rife_multiplier == 4, "RIFE clamps multiplier to 4X");
+        Settings ex_fsr; ex_fsr.independent_pacing = true; select_generation(ex_fsr, 1, 0);
+        ex_fsr.frame_multiplier = 6; ex_fsr.auto_max_multiplier = 6; ex_fsr = sanitize(ex_fsr);
+        require(ex_fsr.frame_multiplier == 2 && ex_fsr.auto_max_multiplier == 2,
+            "FSR stays capped at 2X");
+        Settings ex_aer; ex_aer.independent_pacing = true; ex_aer.ofr_enabled = true;
+        select_generation(ex_aer, 3, 0); ex_aer.frame_multiplier = 6; ex_aer = sanitize(ex_aer);
+        require(ex_aer.frame_multiplier == 4 && generation_multiplier(ex_aer) == 4 && runtime_multiplier(ex_aer) == 2,
+            "AER excludes 5X/6X");
+    }
     require(Settings{}.hybrid_depth_search && parse_settings("[ofxr]\nframe_generation=3\n").hybrid_depth_search,
         "Hybrid depth search is on by default, also for profiles saved before it");
     Settings depth;select_generation(depth,3,0);depth.hybrid_depth_search=false;
@@ -449,6 +506,18 @@ void route_profiles() {
     select_generation(hybrid,0,2);
     require(hybrid.scale==0 && hybrid.lower_vram==0 && hybrid.motion_vectors==0,"Hybrid leaves existing OFXR profile unchanged");
     require(generation_status_text(3,1,GenerationState::missing_motion).starts_with("Fallback to optical flow:"),"Hybrid missing guides reports fallback");
+    {
+        Snapshot hs; hs.connected=true; hs.desired.enabled=true; hs.desired.frame_generation=3;
+        hs.runtime.applied_revision=hs.revision;
+        hs.runtime.generation_mode=3; hs.runtime.motion_source=1;
+        hs.runtime.telemetry.updated_ms=GetTickCount64(); hs.runtime.telemetry.generating=true;
+        hs.runtime.generation_state=GenerationState::missing_motion;
+        require(interface_state_text(hs)=="Fallback","Hybrid missing_motion reports Fallback");
+        hs.runtime.generation_state=GenerationState::waiting;
+        require(interface_state_text(hs)!="Fallback","Hybrid waiting does not falsely report DLSS vectors missing fallback");
+        hs.runtime.generation_state=GenerationState::recovering;
+        require(interface_state_text(hs)!="Fallback","Hybrid recovering does not falsely report DLSS vectors missing fallback");
+    }
     Settings saved;saved.advanced_mode=true;
     for (int i = 0; i < 6; ++i) {
         select_generation(saved, i < 4 ? 0 : i - 3, i < 4 ? i : 3);
@@ -769,6 +838,28 @@ int wmain(int count, wchar_t** arguments) {
         require(xrfg::autonomous::interface_telemetry_requested(),"exporter OFF cannot release headset lease");
         xrfg::autonomous::set_interface_visible(Surface::headset,false);
         require(!xrfg::autonomous::interface_telemetry_requested(),"exporter OFF releases its own telemetry request");
+        // Hybrid mouse cursor fix defaults and AdvancedMode gating.
+        {
+            xrfg::autonomous::Settings cur{};
+            require(!cur.hybrid_mouse_cursor_fix && cur.hybrid_mouse_cursor_sensitivity == 50 &&
+                cur.hybrid_mouse_cursor_max_size == 3 && cur.hybrid_mouse_cursor_tolerance == 50 &&
+                !cur.hybrid_mouse_cursor_debug, "mouse cursor fix defaults to off with 50%/3%/50% tuning");
+            cur.hybrid_mouse_cursor_fix = true;
+            cur.hybrid_mouse_cursor_sensitivity = 15;
+            cur.hybrid_mouse_cursor_max_size = 7;
+            cur.hybrid_mouse_cursor_tolerance = 80;
+            cur.hybrid_mouse_cursor_debug = true;
+            cur.advanced_mode = false;
+            const auto basic_cur = xrfg::autonomous::sanitize(cur);
+            require(basic_cur.hybrid_mouse_cursor_fix && basic_cur.hybrid_mouse_cursor_sensitivity == 50 &&
+                basic_cur.hybrid_mouse_cursor_max_size == 3 && basic_cur.hybrid_mouse_cursor_tolerance == 50 &&
+                !basic_cur.hybrid_mouse_cursor_debug, "basic mode locks mouse cursor tuning to 50%/3%/50% and debug off");
+            cur.advanced_mode = true;
+            const auto adv_cur = xrfg::autonomous::sanitize(cur);
+            require(adv_cur.hybrid_mouse_cursor_fix && adv_cur.hybrid_mouse_cursor_sensitivity == 15 &&
+                adv_cur.hybrid_mouse_cursor_max_size == 7 && adv_cur.hybrid_mouse_cursor_tolerance == 80 &&
+                adv_cur.hybrid_mouse_cursor_debug, "advanced mode preserves custom mouse cursor tuning and debug");
+        }
         // Only delete the single file/directory this fixture created.
         std::filesystem::remove(xrfg::autonomous::configuration_path());
         std::filesystem::remove(fixture);

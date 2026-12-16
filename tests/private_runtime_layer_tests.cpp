@@ -686,6 +686,41 @@ static int aer_input_warning_test() {
     xrfg::autonomous::apply_runtime_settings();state->luke_afw_enabled=true;
     update_aer_input(*state,&end,30000);update_aer_input(*state,&end,40000);
     check(!state->aer_input_warning,"known REAL VR input avoids an unrecognized-input warning");
+    // Luke Ross non-Legacy AER detection via RealVR.ini [RVR] RenderMode2.
+    const auto luke_ini=std::filesystem::temp_directory_path()/
+        (L"ofxr-luke-render-mode-"+std::to_wstring(GetCurrentProcessId())+L".ini");
+    const auto write_luke_ini=[&](const char* body) {
+        std::ofstream f(luke_ini,std::ios::binary|std::ios::trunc);f<<body;f.close();
+    };
+    write_luke_ini("[RVR]\nRenderMode2=1\n");
+    update_luke_render_mode(*state,50000,luke_ini);
+    check(state->luke_render_mode.load()==1,"Luke non-Legacy AER (1/2 rate) detected when AER Frame Gen is on");
+    write_luke_ini("[RVR]\nRenderMode2=6 ; legacy\n");
+    update_luke_render_mode(*state,50500,luke_ini);
+    check(state->luke_render_mode.load()==1,"RealVR.ini poll is throttled within one second");
+    update_luke_render_mode(*state,51000,luke_ini);
+    check(state->luke_render_mode.load()==xrfg::kLukeRenderModeLegacyAer,
+        "Live switch to Legacy AER clears non-Legacy state after poll interval");
+    controls.ofr_enabled=false;controls.afw_mode=3;
+    check(xrfg::autonomous::request(controls),"switch from AER Frame Gen to OSR");
+    xrfg::autonomous::apply_runtime_settings();
+    write_luke_ini("[RVR]\nRenderMode2=2 ; 1/3 rate\n");
+    update_luke_render_mode(*state,52000,luke_ini);
+    check(state->luke_render_mode.load()==2,"Luke non-Legacy AER detected when OSR/AFW is on");
+    controls.afw_mode=0;
+    check(xrfg::autonomous::request(controls),"turn off both AER Frame Gen and OSR");
+    xrfg::autonomous::apply_runtime_settings();
+    update_luke_render_mode(*state,53000,luke_ini);
+    check(state->luke_render_mode.load()==xrfg::kLukeRenderModeUnknown,
+        "Turning off AER Frame Gen and OSR clears Luke render mode check");
+    controls.ofr_enabled=true;
+    check(xrfg::autonomous::request(controls),"re-enable AER for non-Luke check");
+    xrfg::autonomous::apply_runtime_settings();
+    state->luke_afw_enabled=false;
+    update_luke_render_mode(*state,54000,luke_ini);
+    check(state->luke_render_mode.load()==xrfg::kLukeRenderModeUnknown,
+        "Non-Luke sessions never report a Luke render mode");
+    std::filesystem::remove(luke_ini);
     {std::scoped_lock lock(g_state_mutex);g_swapchains.clear();}
     std::puts("AER advisory detection, three-second delay, metadata, loading and manual control PASS");
     return 0;

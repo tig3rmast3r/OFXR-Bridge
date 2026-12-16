@@ -450,9 +450,12 @@ int main(int argc,char** argv)try{
     nr_witness::verify(gpu,before,2);
     if(arrayOutput){gpu.reset();auto guard=gpu.capture(eyes[0].output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,1);gpu.submit();need(gpu.pixel(guard)[0]==.125f,"post-SR only edits the model base slice, unrelated eye slice preserved");}
     ComPtr<ID3D12Fence> retireGate;hr(gpu.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&retireGate)));
-    {std::lock_guard lock(g_nrFlightMutex);auto& f=g_nrFlights[eyes[0].id];f.fence=retireGate;f.fenceValue=1;f.awaitingSubmission=false;}
+    {std::lock_guard lock(g_nrFlightMutex);auto& f=g_nrFlights[eyes[0].id];f.fence=retireGate;f.fenceValue=1;f.awaitingSubmission=false;f.submitted.clear();f.submitted.push_back({retireGate,1,false,{}});}
+    need(RetirePreviousNrEvaluate(eyes[0].id)&&!g_runtime.failed&&retireGate->GetCompletedValue()==0,"single in-flight evaluation admits frame N+1 without CPU fence stall");
+    {std::lock_guard lock(g_nrFlightMutex);auto& f=g_nrFlights[eyes[0].id];f.fence=retireGate;f.fenceValue=2;f.awaitingSubmission=false;f.submitted.clear();f.submitted.push_back({retireGate,1,false,{}});f.submitted.push_back({retireGate,2,false,{}});}
     std::thread complete([&]{Sleep(24);retireGate->Signal(1);});
     const auto admitted=RetirePreviousNrEvaluate(eyes[0].id);complete.join();need(admitted&&!g_runtime.failed,"24ms real fence delay must retain NR instead of bypass/reset after8ms");
+    retireGate->Signal(2);
     need(xrfg::neural_rendering::status().running,"NR running requires successful second pass");
     gpu.reset();record();gpu.submit();for(auto& e:gpu.evaluations)need(!e.reset,"steady histories retained on both passes");
     gpu.reset();for(auto& eye:eyes)eye.params.Set(NVSDK_NGX_Parameter_Reset,1);record();gpu.submit();for(auto& e:gpu.evaluations)need(e.reset,"source reset reaches both model histories");for(auto& eye:eyes)eye.params.Set(NVSDK_NGX_Parameter_Reset,0);
@@ -471,9 +474,9 @@ int main(int argc,char** argv)try{
     // A true watchdog failure latches unavailable; it cannot oscillate every
     // frame. Explicit OFF->ON parks failed scratch and creates clean histories.
     ComPtr<ID3D12Fence> timeoutGate;hr(gpu.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&timeoutGate)));
-    {std::lock_guard lock(g_nrFlightMutex);auto& f=g_nrFlights[eyes[0].id];f.fence=timeoutGate;f.fenceValue=1;f.awaitingSubmission=false;}
+    {std::lock_guard lock(g_nrFlightMutex);auto& f=g_nrFlights[eyes[0].id];f.fence=timeoutGate;f.fenceValue=2;f.awaitingSubmission=false;f.submitted.clear();f.submitted.push_back({timeoutGate,1,false,{}});f.submitted.push_back({timeoutGate,2,false,{}});}
     need(!RetirePreviousNrEvaluate(eyes[0].id)&&g_runtime.failed,"real timeout latches unavailable instead of alternating NR");
-    timeoutGate->Signal(1);settings.enabled=false;xrfg::neural_rendering::configure(settings);
+    timeoutGate->Signal(2);settings.enabled=false;xrfg::neural_rendering::configure(settings);
     settings.enabled=true;xrfg::neural_rendering::configure(settings);need(!g_runtime.failed&&g_nrByHandle.empty(),"explicit retry creates clean known-state scratch");
     gpu.reset();record();gpu.submit();gpu.reset();record();gpu.submit();need(xrfg::neural_rendering::status().running,"NR returns after explicit retry");
     for(auto& eye:eyes)xrfg::neural_rendering::retire_handle(eye.id);TickNrRetired();xrfg::neural_rendering::shutdown();need(live.empty(),"all model features retired once");

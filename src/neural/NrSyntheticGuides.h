@@ -77,8 +77,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
 
-    // 5-level logarithmic search (step 16 -> 8 -> 4 -> 2 -> 1 px) covers +-31 px
-    // in work resolution with 1-px accuracy. Motion vector = prevPos - curPos.
+    // 6-level logarithmic search (step 32 -> 16 -> 8 -> 4 -> 2 -> 1 px) covers
+    // +-63 px in work resolution with 1-px accuracy. Motion vector = prevPos - curPos.
     static const float2 kDirs[8] = {
         float2( 1,  0), float2(-1,  0), float2( 0,  1), float2( 0, -1),
         float2( 1,  1), float2(-1,  1), float2( 1, -1), float2(-1, -1)
@@ -87,8 +87,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     float bestErr = zeroErr;
 
     [unroll]
-    for (int level = 0; level < 5; ++level) {
-        const float stepPx = float(16 >> level);
+    for (int level = 0; level < 6; ++level) {
+        const float stepPx = float(32 >> level);
         float2 levelBest = bestOff;
         float levelErr = bestErr;
         [unroll]

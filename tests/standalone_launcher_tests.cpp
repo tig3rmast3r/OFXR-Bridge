@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1301;
+        idle.build = 1344;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1301") ||
+            !contains(without, "\"build\": 1344") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -72,15 +72,23 @@ static int status_json_tests() {
             std::cerr << "status.json was not as documented\n";
             return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
         }
-        for(unsigned multiplier:{2U,3U,4U}) {
+        for(unsigned multiplier:{2U,3U,4U,5U,6U}) {
             auto configured=idle;configured.configured_multiplier=multiplier;
             configured.settings.triple_frame_gen=false;
             if(!contains(build_status_json(configured),"\"multiplier\": "+std::to_string(multiplier)+",")) {
                 std::cerr<<"status.json ignored modern configured multiplier\n";return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
             }
-            auto active=running;active.configured_multiplier=4;active.session.multiplier=multiplier;
+        }
+        for(unsigned multiplier:{1U,2U,3U,4U,5U,6U}) {
+            auto active=running;active.configured_multiplier=6;active.session.multiplier=multiplier;
             if(!contains(build_status_json(active),"\"multiplier\": "+std::to_string(multiplier)+",")) {
                 std::cerr<<"status.json ignored actual layer multiplier/fallback\n";return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+            }
+        }
+        {
+            auto invalid=idle;invalid.configured_multiplier=7;invalid.settings.triple_frame_gen=false;
+            if(!contains(build_status_json(invalid),"\"multiplier\": 2,")) {
+                std::cerr<<"status.json did not reject out-of-range configured multiplier\n";return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
             }
         }
         auto optimizing = running;
@@ -161,7 +169,7 @@ static int status_json_tests() {
             return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
         }
     }
-    std::cout<<"status.json configured and effective2X/3X/4X, fallback, schedule and rates PASS\n";
+    std::cout<<"status.json configured and effective 1X-6X, fallback, schedule and rates PASS\n";
     return 0;
 }
 
@@ -273,6 +281,22 @@ int main(int argc,char** argv) {
     rife_settings.rife_multiplier=4;rife_settings.scale=5;
     const auto sixth_ini=build_runtime_ini(release_defaults,rife_settings);
     if(!contains(sixth_ini,"nvidia_input_scale=1/6") || !contains(sixth_ini,"rife_multiplier=4"))return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    for (int mode : {0, 3}) {
+        for (int mult : {5, 6}) {
+            xrfg::autonomous::Settings high;
+            high.frame_generation = mode;
+            high.frame_multiplier = mult;
+            const auto ini = build_runtime_ini(release_defaults, high);
+            if (!contains(ini, "rife_multiplier=" + std::to_string(mult)))
+                return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+            high.frame_multiplier = 2;
+            high.auto_multiplier = true;
+            high.auto_max_multiplier = mult;
+            const auto auto_ini = build_runtime_ini(release_defaults, high);
+            if (!contains(auto_ini, "rife_multiplier=" + std::to_string(mult)))
+                return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+        }
+    }
     for (auto position : {xrfg::FpsOverlayPosition::upper_left,
         xrfg::FpsOverlayPosition::upper_right, xrfg::FpsOverlayPosition::lower_left, xrfg::FpsOverlayPosition::lower_right}) {
         LauncherSettings option;
@@ -439,11 +463,20 @@ int main(int argc,char** argv) {
     const std::filesystem::path layer_path =
         L"C:\\Program Files\\OFXR Bridge\\RuntimeLayer\\v030\\layer.dll";
     const std::string manifest = build_implicit_layer_manifest(layer_path, 18);
+    const std::string manifest_x86 =
+        build_implicit_layer_manifest(layer_path, 18, /*is_32bit=*/true);
     if (!contains(manifest, "C:\\\\Program Files\\\\OFXR Bridge") ||
         !contains(manifest, "\"implementation_version\": \"18\"") ||
-        !contains(manifest, "manual persistent implicit layer") ||
+        !contains(manifest, "64-bit implicit layer") ||
+        !contains(manifest_x86, "32-bit implicit layer") ||
         !contains(
             manifest,
+            "\"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"") ||
+        !contains(
+            manifest_x86,
+            "\"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE_X86\"") ||
+        contains(
+            manifest_x86,
             "\"disable_environment\": \"XRFG_DISABLE_OFXR_BRIDGE\"") ||
         contains(manifest, "XR_ENABLE_API_LAYERS") ||
         contains(manifest, "XR_API_LAYER_PATH")) {
