@@ -10991,7 +10991,19 @@ XrResult release_swapchain_image_locked(
                     handle_value(state->handle),
                     *candidate_index,
                     1);
-                if (SUCCEEDED(finish_result) && post_tonemap_applied) {
+                // When the async presenter is actively outputting from D3D12 history
+                // (which already captured the Post-Tonemap NR pixels above), the app's
+                // D3D11 swapchain image is never displayed. Skipping write_back_source
+                // avoids inserting d3d11_context4->Wait(native_fence11) onto the game's
+                // D3D11 immediate context, which otherwise parks HUD/overlay copies and
+                // the next eye's capture behind full-eye Post-Tonemap NR.
+                const bool presenter_consumes_history =
+                    state->session->three_slot_director &&
+                    state->session->private_runtime &&
+                    !state->session->private_runtime->clean_bypass_enabled() &&
+                    state->session->generation_status.load(std::memory_order_relaxed) ==
+                        xrfg::autonomous::GenerationState::ready;
+                if (SUCCEEDED(finish_result) && post_tonemap_applied && !presenter_consumes_history) {
                     static_cast<void>(d3d11_interop->write_back_source(*candidate_index));
                 }
                 if (SUCCEEDED(capture_result)) capture_result = finish_result;

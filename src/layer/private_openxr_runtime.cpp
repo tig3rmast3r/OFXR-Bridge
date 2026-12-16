@@ -530,8 +530,13 @@ struct PrivateOpenXrRuntime::Impl {
             const auto& image=chain.images[i];
             if(!image.ui_publication || image.acquired ||
                 (chain.completed_ui && image.ui_publication<=chain.images[*chain.completed_ui].ui_publication))continue;
-            const auto ready=ready12->GetCompletedValue();
-            if(ready==UINT64_MAX || ready<image.ready12_value)continue;
+            if(d12()) {
+                const auto ready=ready12->GetCompletedValue();
+                if(ready==UINT64_MAX || ready<image.ready12_value)continue;
+            } else {
+                const auto ready=ready11->GetCompletedValue();
+                if(ready==UINT64_MAX || ready<image.ready11_value)continue;
+            }
             if(image.publication_fence) {
                 const auto published=image.publication_fence->GetCompletedValue();
                 if(published==UINT64_MAX || published<image.publication_value)continue;
@@ -3261,7 +3266,7 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
         (info->usageFlags&XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT) &&
         !(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     auto chain=std::make_shared<Impl::Chain>();chain->info=*info;chain->info.next=nullptr;
-    chain->optional_ui=optional && s.options.independent_pacing && s.d12();
+    chain->optional_ui=optional && s.options.independent_pacing && (s.d12() || s.options.d11_release_readiness);
     chain->d11_output_owner=d11_output_owner;
     chain->image_state=(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)?D3D12_RESOURCE_STATE_DEPTH_WRITE:image_state;
     if(pooled) {
