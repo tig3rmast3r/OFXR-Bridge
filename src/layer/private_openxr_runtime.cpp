@@ -317,6 +317,7 @@ struct PrivateOpenXrRuntime::Impl {
     ComPtr<ID3D12Device> device12;
     ComPtr<ID3D12CommandQueue> queue12;
     ComPtr<ID3D12CommandQueue> producer_queue12;
+    ComPtr<ID3D12CommandQueue> fg_copy_queue12;
     ComPtr<ID3D12Fence> ready12,copy12;
     // Diagnostic-only timestamps on the existing copy list, read after its
     // existing fence. No extra submission/wait or change to queue ownership.
@@ -912,13 +913,23 @@ struct PrivateOpenXrRuntime::Impl {
                     commands->EndQuery(query_heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
                     commands->ResolveQueryData(query_heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,query_readback,0);
                 }
-                auto* const copy_queue=packet.used_producer_copy?producer_queue12.Get():queue12.Get();
+                auto* const copy_queue=packet.used_producer_copy
+                    ? producer_queue12.Get()
+                    : (fg_copy_queue12?fg_copy_queue12.Get():queue12.Get());
                 if(SUCCEEDED(copied))copied=commands->Close();
                 if(SUCCEEDED(copied) && last_copy_queue && last_copy_queue!=copy_queue && copy_serial)
                     copied=await(copy12.Get(),copy_serial,false);
                 if(SUCCEEDED(copied)){ID3D12CommandList* lists[]={commands.Get()};copy_queue->ExecuteCommandLists(1,lists);
                     if(packet.capture_token)two_frame_capture_submission(copy_queue,1,lists);
-                    copied=copy_queue->Signal(copy12.Get(),copy_serial+1);if(SUCCEEDED(copied)){++copy_serial;last_copy_queue=copy_queue;}}
+                    copied=copy_queue->Signal(copy12.Get(),copy_serial+1);
+                    if(SUCCEEDED(copied)){
+                        ++copy_serial;last_copy_queue=copy_queue;
+                        // When FG final copy runs on a dedicated HIGH-priority queue,
+                        // order the NORMAL runtime binding queue after it on the GPU
+                        // without a CPU round-trip.
+                        if(!packet.used_producer_copy && copy_queue!=queue12.Get())
+                            copied=queue12->Wait(copy12.Get(),copy_serial);
+                    }}
                 if(bank && SUCCEEDED(copied)) {
                     packet.copy_value=copy_serial;packet.copy_started=copy_started;packet.measure_copy=measure;
                     if(diagnostic)options.trace(89,packet.sequence,static_cast<std::int64_t>(copy_serial),static_cast<std::int64_t>(copy12->GetCompletedValue()));
@@ -1142,7 +1153,7 @@ struct PrivateOpenXrRuntime::Impl {
                     auto& bank=copy_banks[packet->copy_bank];
                     if(SUCCEEDED(completed)) {
                         if(packet->measure_copy)report_copy_clock(packet->sequence,&bank,
-                            packet->used_producer_copy?producer_queue12.Get():queue12.Get());
+                            packet->used_producer_copy?producer_queue12.Get():(fg_copy_queue12?fg_copy_queue12.Get():queue12.Get()));
                         if(packet->copy_owns_sources) {
                             release_copied_sources(*packet);
                             trace(5,packet->sequence);
@@ -2770,6 +2781,7 @@ HRESULT PrivateOpenXrRuntime::initialize() {
     if(s.options.device12 && s.options.queue12) {
         s.device12=s.options.device12;s.queue12=s.options.queue12;
         s.producer_queue12=s.options.producer_queue12?s.options.producer_queue12:s.options.queue12;
+        s.fg_copy_queue12=s.options.fg_copy_queue12;
         s.initialize_step=2;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.ready12));
         if(SUCCEEDED(result)){s.initialize_step=3;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.copy12));}
         if(SUCCEEDED(result)){s.initialize_step=4;result=s.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&s.allocator));}

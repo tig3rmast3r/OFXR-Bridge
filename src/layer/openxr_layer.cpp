@@ -852,6 +852,10 @@ struct SessionState {
     // Private-output preparation still uses binding_queue (or the app queue).
     // Only the common consumer and real runtime may use this final queue.
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> private_delivery_queue;
+    // Optional HIGH-priority copy queue used only while FG/effects are active,
+    // keeping private_delivery_queue at NORMAL priority in Independent pacing
+    // so all-off passthrough triggers zero WDDM HIGH-priority GPU preemption.
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> private_copy_queue;
     Microsoft::WRL::ComPtr<ID3D11Device> private_delivery_device11;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> private_delivery_context11;
     Microsoft::WRL::ComPtr<ID3D12Fence> app_release_fence;
@@ -8273,15 +8277,39 @@ XrResult layer_create_session_impl(
             D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY priority{description.Type,D3D12_COMMAND_QUEUE_PRIORITY_HIGH,FALSE};
             const bool supported=SUCCEEDED(state->d3d12_device->CheckFeatureSupport(
                 D3D12_FEATURE_COMMAND_QUEUE_PRIORITY,&priority,sizeof(priority))) && priority.PriorityForTypeIsSupported;
-            const auto made=xrfg::create_private_delivery_queue(description,supported,
-                [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
-                    return state->d3d12_device->CreateCommandQueue(&requested,
-                        IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
-                });
+            HRESULT made=S_OK;
+            if(state->independent_pacing) {
+                // Keep the runtime-bound delivery queue at NORMAL priority (matching
+                // native OpenXR games) so all-off passthrough has zero PRIORITY_HIGH
+                // WDDM preemption, while giving FG-ON final copies their own HIGH queue.
+                auto delivery_desc=description;
+                if(delivery_desc.Priority>D3D12_COMMAND_QUEUE_PRIORITY_NORMAL)
+                    delivery_desc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+                made=state->d3d12_device->CreateCommandQueue(&delivery_desc,
+                    IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
+                if(SUCCEEDED(made)) {
+                    const auto made_copy=xrfg::create_private_delivery_queue(description,supported,
+                        [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
+                            return state->d3d12_device->CreateCommandQueue(&requested,
+                                IID_PPV_ARGS(state->private_copy_queue.ReleaseAndGetAddressOf()));
+                        });
+                    if(SUCCEEDED(made_copy) && state->private_copy_queue)
+                        state->private_copy_queue->SetName(L"OFXR FG high-priority copy");
+                }
+            } else {
+                made=xrfg::create_private_delivery_queue(description,supported,
+                    [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
+                        return state->d3d12_device->CreateCommandQueue(&requested,
+                            IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
+                    });
+            }
             if(FAILED(made))return XR_ERROR_INITIALIZATION_FAILED;
+            const std::uint64_t copy_priority=state->private_copy_queue
+                ? static_cast<std::uint64_t>(state->private_copy_queue->GetDesc().Priority) : 0ULL;
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::steamvr_queue_configuration,
                 586,static_cast<std::uint64_t>(description.Priority),
-                static_cast<std::uint64_t>(state->private_delivery_queue->GetDesc().Priority),supported?1:0);
+                static_cast<std::uint64_t>(state->private_delivery_queue->GetDesc().Priority),
+                (supported?1ULL:0ULL)|(copy_priority<<8));
             state->private_delivery_queue->SetName(L"OFXR real OpenXR delivery only");
             // The delivery queue belongs to the unwrapped device. A runtime
             // handed a wrapper's device with it records wrapped lists and
