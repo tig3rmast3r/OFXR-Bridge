@@ -877,6 +877,21 @@ bool stage_runtime_support_files(
             if (error) *error = L"Could not prepare the supplied Neural Rendering runtime:\r\n" + vendor.wstring();
             return false;
         }
+        // Record a zero-copy path hint when the user drops nvfp4/ beside ofxr\
+        // so the versioned runtime layer can load Pass-in-one weights in place.
+        const auto nvfp4_dir = source_directory / L"nvfp4";
+        const auto appdata_dir = destination_directory.parent_path().parent_path();
+        if (!appdata_dir.empty() && std::filesystem::is_directory(appdata_dir)) {
+            const auto hint_file = appdata_dir / L"nvfp4_path.txt";
+            std::error_code ec;
+            if (std::filesystem::is_directory(nvfp4_dir, ec)) {
+                const auto u8 = nvfp4_dir.u8string();
+                std::ofstream out(hint_file, std::ios::binary | std::ios::trunc);
+                if (out) out.write(reinterpret_cast<const char*>(u8.data()), static_cast<std::streamsize>(u8.size()));
+            } else {
+                std::filesystem::remove(hint_file, ec);
+            }
+        }
         return true;
     } catch (...) {
         if (error) *error = L"Could not prepare the standalone runtime helper files.";

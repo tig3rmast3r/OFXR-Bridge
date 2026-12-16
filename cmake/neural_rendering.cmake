@@ -3,7 +3,8 @@
 add_library(xrfg_neural_rendering STATIC
     src/neural/nr_feature.cpp
     src/neural/nr_host.cpp
-    src/neural/nr_codec.cpp)
+    src/neural/nr_codec.cpp
+    src/neural/NrHost.cpp)
 target_include_directories(xrfg_neural_rendering PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${XRFG_DLSS_SDK_ROOT}/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/neural")
@@ -32,6 +33,12 @@ if(XRFG_BUILD_TESTS)
     target_include_directories(xrfg_neural_contract_tests PRIVATE src/neural)
     target_compile_features(xrfg_neural_contract_tests PRIVATE cxx_std_20)
     add_test(NAME xrfg_neural_contract_tests COMMAND xrfg_neural_contract_tests)
+    add_executable(xrfg_neural_hosted_models_tests tests/neural_hosted_models_tests.cpp)
+    target_include_directories(xrfg_neural_hosted_models_tests PRIVATE include src/neural)
+    target_compile_features(xrfg_neural_hosted_models_tests PRIVATE cxx_std_20)
+    target_compile_definitions(xrfg_neural_hosted_models_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+    target_link_libraries(xrfg_neural_hosted_models_tests PRIVATE xrfg_neural_rendering xrfg_autonomous_control)
+    add_test(NAME xrfg_neural_hosted_models_tests COMMAND xrfg_neural_hosted_models_tests)
     add_executable(xrfg_neural_codec_gpu_tests tests/neural_codec_gpu_tests.cpp)
     target_include_directories(xrfg_neural_codec_gpu_tests PRIVATE src/neural)
     target_compile_definitions(xrfg_neural_codec_gpu_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -42,7 +49,7 @@ if(XRFG_BUILD_TESTS)
     target_compile_features(xrfg_neural_multipass_tests PRIVATE cxx_std_20)
     add_test(NAME xrfg_neural_multipass_tests COMMAND xrfg_neural_multipass_tests)
     add_executable(xrfg_neural_multipass_host_tests
-        tests/neural_multipass_host_tests.cpp src/neural/nr_codec.cpp)
+        tests/neural_multipass_host_tests.cpp src/neural/nr_codec.cpp src/neural/NrHost.cpp)
     target_include_directories(xrfg_neural_multipass_host_tests PRIVATE
         include src/neural "${XRFG_DLSS_SDK_ROOT}/include")
     target_compile_features(xrfg_neural_multipass_host_tests PRIVATE cxx_std_20)

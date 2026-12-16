@@ -96,7 +96,12 @@ struct Context {
     // model stays a dropdown, reached through its popup.
     void choose(const char* label, int index, const char* item, const char* child = "/Generation_") {
         ImGui::SetCurrentContext(context);
-        if (std::strcmp(label, "RIFE model") != 0 && std::strcmp(label,"Pacing buffer") != 0) {
+        const bool is_combo =
+            std::strcmp(label, "RIFE model") == 0 ||
+            std::strcmp(label, "Pacing buffer") == 0 ||
+            std::strcmp(label, "Model preset") == 0 ||
+            std::strcmp(label, "Pass 2 model preset") == 0;
+        if (!is_combo) {
             for (auto* window : context->Windows) {
                 if (std::strstr(window->Name, child)) {
                     ImGui::ActivateItemByID(ImHashStr(item, 0, window->GetID(label)));
@@ -107,7 +112,12 @@ struct Context {
             }
             throw std::runtime_error("expected settings child was not rendered");
         }
-        activate(child, std::strcmp(label,"Pacing buffer")==0 ? "##Pacing buffer" : "##RIFE model");
+        const char* combo_id =
+            std::strcmp(label, "Pacing buffer") == 0 ? "##Pacing buffer" :
+            std::strcmp(label, "Model preset") == 0 ? "##Model preset" :
+            std::strcmp(label, "Pass 2 model preset") == 0 ? "##Pass 2 model preset" :
+            "##RIFE model";
+        activate(child, combo_id);
         draw();
         draw();
         ImGui::SetCurrentContext(context);
@@ -311,13 +321,17 @@ void release_controls() {
     desktop.select_tab("Neural Rendering");desktop.draw(true);
     require(desktop.rendered_text.find("2x NR")!=std::string::npos,
         "basic Neural Rendering UI exposes one second-pass checkbox");
-    desktop.choose("Model preset",1,"A","/Neural_");
+    desktop.choose("Model preset",1,"NVIDIA Original (A)","/Neural_");
     require(snapshot().desired.nr_preset==1,"Neural Rendering Preset A maps to NGX preset 1");
-    desktop.choose("Model preset",2,"B","/Neural_");
+    desktop.choose("Model preset",2,"NVIDIA Optimized (B)","/Neural_");
     require(snapshot().desired.nr_preset==2,"Neural Rendering Preset B maps to NGX preset 2");
-    desktop.choose("Model preset",3,"C","/Neural_");
+    desktop.choose("Model preset",3,"NVIDIA C","/Neural_");
     require(snapshot().desired.nr_preset==3,"Neural Rendering Preset C maps to NGX preset 3");
-    desktop.choose("Model preset",0,"Default","/Neural_");
+    desktop.choose("Model preset",4,"FP8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_preset==23,"Neural Rendering FP8 2xPass-in-one maps to hosted preset 23");
+    desktop.choose("Model preset",7,"INT8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_preset==26,"Neural Rendering INT8 2xPass-in-one maps to hosted preset 26");
+    desktop.choose("Model preset",0,"NVIDIA Default","/Neural_");
     require(snapshot().desired.nr_preset==0,"Neural Rendering Preset Default maps to NGX preset 0");
     desktop.activate("/Neural_","2x NR");desktop.draw();
     auto double_pass=single_pass;double_pass.nr_second_pass=true;
@@ -326,13 +340,15 @@ void release_controls() {
     desktop.activate("/Neural_","Second pass options");desktop.draw();
     desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
     require(snapshot().desired.nr_second_pass_custom,"custom pass 2 toggle publishes hot setting");
-    desktop.choose("Pass 2 model preset",1,"A","/Neural_");
+    desktop.choose("Pass 2 model preset",1,"NVIDIA Original (A)","/Neural_");
     require(snapshot().desired.nr_pass2_preset==1,"Pass 2 Preset A maps to NGX preset 1");
-    desktop.choose("Pass 2 model preset",2,"B","/Neural_");
+    desktop.choose("Pass 2 model preset",2,"NVIDIA Optimized (B)","/Neural_");
     require(snapshot().desired.nr_pass2_preset==2,"Pass 2 Preset B maps to NGX preset 2");
-    desktop.choose("Pass 2 model preset",3,"C","/Neural_");
+    desktop.choose("Pass 2 model preset",3,"NVIDIA C","/Neural_");
     require(snapshot().desired.nr_pass2_preset==3,"Pass 2 Preset C maps to NGX preset 3");
-    desktop.choose("Pass 2 model preset",0,"Default","/Neural_");
+    desktop.choose("Pass 2 model preset",4,"FP8 2xPass-in-one","/Neural_");
+    require(snapshot().desired.nr_pass2_preset==23,"Pass 2 FP8 2xPass-in-one maps to hosted preset 23");
+    desktop.choose("Pass 2 model preset",0,"NVIDIA Default","/Neural_");
     require(snapshot().desired.nr_pass2_preset==0,"Pass 2 Preset Default maps to NGX preset 0");
     desktop.activate("/Neural_","Independent settings for the second NR pass");desktop.draw();
     desktop.activate("/Neural_","Second pass options");desktop.draw();

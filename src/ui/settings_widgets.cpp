@@ -12,6 +12,7 @@
 #include "imgui_internal.h"
 #include "xrfg/rife_model_catalog.hpp"
 #include "xrfg/rife_runtime_locator.hpp"
+#include "xrfg/nr_hosted_models.hpp"
 #include <windows.h>
 
 #include <algorithm>
@@ -1216,10 +1217,58 @@ bool framewarp(Panel& p) {
     return changed;
 }
 
+void open_nr_models_folder() {
+    auto dir = xrfg::neural_hosted::default_appdata_models_root();
+    if (dir.empty()) dir = global_configuration_path().parent_path() / L"nvfp4";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (HMODULE shell = LoadLibraryW(L"shell32.dll")) {
+        using PfnShellExecuteW = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+        if (auto exec = reinterpret_cast<PfnShellExecuteW>(GetProcAddress(shell, "ShellExecuteW"))) {
+            exec(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        FreeLibrary(shell);
+    }
+}
+
+bool nr_model_combo(Panel& p, const char* label, const char* combo_id, int& preset, Help help) {
+    const float width = p.compact ? 220.F : std::round(240.F * p.scale);
+    row(p, label, help, width);
+    ImGui::SetNextItemWidth(width);
+    bool changed = false;
+    const char* current_name = xrfg::neural_hosted::preset_name(static_cast<uint32_t>(std::max(0, preset)));
+    if (ImGui::BeginCombo(combo_id, current_name, ImGuiComboFlags_HeightLarge)) {
+        int idx = 0;
+        bool drew_separator = false;
+        for (const auto& choice : xrfg::neural_hosted::kModelChoices) {
+            if (choice.hosted && !drew_separator) {
+                ImGui::Separator();
+                ImGui::TextDisabled("Pass-in-one / Custom Host (RTX 30/40/50)");
+                drew_separator = true;
+            }
+            ImGui::PushID(idx++);
+            const bool selected = (preset == static_cast<int>(choice.id));
+            if (ImGui::Selectable(choice.name, selected)) {
+                preset = static_cast<int>(choice.id);
+                changed = true;
+            }
+            if (selected) ImGui::SetItemDefaultFocus();
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    hover_help(p, help);
+    return changed;
+}
+
 bool neural(Panel& p) {
     auto& ui=p.ui;
     auto& draft=ui.draft;
     const auto& state=p.state;
+    const bool pass1_hosted = xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(std::max(0, draft.nr_preset)));
+    const bool pass2_hosted = draft.nr_second_pass && draft.nr_second_pass_custom &&
+        xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(std::max(0, draft.nr_pass2_preset)));
+    const bool any_hosted = pass1_hosted || pass2_hosted;
     bool changed=false;
     const float right=right_edge();
     title(p,"Neural Rendering");
@@ -1228,9 +1277,20 @@ bool neural(Panel& p) {
     changed|=switch_control(p,"Enable Neural Rendering",draft.nr_enabled,kHelpNeural);
     if(state.connected && state.runtime.vulkan_capture_suspended)
         notice(p,Tone::warn,"Vulkan Neural Rendering input capture is suspended.");
-    if(draft.nr_enabled && state.connected && state.runtime.nr_model_missing)
-        notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
-            "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
+    if(draft.nr_enabled && state.connected && state.runtime.nr_model_missing) {
+        if (any_hosted) {
+            notice(p,Tone::danger,"Pass-in-one model files are missing. Copy the nvfp4 folder from OptiScaler NR "
+                "into %LOCALAPPDATA%\\ofxr-bridge\\nvfp4 (or OFXR's ofxr\\nvfp4 folder), then toggle NR off/on.");
+            if (!p.compact) {
+                if (ImGui::Button("Open models folder##nr_open_nvfp4", ImVec2(std::round(176.F * p.scale), p.m.control)))
+                    open_nr_models_folder();
+                ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+            }
+        } else {
+            notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
+                "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
+        }
+    }
     else if(draft.nr_enabled && !state.runtime.nr_running)
         notice(p,Tone::idle,draft.nr_inject_point==2
             ? "Waiting for compatible OpenXR frames and the Neural Rendering runtime"
@@ -1244,7 +1304,21 @@ bool neural(Panel& p) {
     changed|=slider(p,"Colour","Colour strength",draft.nr_colour_strength,0,1,"%.2f",{"Colour strength","How much model colour is transferred."});
     changed|=slider(p,"Intensity","Intensity",draft.nr_intensity,0,2,"%.2f",{"Intensity","Overall strength of the effect."});
     group_title(p,"Model");
-    changed|=segmented(p,"Preset","Model preset",draft.nr_preset,{{"Default"},{"A"},{"B"},{"C"}},{"Model preset","Which NVIDIA model preset to run."});
+    changed|=nr_model_combo(p,"Model","##Model preset",draft.nr_preset,
+        {"Model","NVIDIA presets use nvngx_dlssnr.dll. FP8/INT8 Pass-in-one models run natively on RTX 30/40/50 using user-supplied nvfp4 files (no nvngx_dlssnr.dll required; suggested start: Cinematic, structure 0.5, tone 0.8)."});
+    if (pass1_hosted && !p.compact && !(draft.nr_enabled && state.connected && state.runtime.nr_model_missing)) {
+        const auto appdata_root = xrfg::neural_hosted::default_appdata_models_root();
+        const auto hint_root = xrfg::neural_hosted::read_staged_models_hint();
+        const bool found_local =
+            xrfg::neural_hosted::assets_folder_has_preset(appdata_root, static_cast<uint32_t>(draft.nr_preset)) ||
+            (hint_root && xrfg::neural_hosted::assets_folder_has_preset(*hint_root, static_cast<uint32_t>(draft.nr_preset)));
+        if (!found_local) {
+            notice(p, Tone::warn, "Drop OptiScaler NR's nvfp4 folder into %LOCALAPPDATA%\\ofxr-bridge\\nvfp4 (or OFXR's ofxr\\nvfp4) to use this model.");
+            if (ImGui::Button("Open models folder##nr_open_nvfp4_idle", ImVec2(std::round(176.F * p.scale), p.m.control)))
+                open_nr_models_folder();
+            ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+        }
+    }
     changed|=segmented(p,"Style","Style",draft.nr_style,{{"Standard"},{"Natural"},{"Cinematic"}},{"Style","Standard, Natural or Cinematic."});
     int scale=static_cast<int>(draft.nr_working_scale*100.F+.5F);
     if(slider_int(p,"Resolution","Model resolution",scale,25,100,"%d%%",{"Model resolution","Working resolution of the model."})) {
@@ -1290,11 +1364,15 @@ bool neural(Panel& p) {
         ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
     }
     changed|=toggle_row(p,"2x NR","2x NR",draft.nr_second_pass,kHelpSecondPass);
+    if (draft.nr_second_pass && xrfg::neural_hosted::is_pass_in_one(static_cast<uint32_t>(std::max(0, draft.nr_preset)))) {
+        notice(p, Tone::warn, "Selected model already replicates multiple passes in a single pass. Turn off 2x NR to keep the performance gain.");
+    }
     if(draft.nr_second_pass && disclosure(p,"Second pass options",draft.nr_second_pass_custom ? "Custom" : "Same as pass 1")) {
         changed|=toggle_row(p,"Custom pass 2 settings","Independent settings for the second NR pass",draft.nr_second_pass_custom,
-            {"Custom pass 2 settings","Use an independent preset, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
+            {"Custom pass 2 settings","Use an independent model, style, intensity, structure, and tone on Pass 2 instead of repeating Pass 1."});
         if(draft.nr_second_pass_custom) {
-            changed|=segmented(p,"Pass 2 preset","Pass 2 model preset",draft.nr_pass2_preset,{{"Default"},{"A"},{"B"},{"C"}},{});
+            changed|=nr_model_combo(p,"Pass 2 model","##Pass 2 model preset",draft.nr_pass2_preset,
+                {"Pass 2 model","Independent model for Pass 2."});
             changed|=segmented(p,"Pass 2 style","Pass 2 style",draft.nr_pass2_style,{{"Standard"},{"Natural"},{"Cinematic"}},{});
             changed|=slider(p,"Pass 2 intensity","Pass 2 intensity",draft.nr_pass2_intensity,0,2,"%.2f",{});
             changed|=slider(p,"Pass 2 structure","Pass 2 local structure",draft.nr_pass2_local_structure,0,2,"%.2f",{});

@@ -1,4 +1,5 @@
 #include "xrfg/autonomous_control.hpp"
+#include "xrfg/nr_hosted_models.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/gpu_route_support.hpp"
 #include "xrfg/rife_resolution.hpp"
@@ -85,7 +86,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 133801;
+constexpr std::uint32_t kAbi = 133901;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -663,13 +664,13 @@ Settings sanitize(Settings value) noexcept {
     else if (value.nr_inject_point != 0 && value.nr_before_sr) value.nr_inject_point = 0;
     value.nr_before_sr = (value.nr_inject_point == 0);
     value.nr_intensity = bounded(value.nr_intensity, 0.F, 2.F, 1.F);
-    value.nr_preset = std::clamp(value.nr_preset, 0, 3);
+    value.nr_preset = xrfg::neural_hosted::sanitize_preset(value.nr_preset);
     value.nr_style = std::clamp(value.nr_style, 0, 2);
     value.nr_local_structure = bounded(value.nr_local_structure, 0.F, 2.F, 1.F);
     value.nr_local_tone = bounded(value.nr_local_tone, 0.F, 2.F, 1.F);
     value.nr_global_tone = bounded(value.nr_global_tone, 0.F, 2.F, 1.F);
     value.nr_exposure_mode = std::clamp(value.nr_exposure_mode, 0, 2);
-    value.nr_pass2_preset = std::clamp(value.nr_pass2_preset, 0, 3);
+    value.nr_pass2_preset = xrfg::neural_hosted::sanitize_preset(value.nr_pass2_preset);
     value.nr_pass2_style = std::clamp(value.nr_pass2_style, 0, 2);
     value.nr_pass2_intensity = bounded(value.nr_pass2_intensity, 0.F, 2.F, 1.F);
     value.nr_pass2_local_structure = bounded(value.nr_pass2_local_structure, 0.F, 2.F, 1.F);

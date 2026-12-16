@@ -1,5 +1,6 @@
 #include "xrfg/presented_output_rate.hpp"
 #include "xrfg/elliott_meter.hpp"
+#include "xrfg/nr_hosted_models.hpp"
 #include "xrfg/foveated_math.hpp"
 #include "xrfg/benchmark_suite.hpp"
 #include "xrfg/fps_overlay_model.hpp"
@@ -539,7 +540,14 @@ std::vector<std::uint32_t> rasterize_elliott_meter(const autonomous::Snapshot& s
         c.text(margin,y,label,body,PanelTone::dim);
         for(const auto& text:pieces){if(drawn++>=count)break;c.text(184,y,text,body,PanelTone::normal);y+=line_height;}
     };
-    if(nr_model_missing){c.text(margin,y,"Neural Rendering: nvngx_dlssnr.dll missing",body,PanelTone::bad);++drawn;y+=line_height;}
+    if(nr_model_missing){
+        const bool hosted_missing =
+            xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(state.desired.nr_preset)) ||
+            (state.desired.nr_second_pass && state.desired.nr_second_pass_custom &&
+             xrfg::neural_hosted::is_hosted_preset(static_cast<uint32_t>(state.desired.nr_pass2_preset)));
+        c.text(margin,y,hosted_missing ? "Neural Rendering: nvfp4 model files missing" : "Neural Rendering: nvngx_dlssnr.dll missing",body,PanelTone::bad);
+        ++drawn;y+=line_height;
+    }
     if(hybrid_fallback && drawn<count){c.text(margin,y,"Warning: DLSS vectors missing (optical flow fallback)",body,PanelTone::warn);++drawn;y+=line_height;}
     if(drawn<count){c.text(margin,y,reconstruction,body,luke_legacy_aer_warning?PanelTone::warn:PanelTone::good);++drawn;y+=line_height;}
     for(const auto& text:aer_rows)if(drawn<count) {
