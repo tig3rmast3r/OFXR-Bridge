@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1334.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1335.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -360,6 +360,11 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     set(XRFG_STILL_MASK_DILATE_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_dilate_shader.hpp")
     set(XRFG_STILL_MASK_COARSE_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_coarse_shader.hpp")
     set(XRFG_STILL_MASK_GLOBAL_HEADER "${XRFG_GENERATED_SHADER_DIR}/still_mask_global_shader.hpp")
+    set(XRFG_CURSOR_FIX_DETECT_HEADER "${XRFG_GENERATED_SHADER_DIR}/cursor_fix_detect_shader.hpp")
+    set(XRFG_CURSOR_FIX_BLOBS_HEADER "${XRFG_GENERATED_SHADER_DIR}/cursor_fix_blobs_shader.hpp")
+    set(XRFG_CURSOR_FIX_MATCH_HEADER "${XRFG_GENERATED_SHADER_DIR}/cursor_fix_match_shader.hpp")
+    set(XRFG_CURSOR_FIX_APPLY_VS_HEADER "${XRFG_GENERATED_SHADER_DIR}/cursor_fix_apply_vs_shader.hpp")
+    set(XRFG_CURSOR_FIX_APPLY_PS_HEADER "${XRFG_GENERATED_SHADER_DIR}/cursor_fix_apply_ps_shader.hpp")
     set(XRFG_EYE_ORDER_CLEAR_HEADER "${XRFG_GENERATED_SHADER_DIR}/eye_order_clear_shader.hpp")
     set(XRFG_EYE_ORDER_MEASURE_HEADER "${XRFG_GENERATED_SHADER_DIR}/eye_order_measure_shader.hpp")
     set(XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER "${XRFG_GENERATED_SHADER_DIR}/hybrid_nvidia_synthesize_midpoint_pixel_shader.hpp")
@@ -418,6 +423,11 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             "${XRFG_STILL_MASK_BUILD_HEADER}"
             "${XRFG_STILL_MASK_DILATE_HEADER}"
             "${XRFG_STILL_MASK_COARSE_HEADER}"
+            "${XRFG_CURSOR_FIX_DETECT_HEADER}"
+            "${XRFG_CURSOR_FIX_BLOBS_HEADER}"
+            "${XRFG_CURSOR_FIX_MATCH_HEADER}"
+            "${XRFG_CURSOR_FIX_APPLY_VS_HEADER}"
+            "${XRFG_CURSOR_FIX_APPLY_PS_HEADER}"
             "${XRFG_STILL_MASK_GLOBAL_HEADER}"
             "${XRFG_EYE_ORDER_CLEAR_HEADER}"
             "${XRFG_EYE_ORDER_MEASURE_HEADER}"
@@ -532,6 +542,26 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             /D XRFG_STILL_MASK=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_STILL_MASK_GLOBAL_HEADER}" /Vn g_xrfg_still_mask_global_shader
             "${XRFG_SYNTHESIS_SHADER}"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E CursorDetectCS
+            /D XRFG_CURSOR_COMPUTE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_CURSOR_FIX_DETECT_HEADER}" /Vn g_xrfg_cursor_fix_detect_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E CursorBlobsCS
+            /D XRFG_CURSOR_COMPUTE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_CURSOR_FIX_BLOBS_HEADER}" /Vn g_xrfg_cursor_fix_blobs_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E CursorMatchCS
+            /D XRFG_CURSOR_COMPUTE=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_CURSOR_FIX_MATCH_HEADER}" /Vn g_xrfg_cursor_fix_match_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T vs_5_1 /E CursorApplyVS
+            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_CURSOR_FIX_APPLY_VS_HEADER}" /Vn g_xrfg_cursor_fix_apply_vs_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
+        COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ps_5_1 /E CursorApplyPS
+            /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
+            /Fh "${XRFG_CURSOR_FIX_APPLY_PS_HEADER}" /Vn g_xrfg_cursor_fix_apply_ps_shader
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
         COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T cs_5_1 /E ClearEyeOrder
             /D XRFG_EYE_ORDER=1 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect
             /Fh "${XRFG_EYE_ORDER_CLEAR_HEADER}" /Vn g_xrfg_eye_order_clear_shader
@@ -698,6 +728,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d11/d3d11_depth_unpack.hlsl"
         DEPENDS
             "${XRFG_SYNTHESIS_SHADER}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/cursor_fix.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/fsr_cinema_projection.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/luke_depth_convert.hlsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/luke_compose_motion.hlsl"
@@ -742,6 +773,11 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         "${XRFG_STILL_MASK_DILATE_HEADER}"
         "${XRFG_STILL_MASK_COARSE_HEADER}"
         "${XRFG_STILL_MASK_GLOBAL_HEADER}"
+        "${XRFG_CURSOR_FIX_DETECT_HEADER}"
+        "${XRFG_CURSOR_FIX_BLOBS_HEADER}"
+        "${XRFG_CURSOR_FIX_MATCH_HEADER}"
+        "${XRFG_CURSOR_FIX_APPLY_VS_HEADER}"
+        "${XRFG_CURSOR_FIX_APPLY_PS_HEADER}"
         "${XRFG_EYE_ORDER_CLEAR_HEADER}"
         "${XRFG_EYE_ORDER_MEASURE_HEADER}"
         "${XRFG_HYBRID_NVIDIA_SYNTHESIZE_PIXEL_HEADER}"

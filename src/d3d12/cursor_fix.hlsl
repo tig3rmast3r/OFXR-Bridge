@@ -1,0 +1,1388 @@
+// Mouse cursor fix for baked-in VR cursors (e.g. MSFS 2024):
+// Uses HAM-border rejection and bi-directional min-neighborhood novelty so
+// sub-pixel DLSS/TAA/MV edge shimmer vanishes while a real baked-in VR cursor
+// stands out cleanly with known Frame-A vs Frame-B polarity. Keeps the top 32
+// strongest compact blobs out of up to 128 candidates, pairs Frame-A -> Frame-B
+// sprites (or slow overlapping shifts), erases ghosts with uncovered background,
+// and composites the cursor at lerp(posA, posB, Fraction).
+
+Texture2DArray<float4> PreviousFrame : register(t0);
+Texture2DArray<float4> CurrentFrame : register(t1);
+Texture2DArray<float2> GameMotionVectors : register(t2);
+Texture2D<uint> CoarseGrid : register(t3);
+ByteAddressBuffer Blobs : register(t4);
+
+struct CursorTrack {
+    uint valid;
+    uint mode;
+    uint blob_count;
+    uint diag_packed;
+    float2 posA_B;
+    float2 posA_camB;
+    float2 posB;
+    float2 posB_camB;
+    float2 half_extent;
+    float confidence;
+    float _pad0;
+};
+
+StructuredBuffer<CursorTrack> Tracks : register(t5);
+ByteAddressBuffer GameDepthRegion : register(t6);
+Texture2DArray<float2> InsetMotionVectors : register(t7);
+
+RWTexture2D<uint> CoarseGridOut : register(u0);
+RWByteAddressBuffer BlobsOut : register(u1);
+RWStructuredBuffer<CursorTrack> TracksOut : register(u2);
+
+SamplerState LinearClamp : register(s0);
+
+cbuffer CursorFixParameters : register(b0) {
+    uint Width;
+    uint Height;
+    uint Slice;
+    uint EyeSlot;
+    float4 TargetRect;
+    float4 SourceRect;
+    float4 TargetTangents;
+    float4 SourceTangents;
+    float4 TargetToSourceRotation;
+    float4 SyntheticToCurrentRotation;
+    float4 GameMotionRect;
+    float4 MotionOutputRect;
+    float2 GameMotionScale;
+    float2 GameMotionJitterDelta;
+    float2 MouseDelta;
+    float Fraction;
+    uint Flags;
+    float Sensitivity;
+    float MaxSizeFraction;
+    float Tolerance;
+    uint DebugFlags;
+    float2 PrevCursorPos;
+    float PrevCursorWeight;
+    uint Reserved0;
+};
+
+static const uint kGridSize = 256u;
+static const uint kMaxRawBlobs = 128u;
+static const uint kMaxMatchBlobs = 16u;
+static const uint kFlagSyntheticCamera = 1u;
+static const uint kFlagHasGameMotion = 2u;
+static const uint kFlagHasMouseDelta = 4u;
+static const uint kFlagHasFoveatedInset = 8u;
+static const uint kFlagFoveatedInsetOnly = 16u;
+
+float3 rotate_by_quaternion(float4 q, float3 v) {
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+float4 conjugate_quaternion(float4 q) {
+    return float4(-q.xyz, q.w);
+}
+
+struct MappedCoord {
+    float2 coordinate;
+    float valid;
+};
+
+MappedCoord map_target_to_source_q(
+    float2 target_coord,
+    float4 tgt_rect,
+    float4 src_rect,
+    float4 tgt_tan,
+    float4 src_tan,
+    float4 rot) {
+    MappedCoord o;
+    o.coordinate = target_coord;
+    o.valid = 0.0;
+    float2 uv = (target_coord - tgt_rect.xy + 0.5) / max(tgt_rect.zw, float2(1.0, 1.0));
+    float3 dir;
+    dir.x = lerp(tgt_tan.x, tgt_tan.y, uv.x);
+    dir.y = lerp(tgt_tan.z, tgt_tan.w, uv.y);
+    dir.z = -1.0;
+    float3 sdir = rotate_by_quaternion(rot, dir);
+    float span_x = src_tan.y - src_tan.x;
+    float span_y = src_tan.w - src_tan.z;
+    if (sdir.z < -1.0e-5 && abs(span_x) > 1.0e-5 && abs(span_y) > 1.0e-5) {
+        float2 st = sdir.xy / (-sdir.z);
+        float2 suv = float2((st.x - src_tan.x) / span_x, (st.y - src_tan.z) / span_y);
+        o.coordinate = src_rect.xy + suv * src_rect.zw - 0.5;
+        o.valid = (suv.x >= 0.0 && suv.x <= 1.0 && suv.y >= 0.0 && suv.y <= 1.0) ? 1.0 : 0.0;
+    }
+    return o;
+}
+
+MappedCoord map_source_to_target_q(
+    float2 source_coord,
+    float4 tgt_rect,
+    float4 src_rect,
+    float4 tgt_tan,
+    float4 src_tan,
+    float4 rot) {
+    return map_target_to_source_q(
+        source_coord, src_rect, tgt_rect, src_tan, tgt_tan, conjugate_quaternion(rot));
+}
+
+float2 current_to_output(float2 coord) {
+    float2 out_coord = coord;
+    if ((Flags & kFlagSyntheticCamera) != 0u) {
+        MappedCoord m = map_source_to_target_q(
+            coord, TargetRect, TargetRect, TargetTangents, TargetTangents, SyntheticToCurrentRotation);
+        out_coord = m.coordinate;
+    }
+    return out_coord;
+}
+
+float2 output_to_current(float2 coord) {
+    float2 out_coord = coord;
+    if ((Flags & kFlagSyntheticCamera) != 0u) {
+        MappedCoord m = map_target_to_source_q(
+            coord, TargetRect, TargetRect, TargetTangents, TargetTangents, SyntheticToCurrentRotation);
+        out_coord = clamp(m.coordinate, TargetRect.xy, TargetRect.xy + TargetRect.zw - 1.0);
+    }
+    return out_coord;
+}
+
+float4 sample_current(float2 coord) {
+    float2 inv = 1.0 / max(float2(float(Width), float(Height)), float2(1.0, 1.0));
+    float2 c = clamp(coord, TargetRect.xy, TargetRect.xy + TargetRect.zw - 1.0);
+    return CurrentFrame.SampleLevel(LinearClamp, float3((c + 0.5) * inv, float(Slice)), 0.0);
+}
+
+float4 sample_previous(float2 coord) {
+    float2 inv = 1.0 / max(float2(float(Width), float(Height)), float2(1.0, 1.0));
+    float2 c = clamp(coord, SourceRect.xy, SourceRect.xy + SourceRect.zw - 1.0);
+    return PreviousFrame.SampleLevel(LinearClamp, float3((c + 0.5) * inv, float(Slice)), 0.0);
+}
+
+bool is_pure_black(float3 rgb) {
+    return max(rgb.r, max(rgb.g, rgb.b)) < 0.004;
+}
+
+bool near_ham_border(float2 p, float2 a_coord, float pad_px) {
+    bool black = false;
+    static const float2 kDirs[4] = {
+        float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
+    };
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        float2 o = kDirs[k] * pad_px;
+        if (is_pure_black(sample_current(p + o).rgb) || is_pure_black(sample_previous(a_coord + o).rgb)) {
+            black = true;
+        }
+    }
+    return black;
+}
+
+bool pixel_in_rect(float2 pixel, float4 rect, out float2 uv) {
+    uv = (pixel - rect.xy + 0.5) / max(rect.zw, float2(1.0, 1.0));
+    return rect.z > 0.0 && rect.w > 0.0 && uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0;
+}
+
+float2 inset_motion_for_uv(float2 iuv) {
+    float4 mr = asfloat(GameDepthRegion.Load4(32u));
+    float2 coordinate = mr.xy + iuv * mr.zw - 0.5;
+    float2 maximum = mr.xy + mr.zw - 1.0;
+    float2 bounded = clamp(coordinate, mr.xy, maximum);
+    int2 tl = int2(floor(bounded));
+    int2 br = min(tl + int2(1, 1), int2(maximum));
+    float2 frac_v = bounded - float2(tl);
+    int2 nearest = int2(frac_v.x < 0.5 ? tl.x : br.x, frac_v.y < 0.5 ? tl.y : br.y);
+    float2 raw = InsetMotionVectors.Load(int4(nearest, 0, 0));
+    if (!all(isfinite(raw))) raw = float2(0.0, 0.0);
+    float4 so = asfloat(GameDepthRegion.Load4(64u));
+    float2 ed = asfloat(GameDepthRegion.Load4(80u)).xy;
+    float2 result = raw * so.xy + so.zw + iuv * ed;
+    float mag = length(result);
+    return mag > 2048.0 ? result * (2048.0 / mag) : result;
+}
+
+float2 game_motion_for_pixel(float2 pixel, out bool mv_present) {
+    float2 out_mv = float2(0.0, 0.0);
+    mv_present = false;
+    if ((Flags & kFlagHasFoveatedInset) != 0u) {
+        float4 inset_rect = asfloat(GameDepthRegion.Load4(16u));
+        float2 iuv;
+        if (pixel_in_rect(pixel, inset_rect, iuv)) {
+            out_mv = inset_motion_for_uv(iuv);
+            mv_present = true;
+        }
+    }
+    if (!mv_present && (Flags & kFlagHasGameMotion) != 0u && (Flags & kFlagFoveatedInsetOnly) == 0u) {
+        float2 uv = (pixel - MotionOutputRect.xy + 0.5) / max(MotionOutputRect.zw, float2(1.0, 1.0));
+        float2 coord = GameMotionRect.xy + uv * GameMotionRect.zw - 0.5;
+        float2 lo = GameMotionRect.xy;
+        float2 hi = GameMotionRect.xy + GameMotionRect.zw - 1.0;
+        float2 bounded = clamp(coord, lo, hi);
+        int2 tl = int2(floor(bounded));
+        int2 br = min(tl + int2(1, 1), int2(hi));
+        float2 frac_v = bounded - float2(tl);
+        int2 nearest = int2(frac_v.x < 0.5 ? tl.x : br.x, frac_v.y < 0.5 ? tl.y : br.y);
+        float2 raw = GameMotionVectors.Load(int4(nearest, 0, 0));
+        if (!all(isfinite(raw))) raw = float2(0.0, 0.0);
+        float2 res = raw * GameMotionScale + GameMotionJitterDelta;
+        float mag = length(res);
+        out_mv = mag > 2048.0 ? res * (2048.0 / mag) : res;
+        mv_present = true;
+    }
+    return out_mv;
+}
+
+float local_mv_pitch(float2 pixel) {
+    float pitch = 1.0;
+    bool in_inset = false;
+    if ((Flags & kFlagHasFoveatedInset) != 0u) {
+        float4 inset_rect = asfloat(GameDepthRegion.Load4(16u));
+        float2 iuv;
+        if (pixel_in_rect(pixel, inset_rect, iuv)) {
+            float4 mr = asfloat(GameDepthRegion.Load4(32u));
+            float2 ip = inset_rect.zw / max(mr.zw, float2(1.0, 1.0));
+            pitch = max(ip.x, ip.y);
+            in_inset = true;
+        }
+    }
+    if (!in_inset && (Flags & kFlagHasGameMotion) != 0u && (Flags & kFlagFoveatedInsetOnly) == 0u) {
+        float2 pp = MotionOutputRect.zw / max(GameMotionRect.zw, float2(1.0, 1.0));
+        pitch = max(pp.x, pp.y);
+    }
+    return clamp(pitch, 1.0, 24.0);
+}
+
+float temporal_bonus(float2 posA, float eye_dim) {
+    float bonus = 0.0;
+    if (PrevCursorWeight > 0.0) {
+        float d = length(posA - PrevCursorPos) / max(eye_dim, 1.0);
+        bonus = PrevCursorWeight * 0.40 * (1.0 - smoothstep(0.08, 0.28, d));
+    }
+    return bonus;
+}
+
+MappedCoord prev_image_for_current(float2 p) {
+    MappedCoord o;
+    bool mv_present = false;
+    float2 mv = game_motion_for_pixel(p, mv_present);
+    if (mv_present) {
+        float2 a = p + mv;
+        float2 lo = SourceRect.xy - 0.5;
+        float2 hi = SourceRect.xy + SourceRect.zw - 0.5;
+        o.coordinate = a;
+        o.valid = (a.x >= lo.x && a.y >= lo.y && a.x <= hi.x && a.y <= hi.y) ? 1.0 : 0.0;
+    } else {
+        o = map_target_to_source_q(
+            p, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+    }
+    return o;
+}
+
+float3 perceptual_rgb(float3 rgb) {
+    return sqrt(max(rgb, float3(0.0, 0.0, 0.0)));
+}
+
+float perceptual_diff(float3 a, float3 b) {
+    float3 d = abs(perceptual_rgb(a) - perceptual_rgb(b));
+    return max(d.r, max(d.g, d.b));
+}
+
+float sample_disagreement(float2 p, out float4 colA, out float4 colB, out bool ok) {
+    colB = sample_current(p);
+    MappedCoord a = prev_image_for_current(p);
+    ok = a.valid >= 0.5;
+    colA = ok ? sample_previous(a.coordinate) : colB;
+    return ok ? perceptual_diff(colA.rgb, colB.rgb) : 0.0;
+}
+
+// Jitter-immune novelty:
+// Measures how strongly B(p) is absent from A's +-r_jit neighborhood (novelB)
+// and how strongly A(a) is absent from B's +-r_jit neighborhood (novelA).
+// Sub-pixel TAA/DLSS/MV shimmer on cockpit text/edges yields ~0 in both, while
+// a baked-in cursor absent from the other frame stays high AND reports polarity!
+void sample_novelty(
+    float2 p,
+    float detect_thresh,
+    float r_jit,
+    float ham_pad,
+    out float novelA,
+    out float novelB) {
+    novelA = 0.0;
+    novelB = 0.0;
+    float4 colB = sample_current(p);
+    if (is_pure_black(colB.rgb)) return;
+    MappedCoord a = prev_image_for_current(p);
+    if (a.valid < 0.5) return;
+    float4 colA = sample_previous(a.coordinate);
+    if (is_pure_black(colA.rgb)) return;
+
+    float d0 = perceptual_diff(colA.rgb, colB.rgb);
+    if (d0 <= detect_thresh) return;
+    if (near_ham_border(p, a.coordinate, ham_pad)) return;
+
+    float minB_vs_A = d0;
+    float minA_vs_B = d0;
+    static const float2 kOffsets[8] = {
+        float2(0.5, 0.0), float2(-0.5, 0.0), float2(0.0, 0.5), float2(0.0, -0.5),
+        float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
+    };
+    [unroll] for (uint k = 0u; k < 8u; ++k) {
+        float2 o = kOffsets[k] * r_jit;
+        float4 na = sample_previous(a.coordinate + o);
+        float4 nb = sample_current(p + o);
+        minB_vs_A = min(minB_vs_A, perceptual_diff(colB.rgb, na.rgb));
+        minA_vs_B = min(minA_vs_B, perceptual_diff(colA.rgb, nb.rgb));
+    }
+    // Also check diagonals at full r_jit only if still above threshold.
+    if (max(minB_vs_A, minA_vs_B) > detect_thresh) {
+        static const float2 kDiag[4] = {
+            float2(0.75, 0.75), float2(-0.75, 0.75), float2(0.75, -0.75), float2(-0.75, -0.75)
+        };
+        [unroll] for (uint d = 0u; d < 4u; ++d) {
+            float2 o = kDiag[d] * r_jit;
+            float4 na = sample_previous(a.coordinate + o);
+            float4 nb = sample_current(p + o);
+            minB_vs_A = min(minB_vs_A, perceptual_diff(colB.rgb, na.rgb));
+            minA_vs_B = min(minA_vs_B, perceptual_diff(colA.rgb, nb.rgb));
+        }
+    }
+    novelA = minA_vs_B;
+    novelB = minB_vs_A;
+}
+
+// Pack cell:
+// bits 0..4: hits (0..16)
+// bits 5..12: avg_d (0..255)
+// bits 13..16: sub_cx (0..15)
+// bits 17..20: sub_cy (0..15)
+// bits 21..28: peak_d (0..255)
+// bits 29..30: polarity (1 = novel in A, 2 = novel in B, 3 = mixed/overlap)
+uint pack_cell(uint hits, float avg_d, float peak_d, float2 sub_c, uint polarity) {
+    uint h = min(hits, 16u);
+    uint ad = min(uint(saturate(avg_d) * 255.0 + 0.5), 255u);
+    uint pd = min(uint(saturate(peak_d) * 255.0 + 0.5), 255u);
+    uint cx = min(uint(saturate(sub_c.x) * 15.0 + 0.5), 15u);
+    uint cy = min(uint(saturate(sub_c.y) * 15.0 + 0.5), 15u);
+    return (h & 31u) | ((ad & 255u) << 5u) | ((cx & 15u) << 13u) | ((cy & 15u) << 17u) |
+        ((pd & 255u) << 21u) | ((polarity & 3u) << 29u);
+}
+
+void unpack_cell(uint word, out uint hits, out float avg_d, out float peak_d, out float2 sub_c, out uint polarity) {
+    hits = word & 31u;
+    avg_d = float((word >> 5u) & 255u) / 255.0;
+    sub_c = float2(float((word >> 13u) & 15u) / 15.0, float((word >> 17u) & 15u) / 15.0);
+    peak_d = float((word >> 21u) & 255u) / 255.0;
+    polarity = (word >> 29u) & 3u;
+}
+
+uint pack_diag(uint reject_reason, float err, float iou, float dir_cos) {
+    uint r = reject_reason & 255u;
+    uint eq = min(uint(saturate(err) * 255.0 + 0.5), 255u);
+    uint iq = min(uint(saturate(iou) * 255.0 + 0.5), 255u);
+    uint cq = min(uint(saturate((dir_cos + 1.0) * 0.5) * 255.0 + 0.5), 255u);
+    return r | (eq << 8u) | (iq << 16u) | (cq << 24u);
+}
+
+// Stage 0: Build 256x256 jitter-immune & HAM-filtered novelty grid per eye.
+[numthreads(8, 8, 1)]
+void CursorDetectCS(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u && id.y == 0u) {
+        BlobsOut.Store(0u, 0u);
+        CursorTrack empty_track = (CursorTrack)0;
+        empty_track.diag_packed = pack_diag(1u, 1.0, 0.0, 0.0);
+        TracksOut[EyeSlot] = empty_track;
+    }
+    if (id.x >= kGridSize || id.y >= kGridSize) return;
+
+    // Skip outermost ~3% eye border where lens masks / HAM curves live.
+    if (id.x < 8u || id.x >= kGridSize - 8u || id.y < 8u || id.y >= kGridSize - 8u) {
+        CoarseGridOut[id.xy] = 0u;
+        return;
+    }
+
+    float2 cell_size = TargetRect.zw / float(kGridSize);
+    float2 cell_origin = TargetRect.xy + float2(id.xy) * cell_size;
+    float2 cell_center = cell_origin + 0.5 * cell_size;
+    float eye_dim = max(TargetRect.z, TargetRect.w);
+    float res_scale = max(eye_dim / 2000.0, 0.5);
+    float detect_thresh = lerp(0.24, 0.06, saturate(Sensitivity));
+    float mv_pitch = local_mv_pitch(cell_center);
+    // Cap r_jit so peripheral MV shimmer vanishes without swallowing slow 12-25px cursor moves.
+    float r_jit = clamp(max(2.0 * res_scale, mv_pitch * 1.1), 2.0 * res_scale, 3.5 * res_scale);
+    float ham_pad = 14.0 * res_scale;
+
+    uint hits = 0u;
+    float sum_d = 0.0;
+    float sum_a = 0.0;
+    float sum_b = 0.0;
+    float peak_d = 0.0;
+    float2 weighted_sub = float2(0.0, 0.0);
+
+    [unroll] for (uint sy = 0u; sy < 4u; ++sy) {
+        [unroll] for (uint sx = 0u; sx < 4u; ++sx) {
+            float2 sub = (float2(float(sx), float(sy)) + 0.5) * 0.25;
+            float2 p = cell_origin + sub * cell_size;
+            float nA, nB;
+            sample_novelty(p, detect_thresh, r_jit, ham_pad, nA, nB);
+            float d = max(nA, nB);
+            if (d > detect_thresh) {
+                ++hits;
+                sum_d += d;
+                sum_a += nA;
+                sum_b += nB;
+                peak_d = max(peak_d, d);
+                weighted_sub += sub * d;
+            }
+        }
+    }
+
+    float avg_d = hits > 0u ? (sum_d / float(hits)) : 0.0;
+    float2 sub_c = sum_d > 1.0e-5 ? (weighted_sub / sum_d) : float2(0.5, 0.5);
+    uint polarity = 0u;
+    if (hits > 0u) {
+        if (sum_a > sum_b * 1.25) polarity = 1u;
+        else if (sum_b > sum_a * 1.25) polarity = 2u;
+        else polarity = 3u;
+    }
+    CoarseGridOut[id.xy] = pack_cell(hits, avg_d, peak_d, sub_c, polarity);
+}
+
+// Stage 1: Find isolated compact novelty blobs (up to 128 candidates, ranked in Stage 2).
+[numthreads(8, 8, 1)]
+void CursorBlobsCS(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= kGridSize || id.y >= kGridSize) return;
+
+    uint center_word = CoarseGrid.Load(int3(id.xy, 0));
+    uint c_hits, c_pol;
+    float c_avg, c_peak;
+    float2 c_sub;
+    unpack_cell(center_word, c_hits, c_avg, c_peak, c_sub, c_pol);
+    float peak_thresh = lerp(0.28, 0.08, saturate(Sensitivity));
+    if (c_hits == 0u || c_peak < peak_thresh) return;
+
+    float2 cell_size = TargetRect.zw / float(kGridSize);
+    float own_score = float(c_hits) * c_avg + c_peak * 0.5;
+
+    // Polarity-aware local maximum over 5x5 grid neighborhood:
+    // A Frame-A peak (pol=1) does NOT suppress a nearby Frame-B peak (pol=2) and vice versa,
+    // so 25-85px cursor moves keep BOTH A and B blobs intact for Phase A sprite matching.
+    int2 ci = int2(id.xy);
+    [loop] for (int dy = -2; dy <= 2; ++dy) {
+        [loop] for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int2 n = ci + int2(dx, dy);
+            if (n.x < 0 || n.y < 0 || n.x >= int(kGridSize) || n.y >= int(kGridSize)) continue;
+            uint nw = CoarseGrid.Load(int3(n, 0));
+            uint nh, npol;
+            float na, np;
+            float2 ns;
+            unpack_cell(nw, nh, na, np, ns, npol);
+            if (nh == 0u) continue;
+            if ((c_pol == 1u && npol == 2u) || (c_pol == 2u && npol == 1u)) continue;
+            float nscore = float(nh) * na + np * 0.5;
+            if (nscore > own_score || (nscore == own_score && (dy < 0 || (dy == 0 && dx < 0)))) {
+                return;
+            }
+        }
+    }
+
+    // Aggregate 3x3 core centroid, total hits, and dominant polarity (same/mixed polarity only).
+    float core_score = 0.0;
+    float pol_a_score = 0.0;
+    float pol_b_score = 0.0;
+    uint core_hits = 0u;
+    float2 weighted_pos = float2(0.0, 0.0);
+    [loop] for (int cy_off = -1; cy_off <= 1; ++cy_off) {
+        [loop] for (int cx_off = -1; cx_off <= 1; ++cx_off) {
+            int2 n = ci + int2(cx_off, cy_off);
+            if (n.x < 0 || n.y < 0 || n.x >= int(kGridSize) || n.y >= int(kGridSize)) continue;
+            uint nw = CoarseGrid.Load(int3(n, 0));
+            uint nh, npol;
+            float na, np;
+            float2 ns;
+            unpack_cell(nw, nh, na, np, ns, npol);
+            if (nh > 0u) {
+                if ((c_pol == 1u && npol == 2u) || (c_pol == 2u && npol == 1u)) continue;
+                float w = float(nh) * na;
+                core_score += w;
+                core_hits += nh;
+                if (npol == 1u) pol_a_score += w;
+                else if (npol == 2u) pol_b_score += w;
+                else { pol_a_score += 0.5 * w; pol_b_score += 0.5 * w; }
+                float2 pos = TargetRect.xy + (float2(n) + ns) * cell_size;
+                weighted_pos += pos * w;
+            }
+        }
+    }
+    float core_score_min = lerp(0.28, 0.06, saturate(Sensitivity));
+    if (core_hits < 1u || core_score < core_score_min) return;
+
+    // Perimeter ring isolation check scaled to MaxSizeFraction (rejects large moving
+    // terrain / propeller / airplane patches in external view).
+    int ring_r = clamp(int(ceil(MaxSizeFraction * 0.55 * float(kGridSize))) + 2, 4, 15);
+    uint ring_max_active = uint(ring_r + 2);
+    uint ring_active = 0u;
+    uint ring_total = 0u;
+    [loop] for (int r = -ring_r; r <= ring_r; ++r) {
+        int2 ring_pts[4] = {
+            ci + int2(r, -ring_r),
+            ci + int2(r, ring_r),
+            ci + int2(-ring_r, r),
+            ci + int2(ring_r, r)
+        };
+        [unroll] for (uint k = 0u; k < 4u; ++k) {
+            if (k >= 2u && (r == -ring_r || r == ring_r)) continue;
+            int2 n = ring_pts[k];
+            if (n.x < 0 || n.y < 0 || n.x >= int(kGridSize) || n.y >= int(kGridSize)) continue;
+            ++ring_total;
+            uint nw = CoarseGrid.Load(int3(n, 0));
+            uint nh = nw & 31u;
+            if (nh >= 2u) ++ring_active;
+        }
+    }
+    if (ring_total > 0u && ring_active > ring_max_active) return;
+
+    uint blob_pol = 3u;
+    if (pol_a_score > pol_b_score * 1.2) blob_pol = 1u;
+    else if (pol_b_score > pol_a_score * 1.2) blob_pol = 2u;
+
+    float2 blob_center = weighted_pos / max(core_score, 1.0e-5);
+    uint meta = (min(core_hits, 255u)) | ((blob_pol & 3u) << 8u);
+    uint slot_idx = 0u;
+    BlobsOut.InterlockedAdd(0u, 1u, slot_idx);
+    if (slot_idx < kMaxRawBlobs) {
+        uint byte_off = 16u + slot_idx * 16u;
+        BlobsOut.Store4(byte_off, uint4(asuint(blob_center.x), asuint(blob_center.y), asuint(core_score), meta));
+    }
+}
+
+#ifdef XRFG_CURSOR_COMPUTE
+groupshared float2 gs_raw_pos[kMaxRawBlobs];
+groupshared float gs_raw_score[kMaxRawBlobs];
+groupshared uint gs_raw_pol[kMaxRawBlobs];
+groupshared uint gs_raw_count;
+
+groupshared float2 gs_pos[kMaxMatchBlobs];
+groupshared float2 gs_half[kMaxMatchBlobs];
+groupshared float gs_score[kMaxMatchBlobs];
+groupshared float gs_mass[kMaxMatchBlobs];
+groupshared uint gs_pol[kMaxMatchBlobs];
+groupshared uint gs_blob_count;
+
+groupshared float gs_best_score[64];
+groupshared uint gs_best_i[64];
+groupshared uint gs_best_j[64];
+groupshared float2 gs_best_cA[64];
+groupshared float2 gs_best_cB[64];
+groupshared float gs_best_err[64];
+groupshared float gs_diag_err[64];
+groupshared float gs_diag_iou[64];
+groupshared float gs_diag_cos[64];
+groupshared uint gs_diag_rej[64];
+groupshared uint gs_dip_ok[8];
+groupshared float gs_dip_cos[8];
+groupshared float2 gs_dip_dir[8];
+
+void evaluate_sprite_pair(
+    float2 cA,
+    float2 cB,
+    float2 half_r,
+    float res_scale,
+    float max_half_px,
+    float fg_thresh,
+    float max_sprite_err,
+    out float avg_sprite_err,
+    out float avg_swap_err,
+    out float mask_iou,
+    out float sprite_cov,
+    out float fg_sum,
+    out uint fg_count) {
+    avg_sprite_err = 1.0;
+    avg_swap_err = 0.0;
+    mask_iou = 0.0;
+    sprite_cov = 0.0;
+    fg_sum = 0.0;
+    fg_count = 0u;
+
+    float min_span = 10.0 * res_scale;
+    float2 span = clamp(half_r + float2(6.0, 6.0) * res_scale, float2(min_span, min_span), float2(max_half_px, max_half_px));
+    float sprite_err_sum = 0.0;
+    float swap_err_sum = 0.0;
+    float inter_sum = 0.0;
+    float union_sum = 0.0;
+    float cov_sum = 0.0;
+
+    [loop] for (int sy = -5; sy <= 5; ++sy) {
+        [loop] for (int sx = -5; sx <= 5; ++sx) {
+            float2 u = float2(float(sx), float(sy)) * 0.2 * span;
+            float4 aA, bA, aB, bB;
+            bool okA, okB;
+            float mA = sample_disagreement(cA + u, aA, bA, okA);
+            float mB = sample_disagreement(cB + u, aB, bB, okB);
+            if (!okA || !okB) continue;
+            float w = max(mA, mB);
+            if (w > fg_thresh) {
+                float se = perceptual_diff(aA.rgb, bB.rgb);
+                fg_sum += w;
+                ++fg_count;
+                sprite_err_sum += w * se;
+                swap_err_sum += w * perceptual_diff(bA.rgb, aB.rgb);
+                inter_sum += min(mA, mB);
+                union_sum += w;
+                if (se < max_sprite_err) cov_sum += w;
+            }
+        }
+    }
+    if (fg_sum > 1.0e-4) {
+        avg_sprite_err = sprite_err_sum / fg_sum;
+        avg_swap_err = swap_err_sum / fg_sum;
+        mask_iou = inter_sum / max(union_sum, 1.0e-4);
+        sprite_cov = cov_sum / fg_sum;
+    }
+}
+
+// Stage 2: Select top-32 strongest blobs (never dropping central cursor to edge noise),
+// refine centroids, pair Frame-A -> Frame-B sprites (or slow overlap), and publish CursorTrack.
+[numthreads(64, 1, 1)]
+void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    if (tid == 0u) {
+        gs_raw_count = min(Blobs.Load(0u), kMaxRawBlobs);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint raw_count = gs_raw_count;
+    if (raw_count == 0u) return;
+
+    // Load up to 128 raw blobs in parallel (2 per thread).
+    float2 eye_center = TargetRect.xy + TargetRect.zw * 0.5;
+    float eye_dim = max(TargetRect.z, TargetRect.w);
+    [unroll] for (uint load_i = 0u; load_i < 2u; ++load_i) {
+        uint idx = tid + load_i * 64u;
+        if (idx < raw_count) {
+            uint4 raw = Blobs.Load4(16u + idx * 16u);
+            float2 p = float2(asfloat(raw.x), asfloat(raw.y));
+            float sc = asfloat(raw.z);
+            // Gently prefer blobs inside central FOV and near previous cursor track.
+            float center_d = length((p - eye_center) / max(TargetRect.zw * 0.5, float2(1.0, 1.0)));
+            float center_w = lerp(1.30, 0.65, saturate(center_d));
+            float temp_w = 1.0 + temporal_bonus(p, eye_dim) * 1.5;
+            gs_raw_pos[idx] = p;
+            gs_raw_score[idx] = sc * center_w * temp_w;
+            gs_raw_pol[idx] = (raw.w >> 8u) & 3u;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Thread 0 selects up to 32 highest-scoring blobs in descending score order
+    // (preserving both A and B polarities so Phase A and Phase B top-8 always see the strongest).
+    if (tid == 0u) {
+        uint sel = 0u;
+        uint limit = min(raw_count, kMaxMatchBlobs);
+        for (uint pick = 0u; pick < limit; ++pick) {
+            uint want_pol = (pick & 1u) == 0u ? 1u : 2u;
+            int best_idx = -1;
+            float best_val = -1.0;
+            for (uint ri = 0u; ri < raw_count; ++ri) {
+                if (gs_raw_score[ri] <= 0.0) continue;
+                bool pol_match = (gs_raw_pol[ri] == want_pol || gs_raw_pol[ri] == 3u);
+                float v = gs_raw_score[ri] * (pol_match ? 1.35 : 0.75);
+                if (v > best_val) {
+                    best_val = v;
+                    best_idx = int(ri);
+                }
+            }
+            if (best_idx < 0) break;
+            gs_pos[sel] = gs_raw_pos[uint(best_idx)];
+            gs_score[sel] = gs_raw_score[uint(best_idx)];
+            gs_pol[sel] = gs_raw_pol[uint(best_idx)];
+            gs_raw_score[uint(best_idx)] = -1.0;
+            ++sel;
+        }
+        gs_blob_count = sel;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint count = gs_blob_count;
+    if (count == 0u) return;
+
+    float2 cell_size = TargetRect.zw / float(kGridSize);
+    float res_scale = max(eye_dim / 2000.0, 0.5);
+    float max_half_px = clamp(eye_dim * MaxSizeFraction * 0.5, 6.0 * res_scale, eye_dim * 0.12);
+    float fg_thresh = lerp(0.16, 0.05, saturate(Sensitivity));
+    float tol = saturate(Tolerance);
+    float max_sprite_err = lerp(0.12, 0.34, tol);
+    float min_iou = lerp(0.50, 0.15, tol);
+
+    // Refine each selected blob's exact pixel centroid using its OWN polarity so nearby
+    // Frame-A and Frame-B cursor peaks (25-85px apart) never collapse onto each other, and
+    // verify an outer perimeter ring at 1.15 * max_half_px to reject large external-view
+    // terrain / propeller / airplane patches.
+    if (tid < count) {
+        float2 p0 = gs_pos[tid];
+        uint my_pol = gs_pol[tid];
+        float r_scan = clamp(max(cell_size.x, cell_size.y) * 1.5, 14.0 * res_scale, max_half_px);
+        float r_jit_ref = 1.8 * res_scale;
+        float ham_pad_ref = 14.0 * res_scale;
+        float2 wsum = float2(0.0, 0.0);
+        float mass = 0.0;
+        float2 pmin = p0;
+        float2 pmax = p0;
+        bool any = false;
+        [loop] for (int sy = -5; sy <= 5; ++sy) {
+            [loop] for (int sx = -5; sx <= 5; ++sx) {
+                float2 p = p0 + float2(float(sx), float(sy)) * (r_scan / 5.0);
+                float nA, nB;
+                sample_novelty(p, fg_thresh, r_jit_ref, ham_pad_ref, nA, nB);
+                float d = (my_pol == 1u) ? nA : ((my_pol == 2u) ? nB : max(nA, nB));
+                if (d > fg_thresh) {
+                    wsum += p * d;
+                    mass += d;
+                    if (!any) {
+                        pmin = p;
+                        pmax = p;
+                        any = true;
+                    } else {
+                        pmin = min(pmin, p);
+                        pmax = max(pmax, p);
+                    }
+                }
+            }
+        }
+        float2 refined_c = mass > 1.0e-4 ? (wsum / mass) : p0;
+        gs_pos[tid] = refined_c;
+
+        // Check 16 perimeter taps at 1.15 * max_half_px around refined_c: a compact cursor
+        // has a clean outer boundary, whereas moving ground/airplane patches stay active.
+        float perim_r = max_half_px * 1.15;
+        uint perim_hits = 0u;
+        [loop] for (uint pk = 0u; pk < 16u; ++pk) {
+            float ang = float(pk) * (6.2831853 / 16.0);
+            float2 pp = refined_c + float2(cos(ang), sin(ang)) * perim_r;
+            float pnA, pnB;
+            sample_novelty(pp, fg_thresh, r_jit_ref, ham_pad_ref, pnA, pnB);
+            if (max(pnA, pnB) > fg_thresh) ++perim_hits;
+        }
+
+        float min_he = 5.0 * res_scale;
+        float2 raw_he = any ? (pmax - pmin) * 0.5 : float2(10.0 * res_scale, 10.0 * res_scale);
+        float aspect = max(raw_he.x, raw_he.y) / max(min(raw_he.x, raw_he.y), 4.0 * res_scale);
+        bool size_ok = raw_he.x <= max_half_px * 1.05 && raw_he.y <= max_half_px * 1.05 &&
+            aspect <= 2.4 && perim_hits <= 4u;
+        float2 he = max(raw_he, float2(min_he, min_he));
+        gs_half[tid] = clamp(he, float2(min_he, min_he), float2(max_half_px, max_half_px));
+        gs_mass[tid] = size_ok ? mass : 0.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Phase A: Separated moving sprite pair search across polarity-compatible ordered pairs (i=A, j=B).
+    float best_s = -1.0;
+    uint best_i = 0u;
+    uint best_j = 0u;
+    float2 best_ca = float2(0.0, 0.0);
+    float2 best_cb = float2(0.0, 0.0);
+    float diag_err = 1.0;
+    float diag_iou = 0.0;
+    float diag_cos = 0.0;
+    uint diag_rej = count >= 2u ? 3u : 2u;
+
+    bool has_mouse = (Flags & kFlagHasMouseDelta) != 0u && length(MouseDelta) >= 1.0;
+    float2 mdir = has_mouse ? normalize(MouseDelta) : float2(1.0, 0.0);
+    float min_dir_cos = lerp(0.70, 0.00, tol);
+
+    if (count >= 2u) {
+        uint total_pairs = count * (count - 1u);
+        for (uint p = tid; p < total_pairs; p += 64u) {
+            uint i = p / (count - 1u);
+            uint j = p % (count - 1u);
+            if (j >= i) ++j;
+            if (gs_mass[i] < 0.12 || gs_mass[j] < 0.12) continue;
+
+            // Enforce Frame-A -> Frame-B novelty polarity (reject A->A, B->B, B->A).
+            if (gs_pol[i] == 2u || gs_pol[j] == 1u) continue;
+
+            float2 cA = gs_pos[i];
+            float2 cB = gs_pos[j];
+            float dist = length(cB - cA);
+            if (dist < max(5.0 * res_scale, 0.4 * min(cell_size.x, cell_size.y)) || dist > 0.38 * eye_dim) continue;
+
+            // Remove head rotation before checking mouse direction.
+            MappedCoord a_img = prev_image_for_current(cA);
+            float2 pure_disp = a_img.valid >= 0.5 ? (cB - a_img.coordinate) : (cB - cA);
+            float pure_len = length(pure_disp);
+            float dir_cos = 0.5;
+            if (has_mouse && pure_len >= 2.0) {
+                dir_cos = dot(pure_disp / pure_len, mdir);
+            }
+
+            float avg_err, swap_err, iou, sprite_cov, fg_sum;
+            uint fg_cnt;
+            float2 he = max(gs_half[i], gs_half[j]);
+            evaluate_sprite_pair(cA, cB, he, res_scale, max_half_px, fg_thresh, max_sprite_err,
+                avg_err, swap_err, iou, sprite_cov, fg_sum, fg_cnt);
+
+            if (fg_cnt < 2u || fg_sum < 0.20) {
+                if (diag_rej < 4u) diag_rej = 4u;
+                continue;
+            }
+            // When crossing a contrast boundary (e.g. dark airplane wing <-> bright sky in
+            // external view), mask_iou drops even though the cursor pixels match identically
+            // (low avg_err and high sprite_cov). Credit sprite_cov when direction & error agree.
+            float eff_iou = (avg_err < max_sprite_err * 0.80 && (!has_mouse || dir_cos >= min_dir_cos))
+                ? max(iou, sprite_cov * 0.75)
+                : iou;
+            if (avg_err < diag_err) {
+                diag_err = avg_err;
+                diag_iou = eff_iou;
+                diag_cos = dir_cos;
+            }
+
+            bool bg_proves_forward = swap_err > avg_err + 0.04;
+            if (has_mouse && !bg_proves_forward && dir_cos < max(min_dir_cos, 0.15)) {
+                if (diag_rej < 3u) diag_rej = 3u;
+                continue;
+            }
+            if (has_mouse && bg_proves_forward && dir_cos < min_dir_cos) {
+                if (diag_rej < 3u) diag_rej = 3u;
+                continue;
+            }
+            if (avg_err > max_sprite_err || eff_iou < min_iou) {
+                if (diag_rej < 5u) diag_rej = 5u;
+                continue;
+            }
+            // Over a uniform sky or uniform cockpit floor, uncovered backgrounds at A and B
+            // match each other (swap_err ~= 0.01 < avg_err ~= 0.08). Only reject via swap_err
+            // when avg_err is genuinely poor (indicating a reversed pair on a textured background).
+            if (avg_err > 0.22 && swap_err + 0.08 < avg_err) {
+                if (diag_rej < 5u) diag_rej = 5u;
+                continue;
+            }
+
+            // Bonus for clean polarity (A=1, B=2), temporal continuity, and moderate distance.
+            float pol_bonus = (gs_pol[i] == 1u && gs_pol[j] == 2u) ? 0.35 : 0.0;
+            float temp_bonus = temporal_bonus(cA, eye_dim);
+            float dist_pen = saturate((dist / eye_dim - 0.18) * 1.8) * 0.45;
+            float score = (1.0 - avg_err * 2.5) + eff_iou * 1.2 + dir_cos * 0.55 + pol_bonus + temp_bonus - dist_pen +
+                min(fg_sum * 0.04, 0.3) + min(max(swap_err - avg_err, 0.0), 0.20);
+            if (score > best_s) {
+                best_s = score;
+                best_i = i;
+                best_j = j;
+                best_ca = cA;
+                best_cb = cB;
+                diag_err = avg_err;
+                diag_iou = eff_iou;
+                diag_cos = dir_cos;
+                diag_rej = 0u;
+            }
+        }
+    }
+
+    gs_best_score[tid] = best_s;
+    gs_best_i[tid] = best_i;
+    gs_best_j[tid] = best_j;
+    gs_best_cA[tid] = best_ca;
+    gs_best_cB[tid] = best_cb;
+    gs_diag_err[tid] = diag_err;
+    gs_diag_iou[tid] = diag_iou;
+    gs_diag_cos[tid] = diag_cos;
+    gs_diag_rej[tid] = diag_rej;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            bool better = gs_best_score[tid + stride] > gs_best_score[tid];
+            if (!better && gs_best_score[tid] < 0.0 && gs_best_score[tid + stride] < 0.0) {
+                if (gs_diag_err[tid + stride] < gs_diag_err[tid]) {
+                    gs_diag_err[tid] = gs_diag_err[tid + stride];
+                    gs_diag_iou[tid] = gs_diag_iou[tid + stride];
+                    gs_diag_cos[tid] = gs_diag_cos[tid + stride];
+                }
+                gs_diag_rej[tid] = max(gs_diag_rej[tid], gs_diag_rej[tid + stride]);
+            }
+            if (better) {
+                gs_best_score[tid] = gs_best_score[tid + stride];
+                gs_best_i[tid] = gs_best_i[tid + stride];
+                gs_best_j[tid] = gs_best_j[tid + stride];
+                gs_best_cA[tid] = gs_best_cA[tid + stride];
+                gs_best_cB[tid] = gs_best_cB[tid + stride];
+                gs_diag_err[tid] = gs_diag_err[tid + stride];
+                gs_diag_iou[tid] = gs_diag_iou[tid + stride];
+                gs_diag_cos[tid] = gs_diag_cos[tid + stride];
+                gs_diag_rej[tid] = gs_diag_rej[tid + stride];
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float accept_floor = lerp(1.05, 0.50, tol);
+    bool found = gs_best_score[0] > accept_floor;
+    uint track_mode = found ? 1u : 0u;
+
+    // Phase B: Multi-blob overlapping slow-move detector with dipole & polarity verification.
+    // Tests up to 8 top compact blobs, uses a tight dipole jitter radius so slow 10-30px
+    // shifts outside the foveated inset (upper sky / lower cockpit interior) still register,
+    // and verifies polarity-specific shift cancellation.
+    if (!found && has_mouse) {
+        uint cand_n = min(count, 8u);
+        float dip_detect = lerp(0.18, 0.06, saturate(Sensitivity));
+        float ham_pad_b = 14.0 * res_scale;
+        float r_jit_dip = 1.5 * res_scale;
+        float min_dip_bal = lerp(0.18, 0.06, tol);
+        float min_dip_cos = lerp(0.45, 0.00, tol);
+
+        // Compute novelty dipole (c_novA -> c_novB) for top 8 blobs in parallel.
+        if (tid < 8u) {
+            gs_dip_ok[tid] = 0u;
+            gs_dip_cos[tid] = 0.0;
+            gs_dip_dir[tid] = mdir;
+            if (tid < cand_n && gs_mass[tid] >= 0.10) {
+                float2 bpos0 = gs_pos[tid];
+                float2 bhalf0 = gs_half[tid];
+                float2 dspan = clamp(bhalf0 + float2(12.0, 12.0) * res_scale,
+                    float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px * 1.25, max_half_px * 1.25));
+                float sumA = 0.0;
+                float sumB = 0.0;
+                float2 wA = float2(0.0, 0.0);
+                float2 wB = float2(0.0, 0.0);
+                [loop] for (int dsy = -3; dsy <= 3; ++dsy) {
+                    [loop] for (int dsx = -3; dsx <= 3; ++dsx) {
+                        float2 dp = bpos0 + float2(float(dsx), float(dsy)) * (dspan / 3.0);
+                        float nA, nB;
+                        sample_novelty(dp, dip_detect, r_jit_dip, ham_pad_b, nA, nB);
+                        if (nA > dip_detect) { sumA += nA; wA += dp * nA; }
+                        if (nB > dip_detect) { sumB += nB; wB += dp * nB; }
+                    }
+                }
+                if (sumA > 0.08 && sumB > 0.08) {
+                    float bal = min(sumA, sumB) / max(sumA, sumB);
+                    float2 disp_ab = (wB / sumB) - (wA / sumA);
+                    float dlen = length(disp_ab);
+                    if (bal >= min_dip_bal && dlen >= 1.5 * res_scale) {
+                        float2 ddir = disp_ab / dlen;
+                        float dcos = dot(ddir, mdir);
+                        if (dcos >= min_dip_cos) {
+                            gs_dip_ok[tid] = 1u;
+                            gs_dip_cos[tid] = dcos;
+                            // Blend dipole direction and mouse direction so small-step angle is accurate.
+                            gs_dip_dir[tid] = normalize(lerp(mdir, ddir, 0.45));
+                        }
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // 8 candidate blobs x 8 distances = 64 threads in parallel.
+        float slow_score = -1.0;
+        uint slow_bi = 0u;
+        float2 slow_ca = float2(0.0, 0.0);
+        float2 slow_cb = float2(0.0, 0.0);
+        float slow_max_ratio = lerp(0.38, 0.62, tol);
+
+        uint blob_k = tid / 8u;
+        uint dist_k = tid % 8u;
+        if (blob_k < cand_n && gs_dip_ok[blob_k] != 0u) {
+            static const float kSlowDists[8] = { 3.5, 6.0, 9.5, 14.0, 20.0, 28.0, 38.0, 52.0 };
+            float2 bpos = gs_pos[blob_k];
+            float2 bhalf = gs_half[blob_k];
+            float2 sdir = gs_dip_dir[blob_k];
+            float dist = kSlowDists[dist_k] * res_scale;
+            float2 shift = sdir * dist;
+
+            float2 span = clamp(bhalf + float2(10.0, 10.0) * res_scale,
+                float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px * 1.15, max_half_px * 1.15));
+            float unshifted_sum = 0.0;
+            float shifted_sum = 0.0;
+            uint lead_cnt = 0u;
+            uint trail_cnt = 0u;
+
+            [loop] for (int bsy = -4; bsy <= 4; ++bsy) {
+                [loop] for (int bsx = -4; bsx <= 4; ++bsx) {
+                    float2 p = bpos + float2(float(bsx), float(bsy)) * 0.25 * span;
+                    float nA, nB;
+                    sample_novelty(p, dip_detect, r_jit_dip, ham_pad_b, nA, nB);
+                    float d0 = max(nA, nB);
+                    if (d0 <= dip_detect) continue;
+                    if (nB >= nA) {
+                        // Leading edge: pixel is cursor in B, so A(p - shift) should match B(p).
+                        float4 colB = sample_current(p);
+                        MappedCoord a_back = prev_image_for_current(p - shift);
+                        float err_lead = a_back.valid >= 0.5
+                            ? perceptual_diff(sample_previous(a_back.coordinate).rgb, colB.rgb) : d0;
+                        unshifted_sum += nB;
+                        shifted_sum += err_lead;
+                        ++lead_cnt;
+                    } else {
+                        // Trailing edge: pixel was cursor in A, so B(p + shift) should match A(a).
+                        MappedCoord a_here = prev_image_for_current(p);
+                        float err_trail = a_here.valid >= 0.5
+                            ? perceptual_diff(sample_previous(a_here.coordinate).rgb, sample_current(p + shift).rgb) : d0;
+                        unshifted_sum += nA;
+                        shifted_sum += err_trail;
+                        ++trail_cnt;
+                    }
+                }
+            }
+            if (lead_cnt >= 1u && trail_cnt >= 1u && (lead_cnt + trail_cnt) >= 3u && unshifted_sum > 0.25) {
+                float ratio = shifted_sum / unshifted_sum;
+                if (ratio < slow_max_ratio) {
+                    slow_score = (1.0 - ratio) + gs_dip_cos[blob_k] * 0.25 + temporal_bonus(bpos, eye_dim);
+                    slow_bi = blob_k;
+                    slow_ca = bpos - 0.5 * shift;
+                    slow_cb = bpos + 0.5 * shift;
+                }
+            }
+        }
+
+        gs_best_score[tid] = slow_score;
+        gs_best_i[tid] = slow_bi;
+        gs_best_cA[tid] = slow_ca;
+        gs_best_cB[tid] = slow_cb;
+        GroupMemoryBarrierWithGroupSync();
+
+        [unroll] for (uint b_stride = 32u; b_stride > 0u; b_stride >>= 1u) {
+            if (tid < b_stride && gs_best_score[tid + b_stride] > gs_best_score[tid]) {
+                gs_best_score[tid] = gs_best_score[tid + b_stride];
+                gs_best_i[tid] = gs_best_i[tid + b_stride];
+                gs_best_cA[tid] = gs_best_cA[tid + b_stride];
+                gs_best_cB[tid] = gs_best_cB[tid + b_stride];
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (gs_best_score[0] > lerp(0.68, 0.40, tol)) {
+            found = true;
+            track_mode = 2u;
+        }
+    }
+
+    if (!found) {
+        if (tid == 0u) {
+            CursorTrack diag_tr = (CursorTrack)0;
+            diag_tr.valid = 0u;
+            diag_tr.mode = 0u;
+            diag_tr.blob_count = min(raw_count, 63u);
+            uint rej = gs_diag_rej[0] == 0u ? 6u : gs_diag_rej[0];
+            diag_tr.diag_packed = pack_diag(rej, gs_diag_err[0], gs_diag_iou[0], gs_diag_cos[0]);
+            diag_tr.posA_B = gs_pos[0];
+            diag_tr.posB = count > 1u ? gs_pos[1] : gs_pos[0];
+            diag_tr.half_extent = gs_half[0];
+            TracksOut[EyeSlot] = diag_tr;
+        }
+        return;
+    }
+
+    // Phase C: Fine 5x5 local shift refinement (2*res_scale step, then 1 px step).
+    float2 ref_cA = gs_best_cA[0];
+    float2 ref_cB = gs_best_cB[0];
+    float2 ref_half = track_mode == 1u
+        ? max(gs_half[gs_best_i[0]], gs_half[gs_best_j[0]])
+        : gs_half[gs_best_i[0]];
+
+    if (track_mode == 1u) {
+        [unroll] for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
+            float step_px = pass_i == 0u ? max(2.0, round(res_scale * 1.5)) : 1.0;
+            float err_val = 1.0e6;
+            float2 cand_cB = ref_cB;
+            if (tid < 25u) {
+                int ox = int(tid % 5u) - 2;
+                int oy = int(tid / 5u) - 2;
+                cand_cB = ref_cB + float2(float(ox), float(oy)) * step_px;
+                float avg_err, swap_err, iou, sprite_cov, fg_sum;
+                uint fg_cnt;
+                evaluate_sprite_pair(ref_cA, cand_cB, ref_half, res_scale, max_half_px, fg_thresh, max_sprite_err,
+                    avg_err, swap_err, iou, sprite_cov, fg_sum, fg_cnt);
+                if (fg_cnt >= 2u) {
+                    err_val = avg_err - max(iou, sprite_cov * 0.75) * 0.15;
+                }
+            }
+            gs_best_err[tid] = err_val;
+            gs_best_cB[tid] = cand_cB;
+            GroupMemoryBarrierWithGroupSync();
+            if (tid == 0u) {
+                float best_e = gs_best_err[0];
+                float2 best_p = gs_best_cB[0];
+                for (uint ck = 1u; ck < 25u; ++ck) {
+                    if (gs_best_err[ck] < best_e) {
+                        best_e = gs_best_err[ck];
+                        best_p = gs_best_cB[ck];
+                    }
+                }
+                gs_best_cB[0] = best_p;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            ref_cB = gs_best_cB[0];
+        }
+    }
+
+    // Thread 0 measures tight bounding box and writes final CursorTrack.
+    if (tid == 0u) {
+        float2 scan = clamp(ref_half + float2(12.0, 12.0) * res_scale,
+            float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px, max_half_px));
+        float2 max_ext = float2(8.0 * res_scale, 8.0 * res_scale);
+        float bbox_thresh = max(fg_thresh * 0.7, 0.04);
+        [loop] for (int esy = -6; esy <= 6; ++esy) {
+            [loop] for (int esx = -6; esx <= 6; ++esx) {
+                float2 u = float2(float(esx), float(esy)) * (scan / 6.0);
+                float4 aA, bA, aB, bB;
+                bool okA, okB;
+                float mA = sample_disagreement(ref_cA + u, aA, bA, okA);
+                float mB = sample_disagreement(ref_cB + u, aB, bB, okB);
+                if ((okA && mA > bbox_thresh) || (okB && mB > bbox_thresh)) {
+                    max_ext = max(max_ext, abs(u));
+                }
+            }
+        }
+        float pad_ext = 6.0 * res_scale;
+        float2 final_half = clamp(max_ext + float2(pad_ext, pad_ext),
+            float2(12.0 * res_scale, 12.0 * res_scale), float2(max_half_px, max_half_px));
+
+        MappedCoord a_img = prev_image_for_current(ref_cA);
+        float2 posA_camB = ref_cA;
+        if (a_img.valid >= 0.5) {
+            MappedCoord a_camB = map_source_to_target_q(
+                a_img.coordinate, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+            if (a_camB.valid >= 0.5) posA_camB = a_camB.coordinate;
+        }
+
+        MappedCoord b_img = prev_image_for_current(ref_cB);
+        float2 posB_camB = ref_cB;
+        if (b_img.valid >= 0.5) {
+            MappedCoord b_camB = map_source_to_target_q(
+                b_img.coordinate, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+            if (b_camB.valid >= 0.5) posB_camB = b_camB.coordinate;
+        }
+
+        CursorTrack tr;
+        tr.valid = 1u;
+        tr.mode = track_mode;
+        tr.blob_count = min(raw_count, 63u);
+        tr.diag_packed = pack_diag(0u, gs_diag_err[0], gs_diag_iou[0], gs_diag_cos[0]);
+        tr.posA_B = ref_cA;
+        tr.posA_camB = posA_camB;
+        tr.posB = ref_cB;
+        tr.posB_camB = posB_camB;
+        tr.half_extent = final_half;
+        tr.confidence = saturate(gs_best_score[0]);
+        tr._pad0 = 0.0;
+        TracksOut[EyeSlot] = tr;
+    }
+}
+#endif
+
+struct CursorApplyVertex {
+    float4 position : SV_Position;
+    float2 local_uv : TEXCOORD0;
+    nointerpolation uint quad_id : TEXCOORD1;
+    nointerpolation uint blob_pol : TEXCOORD2;
+};
+
+// Stage 3 VS:
+// Quads 0..2: erase A ghost, erase B ghost, stamp interpolated cursor.
+// When DebugFlags & 1 != 0:
+//   Quad 3: top-center status pip (orange: 0-1 blobs, yellow: rejected, green: locked).
+//   Quads 4..35: hollow boxes around candidate blobs (cyan = Frame A, yellow = Frame B).
+CursorApplyVertex CursorApplyVS(uint vertex_id : SV_VertexID) {
+    CursorApplyVertex output;
+    output.quad_id = vertex_id / 6u;
+    output.local_uv = float2(0.0, 0.0);
+    output.blob_pol = 0u;
+    output.position = float4(0.0, 0.0, 0.0, 1.0);
+
+    bool debug_on = (DebugFlags & 1u) != 0u;
+    CursorTrack tr = Tracks[EyeSlot];
+
+    static const uint kCornerIdx[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
+    uint c = kCornerIdx[vertex_id % 6u];
+    float2 corner_uv = float2((c & 1u) != 0u ? 1.0 : 0.0, (c & 2u) != 0u ? 1.0 : 0.0);
+    output.local_uv = corner_uv;
+
+    float2 bmin = float2(0.0, 0.0);
+    float2 bmax = float2(0.0, 0.0);
+    bool emit = false;
+    bool use_eye_ndc_direct = false;
+
+    if (output.quad_id < 3u) {
+        if (tr.valid != 0u) {
+            float res_scale = max(max(TargetRect.z, TargetRect.w) / 2000.0, 0.5);
+            float2 pad = tr.half_extent + float2(4.0, 4.0) * res_scale;
+            if (output.quad_id == 0u) {
+                float2 ghost_a = lerp(tr.posA_camB, tr.posA_B, Fraction);
+                bmin = min(tr.posA_camB, ghost_a) - pad;
+                bmax = max(tr.posA_camB, ghost_a) + pad;
+            } else if (output.quad_id == 1u) {
+                float2 ghost_b = lerp(tr.posB_camB, tr.posB, Fraction);
+                bmin = min(tr.posB, ghost_b) - pad;
+                bmax = max(tr.posB, ghost_b) + pad;
+            } else {
+                float2 posT = lerp(tr.posA_camB, tr.posB, Fraction);
+                bmin = posT - tr.half_extent;
+                bmax = posT + tr.half_extent;
+            }
+            emit = true;
+        }
+    } else if (debug_on && output.quad_id == 3u) {
+        bmin = float2(0.47, 0.28);
+        bmax = float2(0.53, 0.295);
+        emit = true;
+        use_eye_ndc_direct = true;
+    } else if (debug_on && tr.valid == 0u && output.quad_id >= 4u && output.quad_id < 12u) {
+        // Only show top 8 raw candidate boxes when unlocked (avoids clutter while tracking cleanly).
+        uint blob_idx = output.quad_id - 4u;
+        uint blob_count = min(Blobs.Load(0u), 8u);
+        if (blob_idx < blob_count) {
+            uint4 raw = Blobs.Load4(16u + blob_idx * 16u);
+            float2 bp = float2(asfloat(raw.x), asfloat(raw.y));
+            float r = max(TargetRect.z, TargetRect.w) * 0.012;
+            bmin = bp - float2(r, r);
+            bmax = bp + float2(r, r);
+            output.blob_pol = (raw.w >> 8u) & 3u;
+            emit = true;
+        }
+    }
+
+    if (!emit) return output;
+
+    if (use_eye_ndc_direct) {
+        float2 uv = lerp(bmin, bmax, corner_uv);
+        output.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+        return output;
+    }
+
+    bmin = clamp(bmin, TargetRect.xy, TargetRect.xy + TargetRect.zw);
+    bmax = clamp(bmax, TargetRect.xy, TargetRect.xy + TargetRect.zw);
+    float2 corner_b = lerp(bmin, bmax, corner_uv);
+    float2 corner_out = current_to_output(corner_b);
+
+    float2 uv = (corner_out - TargetRect.xy) / max(TargetRect.zw, float2(1.0, 1.0));
+    output.position = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return output;
+}
+
+float cursor_mask_at(float2 p) {
+    float4 ca, cb;
+    bool ok;
+    float m = sample_disagreement(p, ca, cb, ok);
+    return ok ? m : 0.0;
+}
+
+float dilated_cursor_mask_at(float2 p, float step_px) {
+    float m = cursor_mask_at(p);
+    m = max(m, cursor_mask_at(p + float2(step_px, 0.0)));
+    m = max(m, cursor_mask_at(p + float2(-step_px, 0.0)));
+    m = max(m, cursor_mask_at(p + float2(0.0, step_px)));
+    m = max(m, cursor_mask_at(p + float2(0.0, -step_px)));
+    return m;
+}
+
+float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
+    bool debug_on = (DebugFlags & 1u) != 0u;
+    CursorTrack tr = Tracks[EyeSlot];
+
+    if (input.quad_id == 3u) {
+        if (!debug_on) discard;
+        if (tr.valid != 0u) {
+            return float4(0.05, 1.0, 0.15, 0.85);
+        }
+        if (tr.blob_count >= 2u) {
+            return float4(1.0, 0.85, 0.05, 0.85);
+        }
+        return float4(1.0, 0.35, 0.0, 0.85);
+    }
+
+    if (input.quad_id >= 4u) {
+        if (!debug_on) discard;
+        float2 d = min(input.local_uv, 1.0 - input.local_uv);
+        if (min(d.x, d.y) > 0.14) discard;
+        if (input.blob_pol == 1u) return float4(0.0, 0.9, 1.0, 0.80); // Cyan = Frame A candidate
+        return float4(1.0, 0.9, 0.0, 0.80); // Yellow = Frame B / mixed candidate
+    }
+
+    if (tr.valid == 0u) discard;
+
+    if (debug_on) {
+        float2 d_uv = min(input.local_uv, 1.0 - input.local_uv);
+        if (min(d_uv.x, d_uv.y) < 0.06) {
+            if (input.quad_id == 0u) return float4(1.0, 0.15, 0.15, 0.85);
+            if (input.quad_id == 1u) return float4(0.15, 0.45, 1.0, 0.85);
+            return float4(0.1, 1.0, 0.2, 0.90);
+        }
+    }
+
+    float res_scale = max(max(TargetRect.z, TargetRect.w) / 2000.0, 0.5);
+    float dil_step = clamp(round(res_scale), 1.0, 3.0);
+    float matte_lo = lerp(0.08, 0.02, saturate(Sensitivity));
+    float matte_hi = lerp(0.24, 0.09, saturate(Sensitivity));
+    float taper_px = 4.0 * res_scale;
+
+    float2 p = output_to_current(floor(input.position.xy));
+
+    if (input.quad_id == 0u) {
+        float2 dispA = tr.posA_B - tr.posA_camB;
+        float2 p_g = p + (1.0 - Fraction) * dispA;
+        if (tr.mode == 2u) {
+            float2 mid = 0.5 * (tr.posA_B + tr.posB);
+            if (dot(p_g - mid, tr.posB - tr.posA_B) > res_scale) discard;
+        }
+        float m = dilated_cursor_mask_at(p_g, dil_step);
+        if (length(dispA) > 1.5 * res_scale) {
+            m = max(m, dilated_cursor_mask_at(p + dispA, dil_step));
+        }
+        float2 d_box = abs(p_g - tr.posA_B);
+        float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, d_box);
+        float alpha = smoothstep(matte_lo, matte_hi, m) * min(edge.x, edge.y);
+        if (alpha <= 1.0e-3) discard;
+        float4 bg = sample_current(p_g);
+        return float4(saturate(bg.rgb), alpha);
+    }
+
+    if (input.quad_id == 1u) {
+        float2 dispB = tr.posB - tr.posB_camB;
+        float2 p_g = p + (1.0 - Fraction) * dispB;
+        if (tr.mode == 2u) {
+            float2 mid = 0.5 * (tr.posA_B + tr.posB);
+            if (dot(p_g - mid, tr.posB - tr.posA_B) < -res_scale) discard;
+        }
+        float m = dilated_cursor_mask_at(p_g, dil_step);
+        if (length(dispB) > 1.5 * res_scale) {
+            m = max(m, dilated_cursor_mask_at(p, dil_step));
+        }
+        float2 d_box = abs(p_g - tr.posB);
+        float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, d_box);
+        float alpha = smoothstep(matte_lo, matte_hi, m) * min(edge.x, edge.y);
+        if (alpha <= 1.0e-3) discard;
+        MappedCoord a_bg = prev_image_for_current(p_g);
+        if (a_bg.valid < 0.5) discard;
+        float4 bg = sample_previous(a_bg.coordinate);
+        return float4(saturate(bg.rgb), alpha);
+    }
+
+    float2 posT = lerp(tr.posA_camB, tr.posB, Fraction);
+    float2 u = p - posT;
+    float2 edge = 1.0 - smoothstep(tr.half_extent - float2(taper_px, taper_px), tr.half_extent, abs(u));
+    float box_fade = min(edge.x, edge.y);
+    if (box_fade <= 1.0e-3) discard;
+
+    float2 qA = tr.posA_B + u;
+    float2 qB = tr.posB + u;
+    float4 fgA, bgA, bgB, fgB;
+    bool okA, okB;
+    float mA = sample_disagreement(qA, fgA, bgA, okA);
+    float mB = sample_disagreement(qB, bgB, fgB, okB);
+    if (!okA && !okB) discard;
+
+    float m = max(okA ? mA : 0.0, okB ? mB : 0.0);
+    float alpha = smoothstep(matte_lo, matte_hi * 1.15, m) * box_fade;
+    if (alpha <= 1.0e-3) discard;
+
+    float3 sprite_rgb;
+    if (okA && okB) {
+        if (mB > mA * 1.6) {
+            sprite_rgb = fgB.rgb;
+        } else if (mA > mB * 1.6) {
+            sprite_rgb = fgA.rgb;
+        } else {
+            sprite_rgb = lerp(fgA.rgb, fgB.rgb, Fraction);
+        }
+    } else {
+        sprite_rgb = okB ? fgB.rgb : fgA.rgb;
+    }
+
+    return float4(saturate(sprite_rgb), alpha);
+}

@@ -69,6 +69,12 @@ inline void apply_runtime_settings() {
     e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
     e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,4);
     set_hybrid_depth_search(s.frame_generation==3 && s.hybrid_depth_search);
+    set_hybrid_mouse_cursor_fix(s.frame_generation==3 && s.hybrid_mouse_cursor_fix);
+    set_hybrid_mouse_cursor_tuning(
+        s.advanced_mode ? s.hybrid_mouse_cursor_sensitivity : 50,
+        s.advanced_mode ? s.hybrid_mouse_cursor_max_size : 3,
+        s.advanced_mode ? s.hybrid_mouse_cursor_tolerance : 50,
+        s.advanced_mode && s.hybrid_mouse_cursor_debug);
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;

@@ -15,6 +15,7 @@
 #include "xrfg/d3d12_ram_timing.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/foveated_bridge.hpp"
+#include "xrfg/autonomous_control.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -41,6 +42,11 @@
 #include "still_mask_dilate_shader.hpp"
 #include "still_mask_coarse_shader.hpp"
 #include "still_mask_global_shader.hpp"
+#include "cursor_fix_detect_shader.hpp"
+#include "cursor_fix_blobs_shader.hpp"
+#include "cursor_fix_match_shader.hpp"
+#include "cursor_fix_apply_vs_shader.hpp"
+#include "cursor_fix_apply_ps_shader.hpp"
 #include "eye_order_clear_shader.hpp"
 #include "eye_order_measure_shader.hpp"
 #include "hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
@@ -184,7 +190,20 @@ constexpr UINT kStillMaskDescriptorBase =
 // 0.2 V546: a block for the eye-order measurement, whose t10 is the other
 // stream's vectors and u0 the verdict.
 constexpr UINT kEyeOrderDescriptorBase = kStillMaskDescriptorBase + kUavDescriptorCount;
-constexpr UINT kDescriptorCount = kEyeOrderDescriptorBase + kDescriptorBlockSize;
+constexpr UINT kCursorFixSrvCount = 8U;
+constexpr UINT kCursorFixUavCount = 3U;
+constexpr UINT kCursorFixBlockSize = kCursorFixSrvCount + kCursorFixUavCount;
+constexpr UINT kCursorFixDescriptorBase = kEyeOrderDescriptorBase + kDescriptorBlockSize;
+constexpr UINT kDescriptorCount =
+    kCursorFixDescriptorBase + kCursorFixBlockSize * kMaxReprojectionViews;
+constexpr UINT kCursorFixGridSize = 256U;
+constexpr UINT kCursorFixBlobsBytes = 16U + 128U * 16U;
+constexpr UINT kCursorFixTrackStride = 64U;
+constexpr UINT kCursorFixFlagSyntheticCamera = 1U;
+constexpr UINT kCursorFixFlagHasGameMotion = 2U;
+constexpr UINT kCursorFixFlagHasMouseDelta = 4U;
+constexpr UINT kCursorFixFlagHasFoveatedInset = 8U;
+constexpr UINT kCursorFixFlagFoveatedInsetOnly = 16U;
 // The measurement's verdict words (frame_synthesis.hlsl, MeasureEyeOrder):
 // pixels compared, pixels for the assigned stream, for the other.
 constexpr UINT kEyeOrderVerdictBytes = 16;
@@ -216,6 +235,11 @@ constexpr UINT kStillMaskFlag = 64U;
 constexpr UINT kStillMaskSlicesPerImageSlice = 6U;
 constexpr UINT kStillMaskParityShift = 25U;
 // Off by default, as 0.2's switch; live for every synthesizer's next pair.
+std::atomic<bool> g_hybrid_mouse_cursor_fix{false};
+std::atomic<int> g_hybrid_mouse_cursor_sensitivity{50};
+std::atomic<int> g_hybrid_mouse_cursor_max_size{3};
+std::atomic<int> g_hybrid_mouse_cursor_tolerance{50};
+std::atomic<bool> g_hybrid_mouse_cursor_debug{false};
 std::atomic<bool> g_hybrid_hud_fix{false};
 std::atomic<int> g_hybrid_hud_strength{50};
 std::atomic<int> g_hybrid_hud_margin{1};
@@ -543,6 +567,51 @@ struct SynthesisParameters {
     // root signature is full - see the assert below.
     UINT synthesis_flags{};
 };
+
+struct CursorFixConstants {
+    UINT width{};
+    UINT height{};
+    UINT slice{};
+    UINT eye_slot{};
+    std::array<float, 4> target_rect{};
+    std::array<float, 4> source_rect{};
+    std::array<float, 4> target_tangents{};
+    std::array<float, 4> source_tangents{};
+    std::array<float, 4> target_to_source_rotation{};
+    std::array<float, 4> synthetic_to_current_rotation{};
+    std::array<float, 4> game_motion_rect{};
+    std::array<float, 4> motion_output_rect{};
+    std::array<float, 2> game_motion_scale{};
+    std::array<float, 2> game_motion_jitter_delta{};
+    std::array<float, 2> mouse_delta{};
+    float fraction{0.5F};
+    UINT flags{};
+    float sensitivity{0.5F};
+    float max_size_fraction{0.03F};
+    float tolerance{0.5F};
+    UINT debug_flags{};
+    std::array<float, 2> prev_cursor_pos{};
+    float prev_cursor_weight{};
+    UINT reserved0{};
+};
+constexpr UINT kCursorFixConstantCount =
+    static_cast<UINT>(sizeof(CursorFixConstants) / sizeof(UINT));
+static_assert(sizeof(CursorFixConstants) == 52U * sizeof(UINT));
+
+struct CursorTrackCpu {
+    std::uint32_t valid{};
+    std::uint32_t mode{};
+    std::uint32_t blob_count{};
+    std::uint32_t diag_packed{};
+    float posA_B[2]{};
+    float posA_camB[2]{};
+    float posB[2]{};
+    float posB_camB[2]{};
+    float half_extent[2]{};
+    float confidence{};
+    float pad0{};
+};
+static_assert(sizeof(CursorTrackCpu) == kCursorFixTrackStride);
 
 struct FsrCinemaPanelParameters {
     std::array<float, 16> clip_positions{};
@@ -1092,6 +1161,18 @@ struct D3D12FrameSynthesizer::Impl {
         std::array<ComPtr<ID3D12Resource>,2> cancel_history;
         std::uint64_t aer_first_fence{};
         bool omit_current_write{}; // per-recorded transaction, including RIFE fallback
+        // Lazy per-slot scratch for Hybrid mouse cursor tracking/interpolation.
+        ComPtr<ID3D12Resource> cursor_coarse_grid;
+        ComPtr<ID3D12Resource> cursor_blobs_buffer;
+        ComPtr<ID3D12Resource> cursor_track_buffer;
+        ComPtr<ID3D12Resource> cursor_track_readback;
+        const CursorTrackCpu* cursor_track_readback_mapped{};
+        bool cursor_track_readback_pending{};
+        float cursor_track_readback_dx{};
+        float cursor_track_readback_dy{};
+        D3D12_RESOURCE_STATES cursor_coarse_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        D3D12_RESOURCE_STATES cursor_blobs_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        D3D12_RESOURCE_STATES cursor_track_state{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     };
 
     struct RollingSource {
@@ -1168,6 +1249,17 @@ struct D3D12FrameSynthesizer::Impl {
     UINT current_rtv_base{};
     ComPtr<ID3D12RootSignature> root_signature;
     ComPtr<ID3D12RootSignature> fsr_cinema_root_signature;
+    ComPtr<ID3D12RootSignature> cursor_fix_root_signature;
+    ComPtr<ID3D12PipelineState> cursor_fix_detect_pipeline;
+    ComPtr<ID3D12PipelineState> cursor_fix_blobs_pipeline;
+    ComPtr<ID3D12PipelineState> cursor_fix_match_pipeline;
+    ComPtr<ID3D12PipelineState> cursor_fix_apply_pipeline;
+    POINT last_os_cursor_pos{};
+    bool has_last_os_cursor_pos{};
+    bool cursor_fix_logged_active{};
+    std::uint64_t last_cursor_diag_log_ms{};
+    std::array<std::array<float, 2>, kMaxReprojectionViews> last_cursor_pos{};
+    std::array<std::uint64_t, kMaxReprojectionViews> last_cursor_pos_ms{};
     ComPtr<ID3D12PipelineState> pack_pipeline;
     ComPtr<ID3D12PipelineState> graphics_pipeline;
     ComPtr<ID3D12PipelineState> game_motion_graphics_pipeline;
@@ -1583,6 +1675,108 @@ struct D3D12FrameSynthesizer::Impl {
             serialized->GetBufferSize(),
             IID_PPV_ARGS(fsr_cinema_root_signature.GetAddressOf()));
         if (FAILED(result)) return result;
+
+        // Dedicated root signature & pipelines for Hybrid mouse cursor fix.
+        {
+            D3D12_DESCRIPTOR_RANGE cursor_srv_range{};
+            cursor_srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            cursor_srv_range.NumDescriptors = kCursorFixSrvCount;
+            cursor_srv_range.BaseShaderRegister = 0;
+            cursor_srv_range.OffsetInDescriptorsFromTableStart = 0;
+            D3D12_DESCRIPTOR_RANGE cursor_uav_range{};
+            cursor_uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            cursor_uav_range.NumDescriptors = kCursorFixUavCount;
+            cursor_uav_range.BaseShaderRegister = 0;
+            cursor_uav_range.OffsetInDescriptorsFromTableStart = 0;
+            std::array<D3D12_ROOT_PARAMETER, 3> cursor_params{};
+            cursor_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            cursor_params[0].DescriptorTable = {1, &cursor_srv_range};
+            cursor_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            cursor_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            cursor_params[1].DescriptorTable = {1, &cursor_uav_range};
+            cursor_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            cursor_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            cursor_params[2].Constants.ShaderRegister = 0;
+            cursor_params[2].Constants.Num32BitValues = kCursorFixConstantCount;
+            cursor_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_STATIC_SAMPLER_DESC cursor_sampler = cinema_sampler;
+            cursor_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_ROOT_SIGNATURE_DESC cursor_root_desc{};
+            cursor_root_desc.NumParameters = static_cast<UINT>(cursor_params.size());
+            cursor_root_desc.pParameters = cursor_params.data();
+            cursor_root_desc.NumStaticSamplers = 1;
+            cursor_root_desc.pStaticSamplers = &cursor_sampler;
+            cursor_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+            serialized.Reset();
+            error.Reset();
+            result = D3D12SerializeRootSignature(
+                &cursor_root_desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                serialized.GetAddressOf(),
+                error.GetAddressOf());
+            if (FAILED(result)) return result;
+            result = device->CreateRootSignature(
+                node_mask,
+                serialized->GetBufferPointer(),
+                serialized->GetBufferSize(),
+                IID_PPV_ARGS(cursor_fix_root_signature.GetAddressOf()));
+            if (FAILED(result)) return result;
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cursor_cs{};
+            cursor_cs.pRootSignature = cursor_fix_root_signature.Get();
+            cursor_cs.NodeMask = node_mask;
+            cursor_cs.CS = {g_xrfg_cursor_fix_detect_shader, sizeof(g_xrfg_cursor_fix_detect_shader)};
+            result = device->CreateComputePipelineState(&cursor_cs,
+                IID_PPV_ARGS(cursor_fix_detect_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            cursor_cs.CS = {g_xrfg_cursor_fix_blobs_shader, sizeof(g_xrfg_cursor_fix_blobs_shader)};
+            result = device->CreateComputePipelineState(&cursor_cs,
+                IID_PPV_ARGS(cursor_fix_blobs_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            cursor_cs.CS = {g_xrfg_cursor_fix_match_shader, sizeof(g_xrfg_cursor_fix_match_shader)};
+            result = device->CreateComputePipelineState(&cursor_cs,
+                IID_PPV_ARGS(cursor_fix_match_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC cursor_gfx{};
+            cursor_gfx.pRootSignature = cursor_fix_root_signature.Get();
+            cursor_gfx.VS = {g_xrfg_cursor_fix_apply_vs_shader, sizeof(g_xrfg_cursor_fix_apply_vs_shader)};
+            cursor_gfx.PS = {g_xrfg_cursor_fix_apply_ps_shader, sizeof(g_xrfg_cursor_fix_apply_ps_shader)};
+            cursor_gfx.BlendState.AlphaToCoverageEnable = FALSE;
+            cursor_gfx.BlendState.IndependentBlendEnable = FALSE;
+            auto& cb = cursor_gfx.BlendState.RenderTarget[0];
+            cb.BlendEnable = TRUE;
+            cb.LogicOpEnable = FALSE;
+            cb.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            cb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            cb.BlendOp = D3D12_BLEND_OP_ADD;
+            cb.SrcBlendAlpha = D3D12_BLEND_ZERO;
+            cb.DestBlendAlpha = D3D12_BLEND_ONE;
+            cb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            cb.LogicOp = D3D12_LOGIC_OP_NOOP;
+            cb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            cursor_gfx.SampleMask = std::numeric_limits<UINT>::max();
+            cursor_gfx.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            cursor_gfx.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            cursor_gfx.RasterizerState.FrontCounterClockwise = FALSE;
+            cursor_gfx.RasterizerState.DepthClipEnable = TRUE;
+            cursor_gfx.DepthStencilState.DepthEnable = FALSE;
+            cursor_gfx.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            cursor_gfx.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            cursor_gfx.DepthStencilState.StencilEnable = FALSE;
+            cursor_gfx.InputLayout = {nullptr, 0};
+            cursor_gfx.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            cursor_gfx.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            cursor_gfx.NumRenderTargets = 1;
+            cursor_gfx.RTVFormats[0] = view_format;
+            cursor_gfx.DSVFormat = DXGI_FORMAT_UNKNOWN;
+            cursor_gfx.SampleDesc.Count = 1;
+            cursor_gfx.SampleDesc.Quality = 0;
+            cursor_gfx.NodeMask = node_mask;
+            result = device->CreateGraphicsPipelineState(&cursor_gfx,
+                IID_PPV_ARGS(cursor_fix_apply_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+        }
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute_description{};
         compute_description.pRootSignature = root_signature.Get();
@@ -4891,6 +5085,504 @@ struct D3D12FrameSynthesizer::Impl {
         return hud | kStillMaskFlag;
     }
 
+    [[nodiscard]] bool ensure_cursor_fix_slot_resources(WorkSlot& slot) noexcept {
+        if (slot.cursor_coarse_grid && slot.cursor_blobs_buffer && slot.cursor_track_buffer) {
+            return true;
+        }
+        const D3D12_HEAP_PROPERTIES heap = default_heap_properties(0);
+        if (!slot.cursor_coarse_grid) {
+            D3D12_RESOURCE_DESC grid_desc{};
+            grid_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            grid_desc.Width = kCursorFixGridSize;
+            grid_desc.Height = kCursorFixGridSize;
+            grid_desc.DepthOrArraySize = 1;
+            grid_desc.MipLevels = 1;
+            grid_desc.Format = DXGI_FORMAT_R32_UINT;
+            grid_desc.SampleDesc.Count = 1;
+            grid_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &grid_desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                    IID_PPV_ARGS(slot.cursor_coarse_grid.ReleaseAndGetAddressOf())))) {
+                return false;
+            }
+            slot.cursor_coarse_grid->SetName(L"OFXR Cursor Coarse Grid");
+            slot.cursor_coarse_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        auto make_uav_buffer = [&](UINT64 bytes, const wchar_t* name,
+                                   ComPtr<ID3D12Resource>& out,
+                                   D3D12_RESOURCE_STATES& state) -> bool {
+            if (out) return true;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = bytes;
+            desc.Height = 1;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_UNKNOWN;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                    IID_PPV_ARGS(out.ReleaseAndGetAddressOf())))) {
+                return false;
+            }
+            out->SetName(name);
+            state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            return true;
+        };
+        if (!make_uav_buffer(kCursorFixBlobsBytes, L"OFXR Cursor Blobs",
+                slot.cursor_blobs_buffer, slot.cursor_blobs_state)) {
+            return false;
+        }
+        if (!make_uav_buffer(static_cast<UINT64>(kMaxReprojectionViews) * kCursorFixTrackStride,
+                L"OFXR Cursor Tracks", slot.cursor_track_buffer, slot.cursor_track_state)) {
+            return false;
+        }
+        if (!slot.cursor_track_readback) {
+            D3D12_HEAP_PROPERTIES rb_heap{};
+            rb_heap.Type = D3D12_HEAP_TYPE_READBACK;
+            rb_heap.CreationNodeMask = 1;
+            rb_heap.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC rb_desc{};
+            rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rb_desc.Width = static_cast<UINT64>(kMaxReprojectionViews) * kCursorFixTrackStride;
+            rb_desc.Height = 1;
+            rb_desc.DepthOrArraySize = 1;
+            rb_desc.MipLevels = 1;
+            rb_desc.Format = DXGI_FORMAT_UNKNOWN;
+            rb_desc.SampleDesc.Count = 1;
+            rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (SUCCEEDED(device->CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                    IID_PPV_ARGS(slot.cursor_track_readback.ReleaseAndGetAddressOf())))) {
+                slot.cursor_track_readback->SetName(L"OFXR Cursor Track Readback");
+                void* mapped = nullptr;
+                if (SUCCEEDED(slot.cursor_track_readback->Map(0, nullptr, &mapped))) {
+                    slot.cursor_track_readback_mapped = static_cast<const CursorTrackCpu*>(mapped);
+                }
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] CursorFixConstants build_cursor_fix_constants(
+        const SynthesisParameters& draw_parameters,
+        const DlssMotionVectorFrame* guide,
+        UINT view_index,
+        UINT slice,
+        UINT output,
+        float fraction,
+        const autonomous::MouseMotionSample& mouse,
+        std::uint64_t now_ms) const noexcept {
+        CursorFixConstants c{};
+        c.width = draw_parameters.width;
+        c.height = draw_parameters.height;
+        c.slice = slice;
+        c.eye_slot = std::min(view_index, kMaxReprojectionViews - 1U);
+        const auto& m = draw_parameters.previous_mappings[c.eye_slot];
+        c.target_rect = m.target_rect;
+        c.source_rect = m.source_rect;
+        c.target_tangents = m.target_tangents;
+        c.source_tangents = m.source_tangents;
+        c.target_to_source_rotation = m.target_to_source_rotation;
+        const bool turned = output < synthetic_camera_turned.size() && synthetic_camera_turned[output];
+        c.synthetic_to_current_rotation = turned
+            ? synthetic_camera_rotations[output][c.eye_slot]
+            : std::array<float, 4>{0.0F, 0.0F, 0.0F, 1.0F};
+        if (turned) c.flags |= kCursorFixFlagSyntheticCamera;
+        if (guide && usable_foveated_inset(*guide)) {
+            c.flags |= kCursorFixFlagHasFoveatedInset;
+            if (guide->foveated_inset_only) c.flags |= kCursorFixFlagFoveatedInsetOnly;
+        }
+        if (guide && !guide->foveated_inset_only && guide->motion_vectors) {
+            c.flags |= kCursorFixFlagHasGameMotion;
+            c.game_motion_rect = guide_motion_sample_rect(*guide);
+            c.motion_output_rect = {
+                static_cast<float>(guide->output_x),
+                static_cast<float>(guide->output_y),
+                static_cast<float>(guide->output_width),
+                static_cast<float>(guide->output_height),
+            };
+            c.game_motion_scale = {
+                guide->scale_x * static_cast<float>(guide->output_width) / c.game_motion_rect[2],
+                guide->scale_y * static_cast<float>(guide->output_height) / c.game_motion_rect[3],
+            };
+            c.game_motion_jitter_delta = guide->jittered
+                ? std::array<float, 2>{guide->jitter_x - guide->previous_jitter_x,
+                                       guide->jitter_y - guide->previous_jitter_y}
+                : std::array<float, 2>{};
+        }
+        if (mouse.has_delta) {
+            c.flags |= kCursorFixFlagHasMouseDelta;
+            c.mouse_delta = {mouse.dx, mouse.dy};
+        }
+        c.fraction = fraction;
+        c.sensitivity = static_cast<float>(std::clamp(hybrid_mouse_cursor_sensitivity(), 0, 100)) * 0.01F;
+        c.max_size_fraction = static_cast<float>(std::clamp(hybrid_mouse_cursor_max_size(), 1, 10)) * 0.01F;
+        c.tolerance = static_cast<float>(std::clamp(hybrid_mouse_cursor_tolerance(), 0, 100)) * 0.01F;
+        c.debug_flags = hybrid_mouse_cursor_debug() ? 1U : 0U;
+        const std::uint64_t prev_ms = last_cursor_pos_ms[c.eye_slot];
+        if (prev_ms != 0ULL && now_ms >= prev_ms && (now_ms - prev_ms) <= 350ULL) {
+            c.prev_cursor_pos = last_cursor_pos[c.eye_slot];
+            c.prev_cursor_weight = 1.0F;
+        }
+        return c;
+    }
+
+    void flush_retired_cursor_readback(WorkSlot& slot, std::uint64_t now_ms) noexcept {
+        if (!slot.cursor_track_readback_pending) return;
+        slot.cursor_track_readback_pending = false;
+        if (!slot.cursor_track_readback_mapped) return;
+        for (UINT v = 0; v < kMaxReprojectionViews; ++v) {
+            const CursorTrackCpu& tv = slot.cursor_track_readback_mapped[v];
+            if (tv.valid != 0U && std::isfinite(tv.posB[0]) && std::isfinite(tv.posB[1])) {
+                const float err = static_cast<float>((tv.diag_packed >> 8U) & 255U) / 255.0F;
+                const float iou = static_cast<float>((tv.diag_packed >> 16U) & 255U) / 255.0F;
+                const bool high_conf = (tv.mode == 1U)
+                    ? (err < 0.22F && iou > 0.35F)
+                    : (tv.confidence > 0.45F);
+                if (high_conf) {
+                    last_cursor_pos[v] = {tv.posB[0], tv.posB[1]};
+                    last_cursor_pos_ms[v] = now_ms;
+                }
+            }
+        }
+        if (!bridge_flight_logger().enabled()) return;
+        if (now_ms < last_cursor_diag_log_ms + 80ULL) return;
+        last_cursor_diag_log_ms = now_ms;
+        const CursorTrackCpu& t = slot.cursor_track_readback_mapped[0];
+        auto clamp_u16 = [](float v) -> std::uint64_t {
+            if (!std::isfinite(v) || v <= 0.0F) return 0ULL;
+            return static_cast<std::uint64_t>(std::min(v, 65535.0F));
+        };
+        auto clamp_i16_u = [](float v) -> std::uint64_t {
+            if (!std::isfinite(v)) return 0ULL;
+            const int iv = std::clamp(static_cast<int>(std::lround(v)), -32768, 32767);
+            return static_cast<std::uint16_t>(static_cast<std::int16_t>(iv));
+        };
+        const std::uint64_t a =
+            (static_cast<std::uint64_t>(t.valid & 1U)) |
+            (static_cast<std::uint64_t>(t.mode & 7U) << 1U) |
+            (static_cast<std::uint64_t>(t.blob_count & 63U) << 4U) |
+            (static_cast<std::uint64_t>(t.diag_packed) << 16U);
+        const std::uint64_t b =
+            (clamp_u16(t.posA_B[0]) << 48U) |
+            (clamp_u16(t.posA_B[1]) << 32U) |
+            (clamp_u16(t.posB[0]) << 16U) |
+            clamp_u16(t.posB[1]);
+        const std::uint64_t c =
+            (clamp_u16(t.half_extent[0]) << 48U) |
+            (clamp_u16(t.half_extent[1]) << 32U) |
+            (clamp_i16_u(slot.cursor_track_readback_dx) << 16U) |
+            clamp_i16_u(slot.cursor_track_readback_dy);
+        bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873, a, b, c);
+    }
+
+    // Hybrid mouse cursor fix (Stage 0-2): runs ONLY when enabled AND mouse
+    // movement was observed within the recent activity window (~200 ms).
+    // Returns true when tracking was recorded into slot.cursor_track_buffer
+    // (left in kShaderReadState for Stage 3 apply quads).
+    [[nodiscard]] bool record_cursor_track(
+        WorkSlot& slot,
+        ID3D12GraphicsCommandList* list,
+        const DlssMotionVectorSet& guides,
+        const SynthesisParameters& draw_parameters,
+        std::span<const D3D12ReprojectionView> target_views,
+        ID3D12Resource* previous_resource,
+        ID3D12Resource* current_resource,
+        autonomous::MouseMotionSample& out_mouse) noexcept {
+        out_mouse = {};
+        const std::uint64_t now_ms = GetTickCount64();
+        flush_retired_cursor_readback(slot, now_ms);
+        if (!hybrid_mouse_cursor_fix_enabled() ||
+            (draw_parameters.synthesis_flags & 1U) != 0U ||
+            !cursor_fix_root_signature || !cursor_fix_detect_pipeline ||
+            !cursor_fix_blobs_pipeline || !cursor_fix_match_pipeline ||
+            !cursor_fix_apply_pipeline ||
+            !previous_resource || !current_resource ||
+            target_views.empty() || target_views.size() > kMaxReprojectionViews) {
+            return false;
+        }
+        // Fallback OS cursor delta poll when raw input hooks are not firing.
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            if (has_last_os_cursor_pos &&
+                (pt.x != last_os_cursor_pos.x || pt.y != last_os_cursor_pos.y)) {
+                autonomous::note_mouse_motion(
+                    static_cast<float>(pt.x - last_os_cursor_pos.x),
+                    static_cast<float>(pt.y - last_os_cursor_pos.y),
+                    false);
+            }
+            last_os_cursor_pos = pt;
+            has_last_os_cursor_pos = true;
+        }
+        out_mouse = autonomous::sample_mouse_motion(now_ms);
+        if (!out_mouse.active) {
+            last_cursor_pos_ms = {};
+            if (cursor_fix_logged_active) {
+                cursor_fix_logged_active = false;
+                bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873,
+                    0x100000000ULL | 2U);
+            }
+            return false;
+        }
+        if (!ensure_cursor_fix_slot_resources(slot)) return false;
+
+        if (!cursor_fix_logged_active) {
+            cursor_fix_logged_active = true;
+            bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873,
+                0x100000000ULL | 3U, out_mouse.has_delta ? 1U : 0U);
+        }
+
+        const D3D12_CPU_DESCRIPTOR_HANDLE cpu_start =
+            slot.descriptor_heap->GetCPUDescriptorHandleForHeapStart();
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start =
+            slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC color_srv{};
+        color_srv.Format = view_format;
+        color_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        color_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        color_srv.Texture2DArray.MipLevels = 1;
+        color_srv.Texture2DArray.ArraySize = image_description.DepthOrArraySize;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC grid_srv{};
+        grid_srv.Format = DXGI_FORMAT_R32_UINT;
+        grid_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        grid_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        grid_srv.Texture2D.MipLevels = 1;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC blobs_srv{};
+        blobs_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        blobs_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        blobs_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        blobs_srv.Buffer.NumElements = kCursorFixBlobsBytes / 4U;
+        blobs_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC track_srv{};
+        track_srv.Format = DXGI_FORMAT_UNKNOWN;
+        track_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        track_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        track_srv.Buffer.NumElements = kMaxReprojectionViews;
+        track_srv.Buffer.StructureByteStride = kCursorFixTrackStride;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC grid_uav{};
+        grid_uav.Format = DXGI_FORMAT_R32_UINT;
+        grid_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC blobs_uav{};
+        blobs_uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        blobs_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        blobs_uav.Buffer.NumElements = kCursorFixBlobsBytes / 4U;
+        blobs_uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC track_uav{};
+        track_uav.Format = DXGI_FORMAT_UNKNOWN;
+        track_uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        track_uav.Buffer.NumElements = kMaxReprojectionViews;
+        track_uav.Buffer.StructureByteStride = kCursorFixTrackStride;
+
+        dred_marker(list, "OFXR cursor fix track begin");
+        if (slot.cursor_track_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            const auto b = transition_barrier(slot.cursor_track_buffer.Get(),
+                slot.cursor_track_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &b);
+            slot.cursor_track_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+
+        ID3D12DescriptorHeap* heaps[] = {slot.descriptor_heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(cursor_fix_root_signature.Get());
+
+        for (UINT view_index = 0; view_index < static_cast<UINT>(target_views.size()); ++view_index) {
+            const UINT slice = resolved_array_slice(target_views[view_index], view_index,
+                target_views.size(), image_description.DepthOrArraySize);
+            const UINT eye = hybrid_guide_eye(guides, view_index, slice, target_views.size());
+            const DlssMotionVectorFrame* view_guide =
+                (eye < guides.eye_count && guides.eyes[eye]) ? guides.eyes[eye].get() : nullptr;
+
+            const UINT block_base = kCursorFixDescriptorBase + view_index * kCursorFixBlockSize;
+            device->CreateShaderResourceView(previous_resource, &color_srv,
+                offset_cpu_handle(cpu_start, block_base + 0U, descriptor_increment));
+            device->CreateShaderResourceView(current_resource, &color_srv,
+                offset_cpu_handle(cpu_start, block_base + 1U, descriptor_increment));
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC mv_srv{};
+            mv_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            mv_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            mv_srv.Texture2DArray.MipLevels = 1;
+            mv_srv.Texture2DArray.ArraySize = 1;
+            if (view_guide && !view_guide->foveated_inset_only && view_guide->motion_vectors) {
+                const auto mv_desc = view_guide->motion_vectors->GetDesc();
+                mv_srv.Format = motion_vector_view_format(mv_desc.Format);
+                mv_srv.Texture2DArray.FirstArraySlice = view_guide->motion_slice;
+                device->CreateShaderResourceView(view_guide->motion_vectors.Get(), &mv_srv,
+                    offset_cpu_handle(cpu_start, block_base + 2U, descriptor_increment));
+            } else {
+                mv_srv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                device->CreateShaderResourceView(nullptr, &mv_srv,
+                    offset_cpu_handle(cpu_start, block_base + 2U, descriptor_increment));
+            }
+            device->CreateShaderResourceView(slot.cursor_coarse_grid.Get(), &grid_srv,
+                offset_cpu_handle(cpu_start, block_base + 3U, descriptor_increment));
+            device->CreateShaderResourceView(slot.cursor_blobs_buffer.Get(), &blobs_srv,
+                offset_cpu_handle(cpu_start, block_base + 4U, descriptor_increment));
+            device->CreateShaderResourceView(slot.cursor_track_buffer.Get(), &track_srv,
+                offset_cpu_handle(cpu_start, block_base + 5U, descriptor_increment));
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC region_srv{};
+            region_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+            region_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            region_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            region_srv.Buffer.FirstElement = static_cast<UINT64>(eye) * kDepthRegionFloatsPerEye;
+            region_srv.Buffer.NumElements = kDepthRegionFloatsPerEye;
+            region_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            device->CreateShaderResourceView(
+                (slot.depth_regions && eye < kMaxReprojectionViews) ? slot.depth_regions.Get() : nullptr,
+                &region_srv,
+                offset_cpu_handle(cpu_start, block_base + 6U, descriptor_increment));
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC inset_mv_srv{};
+            inset_mv_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            inset_mv_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            inset_mv_srv.Texture2DArray.MipLevels = 1;
+            inset_mv_srv.Texture2DArray.ArraySize = 1;
+            if (view_guide && usable_foveated_inset(*view_guide)) {
+                const auto& inset = *view_guide->foveated_inset;
+                const auto imv_desc = inset.motion_vectors->GetDesc();
+                inset_mv_srv.Format = motion_vector_view_format(imv_desc.Format);
+                inset_mv_srv.Texture2DArray.FirstArraySlice = inset.motion_slice;
+                device->CreateShaderResourceView(inset.motion_vectors.Get(), &inset_mv_srv,
+                    offset_cpu_handle(cpu_start, block_base + 7U, descriptor_increment));
+            } else {
+                inset_mv_srv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                device->CreateShaderResourceView(nullptr, &inset_mv_srv,
+                    offset_cpu_handle(cpu_start, block_base + 7U, descriptor_increment));
+            }
+
+            device->CreateUnorderedAccessView(slot.cursor_coarse_grid.Get(), nullptr, &grid_uav,
+                offset_cpu_handle(cpu_start, block_base + kCursorFixSrvCount + 0U, descriptor_increment));
+            device->CreateUnorderedAccessView(slot.cursor_blobs_buffer.Get(), nullptr, &blobs_uav,
+                offset_cpu_handle(cpu_start, block_base + kCursorFixSrvCount + 1U, descriptor_increment));
+            device->CreateUnorderedAccessView(slot.cursor_track_buffer.Get(), nullptr, &track_uav,
+                offset_cpu_handle(cpu_start, block_base + kCursorFixSrvCount + 2U, descriptor_increment));
+
+            std::array<D3D12_RESOURCE_BARRIER, 2> pre_detect{};
+            UINT pre_count = 0;
+            if (slot.cursor_coarse_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                pre_detect[pre_count++] = transition_barrier(slot.cursor_coarse_grid.Get(),
+                    slot.cursor_coarse_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                slot.cursor_coarse_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+            if (slot.cursor_blobs_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                pre_detect[pre_count++] = transition_barrier(slot.cursor_blobs_buffer.Get(),
+                    slot.cursor_blobs_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                slot.cursor_blobs_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+            if (pre_count > 0) list->ResourceBarrier(pre_count, pre_detect.data());
+
+            const CursorFixConstants constants = build_cursor_fix_constants(
+                draw_parameters, view_guide, view_index, slice, 0U, 0.5F, out_mouse, now_ms);
+            list->SetComputeRootDescriptorTable(0,
+                offset_gpu_handle(gpu_start, block_base, descriptor_increment));
+            list->SetComputeRootDescriptorTable(1,
+                offset_gpu_handle(gpu_start, block_base + kCursorFixSrvCount, descriptor_increment));
+            list->SetComputeRoot32BitConstants(2, kCursorFixConstantCount, &constants, 0);
+
+            const UINT groups = (kCursorFixGridSize + 7U) / 8U;
+            list->SetPipelineState(cursor_fix_detect_pipeline.Get());
+            list->Dispatch(groups, groups, 1);
+
+            std::array<D3D12_RESOURCE_BARRIER, 2> post_detect{};
+            post_detect[0] = transition_barrier(slot.cursor_coarse_grid.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+            slot.cursor_coarse_state = kShaderReadState;
+            post_detect[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            post_detect[1].UAV.pResource = slot.cursor_blobs_buffer.Get();
+            list->ResourceBarrier(2, post_detect.data());
+
+            list->SetPipelineState(cursor_fix_blobs_pipeline.Get());
+            list->Dispatch(groups, groups, 1);
+
+            const auto post_blobs = transition_barrier(slot.cursor_blobs_buffer.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+            slot.cursor_blobs_state = kShaderReadState;
+            list->ResourceBarrier(1, &post_blobs);
+
+            list->SetPipelineState(cursor_fix_match_pipeline.Get());
+            list->Dispatch(1, 1, 1);
+        }
+
+        if (slot.cursor_track_readback && slot.cursor_track_readback_mapped) {
+            const auto to_copy = transition_barrier(slot.cursor_track_buffer.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1, &to_copy);
+            list->CopyResource(slot.cursor_track_readback.Get(), slot.cursor_track_buffer.Get());
+            const auto to_read = transition_barrier(slot.cursor_track_buffer.Get(),
+                D3D12_RESOURCE_STATE_COPY_SOURCE, kShaderReadState);
+            list->ResourceBarrier(1, &to_read);
+            slot.cursor_track_state = kShaderReadState;
+            slot.cursor_track_readback_pending = true;
+            slot.cursor_track_readback_dx = out_mouse.dx;
+            slot.cursor_track_readback_dy = out_mouse.dy;
+        } else {
+            const auto track_readable = transition_barrier(slot.cursor_track_buffer.Get(),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+            slot.cursor_track_state = kShaderReadState;
+            list->ResourceBarrier(1, &track_readable);
+        }
+        dred_marker(list, "OFXR cursor fix track complete");
+        return true;
+    }
+
+    // Hybrid mouse cursor fix (Stage 3): erase Frame-A/B cursor ghosts and
+    // composite the smoothly interpolated cursor on top of the bound synthetic RTV.
+    void record_cursor_apply(
+        WorkSlot& slot,
+        ID3D12GraphicsCommandList* draw_commands,
+        ID3D12PipelineState*& active_pipeline,
+        const SynthesisParameters& draw_parameters,
+        const DlssMotionVectorFrame* view_guide,
+        const D3D12ReprojectionView& target_view,
+        UINT view_index,
+        UINT slice,
+        UINT output,
+        const autonomous::MouseMotionSample& mouse) const noexcept {
+        if (!cursor_fix_root_signature || !cursor_fix_apply_pipeline) return;
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start =
+            slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
+        const UINT block_base = kCursorFixDescriptorBase + view_index * kCursorFixBlockSize;
+        const UINT tex_w = static_cast<UINT>(image_description.Width);
+        const UINT tex_h = image_description.Height;
+        const D3D12ImageRect eye = resolved_rect(target_view.image_rect, tex_w, tex_h);
+        const D3D12_RECT eye_scissor{
+            static_cast<LONG>(eye.offset_x),
+            static_cast<LONG>(eye.offset_y),
+            static_cast<LONG>(eye.offset_x + eye.width),
+            static_cast<LONG>(eye.offset_y + eye.height),
+        };
+        const CursorFixConstants constants = build_cursor_fix_constants(
+            draw_parameters, view_guide, view_index, slice, output,
+            synthetic_output_fraction(output), mouse, 0ULL);
+
+        draw_commands->SetGraphicsRootSignature(cursor_fix_root_signature.Get());
+        draw_commands->SetPipelineState(cursor_fix_apply_pipeline.Get());
+        active_pipeline = nullptr;
+        draw_commands->RSSetScissorRects(1, &eye_scissor);
+        draw_commands->SetGraphicsRootDescriptorTable(0,
+            offset_gpu_handle(gpu_start, block_base, descriptor_increment));
+        draw_commands->SetGraphicsRoot32BitConstants(2, kCursorFixConstantCount, &constants, 0);
+        const UINT vertex_count = (constants.debug_flags & 1U) != 0U ? (4U + 32U) * 6U : 18U;
+        draw_commands->DrawInstanced(vertex_count, 1, 0, 0);
+
+        // Restore Hybrid graphics root signature & default tables for the next view/output.
+        draw_commands->SetGraphicsRootSignature(root_signature.Get());
+        draw_commands->SetGraphicsRootDescriptorTable(0, gpu_start);
+        draw_commands->SetGraphicsRootDescriptorTable(1,
+            offset_gpu_handle(gpu_start, kSrvDescriptorCount, descriptor_increment));
+    }
+
     // NOTE: the synthetic destination is drawn into while the private
     // swapchains rest in COMMON, which is not a state D3D12 promotes to
     // RENDER_TARGET implicitly - it promotes into the copy and shader-read
@@ -6611,6 +7303,10 @@ struct D3D12FrameSynthesizer::Impl {
         const UINT hud_fix = guides
             ? record_still_mask(slot, synthesis, *guides, parameters, target_views) : 0U;
         parameters.synthesis_flags |= hud_fix;
+        autonomous::MouseMotionSample cursor_mouse{};
+        const bool cursor_fix = guides && !flat_panel &&
+            record_cursor_track(slot, synthesis, *guides, parameters, target_views,
+                previous_resource, current_resource, cursor_mouse);
         // 0.2 V546: the eye order of two streams nothing else tells apart.
         const bool eye_order = guides && record_eye_order(slot, synthesis, *guides, parameters,
             previous_resource, current_resource);
@@ -6755,6 +7451,10 @@ struct D3D12FrameSynthesizer::Impl {
                     view_index,
                     view_fovea_uv,
                     view_fovea_eye);
+                if (cursor_fix) {
+                    record_cursor_apply(slot, draw_commands, active_pipeline, parameters,
+                        view_guide, target_views[view_index], view_index, slice, output, cursor_mouse);
+                }
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
@@ -7313,6 +8013,10 @@ struct D3D12FrameSynthesizer::Impl {
         const UINT hud_fix = guides
             ? record_still_mask(slot, slot.command_list.Get(), *guides, parameters, target_views) : 0U;
         parameters.synthesis_flags |= hud_fix;
+        autonomous::MouseMotionSample cursor_mouse{};
+        const bool cursor_fix = guides && !flat_panel &&
+            record_cursor_track(slot, slot.command_list.Get(), *guides, parameters, target_views,
+                previous_resource, current_resource, cursor_mouse);
         // 0.2 V546: the eye order of two streams nothing else tells apart.
         const bool eye_order = guides && record_eye_order(slot, slot.command_list.Get(), *guides, parameters,
             previous_resource, current_resource);
@@ -7446,6 +8150,10 @@ struct D3D12FrameSynthesizer::Impl {
                     view_index,
                     view_fovea_uv,
                     view_fovea_eye);
+                if (cursor_fix) {
+                    record_cursor_apply(slot, draw_commands, active_pipeline, parameters,
+                        view_guide, target_views[view_index], view_index, slice, output, cursor_mouse);
+                }
                 clear_synthetic_marker(draw_commands, rtv, target_views[view_index],
                     static_cast<UINT>(image_description.Width), image_description.Height, debug_marker);
             }
@@ -9932,6 +10640,42 @@ void set_hybrid_depth_search(bool enabled) noexcept {
 }
 bool hybrid_depth_search_enabled() noexcept {
     return g_hybrid_depth_search.load(std::memory_order_relaxed);
+}
+void set_hybrid_mouse_cursor_fix(bool enabled) noexcept {
+    if (g_hybrid_mouse_cursor_fix.exchange(enabled, std::memory_order_relaxed) != enabled) {
+        bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873,
+            0x100000000ULL | (enabled ? 1U : 0U));
+    }
+}
+bool hybrid_mouse_cursor_fix_enabled() noexcept {
+    return g_hybrid_mouse_cursor_fix.load(std::memory_order_relaxed);
+}
+void set_hybrid_mouse_cursor_tuning(int sensitivity, int max_size, int tolerance, bool debug) noexcept {
+    const int s = std::clamp(sensitivity, 0, 100);
+    const int m = std::clamp(max_size, 1, 10);
+    const int t = std::clamp(tolerance, 0, 100);
+    const int ps = g_hybrid_mouse_cursor_sensitivity.exchange(s, std::memory_order_relaxed);
+    const int pm = g_hybrid_mouse_cursor_max_size.exchange(m, std::memory_order_relaxed);
+    const int pt = g_hybrid_mouse_cursor_tolerance.exchange(t, std::memory_order_relaxed);
+    const bool pd = g_hybrid_mouse_cursor_debug.exchange(debug, std::memory_order_relaxed);
+    if (ps != s || pm != m || pt != t || pd != debug) {
+        bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 873,
+            0x100000000ULL | 4U,
+            static_cast<std::uint64_t>(s) | (static_cast<std::uint64_t>(m) << 8U) |
+                (static_cast<std::uint64_t>(t) << 16U) | (debug ? (1ULL << 24U) : 0ULL));
+    }
+}
+int hybrid_mouse_cursor_sensitivity() noexcept {
+    return g_hybrid_mouse_cursor_sensitivity.load(std::memory_order_relaxed);
+}
+int hybrid_mouse_cursor_max_size() noexcept {
+    return g_hybrid_mouse_cursor_max_size.load(std::memory_order_relaxed);
+}
+int hybrid_mouse_cursor_tolerance() noexcept {
+    return g_hybrid_mouse_cursor_tolerance.load(std::memory_order_relaxed);
+}
+bool hybrid_mouse_cursor_debug() noexcept {
+    return g_hybrid_mouse_cursor_debug.load(std::memory_order_relaxed);
 }
 void set_hybrid_hud_fix(bool enabled) noexcept {
     // 871 at each change: a 1 on, 0 off.

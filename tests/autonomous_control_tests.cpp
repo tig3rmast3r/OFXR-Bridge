@@ -798,6 +798,28 @@ int wmain(int count, wchar_t** arguments) {
         require(xrfg::autonomous::interface_telemetry_requested(),"exporter OFF cannot release headset lease");
         xrfg::autonomous::set_interface_visible(Surface::headset,false);
         require(!xrfg::autonomous::interface_telemetry_requested(),"exporter OFF releases its own telemetry request");
+        // Hybrid mouse cursor fix defaults and AdvancedMode gating.
+        {
+            xrfg::autonomous::Settings cur{};
+            require(!cur.hybrid_mouse_cursor_fix && cur.hybrid_mouse_cursor_sensitivity == 50 &&
+                cur.hybrid_mouse_cursor_max_size == 3 && cur.hybrid_mouse_cursor_tolerance == 50 &&
+                !cur.hybrid_mouse_cursor_debug, "mouse cursor fix defaults to off with 50%/3%/50% tuning");
+            cur.hybrid_mouse_cursor_fix = true;
+            cur.hybrid_mouse_cursor_sensitivity = 15;
+            cur.hybrid_mouse_cursor_max_size = 7;
+            cur.hybrid_mouse_cursor_tolerance = 80;
+            cur.hybrid_mouse_cursor_debug = true;
+            cur.advanced_mode = false;
+            const auto basic_cur = xrfg::autonomous::sanitize(cur);
+            require(basic_cur.hybrid_mouse_cursor_fix && basic_cur.hybrid_mouse_cursor_sensitivity == 50 &&
+                basic_cur.hybrid_mouse_cursor_max_size == 3 && basic_cur.hybrid_mouse_cursor_tolerance == 50 &&
+                !basic_cur.hybrid_mouse_cursor_debug, "basic mode locks mouse cursor tuning to 50%/3%/50% and debug off");
+            cur.advanced_mode = true;
+            const auto adv_cur = xrfg::autonomous::sanitize(cur);
+            require(adv_cur.hybrid_mouse_cursor_fix && adv_cur.hybrid_mouse_cursor_sensitivity == 15 &&
+                adv_cur.hybrid_mouse_cursor_max_size == 7 && adv_cur.hybrid_mouse_cursor_tolerance == 80 &&
+                adv_cur.hybrid_mouse_cursor_debug, "advanced mode preserves custom mouse cursor tuning and debug");
+        }
         // Only delete the single file/directory this fixture created.
         std::filesystem::remove(xrfg::autonomous::configuration_path());
         std::filesystem::remove(fixture);

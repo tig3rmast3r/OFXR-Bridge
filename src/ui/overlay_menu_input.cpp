@@ -549,6 +549,8 @@ RawDecision process_raw_locked(State& s,HRAWINPUT handle,const RAWINPUT& raw) {
             position_locked(s);decision.suppress=true;
             if(mouse.usButtonFlags&RI_MOUSE_WHEEL)event_locked(s,{OverlayMenuInputEventKind::wheel,0,float(SHORT(mouse.usButtonData))/WHEEL_DELTA});
             if(mouse.usButtonFlags&RI_MOUSE_HWHEEL)event_locked(s,{OverlayMenuInputEventKind::wheel,float(SHORT(mouse.usButtonData))/WHEEL_DELTA,0});
+        } else if(!(mouse.usFlags&MOUSE_MOVE_ABSOLUTE)&&(mouse.lLastX!=0||mouse.lLastY!=0)) {
+            autonomous::note_mouse_motion(float(mouse.lLastX),float(mouse.lLastY),true);
         }
         for(unsigned i=0;i<5;++i) {
             const USHORT press=USHORT(1u<<(i*2)),release=USHORT(2u<<(i*2));
@@ -674,8 +676,16 @@ unsigned direct_kind(void* device) {
 }
 template<unsigned Index> HRESULT STDMETHODCALLTYPE direct_state(void* device,DWORD bytes,void* data) {
     auto& s=state();auto result=s.direct[Index].get_state.stdcall<HRESULT>(device,bytes,data);
-    if(!bypass_depth&&SUCCEEDED(result)&&data&&direct_kind(device)) {
-        std::scoped_lock lock(s.mutex);if(blocking_locked(s))std::memset(data,0,bytes);
+    if(!bypass_depth&&SUCCEEDED(result)&&data) {
+        const unsigned kind=direct_kind(device);
+        if(kind) {
+            bool blocked{};
+            {std::scoped_lock lock(s.mutex);blocked=blocking_locked(s);if(blocked)std::memset(data,0,bytes);}
+            if(!blocked&&kind==1&&(bytes==sizeof(DIMOUSESTATE)||bytes==sizeof(DIMOUSESTATE2))) {
+                const auto* ms=static_cast<const DIMOUSESTATE*>(data);
+                if(ms->lX!=0||ms->lY!=0)autonomous::note_mouse_motion(float(ms->lX),float(ms->lY),true);
+            }
+        }
     }
     return result;
 }
@@ -948,8 +958,16 @@ LRESULT CALLBACK window_proc(HWND window,UINT message,WPARAM wp,LPARAM lp) {
         } else if(active&&(message==WM_CHAR||message==WM_UNICHAR)) {
             if(message==WM_UNICHAR&&wp==UNICODE_NOCHAR)return TRUE;
             text_locked(s,unsigned(wp));consume=true;
-        } else if(active&&message==WM_MOUSEMOVE) {
-            if(!s.raw_mouse_seen){RECT rect{};GetClientRect(window,&rect);s.cursor.client(float(GET_X_LPARAM(lp)),float(GET_Y_LPARAM(lp)),float(rect.right),float(rect.bottom));position_locked(s);}consume=true;
+        } else if(message==WM_MOUSEMOVE) {
+            if(active) {
+                if(!s.raw_mouse_seen){RECT rect{};GetClientRect(window,&rect);s.cursor.client(float(GET_X_LPARAM(lp)),float(GET_Y_LPARAM(lp)),float(rect.right),float(rect.bottom));position_locked(s);}consume=true;
+            } else {
+                static int prev_x=0,prev_y=0;static bool prev_valid=false;
+                const int cx=GET_X_LPARAM(lp),cy=GET_Y_LPARAM(lp);
+                if(prev_valid&&(cx!=prev_x||cy!=prev_y))
+                    autonomous::note_mouse_motion(float(cx-prev_x),float(cy-prev_y),false);
+                prev_x=cx;prev_y=cy;prev_valid=true;
+            }
         } else if(message==WM_LBUTTONDOWN||message==WM_LBUTTONUP||message==WM_RBUTTONDOWN||message==WM_RBUTTONUP||
             message==WM_MBUTTONDOWN||message==WM_MBUTTONUP||message==WM_XBUTTONDOWN||message==WM_XBUTTONUP||
             message==WM_LBUTTONDBLCLK||message==WM_RBUTTONDBLCLK||message==WM_MBUTTONDBLCLK||message==WM_XBUTTONDBLCLK) {

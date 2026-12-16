@@ -475,6 +475,11 @@ constexpr Help kHelpRifeQuality{"Quality","Motion inference uses this preset; ou
 constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
+constexpr Help kHelpMouseCursor{"Mouse cursor fix","Tracks and interpolates the in-game VR mouse cursor across generated frames so it moves smoothly at full refresh rate instead of stepping at game FPS. Designed for the MSFS 2024 cursor, and may be useful in other games with similar behavior. Active only while moving the mouse; uses a small amount of GPU time. Live."};
+constexpr Help kHelpMouseCursorSensitivity{"Cursor sensitivity","Controls how easily cursor pixels are separated from the background (50% default). Increase if a small or dim cursor is missed; decrease if cockpit noise creates false boxes. Live."};
+constexpr Help kHelpMouseCursorMaxSize{"Cursor max size","Maximum cursor diameter as a percentage of eye width (3% default). Increase if a large pointer/hand is clipped or rejected as too wide; decrease for a small dot. Live."};
+constexpr Help kHelpMouseCursorTolerance{"Cursor match tolerance","How much shape, color, and mouse-direction variation is allowed when pairing the cursor between frames (50% default). Increase if fast sweeps, reversals, or hover-icon changes drop tracking. Live."};
+constexpr Help kHelpMouseCursorDebug{"Cursor debug overlay","Draws live tracking boxes on generated frames while moving the mouse: red = Frame A erase, blue = Frame B erase, green = interpolated cursor, top-center pip = status (orange: 0-1 blobs, yellow: pair rejected, green: locked), cyan/yellow = candidate blobs when unlocked. Live."};
 constexpr Help kHelpHud{"HUD fix","Keeps a HUD and cockpit instruments steady in generated frames, instead of smearing or doubling with the scene when you turn. The effect depends on the game: designed first for Star Citizen, and most useful at 3X and 4X. Uses additional GPU time."};
 constexpr Help kHelpHudStrength{"HUD strength","Controls how aggressively faint, translucent, or daylight HUD lines are detected and held (50% default). Increase for dim or daylight cockpit HUDs (e.g. DCS); decrease if world edges briefly stick during turns. Live."};
 constexpr Help kHelpHudMargin{"HUD edge margin","How far around detected HUD lines background warping is blocked (Exclude-only; does not freeze surrounding scenery). Tight: +-2 px. Balanced: +-4 px on bright HUDs (default). Wide: +-4 px on all detected HUD strokes (helps dim/daylight AA fringes). Max: +-6 px on bright bloom + +-4 px on all strokes. Live."};
@@ -934,6 +939,13 @@ bool generation(Panel& p) {
         }
         show_flow=true;nvidia_flow=draft.hybrid_backend!=0;
         changed|=toggle_row(p,"Thin object fix","Thin object fix",draft.hybrid_depth_search,kHelpDepth);
+        changed|=toggle_row(p,"Mouse cursor fix","Mouse cursor fix",draft.hybrid_mouse_cursor_fix,kHelpMouseCursor);
+        if(draft.hybrid_mouse_cursor_fix && draft.advanced_mode) {
+            changed|=slider_int(p,"Cursor sensitivity","Cursor sensitivity",draft.hybrid_mouse_cursor_sensitivity,0,100,"%d%%",kHelpMouseCursorSensitivity);
+            changed|=slider_int(p,"Cursor max size","Cursor max size",draft.hybrid_mouse_cursor_max_size,1,10,"%d%%",kHelpMouseCursorMaxSize);
+            changed|=slider_int(p,"Cursor match tolerance","Cursor match tolerance",draft.hybrid_mouse_cursor_tolerance,0,100,"%d%%",kHelpMouseCursorTolerance);
+            changed|=toggle_row(p,"Cursor debug overlay","Cursor debug overlay",draft.hybrid_mouse_cursor_debug,kHelpMouseCursorDebug);
+        }
         changed|=toggle_row(p,"HUD fix","HUD fix",draft.hybrid_hud_fix,kHelpHud);
         if(draft.hybrid_hud_fix) {
             changed|=slider_int(p,"HUD strength","HUD strength",draft.hybrid_hud_strength,0,100,"%d%%",kHelpHudStrength);

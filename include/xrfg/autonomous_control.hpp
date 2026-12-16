@@ -80,6 +80,11 @@ struct Settings {
     bool auto_allow_1x{}; // Optional 1X warm passthrough floor when auto_multiplier is on
     int auto_max_multiplier{4}; // 2..4 ceiling when auto_multiplier is on
     bool hybrid_depth_search{true}; // Hybrid: the game's depth keeps thin near surfaces (0.2 V505/V555)
+    bool hybrid_mouse_cursor_fix{}; // Hybrid: track and interpolate baked-in VR mouse cursor (MSFS 2024, etc.)
+    int hybrid_mouse_cursor_sensitivity{50}; // Cursor detection sensitivity, 0..100 (50 = default)
+    int hybrid_mouse_cursor_max_size{3}; // Max cursor size in % of eye width, 1..10 (3 = default)
+    int hybrid_mouse_cursor_tolerance{50}; // Sprite match & direction tolerance, 0..100 (50 = default)
+    bool hybrid_mouse_cursor_debug{}; // Visual debug boxes & status pip for live cursor tuning
     bool hybrid_hud_fix{}; // Hybrid: hold a HUD and cockpit instruments still (0.2 V559-V563, V573)
     int hybrid_hud_strength{50}; // Hybrid HUD fix detection strength, 0..100 (50 = default)
     int hybrid_hud_margin{1}; // Hybrid HUD fix outer exclude margin: 0 Tight, 1 Balanced, 2 Wide, 3 Max
@@ -475,5 +480,15 @@ Settings sanitize(Settings value) noexcept;
 [[nodiscard]] int runtime_multiplier(const Settings& s) noexcept;
 Settings parse_settings(std::string_view text);
 std::string serialize_settings(const Settings& value,bool include_global_ui=false);
+
+struct MouseMotionSample {
+    bool active{};
+    bool has_delta{};
+    float dx{};
+    float dy{};
+};
+void note_mouse_motion(float dx, float dy, bool raw_source = true) noexcept;
+void reset_mouse_motion() noexcept;
+[[nodiscard]] MouseMotionSample sample_mouse_motion(std::uint64_t now_ms) noexcept;
 
 } // namespace xrfg::autonomous
