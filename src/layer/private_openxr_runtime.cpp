@@ -1622,7 +1622,9 @@ struct PrivateOpenXrRuntime::Impl {
             bool streaming_physical_clock=false;
             std::int64_t last_clean_delivery_ns{};
             while(!stopping) {
+                bool clean_demand_cycle=false;
                 if(!wait_in_flight && clean_bypass.load(std::memory_order_acquire) && clean_subcap_active(clock_ns())) {
+                    clean_demand_cycle=true;
                     {
                         std::unique_lock lock(mutex);
                         if(prepared.empty()) {
@@ -1670,7 +1672,7 @@ struct PrivateOpenXrRuntime::Impl {
                     if(step && tracing())options.trace(107,1,step,cadence.target());
                 }
                 cadence.claim(clock_ns(),last_period);
-                const bool fast_wait=!streaming_physical_clock && last_wait_cost<last_period/2;
+                const bool fast_wait=!streaming_physical_clock && !clean_demand_cycle && last_wait_cost<last_period/2;
                 const auto boundary=fast_wait?cadence.entry(clock_ns(),true,false):clock_ns();
                 const auto begin_lead=options.release_on_d11_binding_submit && cadence.delivered() && fast_wait && !begun
                     ? std::min<std::int64_t>(4'000'000,last_period*3/8) : 0;
@@ -1740,7 +1742,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // prediction does not guarantee spacing after a late End.
                 // Protected optical outputs retain that actual-handoff floor.
                 // Fast Waits additionally use the absolute appointment.
-                const bool use_grid=!streaming_physical_clock && cadence.delivered() && last_wait_cost<physical/2;
+                const bool use_grid=!streaming_physical_clock && !clean_demand_cycle && cadence.delivered() && last_wait_cost<physical/2;
                 const auto entry_checked=clock_ns();
                 const auto spaced=cadence.entry(entry_checked,use_grid);
                 auto granted=std::max(early_begin?boundary:std::int64_t{},
