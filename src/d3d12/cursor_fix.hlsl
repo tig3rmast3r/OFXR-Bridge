@@ -248,10 +248,20 @@ float local_mv_pitch(float2 pixel) {
     return clamp(pitch, 1.0, 24.0);
 }
 
+float prev_cursor_dist(float2 pos) {
+    float d = length(pos - PrevCursorPos);
+    MappedCoord pc = map_source_to_target_q(
+        PrevCursorPos, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+    if (pc.valid >= 0.5) {
+        d = min(d, length(pos - pc.coordinate));
+    }
+    return d;
+}
+
 float temporal_bonus(float2 posA, float eye_dim) {
     float bonus = 0.0;
     if (PrevCursorWeight > 0.0) {
-        float d = length(posA - PrevCursorPos) / max(eye_dim, 1.0);
+        float d = prev_cursor_dist(posA) / max(eye_dim, 1.0);
         bonus = PrevCursorWeight * 0.40 * (1.0 - smoothstep(0.08, 0.28, d));
     }
     return bonus;
@@ -802,13 +812,31 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             float dist = length(cB - cA);
             if (dist < max(5.0 * res_scale, 0.4 * min(cell_size.x, cell_size.y)) || dist > 0.24 * eye_dim) continue;
 
-            // Remove head rotation before checking mouse direction.
-            MappedCoord a_img = prev_image_for_current(cA);
-            float2 pure_disp = a_img.valid >= 0.5 ? (cB - a_img.coordinate) : (cB - cA);
-            float pure_len = length(pure_disp);
+            // Head-rotation-invariant mouse direction check:
+            // cB - cA is cursor motion relative to the cockpit background (head rotation already
+            // removed by mv); cB - a_camB is motion in Frame B's camera space. Never subtract raw
+            // Frame-A pixel coordinates (which would re-inject full head rotation).
+            float2 disp_cockpit = cB - cA;
+            float len_cockpit = length(disp_cockpit);
             float dir_cos = 0.5;
-            if (has_mouse && pure_len >= 2.0) {
-                dir_cos = dot(pure_disp / pure_len, mdir);
+            if (has_mouse) {
+                float best_cos = -1.0;
+                if (len_cockpit >= 2.0) {
+                    best_cos = max(best_cos, dot(disp_cockpit / len_cockpit, mdir));
+                }
+                MappedCoord a_img = prev_image_for_current(cA);
+                if (a_img.valid >= 0.5) {
+                    MappedCoord a_camB = map_source_to_target_q(
+                        a_img.coordinate, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+                    if (a_camB.valid >= 0.5) {
+                        float2 disp_cam = cB - a_camB.coordinate;
+                        float len_cam = length(disp_cam);
+                        if (len_cam >= 2.0) {
+                            best_cos = max(best_cos, dot(disp_cam / len_cam, mdir));
+                        }
+                    }
+                }
+                if (best_cos > -1.0) dir_cos = best_cos;
             }
 
             float avg_err, swap_err, iou, sprite_cov, fg_sum;
@@ -837,7 +865,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
 
             // Strict cold-acquisition gates vs smooth continuation near PrevCursorPos:
             // prevents single-frame false locks from flashing on screen edges or distant clutter.
-            bool near_prev = PrevCursorWeight > 0.0 && length(cA - PrevCursorPos) <= 0.16 * eye_dim;
+            bool near_prev = PrevCursorWeight > 0.0 && prev_cursor_dist(cA) <= 0.16 * eye_dim;
             float req_err = near_prev ? max_sprite_err : lerp(0.10, 0.22, tol);
             float req_iou = near_prev ? min_iou : lerp(0.58, 0.32, tol);
             float req_cos = near_prev ? min_dir_cos : lerp(0.76, 0.32, tol);
@@ -963,7 +991,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             gs_dip_cos[tid] = 0.0;
             gs_dip_dir[tid] = mdir;
             if (tid < cand_n && gs_mass[tid] >= 0.10 &&
-                length(gs_pos[tid] - PrevCursorPos) <= 0.12 * eye_dim) {
+                prev_cursor_dist(gs_pos[tid]) <= 0.12 * eye_dim) {
                 float2 bpos0 = gs_pos[tid];
                 float2 bhalf0 = gs_half[tid];
                 float2 dspan = clamp(bhalf0 + float2(12.0, 12.0) * res_scale,
@@ -1232,9 +1260,9 @@ CursorApplyVertex CursorApplyVS(uint vertex_id : SV_VertexID) {
     if (output.quad_id < 3u) {
         if (tr.valid != 0u) {
             float res_scale = max(max(TargetRect.z, TargetRect.w) / 2000.0, 0.5);
-            // Expand erase quads by 16*res_scale to cover and clean up FidelityFX optical-flow
-            // distortion halos ("spider web") created around posA and posB over flight instruments.
-            float2 flow_pad = tr.half_extent + float2(16.0, 16.0) * res_scale;
+            // Tight cleanup margin (8*res_scale) around posA/posB: covers FidelityFX's local
+            // flow distortion without patching a wide box across animated glass cockpit displays.
+            float2 flow_pad = tr.half_extent + float2(8.0, 8.0) * res_scale;
             if (output.quad_id == 0u) {
                 float2 ghost_a = lerp(tr.posA_camB, tr.posA_B, Fraction);
                 bmin = min(tr.posA_camB, ghost_a) - flow_pad;
@@ -1342,20 +1370,29 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
     float matte_lo = lerp(0.10, 0.03, saturate(Sensitivity));
     float matte_hi = lerp(0.26, 0.11, saturate(Sensitivity));
     float taper_px = 4.0 * res_scale;
-    float flow_inner_pad = 4.0 * res_scale;
-    float flow_outer_pad = 16.0 * res_scale;
+    float flow_inner_pad = 2.0 * res_scale;
+    float flow_outer_pad = 8.0 * res_scale;
 
     float2 p = output_to_current(floor(input.position.xy));
 
-    // Quad 0: Restore clean uncovered Frame-B background (via exact DLSS background MV) across
-    // posA AND its surrounding FidelityFX optical-flow distortion halo, wherever p_B is safely
-    // outside Frame B's cursor footprint.
+    // Quad 0: Restore clean uncovered Frame-B background across posA + tight flow halo using
+    // camera-compensated residual_disp (exact match to Hybrid frame_synthesis.hlsl so head turns
+    // and aircraft banking never create a shifted refractive bubble).
     if (input.quad_id == 0u) {
         float2 ghost_a = lerp(tr.posA_camB, tr.posA_B, Fraction);
         bool mv_ok = false;
         float2 mv = game_motion_for_pixel(p, mv_ok);
-        float2 dispA = tr.posA_B - tr.posA_camB;
-        float2 p_B = mv_ok ? (p - (1.0 - Fraction) * mv) : (p + (1.0 - Fraction) * dispA);
+        float2 residual_disp = float2(0.0, 0.0);
+        if (mv_ok) {
+            MappedCoord prev_in_B = map_source_to_target_q(
+                p + mv, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+            if (prev_in_B.valid >= 0.5) {
+                residual_disp = prev_in_B.coordinate - p;
+            }
+        } else {
+            residual_disp = tr.posA_camB - tr.posA_B;
+        }
+        float2 p_B = p - (1.0 - Fraction) * residual_disp;
 
         // Safety: never copy pixels from inside Frame B's cursor (posB) into the background.
         float2 d_to_B = abs(p_B - tr.posB) / max(tr.half_extent, float2(1.0, 1.0));
@@ -1375,15 +1412,23 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
         return float4(saturate(bg.rgb), alpha);
     }
 
-    // Quad 1: Restore clean uncovered Frame-A background (via exact DLSS background MV) across
-    // posB AND its surrounding FidelityFX optical-flow distortion halo, wherever p_A_in_B is
-    // safely outside Frame A's cursor footprint.
+    // Quad 1: Restore clean uncovered Frame-A background across posB + tight flow halo using
+    // exact camera-compensated residual_disp + map_target_to_source_q (matching frame_synthesis.hlsl).
     if (input.quad_id == 1u) {
         float2 ghost_b = lerp(tr.posB_camB, tr.posB, Fraction);
         bool mv_ok = false;
         float2 mv = game_motion_for_pixel(p, mv_ok);
-        float2 dispB = tr.posB - tr.posB_camB;
-        float2 p_B = mv_ok ? (p - (1.0 - Fraction) * mv) : (p + (1.0 - Fraction) * dispB);
+        float2 residual_disp = float2(0.0, 0.0);
+        if (mv_ok) {
+            MappedCoord prev_in_B = map_source_to_target_q(
+                p + mv, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+            if (prev_in_B.valid >= 0.5) {
+                residual_disp = prev_in_B.coordinate - p;
+            }
+        } else {
+            residual_disp = tr.posB_camB - tr.posB;
+        }
+        float2 p_B = p - (1.0 - Fraction) * residual_disp;
 
         // Safety: never copy pixels from inside Frame A's cursor (posA_B) into the background.
         float2 d_to_A = abs(p_B - tr.posA_B) / max(tr.half_extent, float2(1.0, 1.0));
@@ -1400,18 +1445,10 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
         float alpha = min(edge.x, edge.y);
         if (alpha <= 1.0e-3) discard;
 
-        float2 p_A;
-        if (mv_ok) {
-            p_A = p + Fraction * mv;
-            float2 lo = SourceRect.xy - 0.5;
-            float2 hi = SourceRect.xy + SourceRect.zw - 0.5;
-            if (p_A.x < lo.x || p_A.y < lo.y || p_A.x > hi.x || p_A.y > hi.y) discard;
-        } else {
-            MappedCoord a_bg = prev_image_for_current(p_B);
-            if (a_bg.valid < 0.5) discard;
-            p_A = a_bg.coordinate;
-        }
-        float4 bg = sample_previous(p_A);
+        MappedCoord a_bg = map_target_to_source_q(
+            p + Fraction * residual_disp, TargetRect, SourceRect, TargetTangents, SourceTangents, TargetToSourceRotation);
+        if (a_bg.valid < 0.5) discard;
+        float4 bg = sample_previous(a_bg.coordinate);
         return float4(saturate(bg.rgb), alpha);
     }
 
