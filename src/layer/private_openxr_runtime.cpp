@@ -1488,7 +1488,8 @@ struct PrivateOpenXrRuntime::Impl {
                                 std::scoped_lock lock(mutex);
                                 if(wait_result && wait_result->result==XR_SUCCESS &&
                                    wait_result->prediction.shouldRender &&
-                                   wait_result->prediction.predictedDisplayTime>last_end_prediction.load())
+                                   (!last_end_prediction.load() ||
+                                    wait_result->prediction.predictedDisplayTime>=last_end_prediction.load()+period(wait_result->prediction.predictedDisplayPeriod)/2))
                                     next=wait_result->prediction;
                             }
                             if(next && prediction_qpc(*next).value_or(0)>boundary+1'250'000) {
@@ -1672,7 +1673,16 @@ struct PrivateOpenXrRuntime::Impl {
                     if(step && tracing())options.trace(107,1,step,cadence.target());
                 }
                 cadence.claim(clock_ns(),last_period);
-                const bool fast_wait=!streaming_physical_clock && !clean_demand_cycle && last_wait_cost<last_period/2;
+                // If the prefetched Wait already finished (e.g. blocked while
+                // the prior cycle slept inside Begin..End), use its actual wait
+                // cost instead of the previous cycle's stale fast last_wait_cost
+                // so a blocking cycle never sleeps an extra full period before Begin.
+                std::int64_t next_wait_cost=last_wait_cost;
+                if(wait_in_flight) {
+                    std::scoped_lock lock(mutex);
+                    if(wait_result)next_wait_cost=wait_result->returned-wait_result->entered;
+                }
+                const bool fast_wait=!streaming_physical_clock && !clean_demand_cycle && next_wait_cost<last_period/2;
                 const auto boundary=fast_wait?cadence.entry(clock_ns(),true,false):clock_ns();
                 const auto begin_lead=options.release_on_d11_binding_submit && cadence.delivered() && fast_wait && !begun
                     ? std::min<std::int64_t>(4'000'000,last_period*3/8) : 0;
@@ -1724,9 +1734,17 @@ struct PrivateOpenXrRuntime::Impl {
                     wait_in_flight=true;
                 }
                 const auto physical=period(prediction.predictedDisplayPeriod);
+                const auto prior_wait_cost=last_wait_cost;
                 last_wait_cost=wait_leave-wait_enter;last_period=physical;
-                if(!steamvr_physical_session)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
-                cadence.claim(begun_at,physical,prediction.predictedDisplayTime>last_end_prediction);
+                // A monotonic-clamped duplicate prediction (e.g. prev+1ns on
+                // Pimax OpenXR when a prefetched Wait returns early on the same
+                // VSync) is NOT a fresh display slot and must not feed the
+                // non-physical wait-boundary anchor or extend the 1P window.
+                const bool distinct_prediction=!last_end_prediction ||
+                    prediction.predictedDisplayTime>=last_end_prediction+physical/2;
+                if(!steamvr_physical_session && distinct_prediction)
+                    cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
+                cadence.claim(begun_at,physical,distinct_prediction);
                 FinishCycle cycle{cadence};
                 // A prefetched prediction can arrive during the prior End.
                 // Bound its delivery horizon at THIS Begin, while a genuinely
@@ -1757,7 +1775,7 @@ struct PrivateOpenXrRuntime::Impl {
                 // instead of discarding the begun cycle into a self-sustaining
                 // discard + blocking-wait + duplicate-prediction loop.
                 if(granted>=cutoff && predicted_qpc && *predicted_qpc>granted+1'250'000 &&
-                   (steamvr_physical_session || granted<=window_start+2*physical)) {
+                   (steamvr_physical_session || (distinct_prediction && granted<=window_start+2*physical))) {
                     window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
                     cutoff=window-1'250'000;
                     entry_deadline=window-250'000;
@@ -1770,6 +1788,7 @@ struct PrivateOpenXrRuntime::Impl {
                 if(granted>=cutoff){
                     if(tracing())options.trace(98,0,granted,cutoff);
                     cycle.advance=false;
+                    if(!distinct_prediction)last_wait_cost=prior_wait_cost;
                     const bool expired_prediction=predicted_qpc && *predicted_qpc<=entry_checked+1'250'000;
                     if(!expired_prediction) {
                         expired_cycles=0;expired_started=0;

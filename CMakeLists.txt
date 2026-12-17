@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1344.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1345.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1054,6 +1054,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_private_independent_expired_renewal PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_vdxr_window_extend COMMAND xrfg_private_openxr_runtime_tests independent-vdxr-window-extend)
         set_tests_properties(xrfg_private_independent_vdxr_window_extend PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
+        add_test(NAME xrfg_private_independent_duplicate_prediction COMMAND xrfg_private_openxr_runtime_tests independent-duplicate-prediction)
+        set_tests_properties(xrfg_private_independent_duplicate_prediction PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_steamvr_idle COMMAND xrfg_private_openxr_runtime_tests independent-steamvr-idle)
         set_tests_properties(xrfg_private_independent_steamvr_idle PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_private_independent_superseded_expiry COMMAND xrfg_private_openxr_runtime_tests independent-superseded-expiry)

@@ -106,6 +106,8 @@ struct Fixture {
     std::atomic_bool allow_expired_end{};
     std::atomic_bool native_should_render{true};
     std::atomic<std::int64_t> prediction_horizon_ns{};
+    std::atomic_bool advance_prediction_by_period{};
+    std::function<bool(unsigned)> duplicate_prediction_wait;
     std::unordered_map<std::uint64_t,unsigned> window_renewals;
     std::unordered_map<std::uint64_t,std::int64_t> copy_ready_times,native_wait_entries;
     std::vector<std::int64_t> native_windows,native_wait_to_end;
@@ -274,8 +276,13 @@ struct Fixture {
         if(f.expired_until_end.load()) {
             const auto stale=epoch+ns()-500'000'000;
             f.raw_prediction=f.raw_prediction>0 && f.raw_prediction<epoch+ns()-100'000'000?f.raw_prediction+1:stale;
+        } else if(n>1 && f.duplicate_prediction_wait && f.duplicate_prediction_wait(n)) {
+            f.raw_prediction+=1;
         } else if(n>1 && (stalled || f.stale_next_clock.exchange(false)))f.raw_prediction+=period;
-        else f.raw_prediction=std::max(f.raw_prediction+1,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
+        else {
+            const auto floor_step=(n>1 && f.advance_prediction_by_period.load())?period:std::int64_t{1};
+            f.raw_prediction=std::max(f.raw_prediction+floor_step,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
+        }
         output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=(!f.throttled || n%2)?period:period*2;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
     }
     static XrResult XRAPI_CALL begin(XrSession,const XrFrameBeginInfo*) {
@@ -3052,6 +3059,7 @@ void independent_vdxr_window_extend_test(bool d12) {
         discards_ptr=&f.discarded_clocks;
         f.throttled=false;
         f.prediction_horizon_ns=5*period; // ~70 ms multi-refresh pose horizon (VDXR)
+        f.advance_prediction_by_period=true;
         const auto chain=f.make_chain();
         f.unblock();
 
@@ -3080,6 +3088,67 @@ void independent_vdxr_window_extend_test(bool d12) {
             "VDXR non-physical window extend preserves exact pixels and monotonic poses");
         std::printf("Independent %s VDXR non-physical window extend: discarded=%u empty_ends=%u PASS\n",
             d12?"D12":"D11",f.discarded_clocks.load(),active_empty_ends);
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
+void independent_duplicate_prediction_no_skip_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz non-physical multi-refresh runtime (e.g. Pimax OpenXR)
+    independent_fixture_mode=true;
+    independent_fixture_buffer=0;
+    {
+        // Model Pimax OpenXR's blocking -> fast duplicate (+1ns) -> blocking
+        // sequence: Wait #2 blocks ~9.5ms (early use_grid=false handoff), Wait #3
+        // returns fast (1ms) with a monotonic-clamped duplicate prev+1ns
+        // prediction while still ~3P ahead, and Wait #4+ block ~10ms again.
+        // Without guarding v1287 on distinct_prediction and avoiding stale
+        // fast_wait sleeps, Wait #3 extends the window and sleeps >11ms on the
+        // duplicate timestamp, then Wait #4 sleeps another full period before
+        // Begin despite having already blocked ~10ms.
+        auto pimax_wait=[](unsigned n) -> int {
+            if(n==1)return 10'500;
+            if(n==2)return 9'500;  // early blocking wait (< 11.1ms)
+            if(n==3)return 1'000;  // fast prefetched wait returning prev+1ns
+            return 10'500;         // subsequent waits block normally
+        };
+        Fixture f(d12,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        f.duplicate_prediction_wait=[](unsigned n){return n==3;};
+        std::vector<XrTime> delivered_display_times;
+        f.inspect_layers=[&](const XrFrameEndInfo* info) {
+            if(info && info->layerCount)delivered_display_times.push_back(info->displayTime);
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+
+        for(unsigned k=1;k<=6;++k) {
+            f.begin_virtual();f.write(chain,20*(k+1));
+            xr_ok(f.submit(chain,float(k)),"submit Pimax duplicate-prediction test frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"all Pimax duplicate-prediction frames drain");
+        const auto active_empty_ends=f.empty_ends.load();
+        f.transport->stop();
+
+        check(active_empty_ends==0,"duplicate +1ns discard must not emit 0-layer frames");
+        check(delivered_display_times.size()==6,"all 6 frames must be delivered");
+        for(std::size_t i=1;i<delivered_display_times.size();++i) {
+            const auto dt=delivered_display_times[i]-delivered_display_times[i-1];
+            check(dt>=period/2,"must not deliver a duplicate +1ns predictedDisplayTime");
+        }
+        for(std::size_t i=1;i<f.handoffs.size();++i) {
+            const auto wall_dt=f.handoffs[i]-f.handoffs[i-1];
+            check(wall_dt<period*18/10,"stale fast_wait must not add a full-period pre-Begin sleep after a duplicate wait");
+        }
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}) &&
+            f.positions==std::vector<float>({1,2,3,4,5,6}),
+            "duplicate-prediction discard preserves exact pixels and monotonic poses");
+        std::printf("Independent %s duplicate-prediction no-skip: discarded=%u ends=%zu PASS\n",
+            d12?"D12":"D11",f.discarded_clocks.load(),delivered_display_times.size());
     }
     independent_fixture_mode=false;
     period=saved_period;
@@ -3423,6 +3492,7 @@ int main(int argc,char** argv){
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-vdxr-window-extend") {independent_vdxr_window_extend_test(true);independent_vdxr_window_extend_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-duplicate-prediction") {independent_duplicate_prediction_no_skip_test(true);independent_duplicate_prediction_no_skip_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
     if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}
