@@ -726,6 +726,16 @@ public:
         // whether our absolute grid predicts a short interval.
         minimum_next_=protect_spacing && handoff?handoff+period_/2:0;
     }
+    // Keep the fallback clock anchored to actual serial blocking handoffs so a
+    // later transition into non-blocking fallback never lands on a stale target.
+    void reanchor(std::int64_t handoff,bool protect_spacing=false) noexcept {
+        if(!handoff)return;
+        target_=handoff+period_;
+        last_handoff_=handoff;
+        delivered_=true;
+        paired_earliest_=0;
+        minimum_next_=protect_spacing?handoff+period_/2:0;
+    }
 };
 // Filter small sub-refresh jitter in (predictedDisplayTime - wait_leave) when
 // Independent pacing seeds virtual application predictions. Alternating 0ms vs

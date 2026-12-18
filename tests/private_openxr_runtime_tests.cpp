@@ -3720,7 +3720,75 @@ void independent_phase3_runtime_polish_test() {
     period=saved_period;
 }
 
+void independent_fast_wait_no_latch_test() {
+    // Reproduces pid34604 TID 39876 on SteamVR D3D11: a real VSync-blocking
+    // runtime where one slow frame (> 3/4 P between prev_wait_leave and
+    // wait_enter) causes the next xrWaitFrame to return in ~0.3 ms. Without
+    // filtering out inter-wait work >= 3/4 P and requiring >= 2 genuinely
+    // non-blocking waits, nonblocking_wait sleeps 10+ ms before xrEndFrame and
+    // permanently self-latches SteamVR into 0.02 ms waits + open-loop sleeps.
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    independent_fixture_mode=true;
+    independent_fixture_steamvr=true;
+    {
+        // Model a real VSync pacemaker: WaitGetPoses returns at next tick on
+        // the 11.11 ms grid (0 ms if the previous cycle already took >= 11.11 ms,
+        // otherwise blocks for the remainder of the period).
+        std::atomic<std::int64_t> next_vsync_ns{0};
+        auto vsync_wait=[&](unsigned n) -> int {
+            const auto now=ns();
+            if(n==1) {
+                next_vsync_ns.store(now+period);
+                return 0;
+            }
+            auto target=next_vsync_ns.load();
+            if(now>=target) {
+                // Previous cycle consumed >= 1P -> WaitGetPoses is already ready!
+                while(target<=now)target+=period;
+                next_vsync_ns.store(target);
+                return 0;
+            }
+            const auto rem_us=static_cast<int>((target-now)/1000);
+            next_vsync_ns.store(target+period);
+            return rem_us;
+        };
+        Fixture f(false,true,vsync_wait,true,true,false,8,false,true);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        // Inject one 10.6 ms slow EndFrame on frame #3 (index 2) so Wait #4
+        // returns in < 0.5 ms. Frames 4..8 must NOT self-latch into 10 ms holds!
+        f.end_work_us=[](unsigned delivered) -> int {
+            return delivered==2?10'600:100;
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=8;++k) {
+            f.write(chain,20+k*20);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"fast-wait no-latch frame");
+        }
+        f.wait_count(8);
+        xr_ok(f.transport->drain(),"fast-wait no-latch drain");
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==8,"all 8 frames delivered");
+        // Frames 4..8 (indices 3..7) must stay in immediate serial blocking mode
+        // with Wait->End < 3 ms (never latching into ~10.5 ms open-loop sleeps).
+        for(std::size_t i=3;i<8;++i) {
+            check(f.native_wait_to_end[i]<3'000'000,
+                "single slow frame must not self-latch SteamVR into open-loop cadence sleeps");
+        }
+        xr_ok(f.transport->destroy_swapchain(chain),"fast-wait no-latch destroy");
+        std::printf("Fast-wait no-latch (pid34604 repro): post-hitch Wait->End max=%.3fms PASS\n",
+            (*std::max_element(f.native_wait_to_end.begin()+3,f.native_wait_to_end.end()))/1e6);
+    }
+    independent_fixture_steamvr=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-fast-wait-no-latch") {independent_fast_wait_no_latch_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase3-runtime-polish") {independent_phase3_runtime_polish_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase2-gpu-handoff") {independent_phase2_gpu_handoff_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-serial-pacing") {independent_serial_pacing_test(true);independent_serial_pacing_test(false);return 0;}

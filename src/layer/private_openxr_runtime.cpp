@@ -1518,7 +1518,12 @@ struct PrivateOpenXrRuntime::Impl {
             bool advance{true};
             bool pair_head{};
             bool protect_next{};
-            ~FinishCycle(){if(advance)clock.finish(handed,pair_head,protect_next);}
+            bool reanchor_serial{};
+            ~FinishCycle(){
+                if(!advance)return;
+                if(reanchor_serial && handed)clock.reanchor(handed,protect_next);
+                else clock.finish(handed,pair_head,protect_next);
+            }
         };
         std::int64_t last_wait_cost{},last_period{11'111'111};
         std::int64_t last_binding_handoff{};
@@ -1611,6 +1616,9 @@ struct PrivateOpenXrRuntime::Impl {
             bool streaming_physical_clock=false;
             std::int64_t last_clean_delivery_ns{};
             std::int64_t last_vdxr_wake_ns{};
+            std::int64_t prev_wait_leave_ns{};
+            unsigned consecutive_nonblocking_waits{};
+            bool prev_cycle_slept_grid{};
             RuntimeHalfRateDetector half_rate;
             while(!stopping) {
                 bool clean_demand_cycle=false;
@@ -1694,6 +1702,22 @@ struct PrivateOpenXrRuntime::Impl {
                 if(options.independent_pacing)independent_period.store(physical,std::memory_order_relaxed);
                 last_period=physical;
                 if(options.virtual_desktop_runtime && wait_cost>=physical/2)last_vdxr_wake_ns=wait_leave;
+                // Only count a <1 ms xrWaitFrame return as evidence of a
+                // non-blocking runtime when the preceding cycle did NOT already
+                // spend >= 3/4 P between prev_wait_leave and wait_enter (e.g. a
+                // hitch, long End, or previous grid sleep). Requiring >= 2 such
+                // fast waits prevents a single slow frame on SteamVR/Pimax from
+                // self-latching into open-loop cadence sleeps for the rest of
+                // the session.
+                const std::int64_t inter_wait_ns=(prev_wait_leave_ns>0 && wait_enter>prev_wait_leave_ns)
+                    ? (wait_enter-prev_wait_leave_ns) : 0;
+                if(wait_cost>=1'000'000) {
+                    consecutive_nonblocking_waits=0;
+                } else if(!clean_demand_cycle && !prev_cycle_slept_grid &&
+                          (prev_wait_leave_ns==0 || inter_wait_ns<physical*3/4)) {
+                    ++consecutive_nonblocking_waits;
+                }
+                prev_wait_leave_ns=wait_leave;
                 const auto cycle_start=clock_ns();
                 cadence.claim(cycle_start,physical,distinct_prediction);
                 FinishCycle cycle{cadence};
@@ -1702,14 +1726,16 @@ struct PrivateOpenXrRuntime::Impl {
                 auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
                 // Serial xrWaitFrame is the primary pacemaker. Keep
                 // IndependentDeliveryClock's grid only as a safety fallback
-                // when xrWaitFrame returns non-blocking (< 1 ms).
+                // when xrWaitFrame repeatedly returns non-blocking (< 1 ms)
+                // without prior inter-wait work explaining the short wait.
                 const bool nonblocking_wait=!streaming_physical_clock && !clean_demand_cycle &&
-                    cadence.delivered() && wait_cost<1'000'000;
+                    cadence.delivered() && wait_cost<1'000'000 && consecutive_nonblocking_waits>=2;
                 independent_cycle_at=nonblocking_wait?cadence.target():cycle_start;
                 auto cutoff=window-1'250'000;
                 auto entry_deadline=window-250'000;
                 const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
                 const bool use_grid=nonblocking_wait;
+                cycle.reanchor_serial=!use_grid;
                 const auto entry_checked=clock_ns();
                 const auto spaced=cadence.entry(entry_checked,use_grid);
                 auto granted=cadence.entry_in_window(entry_checked,use_grid,cutoff);
@@ -1727,6 +1753,7 @@ struct PrivateOpenXrRuntime::Impl {
                     if(vdxr_hold>entry_checked && vdxr_hold<cutoff)
                         granted=std::max(granted,vdxr_hold);
                 }
+                prev_cycle_slept_grid=use_grid && granted>entry_checked+1'000'000;
                 if(granted>=cutoff && predicted_qpc && *predicted_qpc>granted+1'250'000 &&
                    (steamvr_physical_session || (distinct_prediction && granted<=window_start+2*physical))) {
                     window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
