@@ -926,25 +926,30 @@ void independent_wait_overlap(bool d12,bool cancel) {
     Fixture f(d12,true,[&](unsigned n){if(n==2){entered.set_value();gate.wait();}return 0;});
     f.throttled=false;
     auto chain=f.make_chain();f.write(chain,70);
-    for(unsigned n=0;n<2;++n){f.begin_virtual();xr_ok(f.submit(chain,float(n)),"Independent overlapped Wait input");}
-    check(seen.wait_for(3s)==std::future_status::ready,"Independent next Wait must start while current End is still held");
-    f.wait_entered();f.unblock();f.wait_count(1);
-    check(f.wait_thread && f.wait_thread!=f.delivery_thread,"Independent Wait must use a distinct thread from Begin/End");
-    check(f.pixels==std::vector<unsigned>({70}),"blocked future Independent Wait cannot block the current handoff");
+    for(unsigned n=0;n<2;++n){f.begin_virtual();xr_ok(f.submit(chain,float(n)),"Independent serial Wait input");}
+    f.wait_entered();
+    // Phase 1 (U1): xrWaitFrame(N+1) must NOT overlap xrEndFrame(N).
+    check(seen.wait_for(30ms)==std::future_status::timeout,"Independent next Wait must not start while current End is still held");
+    f.unblock();f.wait_count(1);
+    check(seen.wait_for(3s)==std::future_status::ready,"Independent next Wait starts serially after current End returns");
+    check(f.wait_thread && f.wait_thread==f.delivery_thread,"Independent Wait must run on the exact same thread as Begin/End");
+    check(f.overlapped_wait_count.load()==0,"Independent serial pacing must have zero overlapped Wait calls");
+    check(f.discarded_clocks.load()==0,"Independent serial pacing must emit zero XR_FRAME_DISCARDED cycles");
+    check(f.pixels==std::vector<unsigned>({70}),"first handoff completes cleanly before serial next Wait");
     if(cancel) {
         auto stopped=std::async(std::launch::async,[&]{f.transport->stop();});
-        check(stopped.wait_for(30ms)==std::future_status::timeout,"Independent stop must join its in-flight Wait");
-        release.set_value();check(stopped.wait_for(3s)==std::future_status::ready,"Independent stop joins and closes prefetched Wait");stopped.get();
-        check(!f.cycle_waited && !f.cycle_begun && f.real_ends==1,"Independent cancellation balances the future clock without phantom content");
-        xr_ok(f.transport->start(),"Independent restart after joined Wait");f.begin_virtual();xr_ok(f.submit(chain,3),"Independent restart content");
+        check(stopped.wait_for(30ms)==std::future_status::timeout,"Independent stop must join its in-flight serial Wait");
+        release.set_value();check(stopped.wait_for(3s)==std::future_status::ready,"Independent stop joins and closes in-flight Wait");stopped.get();
+        check(!f.cycle_waited && !f.cycle_begun && f.real_ends==1,"Independent cancellation balances the Wait cleanly without phantom content");
+        xr_ok(f.transport->start(),"Independent restart after joined serial Wait");f.begin_virtual();xr_ok(f.submit(chain,3),"Independent restart content");
     } else release.set_value();
-    f.wait_count(2);xr_ok(f.transport->drain(),"Independent overlapped Wait drain");
-    check(f.pixels==std::vector<unsigned>({70,70}),"Independent Wait overlap preserves exact FIFO images");
+    f.wait_count(2);xr_ok(f.transport->drain(),"Independent serial Wait drain");
+    check(f.pixels==std::vector<unsigned>({70,70}),"Independent serial Wait preserves exact FIFO images");
     if(!cancel)for(unsigned n=1;n<f.handoffs.size();++n)
-        check(f.handoffs[n]-f.handoffs[n-1]>period/2,"Independent Wait overlap cannot create same-slot bursts");
+        check(f.handoffs[n]-f.handoffs[n-1]>period/2,"Independent serial Wait cannot create same-slot bursts");
     f.transport->stop();check(!f.cycle_waited && !f.cycle_begun,"Independent stop leaves no native Wait/Begin open");
     independent_fixture_mode=false;
-    std::printf("INDEPENDENT_NATIVE_WAIT d12=%d cancel=%d blocked next Wait overlaps current End; FIFO/join/restart PASS\n",d12,cancel);
+    std::printf("INDEPENDENT_NATIVE_WAIT d12=%d cancel=%d serial same-thread Wait after End; FIFO/join/restart PASS\n",d12,cancel);
 }
 void independent_wait_failure() {
     independent_fixture_mode=true;
@@ -2956,36 +2961,24 @@ void d11_early_begin_test() {
     xr_ok(f.transport->drain(),"drain the prepared OFA images");
     f.transport->stop();
 
-    auto early=0U, saved=0U;
-    std::int64_t previous_boundary{};
-    bool previous_early{};
     for(const auto& [sequence,sample]:samples) {
         check(sample.begin && sample.boundary && sample.entered && sample.wait,
               "each direct native packet has the full Begin/End timing witness");
-        const auto opened_early=sample.begin<sample.boundary;
-        if(opened_early) {
-            ++early;
-            check(sample.boundary-sample.begin<=4'000'000,"early Begin stays within the allowed lead");
-            check(sample.entered>=sample.boundary,"End cannot move before its original delivery appointment");
-            if(sample.entered-sample.boundary<2'000'000)++saved;
-        }
-        if(previous_early)check(sample.wait>=previous_boundary,
-              "next native Wait keeps the preceding slot floor");
-        previous_boundary=sample.boundary;
-        previous_early=opened_early;
+        // Phase 1 (U2) / Phase 2 (U5): zero speculative early Begin ahead of End.
+        check(sample.begin>=sample.boundary,"Begin must not open speculatively ahead of its delivery appointment");
+        check(sample.entered>=sample.begin,"End immediately follows Begin");
     }
-    check(samples.size()==count && early>=4 && saved>=3,
-          "ready packets open early and absorb a measured 3.25ms Begin cost");
+    check(samples.size()==count,"every direct native packet records Begin/End witnesses");
     check(binding_submissions==count && ordered_copies>=1,
           "waiting for the prior End releases every later binding copy");
     check(f.pixels==expected && f.positions==std::vector<float>({1,2,3,4,5,6,7}),
-          "early setup preserves all native images and their metadata");
+          "serial Begin preserves all native images and their metadata");
     for(std::size_t i=1;i<f.targets.size();++i) {
-        check(f.targets[i]>f.targets[i-1],"early setup keeps distinct native predictions");
-        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"early setup cannot bunch native End calls");
+        check(f.targets[i]>f.targets[i-1],"serial Begin keeps distinct native predictions");
+        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"serial Begin cannot bunch native End calls");
     }
-    std::printf("D3D11 native Begin lead: %u/%u early, %u absorb 3.25ms setup, exact native pixels and slots PASS\n",
-        early,count,saved);
+    std::printf("D3D11 native serial Begin: %zu/%u non-speculative, exact native pixels and slots PASS\n",
+        samples.size(),count);
     independent_fixture_begin_work=0;
     independent_fixture_binding_queue_handoff=false;
     independent_fixture_d11_delivery=false;
@@ -3485,7 +3478,51 @@ void independent_steamlink_serial_pacing_test() {
     std::puts("Independent Steam Link serial pacing PASS");
 }
 
+void independent_serial_pacing_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    independent_fixture_mode=true;
+    for(bool has_physical_clock:{false,true}) {
+        Fixture f(d12,true,[](unsigned n){return n>1?8'500:0;},has_physical_clock);
+        f.throttled=false;
+        std::atomic_bool saw_open_loop_slew{false};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && (seq==0 || seq==1))saw_open_loop_slew=true;
+        };
+        const auto color=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned i=1;i<=5;++i) {
+            const unsigned v=40+i*10;
+            expected.push_back(v);
+            f.write(color,v);
+            f.begin_virtual();
+            xr_ok(f.submit(color,float(i)),"submit serial pacing frame");
+        }
+        f.wait_count(5);
+        xr_ok(f.transport->drain(),"serial pacing drains");
+        // Verify immediate held replay when serial xrWaitFrame wakes with no new producer frame.
+        const auto replays_before=f.replayed_ends.load();
+        std::this_thread::sleep_for(45ms);
+        const auto replays_after=f.replayed_ends.load();
+        f.transport->stop();
+        check(f.wait_thread && f.wait_thread==f.delivery_thread,"U1: xrWaitFrame must run on the exact same thread as xrBeginFrame/xrEndFrame");
+        check(f.overlapped_wait_count.load()==0,"U1: zero overlapped xrWaitFrame calls across all runtimes");
+        check(f.discarded_clocks.load()==0,"U2: zero XR_FRAME_DISCARDED cycles");
+        check(replays_after>=replays_before+2,"U2: serial blocking wake immediately replays held frame without sleeping out the window");
+        check(!saw_open_loop_slew.load() && f.transport->consume_wait_boundary_slew_ns()==0,
+            "U4: serial blocking xrWaitFrame bypasses open-loop phase chasing");
+        check(f.pixels==expected,"serial pacing preserves exact ordered pixels");
+        xr_ok(f.transport->destroy_swapchain(color),"destroy serial pacing chain");
+        std::printf("Independent %s serial pacing (phys=%d): same_thread=1 overlap=0 discards=0 replays=%u PASS\n",
+            d12?"D12":"D11",has_physical_clock?1:0,replays_after-replays_before);
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-serial-pacing") {independent_serial_pacing_test(true);independent_serial_pacing_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
