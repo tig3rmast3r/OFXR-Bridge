@@ -41,6 +41,9 @@ bool independent_fixture_binding_queue_handoff{};
 bool independent_fixture_late_readiness{};
 bool share_source_native_sink_fixture_mode{};
 bool hold_shared_sink_until_end_fixture_mode{};
+bool independent_fixture_vdxr{};
+bool independent_fixture_strandxr{};
+bool independent_fixture_steamvr{};
 std::atomic_uint independent_fixture_buffer{};
 std::atomic_bool independent_fixture_auto{};
 std::atomic<std::int64_t> independent_fixture_begin_work{};
@@ -107,6 +110,8 @@ struct Fixture {
     std::atomic_bool native_should_render{true};
     std::atomic<std::int64_t> prediction_horizon_ns{};
     std::atomic_bool advance_prediction_by_period{};
+    std::atomic<std::int64_t> display_step_override_ns{};
+    std::function<std::int64_t(unsigned)> period_override_fn;
     std::function<bool(unsigned)> duplicate_prediction_wait;
     std::unordered_map<std::uint64_t,unsigned> window_renewals;
     std::unordered_map<std::uint64_t,std::int64_t> copy_ready_times,native_wait_entries;
@@ -194,6 +199,9 @@ struct Fixture {
         options.native_director_only=native_director_only_fixture_mode;
         options.share_source_native_sink=share_source_native_sink_fixture_mode;
         options.hold_shared_sink_until_end=hold_shared_sink_until_end_fixture_mode;
+        options.virtual_desktop_runtime=independent_fixture_vdxr;
+        options.strandxr_runtime=independent_fixture_strandxr;
+        options.steamvr_runtime=independent_fixture_steamvr;
         if(physical_clock) {
             physical_origin=ns();
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
@@ -280,10 +288,12 @@ struct Fixture {
             f.raw_prediction+=1;
         } else if(n>1 && (stalled || f.stale_next_clock.exchange(false)))f.raw_prediction+=period;
         else {
-            const auto floor_step=(n>1 && f.advance_prediction_by_period.load())?period:std::int64_t{1};
+            const auto override_step=f.display_step_override_ns.load();
+            const auto floor_step=override_step>0?override_step:((n>1 && f.advance_prediction_by_period.load())?period:std::int64_t{1});
             f.raw_prediction=std::max(f.raw_prediction+floor_step,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
         }
-        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=(!f.throttled || n%2)?period:period*2;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
+        const auto reported_period=f.period_override_fn?f.period_override_fn(n):((!f.throttled || n%2)?period:period*2);
+        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=reported_period;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
     }
     static XrResult XRAPI_CALL begin(XrSession,const XrFrameBeginInfo*) {
         auto& f=*current;bool discarded{};unsigned ordinal{};
@@ -3592,7 +3602,126 @@ void independent_phase2_gpu_handoff_test() {
     }
 }
 
+void independent_phase3_runtime_polish_test() {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    // 1. VDXR fast-wait spin-suppression hold vs immediate submit on blocking wait.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_vdxr=true;
+        // Wait #1=0ms (seed), #2=9ms (blocking VDXR escape -> immediate submit),
+        // #3=0ms (fast VDXR wait -> holds until last_wake + P - 3.5ms = +7.6ms).
+        auto vdxr_wait=[](unsigned n) -> int {
+            if(n==2)return 9'000;
+            return 0;
+        };
+        Fixture f(true,true,vdxr_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=3;++k) {
+            f.write(chain,40+k*20);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"VDXR polish frame");
+        }
+        f.wait_count(3);
+        xr_ok(f.transport->drain(),"VDXR polish drain");
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==3,"VDXR delivered all 3 frames");
+        check(f.native_wait_to_end[1]<3'000'000,"VDXR blocking wait (>=P/2) submits xrEndFrame immediately");
+        check(f.native_wait_to_end[2]>=5'000'000,"VDXR fast wait (<1ms) holds xrEndFrame to suppress LibOVR spin loop");
+        check(f.pixels==std::vector<unsigned>({60,80,100}),"VDXR polish exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"VDXR polish destroy");
+        independent_fixture_vdxr=false;
+        independent_fixture_mode=false;
+        std::printf("Phase 3 VDXR fast-wait hold: blocking_lead=%.2fms fast_hold=%.2fms PASS\n",
+            f.native_wait_to_end[1]/1e6,f.native_wait_to_end[2]/1e6);
+    }
+    // 2. StrandXR sub-cap clean_bypass non-deferral: never stalls 200ms waiting
+    //    for a slow producer; keeps 1P held replays running so Auto-Gear never drops.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_strandxr=true;
+        Fixture f(true,true,[](unsigned n){return n>1?9'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,77);f.begin_virtual();
+        xr_ok(f.submit(chain,1),"StrandXR clean_bypass frame 1");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"StrandXR clean_bypass frame 1 drain");
+        const auto replays_before=f.replayed_ends.load();
+        std::this_thread::sleep_for(65ms);
+        const auto replays_after=f.replayed_ends.load();
+        f.transport->stop();
+        check(replays_after>=replays_before+3,
+            "StrandXR sub-cap clean_bypass must not defer xrWaitFrame into Auto-Gear drop");
+        xr_ok(f.transport->destroy_swapchain(chain),"StrandXR clean_bypass destroy");
+        independent_fixture_strandxr=false;
+        independent_fixture_mode=false;
+        std::printf("Phase 3 StrandXR sub-cap non-deferral: replays_in_65ms=%u PASS\n",
+            replays_after-replays_before);
+    }
+    // 3. U6 Half-Rate Detection (both period-doubling and Meta ASW displayTime-doubling).
+    for(bool meta_asw_mode:{false,true}) {
+        independent_fixture_mode=true;
+        Fixture f(true,true,[](unsigned n){return n>1?5'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        std::atomic_bool inject_half_rate{false};
+        if(!meta_asw_mode) {
+            f.period_override_fn=[&](unsigned) -> std::int64_t {
+                return inject_half_rate.load()?period*2:period;
+            };
+        }
+        std::atomic_uint half_rate_enter{},half_rate_exit{};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==113) {if(seq==1)++half_rate_enter; else ++half_rate_exit;}
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=3;++k) {
+            f.write(chain,20*k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 baseline frame");
+        }
+        f.wait_count(3);
+        check(!f.transport->independent_load().runtime_half_rate,"U6 baseline must not report half-rate");
+        if(meta_asw_mode)f.display_step_override_ns=period*2;
+        else inject_half_rate=true;
+        for(unsigned k=4;k<=8;++k) {
+            f.write(chain,20*k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 half-rate frame");
+        }
+        f.wait_count(8);
+        const auto load_hr=f.transport->independent_load();
+        check(load_hr.runtime_half_rate && half_rate_enter.load()>=1,
+            "U6 must detect runtime half-rate throttling and emit trace(113,1)");
+        check(load_hr.period==period,"U6 must protect OFXR native period estimate from half-rate inflation");
+        if(meta_asw_mode)f.display_step_override_ns=0;
+        else inject_half_rate=false;
+        for(unsigned k=9;k<=13;++k) {
+            f.write(chain,100+k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 recovery frame");
+        }
+        f.wait_count(13);
+        xr_ok(f.transport->drain(),"U6 recovery drain");
+        check(!f.transport->independent_load().runtime_half_rate && half_rate_exit.load()>=1,
+            "U6 must clear runtime_half_rate and emit trace(113,0) on full-rate recovery");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"U6 destroy");
+        independent_fixture_mode=false;
+        std::printf("Phase 3 U6 half-rate guard (%s): enter=%u exit=%u period_protected=%lld PASS\n",
+            meta_asw_mode?"Meta ASW delta-2P":"period-2P",half_rate_enter.load(),half_rate_exit.load(),
+            static_cast<long long>(load_hr.period));
+    }
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-phase3-runtime-polish") {independent_phase3_runtime_polish_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase2-gpu-handoff") {independent_phase2_gpu_handoff_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-serial-pacing") {independent_serial_pacing_test(true);independent_serial_pacing_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}

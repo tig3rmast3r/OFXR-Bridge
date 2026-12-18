@@ -638,7 +638,7 @@ public:
     std::int64_t sync_physical_clock(std::int64_t vsync_at,std::int64_t period) noexcept {
         if(!delivered_ || !target_ || vsync_at<=0 || period<2'000'000 || period>50'000'000)return 0;
         period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
-        const auto anchor_lead=std::min<std::int64_t>(3'000'000,period/3);
+        const auto anchor_lead=std::min<std::int64_t>(4'500'000,period*2/5);
         const auto anchor=vsync_at-anchor_lead;
         auto rem=(target_-anchor)%period;
         if(rem>period/2)rem-=period;
@@ -740,6 +740,76 @@ inline std::int64_t smooth_independent_anchor_offset(
     if(abs_diff>period)return raw;
     return current+diff/8;
 }
+// Detect runtime-side half-rate / reprojection throttling across all OpenXR
+// runtimes:
+//   1. Period-doubling (StrandXR Auto-Gear, SteamVR Motion Smoothing, VDXR SSW,
+//      Pimax Smart Smoothing): sustained predictedDisplayPeriod >= 1.75 * P_base.
+//   2. DisplayTime-doubling with fixed predictedDisplayPeriod (Meta Horizon
+//      Link Auto-ASW): sustained predictedDisplayTime(N) - (N-1) >= 1.75 * P_base
+//      (bounded < 4 * P_base so pauses/hitches never false-trigger).
+// Protects OFXR's internal clock estimators by returning P_base while active.
+class RuntimeHalfRateDetector {
+    std::int64_t base_period_{};
+    std::int64_t prev_display_time_{};
+    unsigned period_half_streak_{};
+    unsigned delta_half_streak_{};
+    unsigned full_rate_streak_{};
+    bool active_{};
+    bool period_doubled_{};
+public:
+    struct Observation {
+        std::int64_t effective_period{};
+        std::int64_t display_delta{};
+        bool active{};
+        bool transitioned{};
+    };
+    Observation observe(std::int64_t raw_period,std::int64_t display_time,bool fresh_cycle=true) noexcept {
+        raw_period=std::clamp<std::int64_t>(raw_period,2'000'000,50'000'000);
+        if(!base_period_) {
+            base_period_=raw_period;
+        } else if(raw_period<base_period_*9/10) {
+            base_period_=raw_period;
+        }
+        std::int64_t display_delta{};
+        if(fresh_cycle && prev_display_time_>0 && display_time>prev_display_time_)
+            display_delta=display_time-prev_display_time_;
+        if(fresh_cycle && display_time>0)prev_display_time_=display_time;
+        const auto threshold=base_period_*7/4;
+        const bool raw_period_half=raw_period>=threshold;
+        const bool raw_delta_half=display_delta>=threshold && display_delta<base_period_*4;
+        const bool was_active=active_;
+        if(raw_period_half) {
+            full_rate_streak_=0;
+            if(++period_half_streak_>=2) {
+                period_doubled_=true;
+                active_=true;
+            }
+        } else {
+            period_half_streak_=0;
+        }
+        if(raw_delta_half) {
+            full_rate_streak_=0;
+            if(++delta_half_streak_>=3) {
+                active_=true;
+            }
+        } else if(fresh_cycle && display_delta>0) {
+            delta_half_streak_=0;
+        }
+        if(!raw_period_half && !raw_delta_half && fresh_cycle && active_) {
+            if(period_doubled_) {
+                if(!display_delta || display_delta<threshold) {
+                    if(++full_rate_streak_>=2) {active_=false;period_doubled_=false;full_rate_streak_=0;}
+                }
+            } else if(display_delta>0 && display_delta<threshold) {
+                if(++full_rate_streak_>=3) {active_=false;full_rate_streak_=0;}
+            }
+        }
+        return {active_?base_period_:raw_period,display_delta,active_,active_!=was_active};
+    }
+    [[nodiscard]] bool active() const noexcept {return active_;}
+    [[nodiscard]] std::int64_t base_period() const noexcept {return base_period_;}
+    void reset() noexcept {*this={};}
+};
 // At a source appointment, allow one outstanding batch plus earned reserve.
 // The new source will add the next batch; allocated capacity is never a target.
 inline std::int64_t independent_recovery_delay(unsigned work,unsigned divisor,

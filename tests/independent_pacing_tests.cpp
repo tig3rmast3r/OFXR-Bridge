@@ -71,7 +71,7 @@ static void osr_pair_phase_tests() {
 }
 static void physical_clock_lock_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
-  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
+  const auto anchor_lead=std::min<std::int64_t>(4'500'000,p*2/5);
   const auto max_step=std::min<std::int64_t>(150'000,p/64);
   constexpr std::int64_t base=10'000'000'000LL;
   // 1. Bad post-VSync seeds (+0.54ms like pid48192, +1.1ms like pid34392, +5.2ms menu)
@@ -365,7 +365,7 @@ static void osr_binding_slot_phase_tests() {
 static void physical_replay_cutoff_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
   constexpr std::int64_t base=2'000'000'000LL;
-  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
+  const auto anchor_lead=std::min<std::int64_t>(4'500'000,p*2/5);
   xrfg::IndependentDeliveryClock grid;
   grid.claim(base-anchor_lead,p);grid.finish(base-anchor_lead);
   // Consecutive empty-queue heartbeat replays at the physical replay cutoff
@@ -722,10 +722,78 @@ static void dynamic_jitter_cushion_tests() {
  std::puts("DYNAMIC_JITTER_CUSHION 72/90/120Hz: 500ms glitch debounce, startup/pause veto, 1P->2P escalation & 4s cooldown, post-freeze rebuild, stuck-age latch, +P/2 cushioned trim band, 2P->1P->0 decay PASS");
 }
 
+static void runtime_half_rate_detector_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  // 1. Period-doubling runtimes (StrandXR Auto-Gear, SteamVR Motion Smoothing,
+  //    VDXR SSW, Pimax Smart Smoothing): requires >= 2 consecutive doubled periods,
+  //    protects effective_period == P_base, and recovers cleanly.
+  {
+   xrfg::RuntimeHalfRateDetector d;
+   std::int64_t t=10'000'000'000LL;
+   for(int i=0;i<5;++i) {
+    t+=p;
+    const auto o=d.observe(p,t);
+    check(!o.active && !o.transitioned && o.effective_period==p);
+   }
+   // Single-frame alternating spike must NOT false-trigger.
+   t+=p;
+   const auto spike=d.observe(p*2,t);
+   check(!spike.active && !spike.transitioned);
+   t+=p;
+   const auto after_spike=d.observe(p,t);
+   check(!after_spike.active && !after_spike.transitioned);
+   // Sustained 2*P triggers on 2nd consecutive cycle and protects effective_period.
+   t+=p*2;
+   const auto h1=d.observe(p*2,t);
+   check(!h1.active);
+   t+=p*2;
+   const auto h2=d.observe(p*2,t);
+   check(h2.active && h2.transitioned && h2.effective_period==p);
+   // Recovery after 2 consecutive full-rate cycles.
+   t+=p;
+   const auto r1=d.observe(p,t);
+   check(r1.active && !r1.transitioned && r1.effective_period==p);
+   t+=p;
+   const auto r2=d.observe(p,t);
+   check(!r2.active && r2.transitioned && r2.effective_period==p);
+  }
+  // 2. Meta Horizon Link Auto-ASW: predictedDisplayPeriod stays P while
+  //    predictedDisplayTime advances by 2*P for >= 3 consecutive cycles.
+  {
+   xrfg::RuntimeHalfRateDetector d;
+   std::int64_t t=20'000'000'000LL;
+   for(int i=0;i<4;++i){t+=p;check(!d.observe(p,t).active);}
+   // Large pause/hitch (>= 4*P) must NOT trigger Auto-ASW.
+   t+=p*10;
+   check(!d.observe(p,t).active);
+   t+=p*2;check(!d.observe(p,t).active);
+   t+=p*2;check(!d.observe(p,t).active);
+   t+=p*2;
+   const auto asw=d.observe(p,t);
+   check(asw.active && asw.transitioned && asw.effective_period==p);
+   // Full-rate recovery clears after 3 consecutive 1*P steps.
+   t+=p;check(d.observe(p,t).active);
+   t+=p;check(d.observe(p,t).active);
+   t+=p;
+   const auto recovered=d.observe(p,t);
+   check(!recovered.active && recovered.transitioned && recovered.effective_period==p);
+  }
+ }
+ // 3. Refresh-rate step down (120 Hz -> 90 Hz = 1.33x < 1.75x) is NOT half-rate.
+ {
+  xrfg::RuntimeHalfRateDetector d;
+  std::int64_t t=30'000'000'000LL;
+  for(int i=0;i<4;++i){t+=8'333'333LL;check(!d.observe(8'333'333LL,t).active);}
+  for(int i=0;i<6;++i){t+=11'111'111LL;check(!d.observe(11'111'111LL,t).active);}
+ }
+ std::puts("RUNTIME_HALF_RATE_DETECTOR 72/90/120Hz: period-doubling, Meta ASW delta-doubling, hitch/refresh-change immunity PASS");
+}
+
 int main(){
  physical_clock_lock_tests();
  wait_boundary_phase_lock_tests();
  physical_replay_cutoff_tests();
+ runtime_half_rate_detector_tests();
  dynamic_jitter_cushion_tests();
  spacing_replay_tests();
  osr_binding_reserve_tests();
