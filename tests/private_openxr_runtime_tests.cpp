@@ -3521,7 +3521,79 @@ void independent_serial_pacing_test(bool d12) {
     period=saved_period;
 }
 
+void independent_phase2_gpu_handoff_test() {
+    // 1. U3: D3D12 clean_bypass on producer_queue12 hands off to the binding
+    // delivery_queue via GPU fence Wait without a CPU copy12 stall, while
+    // keeping source read-leases protected until copy12 completes.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_binding_queue_handoff=true;
+        Fixture f(true,true,{},false,true,false,8,false);
+        f.throttled=false;
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain(false,1);
+        std::atomic_uint binding_submits{};
+        f.diagnostic_work=[&](int stage,std::uint64_t,std::int64_t) {
+            if(stage==90)++binding_submits;
+        };
+        f.write(chain,173);
+        // Gate producer_queue12 AFTER write so the clean_bypass copy on
+        // producer_queue12 cannot complete on the GPU until f.gate signals.
+        ok(f.queue->Wait(f.gate.Get(),1),"hold producer_queue12 behind GPU gate");
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"submit clean_bypass frame with gated producer queue");
+        // Consumer must reach real.end() WITHOUT waiting for copy12 on the CPU!
+        f.wait_entered();
+        check(binding_submits.load()>=1,"U3: clean_bypass producer copy handed off on binding submit without CPU copy12 stall");
+        // Source private image must remain read-leased while GPU copy is still gated.
+        auto writer=std::async(std::launch::async,[&]{f.write(chain,211);});
+        check(writer.wait_for(35ms)==std::future_status::timeout,
+            "U3: source read-lease must stay protected while producer copy is still in flight");
+        // Release GPU gate and unblock real.end(): delivery_queue->Wait(copy12)
+        // guarantees delivery_queue reads exact pixel 173 after producer copy finishes.
+        ok(f.gate->Signal(1),"release producer_queue12 GPU gate");
+        f.unblock();
+        f.wait_count(1);
+        check(writer.wait_for(2s)==std::future_status::ready,"U3: source read-lease releases once copy12 completes");
+        writer.get();
+        xr_ok(f.transport->drain(),"U3 clean_bypass drain");
+        check(f.pixels==std::vector<unsigned>({173}),"U3: GPU-ordered delivery_queue read exact clean_bypass pixels");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"U3 clean_bypass destroy");
+        independent_fixture_binding_queue_handoff=false;
+        independent_fixture_mode=false;
+        std::puts("Phase 2 U3: clean_bypass GPU-ordered handoff (zero CPU copy12 stall, safe source lease) PASS");
+    }
+    // 2. U5: D3D11 pipelined binding-context handoff works on non-SteamVR runtimes
+    // (VDXR/Oculus/Pimax) without requiring steamvr_runtime.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_d11_delivery=true;
+        independent_fixture_binding_queue_handoff=true;
+        Fixture f(false,true,{},false,true,false,8,false,true);
+        f.throttled=false;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned i=1;i<=4;++i) {
+            f.write(chain,40+i*25);
+            f.begin_virtual();
+            f.transport->set_next_independent_deadline(0,(i%2)==1,{},xrfg::IndependentD3D11Copy::binding_context);
+            xr_ok(f.submit(chain,float(i)),"U5 non-SteamVR D3D11 pipelined frame");
+        }
+        f.wait_count(4);
+        xr_ok(f.transport->drain(),"U5 non-SteamVR D3D11 drain");
+        check(f.pixels==std::vector<unsigned>({65,90,115,140}),"U5 non-SteamVR D3D11 pipelining exact pixels");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"U5 non-SteamVR D3D11 destroy");
+        independent_fixture_binding_queue_handoff=false;
+        independent_fixture_d11_delivery=false;
+        independent_fixture_mode=false;
+        std::puts("Phase 2 U5: non-SteamVR D3D11 pipelined delivery PASS");
+    }
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-phase2-gpu-handoff") {independent_phase2_gpu_handoff_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-serial-pacing") {independent_serial_pacing_test(true);independent_serial_pacing_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}

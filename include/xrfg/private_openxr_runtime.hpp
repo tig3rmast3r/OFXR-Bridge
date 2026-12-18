@@ -161,6 +161,11 @@ public:
         // endpoint.pending_target until retire() (after real.end() returns)
         // and skip early head release.
         bool hold_shared_sink_until_end{};
+        bool steamvr_runtime{};
+        bool virtual_desktop_runtime{};
+        bool pimax_runtime{};
+        bool strandxr_runtime{};
+        bool oculus_runtime{};
     };
     explicit PrivateOpenXrRuntime(Options);
     ~PrivateOpenXrRuntime();

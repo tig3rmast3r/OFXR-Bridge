@@ -109,7 +109,14 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     options.director_enabled=state->menu_enabled && xrfg::embedded::snapshot().desired.pacing_mode!=0;
     options.clean_bypass=all_image_effects_off(*state);
     options.share_source_native_sink=true;
-    options.hold_shared_sink_until_end=!(original->steamvr_runtime || original->virtual_desktop_runtime || original->strandxr_runtime);
+    options.steamvr_runtime=original->steamvr_runtime;
+    options.virtual_desktop_runtime=original->virtual_desktop_runtime;
+    options.pimax_runtime=original->pimax_runtime;
+    options.strandxr_runtime=original->strandxr_runtime;
+    options.oculus_runtime=original->oculus_runtime;
+    // Keep hold_shared_sink_until_end enabled only for runtimes that require
+    // EndFrame before the next Acquire (Pimax OpenXR, unknown runtimes).
+    options.hold_shared_sink_until_end=!(original->steamvr_runtime || original->virtual_desktop_runtime || original->strandxr_runtime || original->oculus_runtime);
     options.capacity=xrfg::embedded::snapshot().desired.increase_buffer?3:2;
     options.adaptive_buffer=original->steamvr_runtime;
     options.native_frame_contract=original->steamvr_runtime;
@@ -146,7 +153,8 @@ HRESULT install_private_runtime(const std::shared_ptr<SessionState>& state) {
     } else {options.device11=state->d3d11_device.Get();options.context11=state->d3d11_context.Get();}
     options.delivery_device11=state->private_delivery_device11.Get();
     options.delivery_context11=state->private_delivery_context11.Get();
-    options.pipeline_d11_pair_copies=options.device11 && state->independent_pacing && original->steamvr_runtime;
+    options.pipeline_d11_pair_copies=options.device11 && state->independent_pacing &&
+        ((options.delivery_device11 && options.delivery_context11) || original->steamvr_runtime);
     options.release_on_d11_binding_submit=options.pipeline_d11_pair_copies &&
         options.delivery_device11 && options.delivery_context11;
     options.d11_release_readiness=options.device11 && (state->independent_pacing || (state->luke_afw_enabled && original->steamvr_runtime));

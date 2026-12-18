@@ -929,10 +929,10 @@ struct PrivateOpenXrRuntime::Impl {
                     copied=copy_queue->Signal(copy12.Get(),copy_serial+1);
                     if(SUCCEEDED(copied)){
                         ++copy_serial;last_copy_queue=copy_queue;
-                        // When FG final copy runs on a dedicated HIGH-priority queue,
-                        // order the NORMAL runtime binding queue after it on the GPU
-                        // without a CPU round-trip.
-                        if(!packet.used_producer_copy && copy_queue!=queue12.Get())
+                        // Order the runtime binding queue after any copy executed on a
+                        // different queue (producer_queue12 clean_bypass or fg_copy_queue12)
+                        // on the GPU without a CPU fence round-trip.
+                        if(copy_queue!=queue12.Get())
                             copied=queue12->Wait(copy12.Get(),copy_serial);
                     }}
                 if(bank && SUCCEEDED(copied)) {
@@ -1091,7 +1091,7 @@ struct PrivateOpenXrRuntime::Impl {
                 trace(4,packet->sequence);
                 const auto result=publish(*packet);
                 if(XR_FAILED(result)) {if(!stopping)fail(result,"prepare_publish");retire(packet);fifo->retire();break;}
-                if(pipelined_copy() && (!options.release_on_binding_queue_submit || packet->used_producer_copy)) {
+                if(pipelined_copy() && (!options.release_on_binding_queue_submit || (packet->used_producer_copy && !packet->copy_value))) {
                     {std::scoped_lock lock(mutex);copying.push_back(std::move(packet));}
                     changed.notify_all();
                 } else if(queue_d11_completion(packet)) {
@@ -1147,12 +1147,12 @@ struct PrivateOpenXrRuntime::Impl {
                 : d12()
                     ? await(copy12.Get(),packet->copy_value,false,copy_completion_event)
                     : await(copy11.Get(),packet->copy_value,false,copy_completion_event);
-            if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
             if(SUCCEEDED(completed) && packet->used_producer_copy) {
                 packet->source_ready_at=clock_ns();
                 packet->source_ready.store(true,std::memory_order_release);
                 if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,1);
             }
+            if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
             try {
                 if(packet->copy_bank<copy_banks.size()) {
                     auto& bank=copy_banks[packet->copy_bank];

@@ -435,6 +435,7 @@ struct Dispatch {
     bool virtual_desktop_runtime{};
     bool pimax_runtime{};
     bool strandxr_runtime{};
+    bool oculus_runtime{};
     bool inline_unless_pipelined{};
     XrVersion runtime_version{};
     std::string runtime_name;
@@ -7839,8 +7840,7 @@ XrResult layer_create_api_layer_instance_impl(
             dispatch->runtime_name = properties.runtimeName;
             dispatch->virtual_desktop_runtime = dispatch->runtime_name.find("VirtualDesktopXR") != std::string::npos;
             dispatch->pimax_runtime = dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
-            dispatch->strandxr_runtime = [&] {
-                constexpr std::string_view needle = "strandxr";
+            auto contains_ci = [&](std::string_view needle) {
                 if (dispatch->runtime_name.size() < needle.size()) return false;
                 auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
                 for (std::size_t i = 0; i + needle.size() <= dispatch->runtime_name.size(); ++i) {
@@ -7850,7 +7850,9 @@ XrResult layer_create_api_layer_instance_impl(
                     if (ok) return true;
                 }
                 return false;
-            }();
+            };
+            dispatch->strandxr_runtime = contains_ci("strandxr");
+            dispatch->oculus_runtime = contains_ci("oculus");
             dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime || dispatch->pimax_runtime;
             dispatch->steamvr_runtime =
                 std::string_view(dispatch->runtime_name).find("SteamVR") !=
@@ -8317,32 +8319,14 @@ XrResult layer_create_session_impl(
             D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY priority{description.Type,D3D12_COMMAND_QUEUE_PRIORITY_HIGH,FALSE};
             const bool supported=SUCCEEDED(state->d3d12_device->CheckFeatureSupport(
                 D3D12_FEATURE_COMMAND_QUEUE_PRIORITY,&priority,sizeof(priority))) && priority.PriorityForTypeIsSupported;
-            HRESULT made=S_OK;
-            if(state->independent_pacing) {
-                // Keep the runtime-bound delivery queue at NORMAL priority (matching
-                // native OpenXR games) so all-off passthrough has zero PRIORITY_HIGH
-                // WDDM preemption, while giving FG-ON final copies their own HIGH queue.
-                auto delivery_desc=description;
-                if(delivery_desc.Priority>D3D12_COMMAND_QUEUE_PRIORITY_NORMAL)
-                    delivery_desc.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-                made=state->d3d12_device->CreateCommandQueue(&delivery_desc,
-                    IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
-                if(SUCCEEDED(made)) {
-                    const auto made_copy=xrfg::create_private_delivery_queue(description,supported,
-                        [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
-                            return state->d3d12_device->CreateCommandQueue(&requested,
-                                IID_PPV_ARGS(state->private_copy_queue.ReleaseAndGetAddressOf()));
-                        });
-                    if(SUCCEEDED(made_copy) && state->private_copy_queue)
-                        state->private_copy_queue->SetName(L"OFXR FG high-priority copy");
-                }
-            } else {
-                made=xrfg::create_private_delivery_queue(description,supported,
-                    [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
-                        return state->d3d12_device->CreateCommandQueue(&requested,
-                            IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
-                    });
-            }
+            // Give the runtime-bound delivery queue HIGH priority when supported
+            // across both FG-ON and all-off passthrough so compositor copies and
+            // runtime submission are never preempted behind heavy game rendering.
+            const HRESULT made=xrfg::create_private_delivery_queue(description,supported,
+                [&](const D3D12_COMMAND_QUEUE_DESC& requested) {
+                    return state->d3d12_device->CreateCommandQueue(&requested,
+                        IID_PPV_ARGS(state->private_delivery_queue.ReleaseAndGetAddressOf()));
+                });
             if(FAILED(made))return XR_ERROR_INITIALIZATION_FAILED;
             const std::uint64_t copy_priority=state->private_copy_queue
                 ? static_cast<std::uint64_t>(state->private_copy_queue->GetDesc().Priority) : 0ULL;
