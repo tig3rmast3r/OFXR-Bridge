@@ -2149,7 +2149,7 @@ private:
          ordered_multiframe(state)) || (native_runtime_multiframe(state) &&
          ordered_multiframe(state) && state.nvidia_options.rife_multiplier>=3)) &&
         (state.dispatch->steamvr_runtime || native_runtime_multiframe(state)) && state.luke_synthesis_queue &&
-        state.optical_flow_backend == xrfg::D3D12OpticalFlowBackend::nvidia &&
+        (state.optical_flow_backend == xrfg::D3D12OpticalFlowBackend::nvidia || state.nvidia_options.rife_model >= 0) &&
         state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr;
 }
 
@@ -16736,7 +16736,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     // must not move legacy's synthesized content toward B from pair to pair.
     // Other backends retain their independently tested contracts.
     if (state && state->frame_generation_mode != xrfg::D3D12FrameGenerationMode::fsr3 &&
-        state->optical_flow_backend == xrfg::D3D12OpticalFlowBackend::nvidia &&
+        (state->optical_flow_backend == xrfg::D3D12OpticalFlowBackend::nvidia || state->nvidia_options.rife_model >= 0) &&
         !advanced_native_outputs(*state))
         return kFixedMidpoint;
     if (!state || !previous_snapshot) {

@@ -3483,7 +3483,7 @@ struct D3D12FrameSynthesizer::Impl {
         slot.cached_timing.gpu_end_qpc = timestamp_qpc(values[kSpanEnd]);
         slot.cached_timing.total_microseconds = timestamp_microseconds(
             values[kSpanBegin], values[kSpanEnd]);
-        if (backend != D3D12OpticalFlowBackend::nvidia) {
+        if (backend != D3D12OpticalFlowBackend::nvidia && !rife) {
             slot.timing_pending = false;
             slot.timing_cached = true;
             return S_OK;
@@ -9096,10 +9096,17 @@ struct D3D12FrameSynthesizer::Impl {
             current_destination_index >= current_destinations.size()) {
             return E_INVALIDARG;
         }
-        static_cast<void>(flush_pending_copy());
-        HRESULT result = submission_available();
-        if (FAILED(result)) {
-            return result;
+        const bool independent_rife_copy = rife && nvidia_options.rife_async;
+        if (independent_rife_copy && pending_copy_slot != kNoPendingCopy) {
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        }
+        HRESULT result = S_OK;
+        if (!independent_rife_copy) {
+            static_cast<void>(flush_pending_copy());
+            result = submission_available();
+            if (FAILED(result)) {
+                return result;
+            }
         }
         result = destination_available(current_destinations[current_destination_index]);
         if (FAILED(result)) {
@@ -9256,10 +9263,17 @@ struct D3D12FrameSynthesizer::Impl {
         // wait_for_previous_submission both test, so a caller that never
         // flushed would otherwise read as permanently busy rather than
         // costing a frame of latency.
-        static_cast<void>(flush_pending_copy());
-        HRESULT result = submission_available();
-        if (FAILED(result)) {
-            return result;
+        const bool independent_rife_prime = rife && nvidia_options.rife_async;
+        if (independent_rife_prime && pending_copy_slot != kNoPendingCopy) {
+            return HRESULT_FROM_WIN32(ERROR_BUSY);
+        }
+        HRESULT result = S_OK;
+        if (!independent_rife_prime) {
+            static_cast<void>(flush_pending_copy());
+            result = submission_available();
+            if (FAILED(result)) {
+                return result;
+            }
         }
         result =
             destination_available(current_destinations[current_destination_index]);
@@ -9582,14 +9596,16 @@ struct D3D12FrameSynthesizer::Impl {
                     }
                 }
         }
-        // NVIDIA D3D11 interop submits the current copy immediately and uses
-        // per-slot command resources. A prior pair may still be executing if
-        // the next slot and both destinations are free. Deferred-copy and
-        // shared-resource routes flush first and retain the complete-
+        // NVIDIA D3D11 interop and RIFE submit per-slot command resources
+        // without touching shared optical-flow buffers. A prior pair may still
+        // be executing if the next slot and destinations are free. Deferred-copy
+        // and shared-resource routes flush first and retain the complete-
         // submission fence gate.
+        const bool independent_rife_pair =
+            rife && (!defer_current_copy || nvidia_options.rife_async);
         const bool independent_nvidia_pair =
-            backend == D3D12OpticalFlowBackend::nvidia && (!defer_current_copy || nvidia_options.rife_async || separate_synthetic_ready);
-        if (independent_nvidia_pair && pending_copy_slot != kNoPendingCopy) {
+            backend == D3D12OpticalFlowBackend::nvidia && (!defer_current_copy || separate_synthetic_ready);
+        if ((independent_rife_pair || independent_nvidia_pair) && pending_copy_slot != kNoPendingCopy) {
             return HRESULT_FROM_WIN32(ERROR_BUSY);
         }
         const bool independent_fidelity_pair=allow_queued_fidelity_pair &&
@@ -9602,7 +9618,7 @@ struct D3D12FrameSynthesizer::Impl {
         // on the same synthesis queue.
         if (independent_fidelity_pair && pending_copy_slot!=kNoPendingCopy)
             return HRESULT_FROM_WIN32(ERROR_BUSY);
-        if (!independent_nvidia_pair && !independent_fidelity_pair) {
+        if (!independent_rife_pair && !independent_nvidia_pair && !independent_fidelity_pair) {
             static_cast<void>(flush_pending_copy());
             const HRESULT previous_result = submission_available();
             if (FAILED(previous_result)) {
