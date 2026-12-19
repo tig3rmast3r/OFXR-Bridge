@@ -7839,7 +7839,6 @@ XrResult layer_create_api_layer_instance_impl(
             dispatch->runtime_version = properties.runtimeVersion;
             dispatch->runtime_name = properties.runtimeName;
             dispatch->virtual_desktop_runtime = dispatch->runtime_name.find("VirtualDesktopXR") != std::string::npos;
-            dispatch->pimax_runtime = dispatch->runtime_name.find("Pimax OpenXR") != std::string::npos;
             auto contains_ci = [&](std::string_view needle) {
                 if (dispatch->runtime_name.size() < needle.size()) return false;
                 auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
@@ -7851,6 +7850,7 @@ XrResult layer_create_api_layer_instance_impl(
                 }
                 return false;
             };
+            dispatch->pimax_runtime = contains_ci("pimax");
             dispatch->strandxr_runtime = contains_ci("strandxr");
             dispatch->oculus_runtime = contains_ci("oculus");
             dispatch->inline_unless_pipelined = dispatch->virtual_desktop_runtime || dispatch->pimax_runtime;

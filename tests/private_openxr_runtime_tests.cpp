@@ -44,6 +44,7 @@ bool hold_shared_sink_until_end_fixture_mode{};
 bool independent_fixture_vdxr{};
 bool independent_fixture_strandxr{};
 bool independent_fixture_steamvr{};
+bool independent_fixture_pimax{};
 std::atomic_uint independent_fixture_buffer{};
 std::atomic_bool independent_fixture_auto{};
 std::atomic<std::int64_t> independent_fixture_begin_work{};
@@ -123,6 +124,7 @@ struct Fixture {
     std::function<void()> create_callback;
     std::atomic_uint ignored_optional_lateness{};
     std::function<void(unsigned)> begin_callback;
+    std::function<void(unsigned)> wait_return_callback;
     std::function<void()> after_head_ready;
     std::function<void(std::uint64_t)> preparation_callback;
     std::function<void(std::uint64_t)> prepared_callback;
@@ -202,6 +204,7 @@ struct Fixture {
         options.virtual_desktop_runtime=independent_fixture_vdxr;
         options.strandxr_runtime=independent_fixture_strandxr;
         options.steamvr_runtime=independent_fixture_steamvr;
+        options.pimax_runtime=independent_fixture_pimax;
         if(physical_clock) {
             physical_origin=ns();
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
@@ -293,7 +296,9 @@ struct Fixture {
             f.raw_prediction=std::max(f.raw_prediction+floor_step,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
         }
         const auto reported_period=f.period_override_fn?f.period_override_fn(n):((!f.throttled || n%2)?period:period*2);
-        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=reported_period;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
+        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=reported_period;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();
+        if(f.wait_return_callback)f.wait_return_callback(n);
+        return XR_SUCCESS;
     }
     static XrResult XRAPI_CALL begin(XrSession,const XrFrameBeginInfo*) {
         auto& f=*current;bool discarded{};unsigned ordinal{};
@@ -3121,10 +3126,6 @@ void independent_duplicate_prediction_no_skip_test(bool d12) {
         f.prediction_horizon_ns=3*period;
         f.advance_prediction_by_period=true;
         f.duplicate_prediction_wait=[](unsigned n){return n==3;};
-        std::vector<XrTime> delivered_display_times;
-        f.inspect_layers=[&](const XrFrameEndInfo* info) {
-            if(info && info->layerCount)delivered_display_times.push_back(info->displayTime);
-        };
         const auto chain=f.make_chain();
         f.unblock();
 
@@ -3137,11 +3138,12 @@ void independent_duplicate_prediction_no_skip_test(bool d12) {
         const auto active_empty_ends=f.empty_ends.load();
         f.transport->stop();
 
-        check(active_empty_ends==0,"duplicate +1ns discard must not emit 0-layer frames");
-        check(delivered_display_times.size()==6,"all 6 frames must be delivered");
-        for(std::size_t i=1;i<delivered_display_times.size();++i) {
-            const auto dt=delivered_display_times[i]-delivered_display_times[i-1];
-            check(dt>=period/2,"must not deliver a duplicate +1ns predictedDisplayTime");
+        check(active_empty_ends==0,"duplicate +1ns recovery must not emit 0-layer frames");
+        check(f.discarded_clocks.load()<=1,"duplicate +1ns recovery must stay bounded without discard loop");
+        check(f.targets.size()==6,"all 6 fresh frames must be delivered");
+        for(std::size_t i=1;i<f.targets.size();++i) {
+            const auto dt=f.targets[i]-f.targets[i-1];
+            check(dt>=period/2,"must not deliver a fresh frame on a duplicate +1ns predictedDisplayTime");
         }
         for(std::size_t i=1;i<f.handoffs.size();++i) {
             const auto wall_dt=f.handoffs[i]-f.handoffs[i-1];
@@ -3149,9 +3151,9 @@ void independent_duplicate_prediction_no_skip_test(bool d12) {
         }
         check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}) &&
             f.positions==std::vector<float>({1,2,3,4,5,6}),
-            "duplicate-prediction discard preserves exact pixels and monotonic poses");
+            "duplicate-prediction recovery preserves exact pixels and monotonic poses");
         std::printf("Independent %s duplicate-prediction no-skip: discarded=%u ends=%zu PASS\n",
-            d12?"D12":"D11",f.discarded_clocks.load(),delivered_display_times.size());
+            d12?"D12":"D11",f.discarded_clocks.load(),f.targets.size());
     }
     independent_fixture_mode=false;
     period=saved_period;
@@ -3532,9 +3534,11 @@ void independent_serial_pacing_test(bool d12) {
 }
 
 void independent_phase2_gpu_handoff_test() {
-    // 1. U3: D3D12 clean_bypass on producer_queue12 hands off to the binding
-    // delivery_queue via GPU fence Wait without a CPU copy12 stall, while
-    // keeping source read-leases protected until copy12 completes.
+    // 1. v1350: D3D12 clean_bypass on producer_queue12 MUST await copy12 GPU
+    // completion before enqueueing for real.end() so runtimes never receive
+    // unfinished frames (which stalled SteamVR PostPresentHandoff, StrandXR's
+    // N-2 fence, and VDXR's priority-15 GetData() spin), while keeping source
+    // read-leases protected until copy12 completes.
     {
         independent_fixture_mode=true;
         independent_fixture_binding_queue_handoff=true;
@@ -3542,37 +3546,36 @@ void independent_phase2_gpu_handoff_test() {
         f.throttled=false;
         f.transport->set_clean_bypass(true);
         const auto chain=f.make_chain(false,1);
-        std::atomic_uint binding_submits{};
-        f.diagnostic_work=[&](int stage,std::uint64_t,std::int64_t) {
-            if(stage==90)++binding_submits;
-        };
         f.write(chain,173);
         // Gate producer_queue12 AFTER write so the clean_bypass copy on
         // producer_queue12 cannot complete on the GPU until f.gate signals.
         ok(f.queue->Wait(f.gate.Get(),1),"hold producer_queue12 behind GPU gate");
         f.begin_virtual();
         xr_ok(f.submit(chain,1),"submit clean_bypass frame with gated producer queue");
-        // Consumer must reach real.end() WITHOUT waiting for copy12 on the CPU!
-        f.wait_entered();
-        check(binding_submits.load()>=1,"U3: clean_bypass producer copy handed off on binding submit without CPU copy12 stall");
+        // Consumer must NOT reach real.end() while producer_queue12 copy is still gated.
+        {
+            std::unique_lock lock(f.mutex);
+            check(!f.changed.wait_for(lock,35ms,[&]{return f.end_entered.load();}),
+                "v1350: clean_bypass producer copy must await GPU completion before calling real.end()");
+        }
         // Source private image must remain read-leased while GPU copy is still gated.
         auto writer=std::async(std::launch::async,[&]{f.write(chain,211);});
         check(writer.wait_for(35ms)==std::future_status::timeout,
-            "U3: source read-lease must stay protected while producer copy is still in flight");
-        // Release GPU gate and unblock real.end(): delivery_queue->Wait(copy12)
-        // guarantees delivery_queue reads exact pixel 173 after producer copy finishes.
+            "v1350: source read-lease must stay protected while producer copy is still in flight");
+        // Release GPU gate: copy12 completes, packet enqueues, real.end() runs with exact pixel 173.
         ok(f.gate->Signal(1),"release producer_queue12 GPU gate");
+        f.wait_entered();
         f.unblock();
         f.wait_count(1);
-        check(writer.wait_for(2s)==std::future_status::ready,"U3: source read-lease releases once copy12 completes");
+        check(writer.wait_for(2s)==std::future_status::ready,"v1350: source read-lease releases once copy12 completes");
         writer.get();
-        xr_ok(f.transport->drain(),"U3 clean_bypass drain");
-        check(f.pixels==std::vector<unsigned>({173}),"U3: GPU-ordered delivery_queue read exact clean_bypass pixels");
+        xr_ok(f.transport->drain(),"v1350 clean_bypass drain");
+        check(f.pixels==std::vector<unsigned>({173}),"v1350: GPU-completed clean_bypass read exact pixels");
         f.transport->stop();
-        xr_ok(f.transport->destroy_swapchain(chain),"U3 clean_bypass destroy");
+        xr_ok(f.transport->destroy_swapchain(chain),"v1350 clean_bypass destroy");
         independent_fixture_binding_queue_handoff=false;
         independent_fixture_mode=false;
-        std::puts("Phase 2 U3: clean_bypass GPU-ordered handoff (zero CPU copy12 stall, safe source lease) PASS");
+        std::puts("Phase 2 v1350: clean_bypass awaits copy12 before xrEndFrame (safe source lease, zero runtime stall) PASS");
     }
     // 2. U5: D3D11 pipelined binding-context handoff works on non-SteamVR runtimes
     // (VDXR/Oculus/Pimax) without requiring steamvr_runtime.
@@ -3605,14 +3608,15 @@ void independent_phase2_gpu_handoff_test() {
 void independent_phase3_runtime_polish_test() {
     const auto saved_period=period;
     period=11'111'111; // 90 Hz
-    // 1. VDXR fast-wait spin-suppression hold vs immediate submit on blocking wait.
+    // 1. VDXR fast-wait spin-suppression hold vs immediate submit on blocking wait,
+    //    advancing anchor by +P across consecutive fast waits with zero cumulative drift.
     {
         independent_fixture_mode=true;
         independent_fixture_vdxr=true;
-        // Wait #1=0ms (seed), #2=9ms (blocking VDXR escape -> immediate submit),
-        // #3=0ms (fast VDXR wait -> holds until last_wake + P - 3.5ms = +7.6ms).
+        // Wait #1=0ms (seed), #2=3ms (moderate blocking VDXR wake >=1ms, <P/2 -> seeds anchor + immediate submit),
+        // #3..#6=0ms (consecutive fast VDXR waits -> steady 1P cadence, no -3.5ms drift).
         auto vdxr_wait=[](unsigned n) -> int {
-            if(n==2)return 9'000;
+            if(n==2)return 3'000;
             return 0;
         };
         Fixture f(true,true,vdxr_wait,false,true,false,8,false);
@@ -3621,25 +3625,33 @@ void independent_phase3_runtime_polish_test() {
         f.advance_prediction_by_period=true;
         const auto chain=f.make_chain();
         f.unblock();
-        for(unsigned k=1;k<=3;++k) {
+        for(unsigned k=1;k<=6;++k) {
             f.write(chain,40+k*20);f.begin_virtual();
             xr_ok(f.submit(chain,float(k)),"VDXR polish frame");
         }
-        f.wait_count(3);
+        f.wait_count(6);
         xr_ok(f.transport->drain(),"VDXR polish drain");
         f.transport->stop();
-        check(f.native_wait_to_end.size()==3,"VDXR delivered all 3 frames");
+        check(f.native_wait_to_end.size()==6 && f.handoffs.size()==6,"VDXR delivered all 6 frames");
         check(f.native_wait_to_end[1]<3'000'000,"VDXR blocking wait (>=P/2) submits xrEndFrame immediately");
-        check(f.native_wait_to_end[2]>=5'000'000,"VDXR fast wait (<1ms) holds xrEndFrame to suppress LibOVR spin loop");
-        check(f.pixels==std::vector<unsigned>({60,80,100}),"VDXR polish exact pixels");
+        for(std::size_t k=2;k<6;++k) {
+            check(f.native_wait_to_end[k]>=5'000'000,"VDXR fast wait (<1ms) holds xrEndFrame to suppress LibOVR spin loop");
+        }
+        for(std::size_t k=3;k<6;++k) {
+            const auto dt=f.handoffs[k]-f.handoffs[k-1];
+            check(dt>=9'000'000 && dt<=14'000'000,"VDXR consecutive fast waits must hold steady ~1P cadence without cumulative -3.5ms drift");
+        }
+        check(f.pixels==std::vector<unsigned>({60,80,100,120,140,160}),"VDXR polish exact pixels");
         xr_ok(f.transport->destroy_swapchain(chain),"VDXR polish destroy");
         independent_fixture_vdxr=false;
         independent_fixture_mode=false;
-        std::printf("Phase 3 VDXR fast-wait hold: blocking_lead=%.2fms fast_hold=%.2fms PASS\n",
-            f.native_wait_to_end[1]/1e6,f.native_wait_to_end[2]/1e6);
+        std::printf("Phase 3 VDXR fast-wait hold: blocking_lead=%.2fms fast_hold=%.2fms dt3=%.2fms dt4=%.2fms PASS\n",
+            f.native_wait_to_end[1]/1e6,f.native_wait_to_end[2]/1e6,
+            (f.handoffs[3]-f.handoffs[2])/1e6,(f.handoffs[4]-f.handoffs[3])/1e6);
     }
-    // 2. StrandXR sub-cap clean_bypass non-deferral: never stalls 200ms waiting
-    //    for a slow producer; keeps 1P held replays running so Auto-Gear never drops.
+    // 2. StrandXR sub-cap clean_bypass demand pacing: when all-off passthrough
+    //    is sub-cap, wait on demand instead of spamming full-rate replays that
+    //    double compositor/encoder GPU load, while delivering fresh frames immediately.
     {
         independent_fixture_mode=true;
         independent_fixture_strandxr=true;
@@ -3652,16 +3664,23 @@ void independent_phase3_runtime_polish_test() {
         xr_ok(f.submit(chain,1),"StrandXR clean_bypass frame 1");
         f.wait_count(1);
         xr_ok(f.transport->drain(),"StrandXR clean_bypass frame 1 drain");
+        // Allow one sub-cap idle observation to arm clean_subcap_active, then measure 65ms idle.
+        std::this_thread::sleep_for(25ms);
         const auto replays_before=f.replayed_ends.load();
         std::this_thread::sleep_for(65ms);
         const auto replays_after=f.replayed_ends.load();
+        check(replays_after<=replays_before+1,
+            "StrandXR sub-cap clean_bypass must use demand pacing instead of spamming full-rate replays");
+        f.write(chain,188);f.begin_virtual();
+        xr_ok(f.submit(chain,2),"StrandXR clean_bypass fresh frame after idle");
+        f.wait_count(2);
+        xr_ok(f.transport->drain(),"StrandXR clean_bypass fresh frame drain");
         f.transport->stop();
-        check(replays_after>=replays_before+3,
-            "StrandXR sub-cap clean_bypass must not defer xrWaitFrame into Auto-Gear drop");
+        check(f.pixels==std::vector<unsigned>({77,188}),"StrandXR clean_bypass exact pixels after demand wait");
         xr_ok(f.transport->destroy_swapchain(chain),"StrandXR clean_bypass destroy");
         independent_fixture_strandxr=false;
         independent_fixture_mode=false;
-        std::printf("Phase 3 StrandXR sub-cap non-deferral: replays_in_65ms=%u PASS\n",
+        std::printf("Phase 3 StrandXR sub-cap demand pacing: replays_in_65ms=%u PASS\n",
             replays_after-replays_before);
     }
     // 3. U6 Half-Rate Detection (both period-doubling and Meta ASW displayTime-doubling).
@@ -3787,7 +3806,106 @@ void independent_fast_wait_no_latch_test() {
     period=saved_period;
 }
 
+void independent_v1350_pimax_and_grace_test() {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    // 1. Pimax wake-jitter-absorbing pre-Begin cushion:
+    //    normal blocking wakes hold ~2.0 ms before xrBeginFrame, while a +2.4 ms
+    //    late wake shrinks the hold toward 0 ms to absorb CreateWaitableTimerW jitter.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_pimax=true;
+        std::int64_t pimax_grid_origin{};
+        auto pimax_wait=[&](unsigned n) -> int {
+            if(n==1)return 0;
+            const auto now=ns();
+            if(!pimax_grid_origin)pimax_grid_origin=now+8'000'000;
+            const auto target=pimax_grid_origin+static_cast<std::int64_t>(n-2)*period+(n==5?2'400'000:0);
+            return static_cast<int>(std::max<std::int64_t>(2'000,(target-now)/1000));
+        };
+        Fixture f(true,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=6;++k) {
+            f.write(chain,20*(k+1));f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"Pimax cushion frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"Pimax cushion drain");
+        const auto active_empty_ends=f.empty_ends.load();
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==6,"Pimax delivered all 6 frames");
+        check(f.discarded_clocks.load()==0 && active_empty_ends==0,"Pimax cushion has zero discards and zero blank frames");
+        check(f.native_wait_to_end[2]>=1'200'000 && f.native_wait_to_end[2]<=3'500'000,
+            "Pimax normal blocking wake holds ~2ms pre-Begin cushion");
+        check(f.native_wait_to_end[3]>=1'200'000 && f.native_wait_to_end[3]<=3'500'000,
+            "Pimax steady blocking wake maintains ~2ms pre-Begin cushion");
+        check(f.native_wait_to_end[4]<1'000'000,
+            "Pimax +2.4ms late wake shrinks pre-Begin cushion to absorb wake jitter");
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}),"Pimax cushion exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"Pimax cushion destroy");
+        independent_fixture_pimax=false;
+        independent_fixture_mode=false;
+        std::printf("v1350 Pimax cushion: normal=%.2fms/%.2fms late=%.2fms PASS\n",
+            f.native_wait_to_end[2]/1e6,f.native_wait_to_end[3]/1e6,f.native_wait_to_end[4]/1e6);
+    }
+    // 2. Bounded grace wait before held replay (both standard and guided_late
+    //    DLSS-G/FSR3/Hybrid): a fresh frame arriving ~0.4 ms after a blocking
+    //    xrWaitFrame wakes must deliver fresh with 0 replays, while sustained
+    //    idle still replays promptly instead of sleeping out the 10.8 ms window.
+    for(bool guided:{false,true}) {
+        independent_fixture_mode=true;
+        independent_fixture_late_readiness=guided;
+        std::mutex wake_mutex;
+        std::condition_variable wake_cv;
+        bool wait2_returned=false;
+        Fixture f(true,true,[](unsigned n){return n>1?9'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.wait_return_callback=[&](unsigned n) {
+            if(n==2) {
+                {std::scoped_lock lock(wake_mutex);wait2_returned=true;}
+                wake_cv.notify_all();
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,55);f.begin_virtual();
+        xr_ok(f.submit(chain,1),"grace seed frame");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"grace seed drain");
+        // Pre-render frame 2 pixels before Wait #2 returns, then submit 0.4ms after Wait #2 wakes.
+        f.write(chain,99);f.begin_virtual();
+        {
+            std::unique_lock lock(wake_mutex);
+            check(wake_cv.wait_for(lock,2s,[&]{return wait2_returned;}),"Wait #2 returned");
+        }
+        const auto delay_until=ns()+400'000;
+        while(ns()<delay_until)YieldProcessor();
+        xr_ok(f.submit(chain,2),"sub-ms late fresh frame inside grace wait");
+        f.wait_count(2);
+        const auto replays_at_delivery=f.replayed_ends.load();
+        // Verify sustained idle still replays promptly (~10.5ms cadence, >=3 in 55ms)
+        // rather than sleeping ~10.8ms+9ms=20ms per cycle on guided_late.
+        std::this_thread::sleep_for(55ms);
+        const auto replays_after_idle=f.replayed_ends.load();
+        f.transport->stop();
+        check(replays_at_delivery==0,"sub-ms late fresh frame inside grace wait must deliver fresh with 0 replays");
+        check(replays_after_idle>=3,"sustained idle must replay promptly (~1P) on both standard and guided_late sessions");
+        check(f.pixels==std::vector<unsigned>({55,99}),"grace wait exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"grace wait destroy");
+        independent_fixture_late_readiness=false;
+        independent_fixture_mode=false;
+        std::printf("v1350 bounded replay grace (guided=%d): replays_on_late_fresh=%u idle_replays=%u PASS\n",
+            guided?1:0,replays_at_delivery,replays_after_idle);
+    }
+    period=saved_period;
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-v1350-pimax-and-grace") {independent_v1350_pimax_and_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-fast-wait-no-latch") {independent_fast_wait_no_latch_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase3-runtime-polish") {independent_phase3_runtime_polish_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase2-gpu-handoff") {independent_phase2_gpu_handoff_test();return 0;}
