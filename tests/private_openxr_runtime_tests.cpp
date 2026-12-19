@@ -38,6 +38,7 @@ bool native_director_only_fixture_mode{};
 bool independent_fixture_mode{};
 bool independent_fixture_d11_delivery{};
 bool independent_fixture_binding_queue_handoff{};
+bool independent_fixture_fg_copy_queue{};
 bool independent_fixture_late_readiness{};
 bool share_source_native_sink_fixture_mode{};
 bool hold_shared_sink_until_end_fixture_mode{};
@@ -191,6 +192,7 @@ struct Fixture {
         options.physical_period=[]{return independent_fixture_mode?0:period;};options.capacity=capacity;
         options.independent_pacing=independent_fixture_mode;
         options.pipeline_d11_pair_copies=d11_pair_copies;
+        if(independent_fixture_fg_copy_queue)options.fg_copy_queue12=queue.Get();
         options.release_on_binding_queue_submit=d12 && independent_fixture_binding_queue_handoff;
         options.release_on_d11_binding_submit=source_device11 && independent_fixture_binding_queue_handoff;
         options.late_guided_readiness=[]{return independent_fixture_late_readiness;};
@@ -2729,6 +2731,54 @@ void independent_copy_pipeline_test(bool cancel,bool diagnostics) {
     independent_fixture_mode=false;period=saved_period;
     std::printf("INDEPENDENT_COPY_PIPELINE cancel=%d diagnostics=%d two submissions before GPU gate; exact ownership/FIFO/pixels/restart PASS\n",cancel,diagnostics);
 }
+void native_image_acquire_ordering_test(bool clean) {
+    independent_fixture_mode=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_fg_copy_queue=!clean;
+    Fixture f(true);
+    f.throttled=false;
+    f.transport->set_clean_bypass(clean);
+    const auto chain=f.make_chain(false,1);
+    f.write(chain,173);
+
+    // Model a runtime that makes the native image writable by queuing work
+    // on the graphics binding queue inside xrWaitSwapchainImage.
+    f.image_wait_callback=[&](XrSwapchain,unsigned) {
+        ok(f.delivery_queue->Wait(f.gate.Get(),1),"defer native image availability");
+    };
+    std::promise<void> submitted;
+    auto queued=submitted.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+        if(stage==89 && seq==1)submitted.set_value();
+    };
+    f.begin_virtual();
+    xr_ok(f.submit(chain,1),"submit frame with pending native image availability");
+    check(queued.wait_for(2s)==std::future_status::ready,"copy submits without a CPU wait");
+
+    // In both cases the writer is the non-binding queue. A marker behind
+    // the copy must remain pending even if xrEndFrame is delayed separately.
+    ComPtr<ID3D12Fence> marker;
+    ok(f.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&marker)),"writer marker");
+    ok(f.queue->Signal(marker.Get(),1),"mark submitted copy");
+    HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    check(done!=nullptr,"writer event");
+    ok(marker->SetEventOnCompletion(1,done),"watch writer marker");
+    const auto before=WaitForSingleObject(done,50);
+    ok(f.gate->Signal(1),"make native image writable");
+    const auto after=before==WAIT_TIMEOUT?WaitForSingleObject(done,2000):before;
+    CloseHandle(done);
+    check(before==WAIT_TIMEOUT,clean?"producer copy overtook native image availability":
+                                     "FG copy overtook native image availability");
+    check(after==WAIT_OBJECT_0 && marker->GetCompletedValue()==1,"writer completes after acquire");
+    f.unblock();
+    f.wait_count(1);
+    xr_ok(f.transport->drain(),"drain native image copy");
+    check(f.pixels==std::vector<unsigned>{173} && f.native_releases==1,"native image copied and released once");
+    xr_ok(f.transport->destroy_swapchain(chain),"destroy native acquire chain");
+    independent_fixture_fg_copy_queue=false;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_mode=false;
+}
 void binding_queue_handoff_test(bool render) {
     independent_fixture_mode=true;
     independent_fixture_binding_queue_handoff=true;
@@ -3939,7 +3989,11 @@ int main(int argc,char** argv){
         std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");
         return 0;
     }
-    if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){binding_queue_handoff_test(true);binding_queue_handoff_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){
+        binding_queue_handoff_test(true);binding_queue_handoff_test(false);
+        native_image_acquire_ordering_test(true);native_image_acquire_ordering_test(false);
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="legacy-optical-clock"){for(bool directed:{false,true})optical_tagged_clock_checks(directed);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-startup"){independent_startup_session_test(true);independent_startup_session_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-copy-pipeline"){for(bool cancel:{false,true})for(bool diagnostics:{true,false})independent_copy_pipeline_test(cancel,diagnostics);return 0;}
