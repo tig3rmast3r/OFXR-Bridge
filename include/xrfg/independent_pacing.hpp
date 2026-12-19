@@ -849,4 +849,54 @@ inline bool independent_delivery_budget_available(std::size_t gpu_batches,
     const auto used=gpu_batches*factor+outputs+native_pending;
     return used+factor<=2*factor+static_cast<std::size_t>(extra);
 }
+// Prevents pipelined games (e.g. UEVR when source-budget admission blocks Wait)
+// from locating views/spaces at a displayTime earlier than an already-completed
+// EndFrame. On runtimes with historical pose rings (StrandXR) this prevents
+// snapping back to an older cached tracking packet; on velocity-extrapolating
+// runtimes (SteamVR, VDXR, Pimax, Meta Link) it prevents backwards pose wobble.
+class IndependentLocateTimeGuard {
+    std::int64_t last_wait_time_{};
+    std::int64_t period_{};
+    std::int64_t last_end_time_{};
+    std::int64_t remapped_raw_{};
+    std::int64_t remapped_target_{};
+    bool has_remap_{};
+public:
+    void reset() noexcept { *this = {}; }
+    void observe_wait(std::int64_t predicted_time, std::int64_t predicted_period) noexcept {
+        if (predicted_period > 0) period_ = predicted_period;
+        if (predicted_time > last_wait_time_) last_wait_time_ = predicted_time;
+    }
+    void observe_end(std::int64_t submitted_time) noexcept {
+        if (submitted_time <= 0) return;
+        // Ignore bogus far-future timestamps that could permanently latch the floor.
+        if (last_wait_time_ > 0 && period_ > 0 && submitted_time > last_wait_time_ + period_ * 2)
+            return;
+        if (submitted_time > last_end_time_) last_end_time_ = submitted_time;
+    }
+    [[nodiscard]] std::int64_t clamp_locate_views(std::int64_t requested, bool& clamped) noexcept {
+        clamped = false;
+        if (has_remap_ && requested == remapped_raw_) {
+            clamped = true;
+            return remapped_target_;
+        }
+        if (requested <= 0 || last_end_time_ <= 0 || requested >= last_end_time_) {
+            has_remap_ = false;
+            return requested;
+        }
+        const auto max_slip = period_ > 0 ? period_ * 4 : std::int64_t{50'000'000};
+        if (last_end_time_ - requested > max_slip) return requested;
+        const auto target = std::max(last_end_time_, last_wait_time_);
+        remapped_raw_ = requested;
+        remapped_target_ = target;
+        has_remap_ = true;
+        clamped = true;
+        return target;
+    }
+    [[nodiscard]] std::int64_t map_locate_space(std::int64_t requested) const noexcept {
+        if (has_remap_ && requested == remapped_raw_) return remapped_target_;
+        return requested;
+    }
+    [[nodiscard]] std::int64_t last_end_time() const noexcept { return last_end_time_; }
+};
 }

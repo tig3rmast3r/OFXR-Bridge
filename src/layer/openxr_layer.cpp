@@ -1023,6 +1023,8 @@ struct SessionState {
     XrTime blackbar_inline_slot{};
     XrDuration blackbar_inline_shift{};
     BlackBarTiming blackbar_timing;
+    std::mutex locate_time_guard_mutex;
+    xrfg::IndependentLocateTimeGuard locate_time_guard;
     std::mutex mutex;
     std::mutex gpu_mutex;
     // Serialize SDK/pipeline construction independently of live frame work.
@@ -6386,8 +6388,32 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_locate_views(
     try {
         const auto state = find_session(session);
         if (!state || !state->dispatch->locate_views) return XR_ERROR_HANDLE_INVALID;
+        XrViewLocateInfo adjusted_info{};
+        const XrViewLocateInfo* dispatch_info = info;
+        if (info && state->independent_pacing && state->private_runtime &&
+            state->menu_enabled.load(std::memory_order_acquire)) {
+            bool clamped{};
+            XrTime mapped{};
+            XrTime end_floor{};
+            {
+                std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+                mapped = state->locate_time_guard.clamp_locate_views(info->displayTime, clamped);
+                end_floor = state->locate_time_guard.last_end_time();
+            }
+            if (clamped) {
+                adjusted_info = *info;
+                adjusted_info.displayTime = mapped;
+                dispatch_info = &adjusted_info;
+                xrfg::bridge_flight_logger().event(
+                    xrfg::BridgeFlightOperation::presenter_transition,
+                    755,
+                    static_cast<std::uint64_t>(info->displayTime),
+                    static_cast<std::uint64_t>(mapped),
+                    static_cast<std::uint64_t>(end_floor));
+            }
+        }
         const auto result = state->dispatch->locate_views(
-            session, info, view_state, capacity, count, views);
+            session, dispatch_info, view_state, capacity, count, views);
         if (XR_SUCCEEDED(result) && info && views && count && *count && capacity &&
             view_state && (view_state->viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
             blackbar_record_locate(*state,*info,views[0].pose);
@@ -6639,8 +6665,14 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_locate_space(XrSpace space, XrSpace base,
             else if (g_instances.size() == 1) owner.dispatch = g_instances.begin()->second;
         }
         if (!owner.dispatch || !owner.dispatch->locate_space) return XR_ERROR_HANDLE_INVALID;
-        const auto result = owner.dispatch->locate_space(space, base, time, location);
         const auto state = owner.session.lock();
+        XrTime dispatch_time = time;
+        if (state && state->independent_pacing && state->private_runtime &&
+            state->menu_enabled.load(std::memory_order_acquire)) {
+            std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+            dispatch_time = state->locate_time_guard.map_locate_space(time);
+        }
+        const auto result = owner.dispatch->locate_space(space, base, dispatch_time, location);
         if (state && (state->graphics_binding_capabilities & 8ULL) != 0 &&
             xrfg::bridge_flight_logger().ram_enabled()) {
             const auto id = g_space_sample_id.fetch_add(1, std::memory_order_relaxed);
@@ -8672,6 +8704,8 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
         { auto& t=state->blackbar_timing;std::scoped_lock timing_lock(t.mutex);
           ++t.epoch;t.presenter={};t.inline_promise={};t.located={};t.waits={};
           t.last_shift=0;t.located_next=t.wait_next=0; }
+        { std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+          state->locate_time_guard.reset(); }
         state->generation_steady_state_established = false;
         state->luke_clock_active = false;
         state->luke_duplicate_cycle = false;
@@ -9449,6 +9483,14 @@ XrResult layer_wait_frame_impl(
             frame_serial,
             interface_call.cycle,
         });
+        if (state->independent_pacing && state->private_runtime) {
+            std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+            if (state->menu_enabled.load(std::memory_order_acquire))
+                state->locate_time_guard.observe_wait(
+                    frame_state->predictedDisplayTime, frame_state->predictedDisplayPeriod);
+            else
+                state->locate_time_guard.reset();
+        }
         state->interface_waited_cycle.store(interface_call.cycle);
         constexpr std::size_t kMaximumPendingFrameRecords = 32;
         while (state->pending_frames.size() > kMaximumPendingFrameRecords) {
@@ -20216,6 +20258,10 @@ void clear_generation_continuity(
             state->previous_projection.reset();
             state->projection_streams.clear();
         }
+        {
+            std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+            state->locate_time_guard.reset();
+        }
         { std::scoped_lock lock(state->presenter_mutex); state->director_anchor_sequence = 0; }
         for (const auto& swapchain : find_swapchains(state)) {
             std::scoped_lock call_lock(swapchain->call_mutex);
@@ -24448,14 +24494,23 @@ XRAPI_ATTR XrResult XRAPI_CALL layer_end_frame(
         // this one carries the display time of the frame begun for it.
         UevrEndFrameRewrite rewritten;
         const XrFrameEndInfo* info = end_info;
-        if (const auto state = find_session(session)) {
+        const auto state = find_session(session);
+        if (state) {
             if (state->uevr_afr) {
                 if (uevr_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
             } else if (state->ref_afr) {
                 if (ref_afr_observe_end_frame(*state, end_info, rewritten)) info = &rewritten.info;
             }
         }
-        return layer_end_frame_impl(session, info, &interface_call, rewritten.discard);
+        const XrResult end_result = layer_end_frame_impl(session, info, &interface_call, rewritten.discard);
+        if (XR_SUCCEEDED(end_result) && state && state->independent_pacing && state->private_runtime) {
+            std::scoped_lock guard_lock(state->locate_time_guard_mutex);
+            if (state->menu_enabled.load(std::memory_order_acquire) && info)
+                state->locate_time_guard.observe_end(info->displayTime);
+            else
+                state->locate_time_guard.reset();
+        }
+        return end_result;
     });
     xrfg::bridge_flight_logger().end(
         token,

@@ -1376,4 +1376,48 @@ void aer_copy_overlap_tests() {
   std::printf("AER_BAND Hz=%.1f divisor=%u one-ready recovery %.3fms;settled band/zero-ready hold;later backlog re-arms;stereo unchanged\n",
       1e9/p,divisor,(settled-before)/1e6);
  }
+ // IndependentLocateTimeGuard: prevent backwards locate_views/locate_space
+ // poses after EndFrame when pipelined apps (e.g. UEVR) slip -1P backwards.
+ {
+  xrfg::IndependentLocateTimeGuard guard;
+  constexpr std::int64_t period=9'993'750;
+  constexpr std::int64_t t0=6'849'106'463'303LL;
+  bool clamped=false;
+  // Monotonic progression is a strict no-op.
+  guard.observe_wait(t0,period);
+  check(guard.clamp_locate_views(t0,clamped)==t0 && !clamped);
+  check(guard.map_locate_space(t0)==t0);
+  guard.observe_end(t0);
+  // UEVR 4-frame sawtooth: W2+1P submitted, W3 waited, then W2 (-1P) requested.
+  const std::int64_t w2=t0+47'803'912;
+  const std::int64_t w2_plus_p=w2+period;
+  const std::int64_t w3=w2+26'385'886;
+  guard.observe_wait(w2,period);
+  check(guard.clamp_locate_views(w2_plus_p,clamped)==w2_plus_p && !clamped);
+  guard.observe_end(w2_plus_p);
+  guard.observe_wait(w3,period);
+  // Backwards request w2 (< w2_plus_p) lifts to max(end_floor, latest_wait) = w3.
+  check(guard.clamp_locate_views(w2,clamped)==w3 && clamped);
+  // Exact-matching locate_space stays locked to HMD; historical velocity query untouched.
+  check(guard.map_locate_space(w2)==w3);
+  check(guard.map_locate_space(w2-period)==w2-period);
+  // Repeated locate_views for the same frame stays frozen on w3 even after w4 arrives.
+  const std::int64_t w4=w3+26'629'906;
+  guard.observe_wait(w4,period);
+  check(guard.clamp_locate_views(w2,clamped)==w3 && clamped);
+  // Next monotonic frame clears the active remap.
+  check(guard.clamp_locate_views(w4,clamped)==w4 && !clamped);
+  check(guard.map_locate_space(w2)==w2);
+  guard.observe_end(w4);
+  // Distant stale query (> 4 * period behind) is never clamped.
+  check(guard.clamp_locate_views(w4-5*period,clamped)==w4-5*period && !clamped);
+  // Bogus far-future EndFrame time (> last_wait + 2 * period) does not latch floor.
+  guard.observe_end(w4+10*period);
+  check(guard.last_end_time()==w4);
+  // Reset clears floor and remap cleanly.
+  guard.reset();
+  check(guard.last_end_time()==0);
+  check(guard.clamp_locate_views(w2,clamped)==w2 && !clamped);
+  std::printf("LOCATE_TIME_GUARD monotonic=noop;backwards_slip=lifted;same_frame_frozen=1;space_exact_match=1;stale_bypass=1\n");
+ }
 }
