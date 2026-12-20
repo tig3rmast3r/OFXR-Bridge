@@ -312,7 +312,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::int64_t last_stalled_renewal{};
     bool seeded{},running{};
     std::uint64_t stop_epoch{}; // mutex; unpublished optional owners cannot cross stop/start
-    std::uint64_t sequence{},ready_serial{},copy_serial{};
+    std::uint64_t sequence{},ready_serial{},copy_serial{},acquire_serial{};
     std::uint64_t clean_last_ready{},clean_prev_ready{};
     ID3D12CommandQueue* last_copy_queue{};
     std::size_t pending{},outstanding_reservations{};
@@ -320,7 +320,7 @@ struct PrivateOpenXrRuntime::Impl {
     ComPtr<ID3D12CommandQueue> queue12;
     ComPtr<ID3D12CommandQueue> producer_queue12;
     ComPtr<ID3D12CommandQueue> fg_copy_queue12;
-    ComPtr<ID3D12Fence> ready12,copy12;
+    ComPtr<ID3D12Fence> ready12,copy12,acquired12;
     // Diagnostic-only timestamps on the existing copy list, read after its
     // existing fence. No extra submission/wait or change to queue ownership.
     ComPtr<ID3D12QueryHeap> copy_clock_heap;
@@ -926,6 +926,14 @@ struct PrivateOpenXrRuntime::Impl {
                 if(SUCCEEDED(copied))copied=commands->Close();
                 if(SUCCEEDED(copied) && last_copy_queue && last_copy_queue!=copy_queue && copy_serial)
                     copied=await(copy12.Get(),copy_serial,false);
+                // xrWaitSwapchainImage makes the native image writable on the XR
+                // binding queue. Carry that ordering to the queue that writes it.
+                // Use a separate timeline under copy_mutex for this direction.
+                if(SUCCEEDED(copied) && copy_queue!=queue12.Get()) {
+                    const auto ticket=++acquire_serial;
+                    copied=queue12->Signal(acquired12.Get(),ticket);
+                    if(SUCCEEDED(copied))copied=copy_queue->Wait(acquired12.Get(),ticket);
+                }
                 if(SUCCEEDED(copied)){ID3D12CommandList* lists[]={commands.Get()};copy_queue->ExecuteCommandLists(1,lists);
                     if(packet.capture_token)two_frame_capture_submission(copy_queue,1,lists);
                     copied=copy_queue->Signal(copy12.Get(),copy_serial+1);
@@ -2903,6 +2911,12 @@ HRESULT PrivateOpenXrRuntime::initialize() {
         s.fg_copy_queue12=s.options.fg_copy_queue12;
         s.initialize_step=2;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.ready12));
         if(SUCCEEDED(result)){s.initialize_step=3;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.copy12));}
+        const bool cross_queue=(s.options.independent_pacing && s.producer_queue12.Get()!=s.queue12.Get()) ||
+                               (s.fg_copy_queue12 && s.fg_copy_queue12.Get()!=s.queue12.Get());
+        if(SUCCEEDED(result) && cross_queue) {
+            s.initialize_step=9;
+            result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.acquired12));
+        }
         if(SUCCEEDED(result)){s.initialize_step=4;result=s.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&s.allocator));}
         if(SUCCEEDED(result)){s.initialize_step=5;result=s.device12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,s.allocator.Get(),nullptr,IID_PPV_ARGS(&s.list));}
         if(SUCCEEDED(result)){s.initialize_step=6;result=s.list->Close();}
