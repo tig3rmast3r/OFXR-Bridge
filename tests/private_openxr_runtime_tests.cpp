@@ -125,6 +125,7 @@ struct Fixture {
     std::atomic_uint ignored_optional_lateness{};
     std::function<void(unsigned)> begin_callback;
     std::function<void(unsigned)> wait_return_callback;
+    std::function<void(std::int64_t)> end_block_callback;
     std::function<void()> after_head_ready;
     std::function<void(std::uint64_t)> preparation_callback;
     std::function<void(std::uint64_t)> prepared_callback;
@@ -362,6 +363,7 @@ struct Fixture {
         }
         f.delivery_thread=GetCurrentThreadId();
         if(info->layerCount){std::unique_lock lock(f.mutex);f.end_entered=true;f.changed.notify_all();f.changed.wait(lock,[&]{return !f.block_end.load();});}
+        if(f.end_block_callback)f.end_block_callback(start);
         if(!f.osr_content_timestamps)
             check(info->displayTime>=prediction && (info->displayTime-prediction)%period==0,"End uses its own runtime prediction, advancing whole physical periods only if expired");
         if(info->displayTime>prediction)++f.advanced_predictions;
@@ -3904,7 +3906,72 @@ void independent_v1350_pimax_and_grace_test() {
     period=saved_period;
 }
 
+void independent_v1353_vdxr_blocking_grace_test() {
+    const auto saved_period=period;
+    period=13'888'888; // 72 Hz VDXR
+    independent_fixture_mode=true;
+    independent_fixture_vdxr=true;
+    std::mutex wake_mutex;
+    std::condition_variable wake_cv;
+    bool wait4_returned=false;
+    std::atomic<std::int64_t> wait_returned_at{};
+    // Model AnderK's VDXR 72Hz behavior: xrWaitFrame returns after ~2ms
+    // (running-start escape), while xrEndFrame blocks until ~12.5ms after
+    // wait_return (~10.5ms block when submitted immediately).
+    Fixture f(true,true,[](unsigned n){return n>1?2'000:0;},false,true,false,8,false);
+    f.throttled=false;
+    f.wait_return_callback=[&](unsigned n) {
+        wait_returned_at.store(ns(),std::memory_order_release);
+        if(n==4) {
+            {std::scoped_lock lock(wake_mutex);wait4_returned=true;}
+            wake_cv.notify_all();
+        }
+    };
+    f.end_block_callback=[&](std::int64_t enter_ns) {
+        const auto w=wait_returned_at.load(std::memory_order_acquire);
+        const auto target_done=(w>0?w:enter_ns)+10'500'000;
+        const auto remain=target_done-ns();
+        if(remain>1'000'000)std::this_thread::sleep_for(std::chrono::nanoseconds(remain-500'000));
+        while(ns()<target_done)YieldProcessor();
+    };
+    const auto chain=f.make_chain();
+    f.unblock();
+    // Seed 3 blocking VDXR frames so vdxr_end_block_ns EMA learns the ~10.5ms block.
+    for(unsigned k=1;k<=3;++k) {
+        f.write(chain,40+k*10);f.begin_virtual();
+        xr_ok(f.submit(chain,float(k)),"VDXR grace seed frame");
+        f.wait_count(k);
+        xr_ok(f.transport->drain(),"VDXR grace seed drain");
+    }
+    // Pre-render frame 4, wait for Wait #4 to wake, then submit 3.5ms late
+    // (past v1350's 1.5ms fixed grace, well inside VDXR's ~10.5ms end block).
+    f.write(chain,99);f.begin_virtual();
+    {
+        std::unique_lock lock(wake_mutex);
+        check(wake_cv.wait_for(lock,2s,[&]{return wait4_returned;}),"VDXR Wait #4 returned");
+    }
+    const auto delay_until=ns()+3'500'000;
+    while(ns()<delay_until)YieldProcessor();
+    xr_ok(f.submit(chain,4),"3.5ms late fresh frame inside VDXR blocking-end grace");
+    f.wait_count(4);
+    const auto replays_at_delivery=f.replayed_ends.load();
+    // Sustained idle must still fall back to held replay at ~1P cadence.
+    std::this_thread::sleep_for(55ms);
+    const auto replays_after_idle=f.replayed_ends.load();
+    f.transport->stop();
+    check(replays_at_delivery==0,"VDXR adaptive grace must catch 3.5ms-late fresh frame with 0 replays");
+    check(replays_after_idle>=2,"VDXR sustained idle must still replay promptly inside refresh budget");
+    check(f.pixels==std::vector<unsigned>({50,60,70,99}),"VDXR adaptive grace exact pixels");
+    xr_ok(f.transport->destroy_swapchain(chain),"VDXR adaptive grace destroy");
+    independent_fixture_vdxr=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+    std::printf("v1353 VDXR blocking-end adaptive grace: replays_on_3.5ms_late=%u idle_replays=%u PASS\n",
+        replays_at_delivery,replays_after_idle);
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-v1353-vdxr-blocking-grace") {independent_v1353_vdxr_blocking_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-v1350-pimax-and-grace") {independent_v1350_pimax_and_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-fast-wait-no-latch") {independent_fast_wait_no_latch_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-phase3-runtime-polish") {independent_phase3_runtime_polish_test();return 0;}

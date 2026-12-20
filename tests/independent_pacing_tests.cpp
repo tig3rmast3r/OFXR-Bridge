@@ -722,6 +722,74 @@ static void dynamic_jitter_cushion_tests() {
  std::puts("DYNAMIC_JITTER_CUSHION 72/90/120Hz: 500ms glitch debounce, startup/pause veto, 1P->2P escalation & 4s cooldown, post-freeze rebuild, stuck-age latch, +P/2 cushioned trim band, 2P->1P->0 decay PASS");
 }
 
+static void v1353_smooth_trim_and_copy_floor_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  const auto base_target=p/2+2'000'000;
+  const auto copy_floor=std::min(base_target,p*3/4);
+  const auto max_trim=std::min<std::int64_t>(2'000'000,p/6);
+  constexpr std::int64_t base=8'000'000'000LL;
+  constexpr unsigned divisor=3;
+  // 1. Excess lead after cushion decay must bleed smoothly (<= min(2ms, P/6)
+  //    per trim step) instead of injecting a single +1P (~13.9ms) hitch.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   std::int64_t lead=base_target+p;
+   unsigned trim_steps=0;
+   for(unsigned i=0;i<120;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,0,1);
+    check(step>=0 && step<=max_trim);
+    if(step>0){++trim_steps;lead-=step;}
+   }
+   check(trim_steps>=4 && lead<=base_target+p/4);
+  }
+  // 2. VDXR/Pimax blocking-EndFrame regression (AnderK pid14508): when
+  //    source_ready age exceeds base_target + P/4 (e.g. 13.5ms at 72Hz) but
+  //    actual copy_age (entered - prepared_at) is already <= copy_floor
+  //    (e.g. 4.5ms), trimming MUST be vetoed so the consumer is not starved.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   for(unsigned i=0;i<40;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto synth_age=base_target+p/2;
+    const auto low_copy_age=copy_floor-1'500'000;
+    const xrfg::IndependentPairHead head{entered,entered-low_copy_age,entered,-1,entered-low_copy_age,entered-synth_age};
+    check(phase.observe(now,p,divisor,1,low_copy_age,delivered,0,0,false,&head,true,0,1)==0);
+   }
+  }
+  // 3. When copy_age sits slightly above copy_floor (e.g. +800us) while
+  //    source_ready age is much larger, step must be capped to copy_slack
+  //    so trimming never pushes copy_age below copy_floor.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   constexpr std::int64_t slack=800'000;
+   std::int64_t trimmed=0;
+   for(unsigned i=0;i<20;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto synth_age=base_target+p-trimmed;
+    const auto copy_age=copy_floor+slack-trimmed;
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-synth_age};
+    const auto step=phase.observe(now,p,divisor,1,copy_age,delivered,0,0,false,&head,true,0,1);
+    check(step>=0 && step<=slack);
+    trimmed+=step;
+   }
+   check(trimmed==slack);
+  }
+ }
+ std::puts("V1353_SMOOTH_TRIM_AND_COPY_FLOOR 72/90/120Hz: bounded <=2ms bleed, VDXR/Pimax low copy_age veto, and copy_slack cap PASS");
+}
+
 static void runtime_half_rate_detector_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
   // 1. Period-doubling runtimes (StrandXR Auto-Gear, SteamVR Motion Smoothing,
@@ -795,6 +863,7 @@ int main(){
  physical_replay_cutoff_tests();
  runtime_half_rate_detector_tests();
  dynamic_jitter_cushion_tests();
+ v1353_smooth_trim_and_copy_floor_tests();
  spacing_replay_tests();
  osr_binding_reserve_tests();
  osr_binding_source_phase_tests();

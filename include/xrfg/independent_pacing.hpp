@@ -108,7 +108,7 @@ inline constexpr unsigned kIndependentOutputCredits=12;
 // stops starving delivery; sustained clean stretches where the top tier is not
 // needed step the cushion back down one refresh at a time to zero.
 class IndependentPhaseAcquisition {
-    std::int64_t receipt_{},first_{},minimum_{},last_{},cooldown_due_{};
+    std::int64_t receipt_{},first_{},minimum_{},copy_minimum_{},last_{},cooldown_due_{};
     std::uint64_t progress_{};
     unsigned heads_{};
     std::int64_t advance_first_{},advance_max_{},advance_last_{};
@@ -120,7 +120,7 @@ class IndependentPhaseAcquisition {
     std::int64_t healthy_since_{},disturbance_window_start_{},last_disturbance_{},clean_since_{};
     unsigned disturbances_{},starved_streak_{};
     void clear() noexcept {
-        first_=minimum_=last_=0;progress_=0;heads_=0;
+        first_=minimum_=copy_minimum_=last_=0;progress_=0;heads_=0;
         advance_first_=advance_max_=advance_last_=0;advance_progress_=0;advance_heads_=0;
     }
 public:
@@ -270,16 +270,24 @@ public:
         // While a jitter cushion is active, widen the upper trim deadband to
         // +P/2 so ordinary source jitter does not shave the cushion back down
         // before it is needed; 0-cushion flights keep the original +P/4 band.
+        // Also require actual copy-ready residence (head.entered - head.ready)
+        // above copy_floor so blocking xrEndFrame runtimes (e.g. VDXR) cannot
+        // let synthesis-ready age trick trimming into starving the consumer,
+        // and bleed surplus smoothly (<= min(2 ms, P/6) per step) instead of
+        // injecting a single +1P game-frame hitch when cushion decays.
         const auto trim_band=cushion_>0?p/2:p/4;
-        if(head.source_due<=cooldown_due_ || age<=target+trim_band) {clear();return 0;}
+        const auto copy_floor=std::min(base_target,p*3/4);
+        if(head.source_due<=cooldown_due_ || age<=target+trim_band || copy_age<=copy_floor) {clear();return 0;}
         if(!first_ || head.entered-last_>std::int64_t(divisor)*p*2) {
-            clear();first_=head.entered;minimum_=age;
+            clear();first_=head.entered;minimum_=age;copy_minimum_=copy_age;
         }
-        minimum_=std::min(minimum_,age);last_=head.entered;
+        minimum_=std::min(minimum_,age);copy_minimum_=std::min(copy_minimum_,copy_age);last_=head.entered;
         if(++heads_<3)return 0;
         const auto elapsed_heads=head.entered-first_;
         const bool full_rate=elapsed_heads>0 && progress_*std::uint64_t(p)*100>=std::uint64_t(elapsed_heads)*90;
-        const auto step=full_rate?std::min(p,minimum_-target):0;
+        const auto max_trim_step=std::min<std::int64_t>(2'000'000,p/6);
+        const auto copy_slack=std::max<std::int64_t>(0,copy_minimum_-copy_floor);
+        const auto step=full_rate?std::min({max_trim_step,minimum_-target,copy_slack}):std::int64_t{};
         clear();
         if(step>0)cooldown_due_=head.source_due+2*std::int64_t(divisor)*p;
         return std::max(std::int64_t{},step);

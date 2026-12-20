@@ -5837,7 +5837,33 @@ struct D3D12FrameSynthesizer::Impl {
                 std::tan(f.angle_down),int(r.offset_x),int(r.offset_y),r.width,r.height};
         }
         auto placed=place_luke_aer_guides(source.motion_vectors,{views.data(),source.view_count});
-        if(!placed)return kD3D12FrameSynthesisStaleGuides;
+        if(!placed) {
+            static std::atomic<unsigned> placement_misses{0};
+            if (bridge_flight_logger().enabled() && placement_misses.fetch_add(1, std::memory_order_relaxed) < 16U) {
+                const auto pack_tangents = [](float l, float r, float u, float d) noexcept -> std::uint64_t {
+                    const auto field = [](float value) noexcept -> std::uint64_t {
+                        const float scaled = std::clamp(value * 4096.0F, -32768.0F, 32767.0F);
+                        return static_cast<std::uint64_t>(static_cast<std::uint16_t>(
+                            static_cast<std::int16_t>(std::isfinite(scaled) ? scaled : 0.0F)));
+                    };
+                    return field(l) | (field(r) << 16U) | (field(u) << 32U) | (field(d) << 48U);
+                };
+                for (UINT i = 0; i < source.view_count && i < source.motion_vectors->eye_count; ++i) {
+                    const auto& f = source.motion_vectors->eyes[i];
+                    const auto& v = views[i];
+                    const DlssViewGeometry g = f ? dlss_view_geometry(*f, DlssViewAxes::physical) : DlssViewGeometry{};
+                    bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
+                        g.known ? static_cast<std::int64_t>(i) : -1, 1493,
+                        pack_tangents(v.tan_left, v.tan_right, v.tan_up, v.tan_down),
+                        g.known ? pack_tangents(g.tan_left, g.tan_right, g.tan_up, g.tan_down) : 0ULL);
+                    bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
+                        static_cast<std::int64_t>(i), 1494,
+                        f ? ((static_cast<std::uint64_t>(f->output_width) << 32U) | f->output_height) : 0ULL,
+                        (static_cast<std::uint64_t>(v.width) << 32U) | v.height);
+                }
+            }
+            return kD3D12FrameSynthesisStaleGuides;
+        }
         source.motion_vectors=std::move(placed);
         return S_OK;
     }

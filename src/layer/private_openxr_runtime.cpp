@@ -1619,11 +1619,26 @@ struct PrivateOpenXrRuntime::Impl {
             bool streaming_physical_clock=false;
             std::int64_t last_clean_delivery_ns{};
             std::int64_t vdxr_grid_anchor{};
+            std::int64_t vdxr_end_block_ns{};
             std::int64_t pimax_wake_anchor{};
             std::int64_t prev_wait_leave_ns{};
             unsigned consecutive_nonblocking_waits{};
             bool prev_cycle_slept_grid{};
             RuntimeHalfRateDetector half_rate;
+            const auto observe_vdxr_end_block=[&](std::int64_t end_dur,std::int64_t grace_waited) {
+                if(!options.virtual_desktop_runtime)return;
+                // When xrEndFrame still blocked (>= 1 ms) after a grace wait,
+                // the total remaining window from ready_wait_start to
+                // PoseUpdatedEvent includes both the grace wait and the block.
+                // When xrEndFrame returned immediately (< 1 ms), drop quickly
+                // so replay_grace never overshoots PoseUpdatedEvent.
+                const auto sample=std::clamp<std::int64_t>(
+                    end_dur>=1'000'000 ? end_dur+grace_waited : end_dur,0,last_period);
+                if(!vdxr_end_block_ns)vdxr_end_block_ns=sample;
+                else vdxr_end_block_ns+=sample<vdxr_end_block_ns
+                    ? (sample-vdxr_end_block_ns)/2
+                    : (sample-vdxr_end_block_ns)/8;
+            };
             while(!stopping) {
                 bool clean_demand_cycle=false;
                 if(!pending_seed_wait &&
@@ -1930,7 +1945,19 @@ struct PrivateOpenXrRuntime::Impl {
                 // to guided DLSS-G/FSR3/Hybrid sessions too so blocking wakes
                 // never sleep ~10.8ms waiting out the refresh on an empty queue.
                 if(prediction.shouldRender) {
-                    const auto replay_grace=std::min<std::int64_t>(1'500'000,physical/6);
+                    auto replay_grace=std::min<std::int64_t>(1'500'000,physical/6);
+                    if(options.virtual_desktop_runtime && vdxr_end_block_ns>2'500'000) {
+                        // On VDXR, xrWaitFrame's P-2ms running-start escape can
+                        // wake well before asyncSubmissionThread finishes
+                        // PoseUpdatedEvent, leaving xrEndFrame blocked for
+                        // 3-12 ms. Waiting up to (vdxr_end_block_ns - 2 ms),
+                        // bounded by remaining refresh budget, lets late fresh
+                        // frames land before VDXR could even consume a replay.
+                        const auto vdxr_margin=std::min<std::int64_t>(2'000'000,physical/5);
+                        const auto remaining_budget=std::max<std::int64_t>(0,physical-wait_cost-vdxr_margin);
+                        const auto vdxr_grace=std::min({vdxr_end_block_ns-vdxr_margin,remaining_budget,physical*3/4});
+                        if(vdxr_grace>replay_grace)replay_grace=vdxr_grace;
+                    }
                     const auto grace_deadline=pimax_cushion>0
                         ? std::min(wait_deadline,pimax_wake_anchor+pimax_cushion)
                         : std::min(wait_deadline,ready_wait_start+replay_grace);
@@ -2083,8 +2110,10 @@ struct PrivateOpenXrRuntime::Impl {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
                         result=options.real.end(options.real.session,&end);begun=false;
+                        const auto replay_done=clock_ns();
                         if(result==XR_SUCCESS) {
                             cycle.handed=entered;
+                            observe_vdxr_end_block(replay_done-entered,ready_wait_ns);
                             if(end.displayTime>last_end_display.load())last_end_display=end.displayTime;
                             if(prediction.predictedDisplayTime>last_end_prediction.load())
                                 last_end_prediction=prediction.predictedDisplayTime;
@@ -2092,7 +2121,7 @@ struct PrivateOpenXrRuntime::Impl {
                                 vdxr_grid_anchor=vdxr_next_tick;
                         }
                         unpin_held();
-                        if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
+                        if(options.trace)options.trace(70,held->sequence,entered,replay_done);
                         if(XR_FAILED(result))held.reset();
                     } else if((!predicted_qpc || *predicted_qpc>clock_ns()+250'000) && prediction.shouldRender && pin_held()) {
                         // Prefer replaying a pinnable held frame over emitting
@@ -2100,8 +2129,10 @@ struct PrivateOpenXrRuntime::Impl {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
                         result=options.real.end(options.real.session,&end);begun=false;
+                        const auto replay_done=clock_ns();
                         if(result==XR_SUCCESS) {
                             cycle.handed=entered;
+                            observe_vdxr_end_block(replay_done-entered,ready_wait_ns);
                             if(end.displayTime>last_end_display.load())last_end_display=end.displayTime;
                             if(prediction.predictedDisplayTime>last_end_prediction.load())
                                 last_end_prediction=prediction.predictedDisplayTime;
@@ -2109,7 +2140,7 @@ struct PrivateOpenXrRuntime::Impl {
                                 vdxr_grid_anchor=vdxr_next_tick;
                         }
                         unpin_held();
-                        if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
+                        if(options.trace)options.trace(70,held->sequence,entered,replay_done);
                         if(XR_FAILED(result))held.reset();
                     } else {
                         XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
@@ -2205,6 +2236,7 @@ struct PrivateOpenXrRuntime::Impl {
                     cycle.protect_next=packet->recovery.protect_next_output || (streaming_physical_clock && wait_cost<1'000'000);
                 }
                 const auto returned=clock_ns();begun=false;
+                if(result==XR_SUCCESS)observe_vdxr_end_block(returned-entered,ready_wait_ns);
                 finish_binding_end(*packet);
                 if(pending_samples.empty() && result==XR_SUCCESS && end.layerCount && packet->independent_due &&
                     !interrupted_slot(packet->independent_due,d11_binding_handoff(*packet))) {

@@ -75,6 +75,75 @@ int main() {
         require(fsr_luke_aer_guide_regions(spider_guide).has_value(),"down-Y crop must be usable by FSR");
         auto wider=spider_view;wider.tan_right=1.3F;
         require(!place_luke_aer_guides(spider_input,{&wider,1}),"a guide short of coverage must still refuse");
-        std::cout<<"Luke AER selected-provider routing and captured GTA and Spider-Man guide crops PASS\n";return 0;
+
+        // Roofpig Horizon Forbidden West (Quest 3 / VDXR, pid42844):
+        // 3360x3360 DLSS -> 3077x3360 eye (horizontal-only crop, dy=0),
+        // m00=0.8540807 (cot 49.50 deg) and m11=0.8928595 (cot 48.24 deg, 2.17%/edge
+        // narrower than Quest 3's +-49.50 deg vertical eye FOV).
+        auto hfw=std::make_shared<DlssMotionVectorFrame>(*frame);
+        hfw->output_width=3360;hfw->output_height=3360;
+        hfw->motion_width=hfw->depth_width=1944;hfw->motion_height=hfw->depth_height=1944;
+        hfw->scale_x=-972.F;hfw->scale_y=972.F;
+        hfw->camera_view_to_clip={
+            0.854080677F,0,0,0, 0,0.892859519F,0,0, 0,0,4.63724e-5F,-1, 0,0,0.190008804F,0};
+        auto hfw_input=std::make_shared<DlssMotionVectorSet>(*input);
+        hfw_input->eyes[0]=hfw;
+        const float q3_tan_h=std::tan(0.820304751F); // 47.00 deg
+        const float q3_tan_v=std::tan(0.863937974F); // 49.50 deg
+        const DlssEyeView hfw_view{-q3_tan_h,q3_tan_h,q3_tan_v,-q3_tan_v,0,0,3077,3360};
+        require(!place_guide_in_view(*hfw,hfw_view,DlssViewAxes::physical),
+            "generic place_guide_in_view keeps its strict 1% vertical coverage guard");
+        const auto hfw_placed=place_luke_aer_guides(hfw_input,{&hfw_view,1});
+        require(hfw_placed && hfw_placed!=hfw_input && hfw_placed->resolved_eye==1,
+            "HFW Quest 3 1:1 horizontal-only crop must place guides");
+        const auto& hfw_g=*hfw_placed->eyes[0];
+        const auto hfw_mr=guide_motion_rect(hfw_g);
+        require(hfw_g.output_width==3077 && hfw_g.output_height==3360 &&
+            std::abs(hfw_mr[0]-81.77F)<.2F && std::abs(hfw_mr[2]-1780.45F)<.3F &&
+            std::abs(hfw_mr[1])<.001F && std::abs(hfw_mr[3]-1944.F)<.001F &&
+            guide_depth_rect(hfw_g)==hfw_mr,
+            "HFW Quest 3 guides must crop X by camera projection and keep full uncropped Y");
+        require(std::abs(hfw_g.scale_x*hfw_g.output_width/hfw_mr[2]+1680.F)<1.F &&
+            std::abs(hfw_g.scale_y*hfw_g.output_height/hfw_mr[3]-1680.F)<.01F,
+            "HFW Quest 3 motion scales must preserve native 3360/2 pixel gain on both axes");
+        const auto hfw_fsr=fsr_luke_aer_guide_regions(hfw_g);
+        require(hfw_fsr && hfw_fsr->motion[0]==82 && hfw_fsr->motion[1]==0 &&
+            hfw_fsr->motion[2]==1780 && hfw_fsr->motion[3]==1944 && hfw_fsr->depth==hfw_fsr->motion,
+            "HFW Quest 3 placed guides must produce valid FSR AER regions");
+        require(place_luke_aer_guides(hfw_placed,{&hfw_view,1})==hfw_placed,
+            "reusing placed HFW guides must not recrop");
+
+        // HFW 16:9 horizontal-only crop (3840x2160 -> 1978x2160, dy=0) with same m11.
+        auto hfw_169=std::make_shared<DlssMotionVectorFrame>(*hfw);
+        hfw_169->output_width=3840;hfw_169->output_height=2160;
+        hfw_169->motion_width=hfw_169->depth_width=2220;hfw_169->motion_height=hfw_169->depth_height=1248;
+        hfw_169->camera_view_to_clip[0]=0.854080677F/(3840.F/2160.F);
+        auto hfw_169_input=std::make_shared<DlssMotionVectorSet>(*input);
+        hfw_169_input->eyes[0]=hfw_169;
+        const DlssEyeView hfw_169_view{-q3_tan_h,q3_tan_h,q3_tan_v,-q3_tan_v,0,0,1978,2160};
+        const auto hfw_169_placed=place_luke_aer_guides(hfw_169_input,{&hfw_169_view,1});
+        require(hfw_169_placed && std::abs(guide_motion_rect(*hfw_169_placed->eyes[0])[3]-1248.F)<.001F,
+            "HFW 16:9 horizontal-only crop must place guides with full uncropped Y");
+
+        // Negative guards: reject >5% uncropped-axis error (under- or over-cover),
+        // cropped-axis shortfall, and two-axis extent mismatch.
+        auto hfw_too_narrow=std::make_shared<DlssMotionVectorFrame>(*hfw);
+        hfw_too_narrow->camera_view_to_clip[5]=1.05F; // ~9% short per edge on Y
+        auto hfw_bad_input=std::make_shared<DlssMotionVectorSet>(*input);
+        hfw_bad_input->eyes[0]=hfw_too_narrow;
+        require(!place_luke_aer_guides(hfw_bad_input,{&hfw_view,1}),
+            "uncropped axis >5% short must still refuse");
+        auto hfw_shifted=std::make_shared<DlssMotionVectorFrame>(*hfw);
+        hfw_shifted->camera_view_to_clip[9]=0.15F; // off-axis Y shift: one edge >5% wider, other short
+        hfw_bad_input->eyes[0]=hfw_shifted;
+        require(!place_luke_aer_guides(hfw_bad_input,{&hfw_view,1}),
+            "off-axis shifted uncropped axis >5% from eye edge must still refuse");
+        auto hfw_cropped_short=hfw_view;hfw_cropped_short.tan_right=1.3F;
+        require(!place_luke_aer_guides(hfw_input,{&hfw_cropped_short,1}),
+            "cropped axis short of coverage must still refuse");
+        auto hfw_both_diff=hfw_view;hfw_both_diff.height=3200;
+        require(!place_luke_aer_guides(hfw_input,{&hfw_both_diff,1}),
+            "two-axis extent mismatch must not relax vertical coverage");
+        std::cout<<"Luke AER selected-provider routing and captured GTA, Spider-Man and HFW guide crops PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }
