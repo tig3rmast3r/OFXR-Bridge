@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1354;
+        idle.build = 1355;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1354") ||
+            !contains(without, "\"build\": 1355") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -189,6 +189,13 @@ int main(int argc,char** argv) {
         const auto key=enabled?"crash_debug=1":"crash_debug=0";
         if(parse_settings(serialize_settings(choice)).crash_debug!=enabled ||
             !contains(build_runtime_ini(choice),key))return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    }
+    if(release_defaults.keep_openxr_layer_registered)return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
+    for(bool enabled:{false,true}) {
+        auto choice=release_defaults;choice.keep_openxr_layer_registered=enabled;
+        if(parse_settings(serialize_settings(choice)).keep_openxr_layer_registered!=enabled ||
+            !contains(serialize_settings(choice), enabled ? "keep_openxr_layer_registered=1" : "keep_openxr_layer_registered=0"))
+            return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
     }
     if (!release_defaults.steamvr_separate_queue || release_defaults.afw_only) return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);
     if(release_defaults.pacing!=RuntimePacing::automatic)return (std::cerr<<"FAIL launcher line "<<__LINE__<<"\n",1);

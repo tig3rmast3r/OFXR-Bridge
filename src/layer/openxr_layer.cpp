@@ -24601,6 +24601,12 @@ extern "C" __declspec(dllexport) XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoade
             return XR_ERROR_INITIALIZATION_FAILED;
         }
 
+        // Fail closed at negotiation when a tray-managed session's arm stop
+        // signal is missing or set (e.g. after a hard crash/reboot while armed).
+        if (xrfg::implicit_layer::ManualArmControl(current_layer_directory()).stop_requested()) {
+            return XR_ERROR_INITIALIZATION_FAILED;
+        }
+
         if (xrfg::optiscaler_bootstrap::negotiate(loader_info, layer_request)) {
             xrfg::bridge_flight_logger().event(
                 xrfg::BridgeFlightOperation::negotiation, 5670, 1, 0, 0);

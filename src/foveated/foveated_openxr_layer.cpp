@@ -1458,6 +1458,11 @@ XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
             return XR_ERROR_INITIALIZATION_FAILED;
         }
 
+        if (xrfg::implicit_layer::ManualArmControl(
+                xrfg::foveated::current_layer_directory()).stop_requested()) {
+            return XR_ERROR_INITIALIZATION_FAILED;
+        }
+
         layer_request->layerInterfaceVersion = XR_CURRENT_LOADER_API_LAYER_VERSION;
         layer_request->layerApiVersion = xrfg::foveated::kLayerApiVersion;
         layer_request->getInstanceProcAddr = &xrfg::foveated::fov_get_instance_proc_addr;

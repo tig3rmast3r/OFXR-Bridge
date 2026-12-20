@@ -273,6 +273,8 @@ LauncherSettings parse_settings(std::string_view text) {
                         settings.desktop_font_scale = std::clamp(static_cast<int>(percent), 85, 150);
                 } else if (key == "crash_debug") {
                     settings.crash_debug = value == "1" || lower_ascii(value) == "true";
+                } else if (key == "keep_openxr_layer_registered") {
+                    settings.keep_openxr_layer_registered = value == "1" || lower_ascii(value) == "true";
                 } else if (key == "diagnostics") {
                     settings.diagnostics = value == "1" ||
                                            lower_ascii(value) == "true";
@@ -330,6 +332,7 @@ std::string serialize_settings(const LauncherSettings& settings) {
            "\r\nd3d11_bridge=" + (settings.d3d11_bridge ? "1" : "0") +
            "\r\ncapture_at_end_frame=" + (settings.capture_at_end_frame ? "1" : "0") +
            "\r\ncrash_debug=" + (settings.crash_debug ? "1" : "0") +
+           "\r\nkeep_openxr_layer_registered=" + (settings.keep_openxr_layer_registered ? "1" : "0") +
            "\r\ndiagnostics=" + (settings.diagnostics ? "1" : "0") +
            "\r\noverlay_position=" + overlay_position_name(settings.overlay_position) +
            "\r\noverlay_enabled=" + (settings.overlay_enabled ? "1" : "0") +
@@ -686,6 +689,7 @@ std::string build_runtime_ini(
            "\r\n\r\n[diagnostics]\r\nlogging_enabled=" +
            (settings.diagnostics ? "1" : "0") +
            "\r\ncrash_debug=" + (settings.crash_debug ? "1" : "0") +
+           "\r\nkeep_openxr_layer_registered=" + (settings.keep_openxr_layer_registered ? "1" : "0") +
            "\r\nmax_file_mb=" + std::to_string(max_file_mb) +
            "\r\nflush_each_event=" + (flush_each_event ? "1" : "0") + "\r\n"
            "timing_capture=0\r\npose_cadence_capture=0\r\ngpu_instrumentation_enabled=0\r\n"

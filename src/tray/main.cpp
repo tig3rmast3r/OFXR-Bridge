@@ -68,6 +68,7 @@ enum MenuCommand : UINT {
     pacing_vdxr = 110,
     pacing_steamvr = 111,
     toggle_crash_debug = 98,
+    toggle_keep_openxr_layer_registered = 99,
     show_settings = 100,
     open_logs = 130,
     donate_creator = 138,
@@ -84,6 +85,9 @@ struct AppState {
     std::filesystem::path local_directory;
     std::filesystem::path settings_path;
     std::filesystem::path armed_manifest;
+    // Per-arm unique key used to derive the kernel stop event even when
+    // armed_manifest uses a stable persistent filename.
+    std::filesystem::path armed_signal_key;
     // The Vulkan layer's manifest, registered beside the OpenXR one while
     // Vulkan support is on; empty otherwise.
     std::filesystem::path armed_vulkan_manifest;
@@ -254,7 +258,9 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     const AppState& state,
     std::wstring* error,
     const std::filesystem::path& arm_manifest = {}) {
-    const auto& manifest = arm_manifest.empty() ? state.armed_manifest : arm_manifest;
+    const auto& manifest = !arm_manifest.empty()
+        ? arm_manifest
+        : (!state.armed_signal_key.empty() ? state.armed_signal_key : state.armed_manifest);
     // The single user INI owns diagnostics limits; runtime files are generated.
     const auto destination = runtime_directory(state.local_directory) / L"ofxr_bridge.ini";
     const auto source = state.settings_path;
@@ -294,10 +300,12 @@ void log_lifecycle(const std::filesystem::path& local_directory,
     std::filesystem::path* vulkan_manifest,
     std::filesystem::path* x86_manifest,
     std::filesystem::path* foveated_manifest,
-    std::wstring* error) {
+    std::wstring* error,
+    std::filesystem::path* signal_key_out = nullptr) {
     if (vulkan_manifest) vulkan_manifest->clear();
     if (x86_manifest) x86_manifest->clear();
     if (foveated_manifest) foveated_manifest->clear();
+    if (signal_key_out) signal_key_out->clear();
     try {
         const auto source_dll = state.executable_directory / L"ofxr" /
             L"XR_APILAYER_XRFrameBridge_diagnostic.dll";
@@ -335,17 +343,22 @@ void log_lifecycle(const std::filesystem::path& local_directory,
             std::to_wstring(GetCurrentProcessId()) + L"-" +
             std::to_wstring(last_arm_id) +
             xrfg::implicit_layer::kManifestSuffix;
-        const auto generated_manifest = directory / manifest_name;
+        const auto ephemeral_manifest = directory / manifest_name;
+        const bool persistent = state.settings.keep_openxr_layer_registered;
+        const auto generated_manifest = persistent
+            ? xrfg::implicit_layer::persistent_manifest_path(state.local_directory)
+            : ephemeral_manifest;
         *manifest = generated_manifest;
-        state.arm_signal = xrfg::implicit_layer::create_arm_signal(generated_manifest, error);
+        if (signal_key_out) *signal_key_out = ephemeral_manifest;
+        state.arm_signal = xrfg::implicit_layer::create_arm_signal(ephemeral_manifest, error);
         if (!state.arm_signal) return false;
         if (!write_text_atomic(
                 generated_manifest,
                 xrfg::standalone::build_implicit_layer_manifest(
                     runtime_dll, kImplementationVersion, /*is_32bit=*/false),
                 error) ||
-            !write_runtime_configuration(state, error, generated_manifest)) {
-            remove_manifest_file(generated_manifest);
+            !write_runtime_configuration(state, error, ephemeral_manifest)) {
+            if (!persistent) remove_manifest_file(generated_manifest);
             return false;
         }
         *manifest = generated_manifest;
@@ -359,7 +372,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                     *error = L"The bundled OFXR Vulkan layer is missing:\r\n" +
                              source_vulkan_dll.wstring();
                 }
-                remove_manifest_file(generated_manifest);
+                if (!persistent) remove_manifest_file(generated_manifest);
                 return false;
             }
             const auto runtime_vulkan_dll =
@@ -367,7 +380,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
             if (!xrfg::standalone::install_runtime_layer_dll(
                     source_vulkan_dll, runtime_vulkan_dll)) {
                 if (error) *error = last_error_message(L"Installing the Vulkan layer");
-                remove_manifest_file(generated_manifest);
+                if (!persistent) remove_manifest_file(generated_manifest);
                 return false;
             }
             const std::wstring vulkan_manifest_name =
@@ -381,7 +394,7 @@ void log_lifecycle(const std::filesystem::path& local_directory,
                     xrfg::standalone::build_vulkan_layer_manifest(
                         runtime_vulkan_dll, kImplementationVersion),
                     error)) {
-                remove_manifest_file(generated_manifest);
+                if (!persistent) remove_manifest_file(generated_manifest);
                 return false;
             }
             *vulkan_manifest = generated_vulkan_manifest;
@@ -442,8 +455,15 @@ void register_x86_manifest(
     }
     log_lifecycle(state.local_directory, L"x86-layer", x86_error);
     std::wstring ignored;
-    static_cast<void>(xrfg::implicit_layer::retire_manifest(
-        x86_manifest, scope, &ignored, state.registry_subkey));
+    if (state.settings.keep_openxr_layer_registered &&
+        xrfg::implicit_layer::persistent_registration_path(
+            x86_manifest, state.local_directory, xrfg::implicit_layer::kX86ManifestPrefix)) {
+        static_cast<void>(xrfg::implicit_layer::disable_manifest(
+            x86_manifest, scope, &ignored, state.registry_subkey));
+    } else {
+        static_cast<void>(xrfg::implicit_layer::retire_manifest(
+            x86_manifest, scope, &ignored, state.registry_subkey));
+    }
 }
 
 [[nodiscard]] bool stage_foveated_layer_files(
@@ -460,7 +480,7 @@ void register_x86_manifest(
         return true;
     }
     const auto runtime_foveated_dll =
-        main_manifest.parent_path() / xrfg::implicit_layer::kFoveatedLayerDllName;
+        runtime_directory(state.local_directory) / xrfg::implicit_layer::kFoveatedLayerDllName;
     const auto generated_foveated_manifest =
         xrfg::implicit_layer::foveated_manifest_for(main_manifest);
     if (generated_foveated_manifest.empty()) {
@@ -503,8 +523,15 @@ void register_x86_manifest(
     log_lifecycle(state.local_directory, L"foveated-layer", fov_error);
     if (error_out) *error_out = fov_error;
     std::wstring ignored;
-    static_cast<void>(xrfg::implicit_layer::retire_manifest(
-        foveated_manifest, scope, &ignored, state.registry_subkey));
+    if (state.settings.keep_openxr_layer_registered &&
+        xrfg::implicit_layer::persistent_registration_path(
+            foveated_manifest, state.local_directory, xrfg::implicit_layer::kFoveatedManifestPrefix)) {
+        static_cast<void>(xrfg::implicit_layer::disable_manifest(
+            foveated_manifest, scope, &ignored, state.registry_subkey));
+    } else {
+        static_cast<void>(xrfg::implicit_layer::retire_manifest(
+            foveated_manifest, scope, &ignored, state.registry_subkey));
+    }
     return false;
 }
 
@@ -537,7 +564,8 @@ void register_x86_manifest(
     const std::filesystem::path& manifest,
     xrfg::implicit_layer::RegistryScope scope,
     std::wstring* error,
-    const std::filesystem::path& vulkan_manifest = {}) {
+    const std::filesystem::path& vulkan_manifest = {},
+    std::wstring_view signal_event_name = {}) {
     std::wstring command = xrfg::standalone::quote_windows_argument(
         (state.executable_directory / L"OFXRBridgeTray.exe").wstring());
     command += L" ";
@@ -551,6 +579,10 @@ void register_x86_manifest(
     if (!vulkan_manifest.empty()) {
         command += L" ";
         command += xrfg::standalone::quote_windows_argument(vulkan_manifest.wstring());
+    }
+    if (!signal_event_name.empty()) {
+        command += L" --signal ";
+        command += xrfg::standalone::quote_windows_argument(signal_event_name);
     }
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
@@ -584,12 +616,26 @@ void register_x86_manifest(
     std::wstring* error) {
     if (error) error->clear();
     bool success = true;
+    const bool retain_persistent = state.settings.keep_openxr_layer_registered;
+    const auto ini_event = xrfg::implicit_layer::read_control_event_name(
+        runtime_directory(state.local_directory));
+    if (!ini_event.empty()) {
+        std::wstring signal_detail;
+        if (!xrfg::implicit_layer::signal_arm_stop_event(ini_event, &signal_detail)) {
+            success = false;
+            if (error) {
+                if (!error->empty()) *error += L"\r\n";
+                *error += signal_detail;
+            }
+        }
+    }
     for (const auto scope : {
              xrfg::implicit_layer::RegistryScope::current_user,
              xrfg::implicit_layer::RegistryScope::local_machine}) {
         std::wstring detail;
         if (!xrfg::implicit_layer::cleanup_owned_registrations(
-                state.local_directory, scope, &detail, state.registry_subkey)) {
+                state.local_directory, scope, &detail, state.registry_subkey,
+                xrfg::implicit_layer::kManifestPrefix, retain_persistent)) {
             success = false;
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
@@ -603,7 +649,7 @@ void register_x86_manifest(
         if (!xrfg::implicit_layer::cleanup_owned_registrations(
                 state.local_directory, scope, &vulkan_detail,
                 xrfg::implicit_layer::kVulkanRegistrySubkey,
-                xrfg::implicit_layer::kVulkanManifestPrefix)) {
+                xrfg::implicit_layer::kVulkanManifestPrefix, false)) {
             success = false;
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
@@ -616,7 +662,7 @@ void register_x86_manifest(
         std::wstring x86_detail;
         if (!xrfg::implicit_layer::cleanup_owned_registrations(
                 state.local_directory, scope, &x86_detail, state.registry_subkey,
-                xrfg::implicit_layer::kX86ManifestPrefix)) {
+                xrfg::implicit_layer::kX86ManifestPrefix, retain_persistent)) {
             success = false;
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
@@ -629,7 +675,7 @@ void register_x86_manifest(
         std::wstring fov_detail;
         if (!xrfg::implicit_layer::cleanup_owned_registrations(
                 state.local_directory, scope, &fov_detail, state.registry_subkey,
-                xrfg::implicit_layer::kFoveatedManifestPrefix)) {
+                xrfg::implicit_layer::kFoveatedManifestPrefix, retain_persistent)) {
             success = false;
             if (error) {
                 if (!error->empty()) *error += L"\r\n";
@@ -715,6 +761,7 @@ void show_balloon(
     }
     state.armed = false;
     state.armed_manifest.clear();
+    state.armed_signal_key.clear();
     state.armed_vulkan_manifest.clear();
     state.armed_foveated_manifest.clear();
     state.foveated_arm_retry_pending = false;
@@ -733,11 +780,19 @@ void show_balloon(
     if (!disarm_bridge(state, error)) return false;
 
     std::filesystem::path manifest;
+    std::filesystem::path signal_key;
     std::filesystem::path vulkan_manifest;
     std::filesystem::path x86_manifest;
     std::filesystem::path foveated_manifest;
     const auto scope = xrfg::implicit_layer::preferred_registry_scope();
-    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, &foveated_manifest, error) ||
+    const bool persistent = state.settings.keep_openxr_layer_registered;
+    const auto rollback_openxr = [&](const std::filesystem::path& path, std::wstring* rollback_error) {
+        if (persistent) {
+            return xrfg::implicit_layer::disable_manifest(path, scope, rollback_error, state.registry_subkey);
+        }
+        return xrfg::implicit_layer::retire_manifest(path, scope, rollback_error, state.registry_subkey);
+    };
+    if (!prepare_runtime_layer(state, &manifest, &vulkan_manifest, &x86_manifest, &foveated_manifest, error, &signal_key) ||
         !xrfg::implicit_layer::register_manifest(
             manifest, scope, error, state.registry_subkey) ||
         (!vulkan_manifest.empty() &&
@@ -753,12 +808,11 @@ void show_balloon(
         }
         if (!manifest.empty()) {
             std::wstring cleanup_error;
-            if (!xrfg::implicit_layer::retire_manifest(
-                    manifest, scope, &cleanup_error, state.registry_subkey))
+            if (!rollback_openxr(manifest, &cleanup_error))
                 log_lifecycle(state.local_directory, L"arm-failure-cleanup", cleanup_error);
         }
-        if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
-        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
+        if (!persistent && !x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!persistent && !foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         if (state.arm_signal) {
             SetEvent(state.arm_signal);
             CloseHandle(state.arm_signal);
@@ -766,19 +820,21 @@ void show_balloon(
         }
         return false;
     }
+    const std::wstring signal_name = signal_key.empty()
+        ? std::wstring{}
+        : xrfg::implicit_layer::arm_signal_name(signal_key);
     // The 32-bit and foveated manifests are registered only once the helper
-    // runs, which retires them with the arm.
-    if (!spawn_cleanup_helper(state, manifest, scope, error, vulkan_manifest)) {
-        if (!x86_manifest.empty()) remove_manifest_file(x86_manifest);
-        if (!foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
+    // runs, which retires/disables them with the arm.
+    if (!spawn_cleanup_helper(state, manifest, scope, error, vulkan_manifest, signal_name)) {
+        if (!persistent && !x86_manifest.empty()) remove_manifest_file(x86_manifest);
+        if (!persistent && !foveated_manifest.empty()) remove_manifest_file(foveated_manifest);
         std::wstring ignored;
         if (!vulkan_manifest.empty()) {
             static_cast<void>(xrfg::implicit_layer::retire_manifest(
                 vulkan_manifest, scope, &ignored,
                 xrfg::implicit_layer::kVulkanRegistrySubkey));
         }
-        static_cast<void>(xrfg::implicit_layer::retire_manifest(
-            manifest, scope, &ignored, state.registry_subkey));
+        static_cast<void>(rollback_openxr(manifest, &ignored));
         if (state.arm_signal) {
             SetEvent(state.arm_signal);
             CloseHandle(state.arm_signal);
@@ -803,6 +859,7 @@ void show_balloon(
     }
     state.armed = true;
     state.armed_manifest = manifest;
+    state.armed_signal_key = signal_key;
     state.armed_scope = scope;
     log_lifecycle(state.local_directory,
         scope == xrfg::implicit_layer::RegistryScope::local_machine
@@ -812,7 +869,9 @@ void show_balloon(
     show_balloon(
         state,
         L"OFXR 0.5.1 armed",
-        L"The bridge will remain enabled for OpenXR applications until you disarm it or exit the tray.");
+        persistent
+            ? L"The bridge is enabled. OpenXR layer entries will stay disabled in-place on disarm or exit to preserve layer order."
+            : L"The bridge will remain enabled for OpenXR applications until you disarm it or exit the tray.");
     return true;
 }
 
@@ -1165,6 +1224,10 @@ void show_context_menu(AppState& state) {
         toggle_arm, L"Enable");
     AppendMenuW(menu, MF_STRING | startup_flags | (state.armed ? MF_UNCHECKED : MF_CHECKED),
         toggle_arm, L"Disable");
+    AppendMenuW(menu, MF_STRING | startup_flags |
+        (state.settings.keep_openxr_layer_registered ? MF_CHECKED : MF_UNCHECKED),
+        toggle_keep_openxr_layer_registered,
+        L"Keep OpenXR layer registered on exit/disable");
     AppendMenuW(menu, MF_STRING, configure_keybinds, L"Configure keybinds...");
     append_rife_menu(menu,state);
     append_legacy_pacing_menu(menu,state,xrfg::autonomous::snapshot().desired.advanced_mode);
@@ -1183,6 +1246,45 @@ void show_context_menu(AppState& state) {
     PostMessageW(state.window, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
+}
+
+[[nodiscard]] bool set_keep_openxr_layer_registered(
+    AppState& state,
+    bool keep,
+    std::wstring* error,
+    bool session_live = false) {
+    const bool previous = state.settings.keep_openxr_layer_registered;
+    state.settings.keep_openxr_layer_registered = keep;
+    if (!write_tray_settings(state, state.settings)) {
+        state.settings.keep_openxr_layer_registered = previous;
+        if (error) *error = L"Could not save OpenXR layer persistence preference in ofxr-bridge.ini.";
+        return false;
+    }
+    log_lifecycle(state.local_directory,
+        keep ? L"keep-openxr-layer-on" : L"keep-openxr-layer-off");
+    if (state.armed) {
+        if (session_live) {
+            if (state.window) {
+                show_balloon(
+                    state,
+                    L"OFXR 0.5.1",
+                    keep
+                        ? L"Saved. Re-enable or restart OFXR after closing the game to switch to persistent OpenXR layer entries."
+                        : L"Saved. Persistent OpenXR layer entries will be removed when you disable or exit OFXR.");
+            }
+            return true;
+        }
+        // Switch immediately between ephemeral and stable OpenXR manifest entries.
+        if (!arm_bridge(state, error)) {
+            return false;
+        }
+    } else if (!keep) {
+        // Turning the option off while disarmed removes any retained disabled entries now.
+        if (!cleanup_all_owned_registrations(state, error)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool set_pacing_preference(AppState& state,xrfg::standalone::RuntimePacing pacing,std::wstring* error) {
@@ -1391,6 +1493,19 @@ void handle_command(AppState& state, UINT command) {
         }
         std::wstring error;if(!begin_rife_operation(state,false,&error,false,true))show_error(state.window,error);
         break;
+    }
+    case toggle_keep_openxr_layer_registered: {
+        const auto snapshot = xrfg::autonomous::snapshot();
+        const auto now = GetTickCount64();
+        const bool session_live = snapshot.connected && snapshot.runtime.heartbeat_ms &&
+            now >= snapshot.runtime.heartbeat_ms && now - snapshot.runtime.heartbeat_ms < 2000;
+        std::wstring error;
+        if (!set_keep_openxr_layer_registered(
+                state, !state.settings.keep_openxr_layer_registered, &error, session_live)) {
+            show_error(state.window, error);
+        }
+        write_status(state);
+        return;
     }
     case toggle_crash_debug: {
         const bool previous=state.settings.crash_debug;
@@ -1674,8 +1789,12 @@ LRESULT CALLBACK window_procedure(
     const std::filesystem::path& local_directory, std::wstring* error,
     xrfg::implicit_layer::RegistryScope scope,
     std::wstring_view registry_subkey = xrfg::implicit_layer::kRegistrySubkey,
-    const std::filesystem::path& vulkan_manifest = {}) {
-    if (!xrfg::implicit_layer::owned_registration_path(manifest, local_directory)) {
+    const std::filesystem::path& vulkan_manifest = {},
+    std::wstring_view signal_event_name = {}) {
+    const bool persistent =
+        xrfg::implicit_layer::persistent_registration_path(manifest, local_directory);
+    if (!persistent &&
+        !xrfg::implicit_layer::owned_registration_path(manifest, local_directory)) {
         if (error) *error = L"Cleanup watchdog refused an unowned manifest.";
         return false;
     }
@@ -1686,12 +1805,107 @@ LRESULT CALLBACK window_procedure(
         if (error) *error = L"Cleanup watchdog refused an unowned Vulkan manifest.";
         return false;
     }
-    while (xrfg::implicit_layer::manifest_registered(manifest, scope, registry_subkey)) {
-        if (parent == nullptr || WaitForSingleObject(parent, kArmPollMilliseconds) != WAIT_TIMEOUT)
-            break;
+    HANDLE signal_event = nullptr;
+    if (!signal_event_name.empty()) {
+        const std::wstring name(signal_event_name);
+        signal_event = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, name.c_str());
     }
+    bool arm_stopped_normally = false;
+    while (xrfg::implicit_layer::manifest_registered(manifest, scope, registry_subkey)) {
+        if (signal_event && WaitForSingleObject(signal_event, 0) == WAIT_OBJECT_0) {
+            arm_stopped_normally = true;
+            break;
+        }
+        if (parent == nullptr) {
+            break;
+        }
+        if (signal_event != nullptr) {
+            HANDLE handles[2]{parent, signal_event};
+            const DWORD waited = WaitForMultipleObjects(2, handles, FALSE, kArmPollMilliseconds);
+            if (waited == WAIT_OBJECT_0 + 1) {
+                arm_stopped_normally = true;
+                break;
+            }
+            if (waited != WAIT_TIMEOUT) {
+                break;
+            }
+        } else if (WaitForSingleObject(parent, kArmPollMilliseconds) != WAIT_TIMEOUT) {
+            break;
+        }
+    }
+    if (signal_event && WaitForSingleObject(signal_event, 0) == WAIT_OBJECT_0) {
+        arm_stopped_normally = true;
+    }
+    bool retired = true;
+    if (persistent) {
+        // Normal disarm/re-arm already signaled the per-arm event and owns the
+        // persistent registry slots; exit without touching a newer arm.
+        if (arm_stopped_normally) {
+            if (signal_event) CloseHandle(signal_event);
+            return true;
+        }
+        // Unexpected tray exit: signal loaded layers immediately, then disable
+        // persistent OpenXR entries in-place unless a newer tray arm already
+        // replaced control_event in ofxr_bridge.ini.
+        if (signal_event) {
+            SetEvent(signal_event);
+        } else if (!signal_event_name.empty()) {
+            static_cast<void>(xrfg::implicit_layer::signal_arm_stop_event(signal_event_name));
+        }
+        const auto active_event = xrfg::implicit_layer::read_control_event_name(
+            runtime_directory(local_directory));
+        const bool superseded = !signal_event_name.empty() && !active_event.empty() &&
+            _wcsicmp(active_event.c_str(), std::wstring(signal_event_name).c_str()) != 0;
+        if (!superseded) {
+            retired = xrfg::implicit_layer::disable_manifest(
+                manifest, scope, error, registry_subkey);
+            const auto x86_manifest = xrfg::implicit_layer::x86_manifest_for(manifest);
+            if (xrfg::implicit_layer::persistent_registration_path(
+                    x86_manifest, local_directory, xrfg::implicit_layer::kX86ManifestPrefix) &&
+                xrfg::implicit_layer::manifest_registered(x86_manifest, scope, registry_subkey)) {
+                std::wstring x86_error;
+                if (!xrfg::implicit_layer::disable_manifest(
+                        x86_manifest, scope, &x86_error, registry_subkey)) {
+                    retired = false;
+                    if (error) {
+                        if (!error->empty()) *error += L"\r\n";
+                        *error += x86_error;
+                    }
+                }
+            }
+            const auto foveated_manifest = xrfg::implicit_layer::foveated_manifest_for(manifest);
+            if (xrfg::implicit_layer::persistent_registration_path(
+                    foveated_manifest, local_directory, xrfg::implicit_layer::kFoveatedManifestPrefix) &&
+                xrfg::implicit_layer::manifest_registered(foveated_manifest, scope, registry_subkey)) {
+                std::wstring fov_error;
+                if (!xrfg::implicit_layer::disable_manifest(
+                        foveated_manifest, scope, &fov_error, registry_subkey)) {
+                    retired = false;
+                    if (error) {
+                        if (!error->empty()) *error += L"\r\n";
+                        *error += fov_error;
+                    }
+                }
+            }
+        }
+        if (!vulkan_manifest.empty()) {
+            std::wstring vulkan_error;
+            if (!xrfg::implicit_layer::retire_manifest(
+                    vulkan_manifest, scope, &vulkan_error,
+                    xrfg::implicit_layer::kVulkanRegistrySubkey)) {
+                retired = false;
+                if (error) {
+                    if (!error->empty()) *error += L"\r\n";
+                    *error += vulkan_error;
+                }
+            }
+        }
+        if (signal_event) CloseHandle(signal_event);
+        return retired;
+    }
+    if (signal_event) CloseHandle(signal_event);
     // Scoped to this arm only: an old helper must never revoke a newer arm.
-    bool retired = xrfg::implicit_layer::retire_manifest(
+    retired = xrfg::implicit_layer::retire_manifest(
         manifest, scope, error, registry_subkey);
     // 0.2 V576: the arm's 32-bit manifest, if it made one.
     const auto x86_manifest = xrfg::implicit_layer::x86_manifest_for(manifest);
@@ -1750,13 +1964,13 @@ LRESULT CALLBACK window_procedure(
         LocalFree(arguments);
         return std::nullopt;
     }
-    if (argument_count != 5 && argument_count != 6) {
+    if (argument_count < 5 || argument_count > 8) {
         LocalFree(arguments);
         return EXIT_FAILURE;
     }
     const std::filesystem::path manifest(arguments[2]);
-    const std::filesystem::path vulkan_manifest(
-        argument_count == 6 ? arguments[5] : L"");
+    std::filesystem::path vulkan_manifest;
+    std::wstring signal_event_name;
     wchar_t* end = nullptr;
     const unsigned long parsed_pid = std::wcstoul(arguments[3], &end, 10);
     const bool valid_pid = end != arguments[3] && end != nullptr && *end == L'\0' &&
@@ -1767,30 +1981,48 @@ LRESULT CALLBACK window_procedure(
         : xrfg::implicit_layer::RegistryScope::current_user;
     const bool valid_scope = _wcsicmp(scope_argument.data(), L"HKLM") == 0 ||
                              _wcsicmp(scope_argument.data(), L"HKCU") == 0;
+    bool valid_extras = true;
+    for (int index = 5; index < argument_count; ++index) {
+        if (_wcsicmp(arguments[index], L"--signal") == 0) {
+            if (index + 1 >= argument_count || !signal_event_name.empty()) {
+                valid_extras = false;
+                break;
+            }
+            signal_event_name = arguments[++index];
+        } else if (vulkan_manifest.empty()) {
+            vulkan_manifest = arguments[index];
+        } else {
+            valid_extras = false;
+            break;
+        }
+    }
     LocalFree(arguments);
-    if (!valid_pid || !valid_scope) {
+    if (!valid_pid || !valid_scope || !valid_extras) {
         return EXIT_FAILURE;
     }
 
+    std::filesystem::path local_dir;
     std::filesystem::path directory;
     try {
-        directory = runtime_directory(local_app_data() / L"ofxr-bridge");
+        local_dir = local_app_data() / L"ofxr-bridge";
+        directory = runtime_directory(local_dir);
     } catch (...) {
         return EXIT_FAILURE;
     }
-    if (!xrfg::implicit_layer::owned_manifest_path(manifest, directory)) {
+    if (!xrfg::implicit_layer::owned_manifest_path(manifest, directory) &&
+        !xrfg::implicit_layer::persistent_registration_path(manifest, local_dir)) {
         return EXIT_FAILURE;
     }
 
     HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(parsed_pid));
     std::wstring error;
     const bool cleaned = watch_registered_arm(parent, manifest,
-        local_app_data() / L"ofxr-bridge", &error, scope,
-        xrfg::implicit_layer::kRegistrySubkey, vulkan_manifest);
+        local_dir, &error, scope,
+        xrfg::implicit_layer::kRegistrySubkey, vulkan_manifest, signal_event_name);
     if (parent != nullptr) {
         CloseHandle(parent);
     }
-    log_lifecycle(local_app_data() / L"ofxr-bridge", L"watchdog-cleanup", error);
+    log_lifecycle(local_dir, L"watchdog-cleanup", error);
     return cleaned ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
@@ -1856,6 +2088,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
         state.executable_directory = executable_directory();
         state.local_directory = local_app_data() / L"ofxr-bridge";
         state.settings_path = xrfg::autonomous::global_configuration_path();
+        load_settings(state);
         std::wstring cleanup_error;
         if (!cleanup_all_owned_registrations(state, &cleanup_error)) {
             log_lifecycle(state.local_directory, L"startup-cleanup", cleanup_error);
@@ -1864,7 +2097,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
             return EXIT_FAILURE;
         }
         log_lifecycle(state.local_directory, L"startup-cleanup");
-        load_settings(state);
         xrfg::autonomous::publish_keybinds(xrfg::standalone::runtime_keybinds(state.settings));
         save_settings(state);
         const auto preset_target=xrfg::standalone::last_dlssg_game(state.settings_path);
