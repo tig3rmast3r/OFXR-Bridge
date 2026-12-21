@@ -322,11 +322,12 @@ struct BridgeFlightLogger::Impl {
     std::atomic<std::uint64_t> next_sequence{1};
     std::filesystem::path path;
     std::uint64_t maximum_bytes{32 * kMegabyte};
+    std::uint64_t benchmark_maximum_bytes{256 * kMegabyte};
     bool flush_each_event{};
     std::atomic<bool> active{false}, stop{false};
     std::unique_ptr<Slot[]> slots;
     std::atomic<std::uint64_t> enqueue_position{0}, dropped{0};
-    std::uint64_t dequeue_position{}, file_position{};
+    std::uint64_t dequeue_position{}, file_position{}, benchmark_position{};
     std::array<char, 65536> batch{};
     std::size_t batch_size{};
     // Writer-owned bounded metadata: re-emitted after truncation, never from
@@ -384,6 +385,30 @@ struct BridgeFlightLogger::Impl {
         batch_size = 0;
         if (!good) active.store(false);
         return good;
+    }
+    void write_benchmark_raw(const char* data, std::size_t length) noexcept {
+        if (benchmark_file == INVALID_HANDLE_VALUE) return;
+        DWORD written{};
+        if (!WriteFile(benchmark_file, data, static_cast<DWORD>(length), &written, nullptr) || written != length) {
+            CloseHandle(benchmark_file);
+            benchmark_file = INVALID_HANDLE_VALUE;
+            return;
+        }
+        benchmark_position += length;
+    }
+    void write_benchmark_metadata(const Record& record) noexcept {
+        if (benchmark_file == INVALID_HANDLE_VALUE) return;
+        const double ms = frequency.QuadPart > 0
+            ? static_cast<double>(record.counter - origin.QuadPart) * 1000.0 / frequency.QuadPart : 0.0;
+        std::array<char, 384> line{};
+        const int length = std::snprintf(line.data(), line.size(),
+            "seq=%llu ms=%.3f tid=%lu phase=%c op=%s result=%lld dur_us=%llu a=%llu b=%llu c=%llu\r\n",
+            static_cast<unsigned long long>(record.sequence), ms, static_cast<unsigned long>(record.thread),
+            record.phase, operation_name(record.operation), static_cast<long long>(record.result),
+            static_cast<unsigned long long>(record.duration), static_cast<unsigned long long>(record.a),
+            static_cast<unsigned long long>(record.b), static_cast<unsigned long long>(record.c));
+        if (length <= 0 || static_cast<std::size_t>(length) >= line.size()) return;
+        write_benchmark_raw(line.data(), static_cast<std::size_t>(length));
     }
     void serialize(const Record& record, bool replayed = false) noexcept {
         if (!replayed) {
@@ -466,10 +491,23 @@ struct BridgeFlightLogger::Impl {
             record.operation == BridgeFlightOperation::steamvr_queue_configuration || record.operation == BridgeFlightOperation::view_configuration ||
             record.operation == BridgeFlightOperation::runtime_identity;
         if (!replayed && benchmark && benchmark_file != INVALID_HANDLE_VALUE) {
-            DWORD written{};
-            if (!WriteFile(benchmark_file, line.data(), static_cast<DWORD>(length), &written, nullptr) || written != length) {
-                CloseHandle(benchmark_file); benchmark_file = INVALID_HANDLE_VALUE;
+            if (benchmark_position + length > benchmark_maximum_bytes) {
+                LARGE_INTEGER beginning{};
+                if (!SetFilePointerEx(benchmark_file, beginning, nullptr, FILE_BEGIN) ||
+                    !SetEndOfFile(benchmark_file)) {
+                    CloseHandle(benchmark_file);
+                    benchmark_file = INVALID_HANDLE_VALUE;
+                } else {
+                    benchmark_position = 0;
+                    for (std::size_t index = 0; index < startup_count; ++index) {
+                        auto metadata = startup_records[index];
+                        metadata.sequence = next_sequence.fetch_add(1, std::memory_order_relaxed);
+                        metadata.phase = 'M';
+                        write_benchmark_metadata(metadata);
+                    }
+                }
             }
+            write_benchmark_raw(line.data(), static_cast<std::size_t>(length));
         }
         if (file_position + length > maximum_bytes) {
             if (!write_batch()) return;
@@ -565,6 +603,11 @@ void BridgeFlightLogger::start_disk_locked() {
     const UINT maximum_mb = std::clamp<UINT>(GetPrivateProfileIntW(
         kConfigurationSection, L"max_file_mb", 32, config_path.c_str()), 1, 256);
     implementation->maximum_bytes = static_cast<std::uint64_t>(maximum_mb) * kMegabyte;
+    const UINT benchmark_maximum_mb = GetPrivateProfileIntW(
+        kConfigurationSection, L"benchmark_max_file_mb", 0, config_path.c_str());
+    implementation->benchmark_maximum_bytes = benchmark_maximum_mb > 0
+        ? static_cast<std::uint64_t>(std::clamp<UINT>(benchmark_maximum_mb, 1, 1024)) * kMegabyte
+        : std::max<std::uint64_t>(256 * kMegabyte, implementation->maximum_bytes * 4);
     implementation->flush_each_event = GetPrivateProfileIntW(kConfigurationSection,
         L"flush_each_event", 0, config_path.c_str()) != 0;
     implementation->file = create_log_file(module_directory_, &implementation->path);
