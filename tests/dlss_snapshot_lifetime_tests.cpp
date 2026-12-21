@@ -8,10 +8,14 @@
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <cstdlib>
 #include <new>
@@ -557,6 +561,466 @@ void protected_history_pressure(Fixture& fixture) {
     held.clear();disable();fixture.check_debug();
     std::puts("Protected token history: stale consumer pins cannot stall completed ongoing production PASS");
 }
+
+class HookedCommandList final : public ID3D12GraphicsCommandList {
+    ComPtr<ID3D12GraphicsCommandList> actual_;
+    std::atomic<ULONG> references_{1};
+    std::function<void(const char*, ID3D12Resource*)> on_call_;
+public:
+    HookedCommandList(ID3D12GraphicsCommandList* actual, std::function<void(const char*, ID3D12Resource*)> on_call)
+        : actual_(actual), on_call_(std::move(on_call)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        if (id == __uuidof(IUnknown)) return actual_->QueryInterface(id, output);
+        if (id == __uuidof(ID3D12Object) || id == __uuidof(ID3D12DeviceChild) ||
+            id == __uuidof(ID3D12CommandList) || id == __uuidof(ID3D12GraphicsCommandList)) {
+            *output = static_cast<ID3D12GraphicsCommandList*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* s, void* d) override { return actual_->GetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT s, const void* d) override { return actual_->SetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override { return actual_->SetPrivateDataInterface(g, d); }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return actual_->SetName(n); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID id, void** output) override { return actual_->GetDevice(id, output); }
+    D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return actual_->GetType(); }
+    HRESULT STDMETHODCALLTYPE Close() override { return actual_->Close(); }
+    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator* a, ID3D12PipelineState* p) override { return actual_->Reset(a, p); }
+    void STDMETHODCALLTYPE ClearState(ID3D12PipelineState* p) override { actual_->ClearState(p); }
+    void STDMETHODCALLTYPE DrawInstanced(UINT a, UINT b, UINT c, UINT d) override { actual_->DrawInstanced(a, b, c, d); }
+    void STDMETHODCALLTYPE DrawIndexedInstanced(UINT a, UINT b, UINT c, INT d, UINT e) override { actual_->DrawIndexedInstanced(a, b, c, d, e); }
+    void STDMETHODCALLTYPE Dispatch(UINT x, UINT y, UINT z) override { actual_->Dispatch(x, y, z); }
+    void STDMETHODCALLTYPE CopyBufferRegion(ID3D12Resource* d, UINT64 doff, ID3D12Resource* s, UINT64 soff, UINT64 bytes) override { actual_->CopyBufferRegion(d, doff, s, soff, bytes); }
+    void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION* d, UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* s, const D3D12_BOX* b) override {
+        actual_->CopyTextureRegion(d, x, y, z, s, b);
+        if (on_call_) on_call_("CopyTextureRegion", d ? d->pResource : nullptr);
+    }
+    void STDMETHODCALLTYPE CopyResource(ID3D12Resource* d, ID3D12Resource* s) override {
+        actual_->CopyResource(d, s);
+        if (on_call_) on_call_("CopyResource", d);
+    }
+    void STDMETHODCALLTYPE CopyTiles(ID3D12Resource* a, const D3D12_TILED_RESOURCE_COORDINATE* b, const D3D12_TILE_REGION_SIZE* c, ID3D12Resource* d, UINT64 e, D3D12_TILE_COPY_FLAGS f) override { actual_->CopyTiles(a, b, c, d, e, f); }
+    void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource* a, UINT b, ID3D12Resource* c, UINT d, DXGI_FORMAT e) override { actual_->ResolveSubresource(a, b, c, d, e); }
+    void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) override { actual_->IASetPrimitiveTopology(t); }
+    void STDMETHODCALLTYPE RSSetViewports(UINT n, const D3D12_VIEWPORT* v) override { actual_->RSSetViewports(n, v); }
+    void STDMETHODCALLTYPE RSSetScissorRects(UINT n, const D3D12_RECT* r) override { actual_->RSSetScissorRects(n, r); }
+    void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT f[4]) override { actual_->OMSetBlendFactor(f); }
+    void STDMETHODCALLTYPE OMSetStencilRef(UINT r) override { actual_->OMSetStencilRef(r); }
+    void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState* p) override { actual_->SetPipelineState(p); }
+    void STDMETHODCALLTYPE ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b) override {
+        if (on_call_) on_call_("ResourceBarrier", nullptr);
+        actual_->ResourceBarrier(n, b);
+    }
+    void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList* b) override { actual_->ExecuteBundle(b); }
+    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT n, ID3D12DescriptorHeap* const* h) override { actual_->SetDescriptorHeaps(n, h); }
+    void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature* r) override { actual_->SetComputeRootSignature(r); }
+    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature* r) override { actual_->SetGraphicsRootSignature(r); }
+    void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) override { actual_->SetComputeRootDescriptorTable(i, h); }
+    void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) override { actual_->SetGraphicsRootDescriptorTable(i, h); }
+    void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT i, UINT v, UINT o) override { actual_->SetComputeRoot32BitConstant(i, v, o); }
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT i, UINT v, UINT o) override { actual_->SetGraphicsRoot32BitConstant(i, v, o); }
+    void STDMETHODCALLTYPE SetComputeRoot32BitConstants(UINT i, UINT n, const void* d, UINT o) override { actual_->SetComputeRoot32BitConstants(i, n, d, o); }
+    void STDMETHODCALLTYPE SetGraphicsRoot32BitConstants(UINT i, UINT n, const void* d, UINT o) override { actual_->SetGraphicsRoot32BitConstants(i, n, d, o); }
+    void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetComputeRootConstantBufferView(i, a); }
+    void STDMETHODCALLTYPE SetGraphicsRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetGraphicsRootConstantBufferView(i, a); }
+    void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetComputeRootShaderResourceView(i, a); }
+    void STDMETHODCALLTYPE SetGraphicsRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetGraphicsRootShaderResourceView(i, a); }
+    void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetComputeRootUnorderedAccessView(i, a); }
+    void STDMETHODCALLTYPE SetGraphicsRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS a) override { actual_->SetGraphicsRootUnorderedAccessView(i, a); }
+    void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* v) override { actual_->IASetIndexBuffer(v); }
+    void STDMETHODCALLTYPE IASetVertexBuffers(UINT s, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) override { actual_->IASetVertexBuffers(s, n, v); }
+    void STDMETHODCALLTYPE SOSetTargets(UINT s, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW* v) override { actual_->SOSetTargets(s, n, v); }
+    void STDMETHODCALLTYPE OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE* r, BOOL s, const D3D12_CPU_DESCRIPTOR_HANDLE* d) override { actual_->OMSetRenderTargets(n, r, s, d); }
+    void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE d, D3D12_CLEAR_FLAGS f, FLOAT z, UINT8 s, UINT n, const D3D12_RECT* r) override { actual_->ClearDepthStencilView(d, f, z, s, n, r); }
+    void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE r, const FLOAT c[4], UINT n, const D3D12_RECT* rects) override { actual_->ClearRenderTargetView(r, c, n, rects); }
+    void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* r, const UINT v[4], UINT n, const D3D12_RECT* rects) override { actual_->ClearUnorderedAccessViewUint(g, c, r, v, n, rects); }
+    void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE g, D3D12_CPU_DESCRIPTOR_HANDLE c, ID3D12Resource* r, const FLOAT v[4], UINT n, const D3D12_RECT* rects) override { actual_->ClearUnorderedAccessViewFloat(g, c, r, v, n, rects); }
+    void STDMETHODCALLTYPE DiscardResource(ID3D12Resource* r, const D3D12_DISCARD_REGION* d) override { actual_->DiscardResource(r, d); }
+    void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) override { actual_->BeginQuery(h, t, i); }
+    void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT i) override { actual_->EndQuery(h, t, i); }
+    void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap* h, D3D12_QUERY_TYPE t, UINT s, UINT n, ID3D12Resource* d, UINT64 o) override { actual_->ResolveQueryData(h, t, s, n, d, o); }
+    void STDMETHODCALLTYPE SetPredication(ID3D12Resource* b, UINT64 o, D3D12_PREDICATION_OP op) override { actual_->SetPredication(b, o, op); }
+    void STDMETHODCALLTYPE SetMarker(UINT m, const void* d, UINT s) override { actual_->SetMarker(m, d, s); }
+    void STDMETHODCALLTYPE BeginEvent(UINT m, const void* d, UINT s) override { actual_->BeginEvent(m, d, s); }
+    void STDMETHODCALLTYPE EndEvent() override { actual_->EndEvent(); }
+    void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature* sig, UINT m, ID3D12Resource* a, UINT64 ao, ID3D12Resource* c, UINT64 co) override { actual_->ExecuteIndirect(sig, m, a, ao, c, co); }
+};
+
+class FailingCreateDevice final : public ID3D12Device {
+    ComPtr<ID3D12Device> actual_;
+    std::atomic<ULONG> references_{1};
+    std::atomic_uint remaining_successes_;
+public:
+    FailingCreateDevice(ID3D12Device* actual, unsigned allow_successes)
+        : actual_(actual), remaining_successes_(allow_successes) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** output) override {
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        if (id == __uuidof(IUnknown)) return actual_->QueryInterface(id, output);
+        if (id == __uuidof(ID3D12Object) || id == __uuidof(ID3D12Device)) {
+            *output = static_cast<ID3D12Device*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* s, void* d) override { return actual_->GetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT s, const void* d) override { return actual_->SetPrivateData(g, s, d); }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override { return actual_->SetPrivateDataInterface(g, d); }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return actual_->SetName(n); }
+    UINT STDMETHODCALLTYPE GetNodeCount() override { return actual_->GetNodeCount(); }
+    HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC* d, REFIID i, void** o) override { return actual_->CreateCommandQueue(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE t, REFIID i, void** o) override { return actual_->CreateCommandAllocator(t, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID i, void** o) override { return actual_->CreateGraphicsPipelineState(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID i, void** o) override { return actual_->CreateComputePipelineState(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateCommandList(UINT m, D3D12_COMMAND_LIST_TYPE t, ID3D12CommandAllocator* a, ID3D12PipelineState* p, REFIID i, void** o) override { return actual_->CreateCommandList(m, t, a, p, i, o); }
+    HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D12_FEATURE f, void* d, UINT s) override { return actual_->CheckFeatureSupport(f, d, s); }
+    HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* d, REFIID i, void** o) override { return actual_->CreateDescriptorHeap(d, i, o); }
+    UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE t) override { return actual_->GetDescriptorHandleIncrementSize(t); }
+    HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT m, const void* b, SIZE_T s, REFIID i, void** o) override { return actual_->CreateRootSignature(m, b, s, i, o); }
+    void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateConstantBufferView(d, h); }
+    void STDMETHODCALLTYPE CreateShaderResourceView(ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateShaderResourceView(r, d, h); }
+    void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource* r, ID3D12Resource* c, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateUnorderedAccessView(r, c, d, h); }
+    void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateRenderTargetView(r, d, h); }
+    void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateDepthStencilView(r, d, h); }
+    void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) override { actual_->CreateSampler(d, h); }
+    void STDMETHODCALLTYPE CopyDescriptors(UINT a, const D3D12_CPU_DESCRIPTOR_HANDLE* b, const UINT* c, UINT d, const D3D12_CPU_DESCRIPTOR_HANDLE* e, const UINT* f, D3D12_DESCRIPTOR_HEAP_TYPE t) override { actual_->CopyDescriptors(a, b, c, d, e, f, t); }
+    void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT a, D3D12_CPU_DESCRIPTOR_HANDLE b, D3D12_CPU_DESCRIPTOR_HANDLE c, D3D12_DESCRIPTOR_HEAP_TYPE t) override { actual_->CopyDescriptorsSimple(a, b, c, t); }
+    D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo(UINT m, UINT n, const D3D12_RESOURCE_DESC* d) override { return actual_->GetResourceAllocationInfo(m, n, d); }
+    D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE GetCustomHeapProperties(UINT m, D3D12_HEAP_TYPE t) override { return actual_->GetCustomHeapProperties(m, t); }
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES* h, D3D12_HEAP_FLAGS f, const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID i, void** o) override {
+        unsigned current = remaining_successes_.load(std::memory_order_acquire);
+        while (current > 0) {
+            if (remaining_successes_.compare_exchange_weak(current, current - 1, std::memory_order_acq_rel)) {
+                return actual_->CreateCommittedResource(h, f, d, s, c, i, o);
+            }
+        }
+        return E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC* d, REFIID i, void** o) override { return actual_->CreateHeap(d, i, o); }
+    HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap* h, UINT64 off, const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID i, void** o) override { return actual_->CreatePlacedResource(h, off, d, s, c, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateReservedResource(const D3D12_RESOURCE_DESC* d, D3D12_RESOURCE_STATES s, const D3D12_CLEAR_VALUE* c, REFIID i, void** o) override { return actual_->CreateReservedResource(d, s, c, i, o); }
+    HRESULT STDMETHODCALLTYPE CreateSharedHandle(ID3D12DeviceChild* o, const SECURITY_ATTRIBUTES* a, DWORD acc, LPCWSTR n, HANDLE* h) override { return actual_->CreateSharedHandle(o, a, acc, n, h); }
+    HRESULT STDMETHODCALLTYPE OpenSharedHandle(HANDLE h, REFIID i, void** o) override { return actual_->OpenSharedHandle(h, i, o); }
+    HRESULT STDMETHODCALLTYPE OpenSharedHandleByName(LPCWSTR n, DWORD a, HANDLE* h) override { return actual_->OpenSharedHandleByName(n, a, h); }
+    HRESULT STDMETHODCALLTYPE MakeResident(UINT n, ID3D12Pageable* const* p) override { return actual_->MakeResident(n, p); }
+    HRESULT STDMETHODCALLTYPE Evict(UINT n, ID3D12Pageable* const* p) override { return actual_->Evict(n, p); }
+    HRESULT STDMETHODCALLTYPE CreateFence(UINT64 v, D3D12_FENCE_FLAGS f, REFIID i, void** o) override { return actual_->CreateFence(v, f, i, o); }
+    HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return actual_->GetDeviceRemovedReason(); }
+    void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC* d, UINT a, UINT b, UINT64 c, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* e, UINT* f, UINT64* g, UINT64* h) override { actual_->GetCopyableFootprints(d, a, b, c, e, f, g, h); }
+    HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC* d, REFIID i, void** o) override { return actual_->CreateQueryHeap(d, i, o); }
+    HRESULT STDMETHODCALLTYPE SetStablePowerState(BOOL e) override { return actual_->SetStablePowerState(e); }
+    HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC* d, ID3D12RootSignature* r, REFIID i, void** o) override { return actual_->CreateCommandSignature(d, r, i, o); }
+    void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource* r, UINT* a, D3D12_PACKED_MIP_INFO* b, D3D12_TILE_SHAPE* c, UINT* d, UINT e, D3D12_SUBRESOURCE_TILING* f) override { actual_->GetResourceTiling(r, a, b, c, d, e, f); }
+    LUID STDMETHODCALLTYPE GetAdapterLuid() override { return actual_->GetAdapterLuid(); }
+};
+
+xrfg::DlssMotionVectorPublication make_basic_publication(
+    Fixture& fixture, std::uint64_t stream, ID3D12GraphicsCommandList* list,
+    ID3D12Device* verified_device = nullptr) {
+    xrfg::DlssMotionVectorPublication p;
+    p.stream = stream;
+    p.output = fixture.inputs[0].Get();
+    p.motion_vectors = fixture.inputs[1].Get();
+    p.depth = fixture.inputs[2].Get();
+    p.producer_queue = fixture.queue.Get();
+    p.producer_command_list = list;
+    p.verified_producer_device = verified_device;
+    p.output_width = p.output_height = p.motion_width = p.motion_height = 64;
+    p.depth_width = p.depth_height = 64;
+    p.scale_x = p.scale_y = 1.0f;
+    p.resource_state = p.depth_resource_state = D3D12_RESOURCE_STATE_COMMON;
+    p.frame_time_delta_ms = 16.6f;
+    p.camera_near = 0.1f;
+    p.camera_far = 100.0f;
+    p.snapshot_output = true;
+    p.direct_output_receipt = true;
+    return p;
+}
+
+void ab_ba_plugin_lock_inversion_no_deadlock(Fixture& fixture) {
+    // Reproduces the exact Ace Combat 8 (AC8_VR-Features.bin) AB-BA deadlock:
+    // Thread 1 (RHIThread) runs publish_dlss_motion_vectors -> ResourceBarrier/CopyResource -> plugin_mutex.
+    // Thread 2 (Presenter) holds plugin_mutex -> ExecuteCommandLists -> begin/report_dlss_motion_vector_submission.
+    // Exercises both Frame #1 (g_cancelable_snapshots == 0) and steady-state (pending snapshots > 0).
+    for (int phase = 0; phase < 2; ++phase) {
+        begin_tracking();
+        auto counts = std::make_shared<Counts>();
+        Recording prior;
+        if (phase == 1) {
+            prior = fixture.publish(41200, counts, true, nullptr, true);
+        }
+        auto recording = fixture.make_recording();
+        auto unrelated = fixture.make_recording();
+        ok(unrelated.list->Close(), "unrelated presenter list close");
+        auto unrelated_queue = fixture.make_queue();
+
+        std::mutex plugin_mutex;
+        std::mutex sync_mutex;
+        std::condition_variable sync_cv;
+        bool entered_cmd_hook = false;
+        bool peer_holding_plugin = false;
+        bool hook_fired = false;
+
+        ComPtr<HookedCommandList> hooked;
+        hooked.Attach(new HookedCommandList(recording.list.Get(), [&](const char* op, ID3D12Resource*) {
+            if (std::string_view(op) != "ResourceBarrier" || hook_fired) return;
+            hook_fired = true;
+            {
+                std::unique_lock lk(sync_mutex);
+                entered_cmd_hook = true;
+                sync_cv.notify_all();
+                sync_cv.wait(lk, [&] { return peer_holding_plugin; });
+            }
+            // Acquire plugin_mutex while inside D3D12 ResourceBarrier (exact AC8_VR-Features pattern).
+            std::scoped_lock plugin_lock(plugin_mutex);
+        }));
+
+        bool peer_marked = true;
+        std::thread presenter([&] {
+            std::scoped_lock plugin_lock(plugin_mutex);
+            {
+                std::unique_lock lk(sync_mutex);
+                peer_holding_plugin = true;
+                sync_cv.notify_all();
+                sync_cv.wait(lk, [&] { return entered_cmd_hook; });
+            }
+            ID3D12CommandList* lists[]{unrelated.list.Get()};
+            peer_marked = xrfg::begin_dlss_motion_vector_submission(1, lists);
+            unrelated_queue->ExecuteCommandLists(1, lists);
+            xrfg::report_dlss_motion_vector_submission(unrelated_queue.Get(), 1, lists, true);
+        });
+
+        auto p = make_basic_publication(fixture, 41201, hooked.Get());
+        recording.frame = xrfg::publish_dlss_motion_vectors(p);
+        presenter.join();
+
+        require(hook_fired, "AB-BA deadlock test did not enter command-list hook");
+        require(!peer_marked, "unrelated presenter list falsely matched DLSS submission");
+        require(bool(recording.frame), "publish_dlss_motion_vectors failed under plugin lock contention");
+        fixture.observe(recording.frame->output.Get(), counts);
+        fixture.observe(recording.frame->motion_vectors.Get(), counts);
+        fixture.observe(recording.frame->depth.Get(), counts);
+        ok(recording.list->Close(), "AB-BA recording close");
+        if (phase == 1) {
+            fixture.submit(prior);
+            prior.frame.reset();
+        }
+        fixture.submit(recording);
+        fixture.wait();
+        fixture.wait(unrelated_queue.Get());
+        recording.frame.reset();
+        disable();
+        require(!counts->live, "AB-BA deadlock test retained snapshot allocations");
+    }
+    std::puts("Snapshots: AB-BA third-party D3D12 hook lock inversion (Frame #1 and steady-state) completes without deadlock PASS");
+}
+
+void disable_during_unlocked_copy_quarantines_recorded_snapshot(Fixture& fixture) {
+    begin_tracking();
+    auto counts = std::make_shared<Counts>();
+    auto recording = fixture.make_recording();
+
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool copied_first = false;
+    bool disabled_done = false;
+    unsigned copy_count = 0;
+
+    ComPtr<HookedCommandList> hooked;
+    hooked.Attach(new HookedCommandList(recording.list.Get(), [&](const char* op, ID3D12Resource* dst) {
+        if (std::string_view(op) != "CopyResource" && std::string_view(op) != "CopyTextureRegion") return;
+        fixture.observe(dst, counts);
+        if (++copy_count == 1) {
+            std::unique_lock lk(sync_mutex);
+            copied_first = true;
+            sync_cv.notify_all();
+            sync_cv.wait(lk, [&] { return disabled_done; });
+        }
+    }));
+
+    std::thread disabler([&] {
+        {
+            std::unique_lock lk(sync_mutex);
+            sync_cv.wait(lk, [&] { return copied_first; });
+        }
+        disable();
+        {
+            std::unique_lock lk(sync_mutex);
+            disabled_done = true;
+            sync_cv.notify_all();
+        }
+    });
+
+    auto p = make_basic_publication(fixture, 41202, hooked.Get());
+    recording.frame = xrfg::publish_dlss_motion_vectors(p);
+    disabler.join();
+
+    require(!recording.frame, "mid-recording disable still published a frame");
+    require(copy_count == 3 && counts->live == 3,
+        "mid-recording disable destroyed snapshots already referenced by an unsubmitted list");
+    ok(recording.list->Close(), "mid-recording disable list close");
+    fixture.submit(recording);
+    fixture.wait();
+    xrfg::retire_disabled_dlss_motion_vector_resources();
+    require(!counts->live, "quarantined mid-recording snapshots leaked after GPU completion");
+    std::puts("Snapshots: disable mid-recording quarantines already-recorded copies until GPU completion PASS");
+}
+
+void partial_copy_failure_quarantines_already_recorded_snapshots(Fixture& fixture) {
+    begin_tracking();
+    auto counts = std::make_shared<Counts>();
+    auto recording = fixture.make_recording();
+
+    // Allow output + motion CreateCommittedResource to succeed, fail depth allocation.
+    ComPtr<FailingCreateDevice> failing_device;
+    failing_device.Attach(new FailingCreateDevice(fixture.device.Get(), 2));
+
+    unsigned observed_copies = 0;
+    ComPtr<HookedCommandList> hooked;
+    hooked.Attach(new HookedCommandList(recording.list.Get(), [&](const char* op, ID3D12Resource* dst) {
+        if (std::string_view(op) != "CopyResource" && std::string_view(op) != "CopyTextureRegion") return;
+        fixture.observe(dst, counts);
+        ++observed_copies;
+    }));
+
+    auto p = make_basic_publication(fixture, 41203, hooked.Get(), failing_device.Get());
+    recording.frame = xrfg::publish_dlss_motion_vectors(p);
+    require(!recording.frame, "partial snapshot failure unexpectedly returned a frame");
+    require(observed_copies == 2 && counts->live == 2,
+        "partial copy failure freed already-recorded output/motion copies before Execute/Reset");
+    disable();
+    require(counts->live == 2, "disable freed quarantined partial-failure copies before GPU completion");
+    ok(recording.list->Close(), "partial-failure list close");
+    fixture.submit(recording);
+    fixture.wait();
+    xrfg::retire_disabled_dlss_motion_vector_resources();
+    require(!counts->live, "quarantined partial-failure copies leaked after GPU completion");
+    std::puts("Snapshots: partial copy failure quarantines already-recorded copies until GPU completion PASS");
+}
+
+void concurrent_publishers_isolate_slots_and_preserve_order(Fixture& fixture) {
+    begin_tracking();
+    auto counts = std::make_shared<Counts>();
+    auto rec_a = fixture.make_recording();
+    auto rec_b = fixture.make_recording();
+    auto rec_c = fixture.make_recording();
+
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool paused_a = false;
+    bool others_done = false;
+    bool paused_once = false;
+
+    ComPtr<HookedCommandList> hooked_a;
+    hooked_a.Attach(new HookedCommandList(rec_a.list.Get(), [&](const char* op, ID3D12Resource*) {
+        if (std::string_view(op) != "CopyResource" || paused_once) return;
+        paused_once = true;
+        std::unique_lock lk(sync_mutex);
+        paused_a = true;
+        sync_cv.notify_all();
+        sync_cv.wait(lk, [&] { return others_done; });
+    }));
+
+    std::thread publisher_bc([&] {
+        {
+            std::unique_lock lk(sync_mutex);
+            sync_cv.wait(lk, [&] { return paused_a; });
+        }
+        // Publish concurrently on the SAME stream (41204) and a SECOND stream (41205).
+        rec_b.frame = xrfg::publish_dlss_motion_vectors(
+            make_basic_publication(fixture, 41204, rec_b.list.Get()));
+        rec_c.frame = xrfg::publish_dlss_motion_vectors(
+            make_basic_publication(fixture, 41205, rec_c.list.Get()));
+        {
+            std::unique_lock lk(sync_mutex);
+            others_done = true;
+            sync_cv.notify_all();
+        }
+    });
+
+    rec_a.frame = xrfg::publish_dlss_motion_vectors(
+        make_basic_publication(fixture, 41204, hooked_a.Get()));
+    publisher_bc.join();
+
+    require(rec_a.frame && rec_b.frame && rec_c.frame, "concurrent unlocked publishers failed");
+    require(rec_a.frame->motion_vectors.Get() != rec_b.frame->motion_vectors.Get() &&
+            rec_a.frame->depth.Get() != rec_b.frame->depth.Get() &&
+            rec_a.frame->output.Get() != rec_b.frame->output.Get(),
+        "concurrent publishers on the same stream collided on the same snapshot slot");
+    require(rec_b.frame->publication < rec_c.frame->publication &&
+            rec_c.frame->publication < rec_a.frame->publication,
+        "concurrent publication order was not strictly monotonic");
+    require(rec_b.frame->serial == 1 && rec_a.frame->serial == 2 && rec_c.frame->serial == 1,
+        "concurrent stream serial numbers were inconsistent");
+
+    for (auto* rec : {&rec_a, &rec_b, &rec_c}) {
+        fixture.observe(rec->frame->output.Get(), counts);
+        fixture.observe(rec->frame->motion_vectors.Get(), counts);
+        fixture.observe(rec->frame->depth.Get(), counts);
+        ok(rec->list->Close(), "concurrent list close");
+        fixture.submit(*rec);
+        rec->frame.reset();
+    }
+    fixture.wait();
+    disable();
+    require(!counts->live, "concurrent publisher test retained snapshot allocations");
+    std::puts("Snapshots: concurrent same-stream and multi-stream unlocked publishers isolate slots and preserve monotonic order PASS");
+}
+
+void fast_path_submission_preserves_retirement_and_real_fences(Fixture& fixture) {
+    begin_tracking();
+    auto counts = std::make_shared<Counts>();
+    auto consumer = fixture.make_queue();
+    auto unrelated = fixture.make_recording();
+    ok(unrelated.list->Close(), "unrelated list close");
+    ID3D12CommandList* unrelated_lists[]{unrelated.list.Get()};
+
+    // Unrelated list before any snapshots must return false without taking locks.
+    require(!xrfg::begin_dlss_motion_vector_submission(1, unrelated_lists),
+        "empty begin_dlss_motion_vector_submission returned true");
+
+    auto recording = fixture.publish(41206, counts);
+    ID3D12CommandList* dlss_lists[]{recording.list.Get()};
+    // Unrelated list while a real DLSS recording is pending must still return false.
+    require(!xrfg::begin_dlss_motion_vector_submission(1, unrelated_lists),
+        "unrelated list falsely matched pending DLSS recording");
+    // Real DLSS list must return true and stamp a cross-queue fence receipt.
+    require(xrfg::begin_dlss_motion_vector_submission(1, dlss_lists),
+        "real DLSS list was not marked by begin_dlss_motion_vector_submission");
+    fixture.queue->ExecuteCommandLists(1, dlss_lists);
+    xrfg::report_dlss_motion_vector_submission(fixture.queue.Get(), 1, dlss_lists, true);
+    auto resolved = xrfg::resolve_dlss_guide_publication(
+        41206, recording.frame->publication, consumer.Get());
+    require(bool(resolved) && resolved->producer_fence && resolved->producer_fence_value != 0,
+        "real DLSS submission did not stamp a cross-queue fence under fast-path");
+
+    // Disable while GPU work is still pending, then verify an unrelated
+    // post-Execute report still drains g_retirement_pending once completed.
+    resolved.reset();
+    recording.frame.reset();
+    xrfg::configure_dlss_motion_vector_tracking(false);
+    xrfg::retire_disabled_dlss_motion_vector_resources();
+    fixture.wait();
+    xrfg::report_dlss_motion_vector_submission(consumer.Get(), 1, unrelated_lists, true);
+    require(!counts->live, "retired fast-path snapshots leaked after completion");
+    std::puts("Snapshots: fast-path submission skips unrelated lists while preserving real DLSS fences and retirement PASS");
+}
 } // namespace dlss_snapshot_lifetime_fixture
 int main(int argc,char** argv) {
     try {
@@ -586,6 +1050,12 @@ int main(int argc,char** argv) {
         failed_receipt_allocation_is_quarantined(fixture);
 #endif
         unknown_writer_is_not_reset_cancellation(fixture);
-        peek_identity_cross_queue(fixture);fixture.check_debug();return 0;
+        peek_identity_cross_queue(fixture);
+        ab_ba_plugin_lock_inversion_no_deadlock(fixture);
+        disable_during_unlocked_copy_quarantines_recorded_snapshot(fixture);
+        partial_copy_failure_quarantines_already_recorded_snapshots(fixture);
+        concurrent_publishers_isolate_slots_and_preserve_order(fixture);
+        fast_path_submission_preserves_retirement_and_real_fences(fixture);
+        fixture.check_debug();return 0;
     }catch(const std::exception& error){std::fprintf(stderr,"DLSS snapshot lifetime FAIL: %s\n",error.what());return 1;}
 }

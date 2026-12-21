@@ -86,10 +86,12 @@ void execute_observed(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* co
         ID3D12CommandList* unidentified[]{nullptr};
         begin_dlss_motion_vector_submission(1,unidentified);
     }
-    begin_dlss_motion_vector_submission(static_cast<unsigned>(native_lists.size()),native_lists.data());
+    const bool dlss_marked=begin_dlss_motion_vector_submission(
+        static_cast<unsigned>(native_lists.size()),native_lists.data());
     try {original(queue,count,lists);}
     catch(...) {
-        abandon_dlss_motion_vector_submission(static_cast<unsigned>(native_lists.size()),native_lists.data());
+        if(dlss_marked)abandon_dlss_motion_vector_submission(
+            static_cast<unsigned>(native_lists.size()),native_lists.data());
         throw;
     }
     // REAL VR's queue proxy fills its DLSS-fix constants inside its own
@@ -130,10 +132,15 @@ void execute_observed(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* co
             }
             pending_luke_lists.store(static_cast<unsigned>(h.luke_lists.size()),std::memory_order_release);
         }
-        report_dlss_motion_vector_submission(actual.Get(),static_cast<unsigned>(native_lists.size()),native_lists.data(),true);
+        if(dlss_marked)
+            report_dlss_motion_vector_submission(actual.Get(),static_cast<unsigned>(native_lists.size()),native_lists.data(),true);
+        else
+            retire_disabled_dlss_motion_vector_resources();
         two_frame_capture_submission(actual.Get(),static_cast<unsigned>(native_lists.size()),native_lists.data());
         neural_rendering::complete_submission(actual.Get(),receipts);
-    } else abandon_dlss_motion_vector_submission(static_cast<unsigned>(native_lists.size()),native_lists.data());
+    } else if(dlss_marked) {
+        abandon_dlss_motion_vector_submission(static_cast<unsigned>(native_lists.size()),native_lists.data());
+    }
 }
 HRESULT STDMETHODCALLTYPE create_queue(ID3D12Device* device,const D3D12_COMMAND_QUEUE_DESC* desc,
     REFIID iid,void** output) {

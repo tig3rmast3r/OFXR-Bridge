@@ -52,6 +52,7 @@ constexpr D3D12_RESOURCE_STATES kSnapshotReadState =
 struct SnapshotSlot {
     ComPtr<ID3D12Resource> resource;
     ComPtr<ID3D12Device> allocation_device;
+    IUnknown* allocation_device_identity{}; // canonical weak identity, pinned by allocation_device
     std::shared_ptr<const DlssSnapshotAllocation> allocation;
     D3D12_RESOURCE_DESC description{};
     D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_COMMON};
@@ -63,6 +64,7 @@ struct SnapshotSlot {
     ComPtr<ID3D12Fence> producer_fence;
     std::uint64_t producer_fence_value{};
     std::uint64_t last_adaptive_publication{};
+    std::uint64_t recording_token{}; // non-zero while unlocked D3D12 copy recording owns this slot
     bool producer_canceled{};
     bool writer_unknown{}; // actual Execute observed, but no trustworthy completion receipt
     bool submission_started{}; // pre-Execute quarantine awaiting its first post-Execute receipt
@@ -128,6 +130,8 @@ struct Registry {
     DlssMotionVectorStatistics statistics;
     // Tracking toggles and stream resets cannot reuse a color-carried key.
     std::uint64_t next_publication{1};
+    // Unique monotonic reservation ID for slots whose D3D12 copy is recorded unlocked.
+    std::uint64_t next_recording_token{1};
     // Unlike the six-guide history, this sequence survives every clear/epoch.
     LukeColorTokenAllocator color_origin_tokens;
 };
@@ -140,9 +144,11 @@ Registry& registry() {
 std::atomic_bool g_tracking_enabled{false};
 std::atomic_bool g_retirement_pending{false};
 std::atomic_uint64_t g_cancelable_snapshots{};
+std::atomic_uint64_t g_pending_submission_receipts{};
 std::atomic_bool g_submission_ever_started{};
 
 bool writer_complete(const SnapshotSlot& slot) noexcept {
+    if(slot.recording_token!=0)return false;
     if(!slot.resource)return true;
     if(slot.writer_unknown)return false;
     if(slot.producer_canceled)return true;
@@ -203,7 +209,8 @@ void collect_retired(Registry& registry) noexcept {
     }
     std::erase_if(registry.retired_streams,[](const auto& stream) {
         const auto empty=[](const auto& slots) {
-            return std::none_of(slots.begin(),slots.end(),[](const auto& slot){return bool(slot.resource);});
+            return std::none_of(slots.begin(),slots.end(),
+                [](const auto& slot){return bool(slot.resource) || slot.recording_token!=0;});
         };
         return empty(stream.output_snapshots) && empty(stream.snapshots) && empty(stream.depth_snapshots);
     });
@@ -367,43 +374,73 @@ D3D12_RESOURCE_BARRIER transition_barrier(
     return barrier;
 }
 
-template <std::size_t SnapshotCount>
-HRESULT snapshot_resource(
-    std::array<SnapshotSlot, SnapshotCount>& snapshots,
-    std::size_t& next_snapshot,
+struct DeferredResourceRelease {
+    std::array<ComPtr<ID3D12Resource>, kSnapshotSlotCount * 3> items{};
+    std::size_t count{};
+    void push(ComPtr<ID3D12Resource>&& resource) noexcept {
+        if (!resource) return;
+        if (count < items.size()) {
+            items[count++] = std::move(resource);
+        } else {
+            resource.Reset();
+        }
+    }
+    void release_all() noexcept {
+        for (std::size_t i = 0; i < count; ++i) items[i].Reset();
+        count = 0;
+    }
+};
+
+struct SnapshotPlan {
+    bool enabled{};
+    int ring_kind{}; // 0=output, 1=motion, 2=depth
+    std::uint32_t failure_reason{};
+    ID3D12Resource* source{};
+    D3D12_RESOURCE_STATES source_state{D3D12_RESOURCE_STATE_COMMON};
+    D3D12_RESOURCE_STATES snapshot_state{kSnapshotReadState};
+    D3D12_RESOURCE_DESC description{};
+    D3D12_RESOURCE_DESC source_description{};
+    bool copy_mip0_only{};
+    ComPtr<ID3D12Device> allocation_device;
+    ComPtr<IUnknown> allocation_device_identity;
+    bool need_retention{};
+    std::size_t retained_capacity{kSnapshotSlotCount};
+    std::size_t capacity{4};
+    std::size_t selected{};
+    bool slot_compatible{};
+    bool reserved{};
+    std::uint64_t recording_token{};
+    D3D12_RESOURCE_STATES initial_state{D3D12_RESOURCE_STATE_COMMON};
+    ComPtr<ID3D12Resource> resource;
+    std::shared_ptr<const DlssSnapshotAllocation> allocation;
+    std::shared_ptr<DlssSnapshotRetention> lifetime;
+    bool recorded{};
+};
+
+HRESULT prepare_snapshot_plan(
+    SnapshotPlan& plan,
+    int ring_kind,
+    std::uint32_t failure_reason,
     ID3D12Resource* source,
     D3D12_RESOURCE_STATES source_state,
     ID3D12GraphicsCommandList* producer_command_list,
     ID3D12CommandQueue* producer_queue,
     ID3D12Device* verified_producer_device,
-    ComPtr<ID3D12Resource>* snapshot,
-    D3D12_RESOURCE_STATES snapshot_state = kSnapshotReadState,
-    std::shared_ptr<DlssSnapshotRetention>* retention = nullptr,
-    ComPtr<ID3D12Device>* allocation_receipt = nullptr,
-    std::size_t retained_capacity = SnapshotCount,
-    bool dlss_float_motion = false,
-    std::shared_ptr<const DlssSnapshotAllocation>* bound_allocation = nullptr,
-    std::uint64_t adaptive_publication = 0,
-    StreamState* adaptive_history = nullptr) noexcept {
-    if (source == nullptr || producer_command_list == nullptr ||
-        producer_queue == nullptr || snapshot == nullptr) return E_POINTER;
-    snapshot->Reset();
-    if (allocation_receipt) allocation_receipt->Reset();
-    if (bound_allocation) bound_allocation->reset();
-    const auto list_identity=identity(producer_command_list);
-    if(!list_identity)return E_NOINTERFACE;
-
+    D3D12_RESOURCE_STATES snapshot_state,
+    bool need_retention,
+    std::size_t retained_capacity,
+    bool dlss_float_motion) noexcept {
+    if (source == nullptr || producer_command_list == nullptr || producer_queue == nullptr) {
+        return E_POINTER;
+    }
     ComPtr<ID3D12Device> source_device;
     ComPtr<ID3D12Device> command_device;
     ComPtr<ID3D12Device> queue_device;
-    HRESULT result = source->GetDevice(
-        IID_PPV_ARGS(source_device.GetAddressOf()));
+    HRESULT result = source->GetDevice(IID_PPV_ARGS(source_device.GetAddressOf()));
     if (FAILED(result)) return result;
-    result = producer_command_list->GetDevice(
-        IID_PPV_ARGS(command_device.GetAddressOf()));
+    result = producer_command_list->GetDevice(IID_PPV_ARGS(command_device.GetAddressOf()));
     if (FAILED(result)) return result;
-    result = producer_queue->GetDevice(
-        IID_PPV_ARGS(queue_device.GetAddressOf()));
+    result = producer_queue->GetDevice(IID_PPV_ARGS(queue_device.GetAddressOf()));
     if (FAILED(result)) return result;
     ComPtr<ID3D12Device> allocation_device;
     if (verified_producer_device != nullptr) {
@@ -419,8 +456,11 @@ HRESULT snapshot_resource(
         }
         allocation_device = source_device;
     }
+    ComPtr<IUnknown> device_identity = identity(allocation_device.Get());
+    if (!device_identity) return E_NOINTERFACE;
 
     D3D12_RESOURCE_DESC description = source->GetDesc();
+    const D3D12_RESOURCE_DESC source_description = description;
     const D3D12_RESOURCE_FLAGS source_flags = description.Flags;
     const bool copy_mip0_only =
         description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
@@ -454,18 +494,44 @@ HRESULT snapshot_resource(
         !(source_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
         description.Format = dlss_motion_snapshot_format(description.Format, true);
     }
+
+    plan.enabled = true;
+    plan.ring_kind = ring_kind;
+    plan.failure_reason = failure_reason;
+    plan.source = source;
+    plan.source_state = source_state;
+    plan.snapshot_state = snapshot_state;
+    plan.description = description;
+    plan.source_description = source_description;
+    plan.copy_mip0_only = copy_mip0_only;
+    plan.allocation_device = std::move(allocation_device);
+    plan.allocation_device_identity = std::move(device_identity);
+    plan.need_retention = need_retention;
+    plan.retained_capacity = retained_capacity;
+    return S_OK;
+}
+
+template <std::size_t SnapshotCount>
+HRESULT select_snapshot_slot_locked(
+    std::array<SnapshotSlot, SnapshotCount>& snapshots,
+    std::size_t next_snapshot,
+    SnapshotPlan& plan,
+    std::uint64_t adaptive_publication,
+    StreamState* adaptive_history,
+    DeferredResourceRelease& deferred_release) noexcept {
     // Ordinary producers keep four slots; direct receipts and Luke use their
-    // explicit bounds. Never overwrite a pending producer, CPU pin or GPU read.
-    // No producer wait/flush is introduced at recording time.
-    const std::size_t capacity = retention ? std::min(retained_capacity,SnapshotCount) : 4;
+    // explicit bounds. Never overwrite a pending producer, CPU pin, active
+    // unlocked recording, or GPU read. No producer wait/flush is introduced.
+    const std::size_t capacity = plan.need_retention
+        ? std::min(plan.retained_capacity, SnapshotCount) : 4;
     std::size_t selected = capacity;
     const auto reusable = [](const SnapshotSlot& slot) {
         return writer_complete(slot) &&
             (!slot.retention || (slot.retention.use_count() == 1 && slot.retention->reusable()));
     };
     const auto compatible = [&](const SnapshotSlot& slot) {
-        return slot.resource && matching_description(slot.description, description) &&
-            same_identity(slot.allocation_device.Get(), allocation_device.Get());
+        return slot.resource && matching_description(slot.description, plan.description) &&
+            slot.allocation_device_identity == plan.allocation_device_identity.Get();
     };
     if (adaptive_publication) {
         // Reuse matching backing before warming further slots. Pending copies,
@@ -476,6 +542,7 @@ HRESULT snapshot_resource(
             const bool is_compatible = compatible(slot);
             if ((index >= 4 || !is_compatible) && slot.resource && slot.last_adaptive_publication &&
                 adaptive_publication - slot.last_adaptive_publication >= kGuideOverflowIdlePublications) {
+                deferred_release.push(std::move(slot.resource));
                 slot = {};
                 continue;
             }
@@ -507,22 +574,25 @@ HRESULT snapshot_resource(
     if (selected == capacity) {
         return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
-    std::shared_ptr<DlssSnapshotRetention> lifetime;
-    if (retention) {
-        try { lifetime = std::make_shared<DlssSnapshotRetention>(); }
-        catch (...) { return E_OUTOFMEMORY; }
-    }
-    SnapshotSlot& slot = snapshots[selected];
-    if (!compatible(slot)) {
+    plan.capacity = capacity;
+    plan.selected = selected;
+    plan.slot_compatible = compatible(snapshots[selected]);
+    return S_OK;
+}
+
+HRESULT record_snapshot_plan_unlocked(
+    SnapshotPlan& plan,
+    ID3D12GraphicsCommandList* producer_command_list) noexcept {
+    if (!plan.slot_compatible) {
         D3D12_HEAP_PROPERTIES properties{};
         properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         properties.CreationNodeMask = 1;
         properties.VisibleNodeMask = 1;
         ComPtr<ID3D12Resource> resource;
-        result = allocation_device->CreateCommittedResource(
+        const HRESULT result = plan.allocation_device->CreateCommittedResource(
             &properties,
             D3D12_HEAP_FLAG_NONE,
-            &description,
+            &plan.description,
             D3D12_RESOURCE_STATE_COMMON,
             nullptr,
             IID_PPV_ARGS(resource.GetAddressOf()));
@@ -530,7 +600,7 @@ HRESULT snapshot_resource(
             if (bridge_flight_logger().enabled() || bridge_flight_logger().ram_enabled()) {
                 static std::atomic<unsigned> failures{};
                 if (failures.fetch_add(1, std::memory_order_relaxed) < 8) {
-                    const auto src = source->GetDesc();
+                    const auto& src = plan.source_description;
                     bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,
                         static_cast<std::int64_t>(static_cast<std::uint32_t>(result)), 1365,
                         (static_cast<std::uint64_t>(src.Format) << 32) |
@@ -542,75 +612,136 @@ HRESULT snapshot_resource(
             }
             return result;
         }
-        if(bridge_flight_logger().enabled()||bridge_flight_logger().ram_enabled()) {
-            const auto bytes=allocation_device->GetResourceAllocationInfo(0,1,&description).SizeInBytes;
-            bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage,description.Format,1364,
-                (std::uint64_t(description.Width)<<32)|description.Height,bytes);
+        if (bridge_flight_logger().enabled() || bridge_flight_logger().ram_enabled()) {
+            const auto bytes = plan.allocation_device->GetResourceAllocationInfo(0, 1, &plan.description).SizeInBytes;
+            bridge_flight_logger().event(BridgeFlightOperation::luke_afw_stage, plan.description.Format, 1364,
+                (std::uint64_t(plan.description.Width) << 32) | plan.description.Height, bytes);
         }
         std::shared_ptr<const DlssSnapshotAllocation> allocation;
-        try { allocation=std::make_shared<const DlssSnapshotAllocation>(resource.Get(),allocation_device.Get()); }
-        catch(...) {return E_OUTOFMEMORY;}
-        slot.resource = std::move(resource);
-        slot.allocation_device = allocation_device;
-        slot.allocation = std::move(allocation);
-        slot.description = description;
-        slot.state = D3D12_RESOURCE_STATE_COMMON;
+        try {
+            allocation = std::make_shared<const DlssSnapshotAllocation>(
+                resource.Get(), plan.allocation_device.Get());
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+        plan.resource = std::move(resource);
+        plan.allocation = std::move(allocation);
+        plan.initial_state = D3D12_RESOURCE_STATE_COMMON;
     }
 
+    // Mark recorded before touching producer_command_list so any partial
+    // recording or unwind still quarantines the resource until Execute/Reset.
+    plan.recorded = true;
     std::array<D3D12_RESOURCE_BARRIER, 2> before{};
     UINT before_count = 0;
-    if (source_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    if (plan.source_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         before[before_count++] = transition_barrier(
-            source,
-            source_state,
+            plan.source,
+            plan.source_state,
             D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
-    if (slot.state != D3D12_RESOURCE_STATE_COPY_DEST) {
+    if (plan.initial_state != D3D12_RESOURCE_STATE_COPY_DEST) {
         before[before_count++] = transition_barrier(
-            slot.resource.Get(), slot.state, D3D12_RESOURCE_STATE_COPY_DEST);
+            plan.resource.Get(), plan.initial_state, D3D12_RESOURCE_STATE_COPY_DEST);
     }
     if (before_count != 0) {
         producer_command_list->ResourceBarrier(before_count, before.data());
     }
-    if (copy_mip0_only) {
+    if (plan.copy_mip0_only) {
         D3D12_TEXTURE_COPY_LOCATION dst{};
-        dst.pResource = slot.resource.Get();
+        dst.pResource = plan.resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.SubresourceIndex = 0;
         D3D12_TEXTURE_COPY_LOCATION src{};
-        src.pResource = source;
+        src.pResource = plan.source;
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         src.SubresourceIndex = 0;
         producer_command_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     } else {
-        producer_command_list->CopyResource(slot.resource.Get(), source);
+        producer_command_list->CopyResource(plan.resource.Get(), plan.source);
     }
 
     std::array<D3D12_RESOURCE_BARRIER, 2> after{};
     UINT after_count = 0;
-    if (source_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+    if (plan.source_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
         after[after_count++] = transition_barrier(
-            source,
+            plan.source,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
-            source_state);
+            plan.source_state);
     }
     after[after_count++] = transition_barrier(
-        slot.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, snapshot_state);
+        plan.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, plan.snapshot_state);
     producer_command_list->ResourceBarrier(after_count, after.data());
-    slot.state = snapshot_state;
-    *snapshot = slot.resource;
-    if (allocation_receipt) *allocation_receipt = slot.allocation_device;
-    if (bound_allocation) *bound_allocation = slot.allocation;
-    slot.retention = std::move(lifetime);
-    slot.producer_command_list=producer_command_list;
-    slot.producer_identity=list_identity.Get();
-    slot.producer_fence.Reset();slot.producer_fence_value=0;
-    slot.last_adaptive_publication = adaptive_publication;
-    slot.producer_canceled=false;slot.writer_unknown=false;slot.submission_started=false;
-    g_cancelable_snapshots.fetch_add(1,std::memory_order_release);
-    if (retention) *retention = slot.retention;
-    next_snapshot = (selected + 1) % capacity;
     return S_OK;
+}
+
+SnapshotSlot* find_reserved_slot_locked(
+    Registry& state,
+    std::uint64_t stream_id,
+    std::uint64_t token,
+    int ring_kind,
+    bool* in_retired = nullptr) noexcept {
+    if (in_retired) *in_retired = false;
+    if (token == 0) return nullptr;
+    const auto scan = [&](StreamState& stream) -> SnapshotSlot* {
+        auto& ring = ring_kind == 0 ? stream.output_snapshots
+            : (ring_kind == 1 ? stream.snapshots : stream.depth_snapshots);
+        for (auto& slot : ring) {
+            if (slot.recording_token == token) return &slot;
+        }
+        return nullptr;
+    };
+    if (const auto it = state.streams.find(stream_id); it != state.streams.end()) {
+        if (auto* slot = scan(it->second)) return slot;
+    }
+    for (auto& retired : state.retired_streams) {
+        if (auto* slot = scan(retired)) {
+            if (in_retired) *in_retired = true;
+            return slot;
+        }
+    }
+    return nullptr;
+}
+
+void quarantine_or_release_plans_locked(
+    Registry& state,
+    std::uint64_t stream_id,
+    ID3D12GraphicsCommandList* producer_command_list,
+    IUnknown* list_identity,
+    std::array<SnapshotPlan, 3>& plans,
+    DeferredResourceRelease& deferred_release) noexcept {
+    bool any_recorded = false;
+    for (auto& plan : plans) {
+        if (!plan.reserved) continue;
+        plan.reserved = false;
+        SnapshotSlot* slot = find_reserved_slot_locked(
+            state, stream_id, plan.recording_token, plan.ring_kind);
+        if (!slot) continue;
+        slot->recording_token = 0;
+        if (plan.recorded && plan.resource) {
+            any_recorded = true;
+            slot->resource = std::move(plan.resource);
+            slot->allocation_device = plan.allocation_device;
+            slot->allocation_device_identity = plan.allocation_device_identity.Get();
+            slot->allocation = std::move(plan.allocation);
+            slot->description = plan.description;
+            slot->state = plan.snapshot_state;
+            slot->retention.reset();
+            slot->producer_command_list = producer_command_list;
+            slot->producer_identity = list_identity;
+            slot->producer_fence.Reset();
+            slot->producer_fence_value = 0;
+            slot->producer_canceled = false;
+            slot->writer_unknown = false;
+            slot->submission_started = false;
+            g_cancelable_snapshots.fetch_add(1, std::memory_order_release);
+        } else if (!plan.slot_compatible) {
+            deferred_release.push(std::move(plan.resource));
+        }
+    }
+    if (any_recorded && (!state.retired_streams.empty() || !g_tracking_enabled.load(std::memory_order_acquire))) {
+        g_retirement_pending.store(true, std::memory_order_release);
+    }
 }
 
 struct Candidate {
@@ -735,157 +866,87 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
             record_refusal(publication, 1);
             return {};
         }
-        auto& state = registry();
-        std::scoped_lock lock(state.mutex);
-        // Disable can win after the fast check but before this lock. No late
-        // publisher may repopulate a registry whose retirement already ended.
-        if(!g_tracking_enabled.load(std::memory_order_acquire)){record_refusal(publication,1);return {};}
+
+        // Perform all D3D12 COM inspection outside registry().mutex so third-party
+        // D3D12 hooks (e.g. game VR plugins hooking command-list + ExecuteCommandLists
+        // under a shared mutex) cannot AB-BA deadlock with our ExecuteCommandLists hook.
         if (const auto bits = invalid_bits(publication); bits != 0) {
+            auto& state = registry();
+            std::scoped_lock lock(state.mutex);
+            if (!g_tracking_enabled.load(std::memory_order_acquire)) {
+                record_refusal(publication, 1);
+                return {};
+            }
             ++state.statistics.invalid_publications;
             state.statistics.status = DlssMotionVectorStatus::invalid_input;
             record_refusal(publication, 2, bits);
             return {};
         }
 
-        const std::uint32_t color_origin_token = publication.protect_snapshot_lifetime
-            ? state.color_origin_tokens.allocate() : 0;
-        if (publication.protect_snapshot_lifetime && !color_origin_token) {
-            ++state.statistics.invalid_publications;
-            state.statistics.status = DlssMotionVectorStatus::invalid_input;
-            record_refusal(publication, 3);
-            return {};
-        }
+        const auto list_identity = identity(publication.producer_command_list);
+        const bool retain_snapshots =
+            publication.protect_snapshot_lifetime || publication.direct_output_receipt;
+        const std::size_t retained_capacity =
+            publication.direct_output_receipt ? 6 : kSnapshotSlotCount;
 
-        auto& stream = state.streams[publication.stream];
-        const auto& last=stream.latest;
-        const bool resized=last && (last->output_width!=publication.output_width ||
-            last->output_height!=publication.output_height ||
-            last->motion_width!=publication.motion_width || last->motion_height!=publication.motion_height ||
-            last->depth_width!=publication.depth_width || last->depth_height!=publication.depth_height);
-        const bool reset=publication.reset || resized;
-        if (reset) {
-            ++stream.epoch;
-            stream.serial = 0;
-            stream.previous.reset();
-            stream.previous2.reset();
-            stream.latest.reset();
-            // These immutable records can still be named by a color already
-            // in flight. The same bounded ring/reader ownership prevents reuse.
-            if (!stream.retain_reset_origins) stream.luke_origin_history.clear();
+        std::array<SnapshotPlan, 3> plans{};
+        HRESULT prep_hr = list_identity ? S_OK : E_NOINTERFACE;
+        std::uint32_t prep_reason = publication.snapshot_output ? 4U : 5U;
+        if (SUCCEEDED(prep_hr) && publication.snapshot_output) {
+            prep_reason = 4;
+            prep_hr = prepare_snapshot_plan(
+                plans[0], 0, 4, publication.output, publication.output_resource_state,
+                publication.producer_command_list, publication.producer_queue,
+                publication.verified_producer_device, D3D12_RESOURCE_STATE_COMMON,
+                false, kSnapshotSlotCount, false);
         }
-        ComPtr<ID3D12Resource> output_snapshot;
-        if (publication.snapshot_output) {
-            const auto output_result=snapshot_resource(stream.output_snapshots,
-                    stream.next_output_snapshot, publication.output,
-                    publication.output_resource_state,
-                    publication.producer_command_list,
-                    publication.producer_queue,
-                    publication.verified_producer_device,
-                    &output_snapshot,
-                    D3D12_RESOURCE_STATE_COMMON);
-            if (FAILED(output_result)) {
-                ++state.statistics.snapshot_failures;
-                state.statistics.status = DlssMotionVectorStatus::invalid_input;
-                record_refusal(publication, 4,static_cast<std::uint32_t>(output_result));
+        if (SUCCEEDED(prep_hr)) {
+            prep_reason = 5;
+            prep_hr = prepare_snapshot_plan(
+                plans[1], 1, 5, publication.motion_vectors, publication.resource_state,
+                publication.producer_command_list, publication.producer_queue,
+                publication.verified_producer_device, kSnapshotReadState,
+                retain_snapshots, retained_capacity, publication.dlss_float_motion);
+        }
+        if (SUCCEEDED(prep_hr) && publication.depth != nullptr) {
+            prep_reason = 6;
+            prep_hr = prepare_snapshot_plan(
+                plans[2], 2, 6, publication.depth, publication.depth_resource_state,
+                publication.producer_command_list, publication.producer_queue,
+                publication.verified_producer_device, kSnapshotReadState,
+                retain_snapshots, retained_capacity, false);
+        }
+        if (FAILED(prep_hr)) {
+            auto& state = registry();
+            std::scoped_lock lock(state.mutex);
+            if (!g_tracking_enabled.load(std::memory_order_acquire)) {
+                record_refusal(publication, 1);
                 return {};
             }
-            ++state.statistics.snapshot_copies;
-        }
-
-        ComPtr<ID3D12Resource> motion_snapshot;
-        ComPtr<ID3D12Device> motion_snapshot_device, depth_snapshot_device;
-        std::shared_ptr<const DlssSnapshotAllocation> motion_allocation,depth_allocation;
-        std::shared_ptr<DlssSnapshotRetention> motion_retention, depth_retention;
-        const bool retain_snapshots=publication.protect_snapshot_lifetime || publication.direct_output_receipt;
-        const std::size_t retained_capacity=publication.direct_output_receipt ? 6 : kSnapshotSlotCount;
-        const auto adaptive_publication = retain_snapshots ? state.next_publication : 0;
-        auto* adaptive_history = adaptive_publication && publication.protect_snapshot_lifetime ? &stream : nullptr;
-        const auto snapshot_motion=[&] { return snapshot_resource(stream.snapshots, stream.next_snapshot,
-                publication.motion_vectors, publication.resource_state,
-                publication.producer_command_list, publication.producer_queue,
-                publication.verified_producer_device,
-                &motion_snapshot, kSnapshotReadState,
-                retain_snapshots ? &motion_retention : nullptr,
-                &motion_snapshot_device,retained_capacity,publication.dlss_float_motion,&motion_allocation,
-                adaptive_publication,adaptive_history); };
-        HRESULT snapshot_result=snapshot_motion();
-        while(snapshot_result==HRESULT_FROM_WIN32(ERROR_BUSY) && publication.protect_snapshot_lifetime &&
-            reclaim_luke_history_snapshot(stream))snapshot_result=snapshot_motion();
-        if (FAILED(snapshot_result)) {
             ++state.statistics.snapshot_failures;
             state.statistics.status = DlssMotionVectorStatus::invalid_input;
-            record_refusal(publication, 5,static_cast<std::uint32_t>(snapshot_result));
+            record_refusal(publication, prep_reason, static_cast<std::uint32_t>(prep_hr));
             return {};
         }
-        ++state.statistics.snapshot_copies;
 
-        ComPtr<ID3D12Resource> depth_snapshot;
-        if (publication.depth != nullptr) {
-            const auto snapshot_depth=[&] { return snapshot_resource(stream.depth_snapshots,
-                    stream.next_depth_snapshot, publication.depth,
-                    publication.depth_resource_state,
-                    publication.producer_command_list,
-                    publication.producer_queue,
-                    publication.verified_producer_device, &depth_snapshot, kSnapshotReadState,
-                    retain_snapshots ? &depth_retention : nullptr,
-                    &depth_snapshot_device,retained_capacity,false,&depth_allocation,
-                    adaptive_publication,adaptive_history); };
-            snapshot_result=snapshot_depth();
-            while(snapshot_result==HRESULT_FROM_WIN32(ERROR_BUSY) && publication.protect_snapshot_lifetime &&
-                reclaim_luke_history_snapshot(stream))snapshot_result=snapshot_depth();
-            if (FAILED(snapshot_result)) {
-                ++state.statistics.snapshot_failures;
-                state.statistics.status = DlssMotionVectorStatus::invalid_input;
-                record_refusal(publication, 6,static_cast<std::uint32_t>(snapshot_result));
-                return {};
-            }
-            ++state.statistics.snapshot_copies;
-            ++state.statistics.depth_publications;
-        }
-
+        // Pre-allocate frame and retention control blocks outside the lock so
+        // OOM fails cleanly before any command-list copy is recorded.
         auto frame = std::make_shared<DlssMotionVectorFrame>();
-        frame->stream = publication.stream;
-        frame->epoch = stream.epoch;
-        frame->previous_serial = stream.serial;
-        frame->serial = ++stream.serial;
-        if (state.next_publication == 0) {
-            ++state.statistics.invalid_publications;
-            state.statistics.status = DlssMotionVectorStatus::invalid_input;
-            record_refusal(publication, 7);
-            return {};
+        for (auto& plan : plans) {
+            if (plan.enabled && plan.need_retention) {
+                plan.lifetime = std::make_shared<DlssSnapshotRetention>();
+            }
         }
-        frame->publication = state.next_publication++;
-        frame->color_origin_token = color_origin_token;
-        ++state.statistics.published;
-        frame->output = publication.snapshot_output
-            ? std::move(output_snapshot)
-            : publication.output;
-        frame->motion_vectors = std::move(motion_snapshot);
-        frame->motion_snapshot_device = std::move(motion_snapshot_device);
-        frame->depth_snapshot_device = std::move(depth_snapshot_device);
-        frame->motion_allocation=std::move(motion_allocation);
-        frame->depth_allocation=std::move(depth_allocation);
-        frame->producer_queue = publication.producer_queue;
-        frame->verified_producer_device =
-            publication.verified_producer_device;
-        frame->output_x = publication.output_x;
-        frame->output_y = publication.output_y;
-        frame->output_width = publication.output_width;
-        frame->output_height = publication.output_height;
-        frame->output_slice = 0;
-        // 0.2 V521: an input base an upscaler offset inside its eye's region
-        // goes back to the region's origin (dlss_input_region.hpp). Luke Ross
-        // streams keep theirs: AFW/OSR apply their own crops to these bases.
-        // The source_ bases stay as published for the eye order (V553).
+
         long motion_dx = 0, motion_dy = 0, depth_dx = 0, depth_dy = 0;
         if (!publication.protect_snapshot_lifetime) {
-            const auto motion = publication.motion_vectors->GetDesc();
+            const auto& motion = plans[1].source_description;
             motion_dx = dlss_input_offset_within_region(publication.motion_x,
                 publication.output_x, publication.motion_width, publication.output_width, motion.Width);
             motion_dy = dlss_input_offset_within_region(publication.motion_y,
                 publication.output_y, publication.motion_height, publication.output_height, motion.Height);
             if (publication.depth != nullptr) {
-                const auto depth = publication.depth->GetDesc();
+                const auto& depth = plans[2].source_description;
                 depth_dx = dlss_input_offset_within_region(publication.depth_x,
                     publication.output_x, publication.depth_width, publication.output_width, depth.Width);
                 depth_dy = dlss_input_offset_within_region(publication.depth_y,
@@ -904,165 +965,414 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
                     pair(motion_dx, motion_dy), pair(depth_dx, depth_dy));
             }
         }
-        frame->motion_x = static_cast<std::uint32_t>(publication.motion_x - motion_dx);
-        frame->motion_y = static_cast<std::uint32_t>(publication.motion_y - motion_dy);
-        frame->source_motion_x = publication.motion_x;
-        frame->motion_width = publication.motion_width;
-        frame->motion_height = publication.motion_height;
-        frame->motion_slice = 0;
-        frame->scale_x = publication.scale_x == 0.0F ? 1.0F : publication.scale_x;
-        frame->scale_y = publication.scale_y == 0.0F ? 1.0F : publication.scale_y;
-        frame->jitter_x = publication.jitter_x;
-        frame->jitter_y = publication.jitter_y;
-        frame->previous_jitter_x = stream.jitter_x;
-        frame->previous_jitter_y = stream.jitter_y;
-        frame->resource_state = kSnapshotReadState;
-        frame->jittered = publication.jittered;
-        frame->reset = reset;
-        frame->depth = std::move(depth_snapshot);
-        frame->motion_retention = std::move(motion_retention);
-        frame->depth_retention = std::move(depth_retention);
-        frame->camera_frame_token = publication.camera_frame_token;
-        frame->camera_frame_token_valid = publication.camera_frame_token_valid;
-        frame->native_production_sequence = publication.native_production_sequence;
-        frame->source_clock_owner=publication.source_clock_owner;frame->source_clock_sequence=publication.source_clock_sequence;
-        frame->eye_render=publication.eye_render;
-        frame->raw_motion_native_span = publication.raw_motion_native_span;
-        frame->raw_motion_native_span_confirmed = publication.raw_motion_native_span_confirmed;
-        frame->raw_motion_variable_interval = publication.raw_motion_variable_interval;
-        frame->motion_interval_native_view_rows = publication.motion_interval_native_view_rows;
-        frame->compose_native_object_history = publication.compose_native_object_history;
-        frame->osr_native_cabin_motion = publication.osr_native_cabin_motion;
-        frame->osr_depth_alignment = publication.osr_depth_alignment;
-        frame->raw_motion_color_aligned = publication.raw_motion_color_aligned;
-        frame->source_camera_time = publication.source_camera_time;
-        frame->gta_headlock=publication.gta_headlock;
-        frame->camera_pending = publication.camera_pending && !publication.camera_data_valid;
-        frame->depth_x = static_cast<std::uint32_t>(publication.depth_x - depth_dx);
-        frame->depth_y = static_cast<std::uint32_t>(publication.depth_y - depth_dy);
-        frame->source_depth_x = publication.depth_x;
-        frame->depth_width = publication.depth_width;
-        frame->depth_height = publication.depth_height;
-        frame->depth_resource_state = kSnapshotReadState;
-        frame->frame_time_delta_ms = publication.frame_time_delta_ms;
-        frame->camera_near = publication.camera_near;
-        frame->camera_far = publication.camera_far;
-        frame->depth_inverted = publication.depth_inverted;
-        frame->depth_infinite = publication.depth_infinite;
-        frame->camera_position = publication.camera_position;
-        frame->camera_up = publication.camera_up;
-        frame->camera_right = publication.camera_right;
-        frame->camera_forward = publication.camera_forward;
-        frame->camera_fov_vertical = publication.camera_fov_vertical;
-        frame->camera_data_valid = publication.camera_data_valid;
-        frame->camera_view_to_clip = publication.camera_view_to_clip;
-        frame->camera_clip_to_view = publication.camera_clip_to_view;
-        frame->camera_matrices_valid = publication.camera_matrices_valid;
-        frame->raw_camera_motion_included = publication.raw_camera_motion_included;
-        frame->raw_clip_to_previous_clip = publication.raw_clip_to_previous_clip;
-        frame->raw_previous_clip_to_clip = publication.raw_previous_clip_to_clip;
-        frame->producer_command_list = publication.producer_command_list;
-        const bool may_interleave = publication.protect_snapshot_lifetime &&
-            (!frame->native_production_sequence||frame->source_clock_owner) && frame->publication >= 3 && stream.latest &&
-            stream.latest->publication + 1 != frame->publication;
-        const auto interleaved_middle = may_interleave
-            ? protected_publication(state, frame->publication - 1) : nullptr;
-        const auto interleaved_older = may_interleave
-            ? protected_publication(state, frame->publication - 2) : nullptr;
-        const bool interleaved = interleaved_frames(*frame, interleaved_middle, interleaved_older);
-        if (publication.protect_snapshot_lifetime && !frame->camera_pending) {
-            // Calibrate exactly once in immutable production order. Consumer
-            // queries may lag, repeat or skip; none may select newer cameras
-            // to calibrate an older color-carried identity.
-            const auto camera_sample = [](const auto& value) {
-                return LukeUnitCamera{value->camera_position, value->camera_right,
-                    value->frame_time_delta_ms, value->camera_data_valid && !value->reset};
+
+        auto& state = registry();
+        DeferredResourceRelease deferred_release{};
+        struct ReservationGuard {
+            Registry& state;
+            std::uint64_t stream_id;
+            ID3D12GraphicsCommandList* list;
+            IUnknown* list_id;
+            std::array<SnapshotPlan, 3>& plans;
+            DeferredResourceRelease& deferred_release;
+            bool active{};
+            ~ReservationGuard() {
+                if (!active) return;
+                try {
+                    std::scoped_lock lock(state.mutex);
+                    quarantine_or_release_plans_locked(
+                        state, stream_id, list, list_id, plans, deferred_release);
+                } catch (...) {}
+                deferred_release.release_all();
+            }
+        } reservation_guard{
+            state, publication.stream, publication.producer_command_list,
+            list_identity.Get(), plans, deferred_release, false
+        };
+
+        // Phase 1 (locked, zero D3D12 calls): select and reserve slots.
+        {
+            std::scoped_lock lock(state.mutex);
+            if (!g_tracking_enabled.load(std::memory_order_acquire)) {
+                record_refusal(publication, 1);
+                return {};
+            }
+            auto& stream = state.streams[publication.stream];
+            const std::uint64_t adaptive_publication = retain_snapshots ? state.next_publication : 0;
+            auto* adaptive_history =
+                adaptive_publication && publication.protect_snapshot_lifetime ? &stream : nullptr;
+
+            const auto select_for_plan = [&](SnapshotPlan& plan) -> HRESULT {
+                if (!plan.enabled) return S_OK;
+                auto& ring = plan.ring_kind == 0 ? stream.output_snapshots
+                    : (plan.ring_kind == 1 ? stream.snapshots : stream.depth_snapshots);
+                const std::size_t next_index = plan.ring_kind == 0 ? stream.next_output_snapshot
+                    : (plan.ring_kind == 1 ? stream.next_snapshot : stream.next_depth_snapshot);
+                const auto try_select = [&] {
+                    return select_snapshot_slot_locked(
+                        ring, next_index, plan,
+                        plan.ring_kind == 0 ? 0ULL : adaptive_publication,
+                        plan.ring_kind == 0 ? nullptr : adaptive_history,
+                        deferred_release);
+                };
+                HRESULT hr = try_select();
+                while (hr == HRESULT_FROM_WIN32(ERROR_BUSY) &&
+                    plan.ring_kind != 0 && publication.protect_snapshot_lifetime &&
+                    reclaim_luke_history_snapshot(stream)) {
+                    hr = try_select();
+                }
+                return hr;
             };
-            const auto& older = interleaved ? interleaved_older : stream.previous;
-            const auto& middle = interleaved ? interleaved_middle : stream.latest;
-            const bool consecutive = interleaved || (older && middle &&
-                older->stream == frame->stream && middle->stream == frame->stream &&
-                older->epoch == frame->epoch && middle->epoch == frame->epoch &&
-                older->serial + 1 == middle->serial && middle->serial + 1 == frame->serial &&
-                older->publication + 1 == middle->publication &&
-                middle->publication + 1 == frame->publication &&
-                older->color_origin_token != 0 &&
-                std::uint64_t(older->color_origin_token) + 1 == middle->color_origin_token &&
-                std::uint64_t(middle->color_origin_token) + 1 == frame->color_origin_token);
-            const float sample = consecutive
-                ? luke_camera_separation(camera_sample(older), camera_sample(middle), camera_sample(frame)) : 0;
-            frame->calibrated_game_eye_baseline = stream.retain_reset_origins
-                ? stream.scene_camera_units.observe(frame->epoch,frame->publication,sample)
-                : stream.camera_units.observe(frame->epoch,frame->publication,sample);
+
+            for (auto& plan : plans) {
+                const HRESULT hr = select_for_plan(plan);
+                if (FAILED(hr)) {
+                    ++state.statistics.snapshot_failures;
+                    state.statistics.status = DlssMotionVectorStatus::invalid_input;
+                    record_refusal(publication, plan.failure_reason, static_cast<std::uint32_t>(hr));
+                    return {};
+                }
+            }
+
+            // All required slots selected: pin each slot with a unique recording_token
+            // so concurrent publishers or retirement cannot touch them while unlocked.
+            for (auto& plan : plans) {
+                if (!plan.enabled) continue;
+                auto& ring = plan.ring_kind == 0 ? stream.output_snapshots
+                    : (plan.ring_kind == 1 ? stream.snapshots : stream.depth_snapshots);
+                auto& slot = ring[plan.selected];
+                std::uint64_t token = state.next_recording_token++;
+                if (token == 0) token = state.next_recording_token++;
+                plan.recording_token = token;
+                slot.recording_token = token;
+                plan.reserved = true;
+                if (plan.slot_compatible) {
+                    plan.resource = slot.resource;
+                    plan.allocation = slot.allocation;
+                    plan.initial_state = slot.state;
+                } else {
+                    deferred_release.push(std::move(slot.resource));
+                    slot.allocation_device.Reset();
+                    slot.allocation_device_identity = nullptr;
+                    slot.allocation.reset();
+                    slot.description = {};
+                    slot.state = D3D12_RESOURCE_STATE_COMMON;
+                    slot.retention.reset();
+                    slot.producer_command_list.Reset();
+                    slot.producer_identity = nullptr;
+                    slot.producer_fence.Reset();
+                    slot.producer_fence_value = 0;
+                    slot.producer_canceled = false;
+                    slot.writer_unknown = false;
+                    slot.submission_started = false;
+                }
+            }
+            reservation_guard.active = true;
         }
-        if (stream.previous && stream.previous->epoch == frame->epoch &&
-            stream.previous->serial + 2 == frame->serial &&
-            stream.previous->publication + 2 == frame->publication) {
-            // Exact N-2 scalar camera survives eviction of that GPU snapshot.
-            frame->previous_same_native_camera=dlss_native_camera_history(*stream.previous);
+        deferred_release.release_all();
+
+        // Phase 2 (unlocked): perform all D3D12 resource creation and copy recording.
+        HRESULT record_hr = S_OK;
+        std::uint32_t record_failure_reason = 5;
+        for (auto& plan : plans) {
+            if (!plan.enabled) continue;
+            const HRESULT hr = record_snapshot_plan_unlocked(plan, publication.producer_command_list);
+            if (FAILED(hr)) {
+                record_hr = hr;
+                record_failure_reason = plan.failure_reason;
+                break;
+            }
         }
-        if (interleaved)
-            frame->previous_same_native_camera = dlss_native_camera_history(*interleaved_older);
-        report_luke_ingress_contract(*frame);
-        if (two_frame_capture_active()) {
-            TwoFrameGuideContract contract{};
-            contract.stage = "ngx_ingress";
-            contract.native_camera_token = frame->camera_frame_token;
-            contract.color_origin_token = frame->color_origin_token;
-            contract.native_production_sequence = frame->native_production_sequence;
-            contract.stream = frame->stream;
-            contract.publication = frame->publication;
-            contract.serial = frame->serial;
-            contract.previous_serial = frame->previous_serial;
-            contract.motion_width = frame->motion_width;
-            contract.motion_height = frame->motion_height;
-            contract.depth_width = frame->depth_width;
-            contract.depth_height = frame->depth_height;
-            contract.output_width = frame->output_width;
-            contract.output_height = frame->output_height;
-            contract.scale_x = frame->scale_x;
-            contract.scale_y = frame->scale_y;
-            contract.jitter_x = frame->jitter_x;
-            contract.jitter_y = frame->jitter_y;
-            contract.frame_time_delta_ms = frame->frame_time_delta_ms;
-            contract.camera_near = frame->camera_near;
-            contract.camera_far = frame->camera_far;
-            contract.reset = frame->reset;
-            contract.jittered = frame->jittered;
-            contract.depth_inverted = frame->depth_inverted;
-            contract.depth_infinite = frame->depth_infinite;
-            contract.camera_position = frame->camera_position;
-            contract.camera_right = frame->camera_right;
-            contract.camera_up = frame->camera_up;
-            contract.camera_forward = frame->camera_forward;
-            contract.camera_fov_vertical = frame->camera_fov_vertical;
-            contract.view_to_clip = frame->camera_view_to_clip;
-            contract.raw_camera_motion_included = frame->raw_camera_motion_included;
-            contract.raw_motion_native_span = frame->raw_motion_native_span;
-            contract.raw_clip_to_previous_clip = frame->raw_clip_to_previous_clip;
-            contract.raw_previous_clip_to_clip = frame->raw_previous_clip_to_clip;
-            contract.clip_to_view = frame->camera_clip_to_view;
-            two_frame_capture_guide_contract(contract);
+
+        // Phase 3 (locked, zero D3D12 calls): commit publication or quarantine recorded copies.
+        {
+            std::scoped_lock lock(state.mutex);
+            const bool tracking_active = g_tracking_enabled.load(std::memory_order_acquire);
+            bool any_in_retired = false;
+            std::array<SnapshotSlot*, 3> resolved_slots{};
+            if (SUCCEEDED(record_hr) && tracking_active) {
+                for (std::size_t i = 0; i < plans.size(); ++i) {
+                    if (!plans[i].enabled) continue;
+                    bool in_retired = false;
+                    resolved_slots[i] = find_reserved_slot_locked(
+                        state, publication.stream, plans[i].recording_token,
+                        plans[i].ring_kind, &in_retired);
+                    if (!resolved_slots[i] || in_retired) {
+                        any_in_retired = true;
+                    }
+                }
+            }
+
+            if (FAILED(record_hr) || !tracking_active || any_in_retired ||
+                state.next_publication == 0) {
+                quarantine_or_release_plans_locked(
+                    state, publication.stream, publication.producer_command_list,
+                    list_identity.Get(), plans, deferred_release);
+                reservation_guard.active = false;
+                if (!tracking_active) {
+                    record_refusal(publication, 1);
+                } else if (FAILED(record_hr)) {
+                    ++state.statistics.snapshot_failures;
+                    state.statistics.status = DlssMotionVectorStatus::invalid_input;
+                    record_refusal(publication, record_failure_reason, static_cast<std::uint32_t>(record_hr));
+                } else if (state.next_publication == 0) {
+                    ++state.statistics.invalid_publications;
+                    state.statistics.status = DlssMotionVectorStatus::invalid_input;
+                    record_refusal(publication, 7);
+                } else {
+                    record_refusal(publication, 1);
+                }
+                return {};
+            }
+
+            const std::uint32_t color_origin_token = publication.protect_snapshot_lifetime
+                ? state.color_origin_tokens.allocate() : 0;
+            if (publication.protect_snapshot_lifetime && !color_origin_token) {
+                quarantine_or_release_plans_locked(
+                    state, publication.stream, publication.producer_command_list,
+                    list_identity.Get(), plans, deferred_release);
+                reservation_guard.active = false;
+                ++state.statistics.invalid_publications;
+                state.statistics.status = DlssMotionVectorStatus::invalid_input;
+                record_refusal(publication, 3);
+                return {};
+            }
+
+            auto& stream = state.streams[publication.stream];
+            const auto& last = stream.latest;
+            const bool resized = last && (last->output_width != publication.output_width ||
+                last->output_height != publication.output_height ||
+                last->motion_width != publication.motion_width || last->motion_height != publication.motion_height ||
+                last->depth_width != publication.depth_width || last->depth_height != publication.depth_height);
+            const bool reset = publication.reset || resized;
+            if (reset) {
+                ++stream.epoch;
+                stream.serial = 0;
+                stream.previous.reset();
+                stream.previous2.reset();
+                stream.latest.reset();
+                // These immutable records can still be named by a color already
+                // in flight. The same bounded ring/reader ownership prevents reuse.
+                if (!stream.retain_reset_origins) stream.luke_origin_history.clear();
+            }
+
+            const std::uint64_t committed_publication = state.next_publication++;
+            const std::uint64_t adaptive_publication = retain_snapshots ? committed_publication : 0;
+            for (std::size_t i = 0; i < plans.size(); ++i) {
+                auto& plan = plans[i];
+                if (!plan.enabled) continue;
+                auto& slot = *resolved_slots[i];
+                slot.recording_token = 0;
+                slot.resource = plan.resource;
+                slot.allocation_device = plan.allocation_device;
+                slot.allocation_device_identity = plan.allocation_device_identity.Get();
+                slot.allocation = plan.allocation;
+                slot.description = plan.description;
+                slot.state = plan.snapshot_state;
+                slot.retention = plan.lifetime;
+                slot.producer_command_list = publication.producer_command_list;
+                slot.producer_identity = list_identity.Get();
+                slot.producer_fence.Reset();
+                slot.producer_fence_value = 0;
+                slot.last_adaptive_publication = plan.ring_kind == 0 ? 0ULL : adaptive_publication;
+                slot.producer_canceled = false;
+                slot.writer_unknown = false;
+                slot.submission_started = false;
+                plan.reserved = false;
+                g_cancelable_snapshots.fetch_add(1, std::memory_order_release);
+                auto& next_index = plan.ring_kind == 0 ? stream.next_output_snapshot
+                    : (plan.ring_kind == 1 ? stream.next_snapshot : stream.next_depth_snapshot);
+                next_index = (plan.selected + 1) % plan.capacity;
+                ++state.statistics.snapshot_copies;
+            }
+            if (plans[2].enabled) {
+                ++state.statistics.depth_publications;
+            }
+            reservation_guard.active = false;
+
+            frame->stream = publication.stream;
+            frame->epoch = stream.epoch;
+            frame->previous_serial = stream.serial;
+            frame->serial = ++stream.serial;
+            frame->publication = committed_publication;
+            frame->color_origin_token = color_origin_token;
+            ++state.statistics.published;
+            frame->output = publication.snapshot_output
+                ? std::move(plans[0].resource)
+                : publication.output;
+            frame->motion_vectors = std::move(plans[1].resource);
+            frame->motion_snapshot_device = std::move(plans[1].allocation_device);
+            frame->depth_snapshot_device = std::move(plans[2].allocation_device);
+            frame->motion_allocation = std::move(plans[1].allocation);
+            frame->depth_allocation = std::move(plans[2].allocation);
+            frame->producer_queue = publication.producer_queue;
+            frame->verified_producer_device =
+                publication.verified_producer_device;
+            frame->output_x = publication.output_x;
+            frame->output_y = publication.output_y;
+            frame->output_width = publication.output_width;
+            frame->output_height = publication.output_height;
+            frame->output_slice = 0;
+            frame->motion_x = static_cast<std::uint32_t>(publication.motion_x - motion_dx);
+            frame->motion_y = static_cast<std::uint32_t>(publication.motion_y - motion_dy);
+            frame->source_motion_x = publication.motion_x;
+            frame->motion_width = publication.motion_width;
+            frame->motion_height = publication.motion_height;
+            frame->motion_slice = 0;
+            frame->scale_x = publication.scale_x == 0.0F ? 1.0F : publication.scale_x;
+            frame->scale_y = publication.scale_y == 0.0F ? 1.0F : publication.scale_y;
+            frame->jitter_x = publication.jitter_x;
+            frame->jitter_y = publication.jitter_y;
+            frame->previous_jitter_x = stream.jitter_x;
+            frame->previous_jitter_y = stream.jitter_y;
+            frame->resource_state = kSnapshotReadState;
+            frame->jittered = publication.jittered;
+            frame->reset = reset;
+            frame->depth = std::move(plans[2].resource);
+            frame->motion_retention = std::move(plans[1].lifetime);
+            frame->depth_retention = std::move(plans[2].lifetime);
+            frame->camera_frame_token = publication.camera_frame_token;
+            frame->camera_frame_token_valid = publication.camera_frame_token_valid;
+            frame->native_production_sequence = publication.native_production_sequence;
+            frame->source_clock_owner=publication.source_clock_owner;frame->source_clock_sequence=publication.source_clock_sequence;
+            frame->eye_render=publication.eye_render;
+            frame->raw_motion_native_span = publication.raw_motion_native_span;
+            frame->raw_motion_native_span_confirmed = publication.raw_motion_native_span_confirmed;
+            frame->raw_motion_variable_interval = publication.raw_motion_variable_interval;
+            frame->motion_interval_native_view_rows = publication.motion_interval_native_view_rows;
+            frame->compose_native_object_history = publication.compose_native_object_history;
+            frame->osr_native_cabin_motion = publication.osr_native_cabin_motion;
+            frame->osr_depth_alignment = publication.osr_depth_alignment;
+            frame->raw_motion_color_aligned = publication.raw_motion_color_aligned;
+            frame->source_camera_time = publication.source_camera_time;
+            frame->gta_headlock=publication.gta_headlock;
+            frame->camera_pending = publication.camera_pending && !publication.camera_data_valid;
+            frame->depth_x = static_cast<std::uint32_t>(publication.depth_x - depth_dx);
+            frame->depth_y = static_cast<std::uint32_t>(publication.depth_y - depth_dy);
+            frame->source_depth_x = publication.depth_x;
+            frame->depth_width = publication.depth_width;
+            frame->depth_height = publication.depth_height;
+            frame->depth_resource_state = kSnapshotReadState;
+            frame->frame_time_delta_ms = publication.frame_time_delta_ms;
+            frame->camera_near = publication.camera_near;
+            frame->camera_far = publication.camera_far;
+            frame->depth_inverted = publication.depth_inverted;
+            frame->depth_infinite = publication.depth_infinite;
+            frame->camera_position = publication.camera_position;
+            frame->camera_up = publication.camera_up;
+            frame->camera_right = publication.camera_right;
+            frame->camera_forward = publication.camera_forward;
+            frame->camera_fov_vertical = publication.camera_fov_vertical;
+            frame->camera_data_valid = publication.camera_data_valid;
+            frame->camera_view_to_clip = publication.camera_view_to_clip;
+            frame->camera_clip_to_view = publication.camera_clip_to_view;
+            frame->camera_matrices_valid = publication.camera_matrices_valid;
+            frame->raw_camera_motion_included = publication.raw_camera_motion_included;
+            frame->raw_clip_to_previous_clip = publication.raw_clip_to_previous_clip;
+            frame->raw_previous_clip_to_clip = publication.raw_previous_clip_to_clip;
+            frame->producer_command_list = publication.producer_command_list;
+            const bool may_interleave = publication.protect_snapshot_lifetime &&
+                (!frame->native_production_sequence||frame->source_clock_owner) && frame->publication >= 3 && stream.latest &&
+                stream.latest->publication + 1 != frame->publication;
+            const auto interleaved_middle = may_interleave
+                ? protected_publication(state, frame->publication - 1) : nullptr;
+            const auto interleaved_older = may_interleave
+                ? protected_publication(state, frame->publication - 2) : nullptr;
+            const bool interleaved = interleaved_frames(*frame, interleaved_middle, interleaved_older);
+            if (publication.protect_snapshot_lifetime && !frame->camera_pending) {
+                // Calibrate exactly once in immutable production order. Consumer
+                // queries may lag, repeat or skip; none may select newer cameras
+                // to calibrate an older color-carried identity.
+                const auto camera_sample = [](const auto& value) {
+                    return LukeUnitCamera{value->camera_position, value->camera_right,
+                        value->frame_time_delta_ms, value->camera_data_valid && !value->reset};
+                };
+                const auto& older = interleaved ? interleaved_older : stream.previous;
+                const auto& middle = interleaved ? interleaved_middle : stream.latest;
+                const bool consecutive = interleaved || (older && middle &&
+                    older->stream == frame->stream && middle->stream == frame->stream &&
+                    older->epoch == frame->epoch && middle->epoch == frame->epoch &&
+                    older->serial + 1 == middle->serial && middle->serial + 1 == frame->serial &&
+                    older->publication + 1 == middle->publication &&
+                    middle->publication + 1 == frame->publication &&
+                    older->color_origin_token != 0 &&
+                    std::uint64_t(older->color_origin_token) + 1 == middle->color_origin_token &&
+                    std::uint64_t(middle->color_origin_token) + 1 == frame->color_origin_token);
+                const float sample = consecutive
+                    ? luke_camera_separation(camera_sample(older), camera_sample(middle), camera_sample(frame)) : 0;
+                frame->calibrated_game_eye_baseline = stream.retain_reset_origins
+                    ? stream.scene_camera_units.observe(frame->epoch,frame->publication,sample)
+                    : stream.camera_units.observe(frame->epoch,frame->publication,sample);
+            }
+            if (stream.previous && stream.previous->epoch == frame->epoch &&
+                stream.previous->serial + 2 == frame->serial &&
+                stream.previous->publication + 2 == frame->publication) {
+                // Exact N-2 scalar camera survives eviction of that GPU snapshot.
+                frame->previous_same_native_camera=dlss_native_camera_history(*stream.previous);
+            }
+            if (interleaved)
+                frame->previous_same_native_camera = dlss_native_camera_history(*interleaved_older);
+            report_luke_ingress_contract(*frame);
+            if (two_frame_capture_active()) {
+                TwoFrameGuideContract contract{};
+                contract.stage = "ngx_ingress";
+                contract.native_camera_token = frame->camera_frame_token;
+                contract.color_origin_token = frame->color_origin_token;
+                contract.native_production_sequence = frame->native_production_sequence;
+                contract.stream = frame->stream;
+                contract.publication = frame->publication;
+                contract.serial = frame->serial;
+                contract.previous_serial = frame->previous_serial;
+                contract.motion_width = frame->motion_width;
+                contract.motion_height = frame->motion_height;
+                contract.depth_width = frame->depth_width;
+                contract.depth_height = frame->depth_height;
+                contract.output_width = frame->output_width;
+                contract.output_height = frame->output_height;
+                contract.scale_x = frame->scale_x;
+                contract.scale_y = frame->scale_y;
+                contract.jitter_x = frame->jitter_x;
+                contract.jitter_y = frame->jitter_y;
+                contract.frame_time_delta_ms = frame->frame_time_delta_ms;
+                contract.camera_near = frame->camera_near;
+                contract.camera_far = frame->camera_far;
+                contract.reset = frame->reset;
+                contract.jittered = frame->jittered;
+                contract.depth_inverted = frame->depth_inverted;
+                contract.depth_infinite = frame->depth_infinite;
+                contract.camera_position = frame->camera_position;
+                contract.camera_right = frame->camera_right;
+                contract.camera_up = frame->camera_up;
+                contract.camera_forward = frame->camera_forward;
+                contract.camera_fov_vertical = frame->camera_fov_vertical;
+                contract.view_to_clip = frame->camera_view_to_clip;
+                contract.raw_camera_motion_included = frame->raw_camera_motion_included;
+                contract.raw_motion_native_span = frame->raw_motion_native_span;
+                contract.raw_clip_to_previous_clip = frame->raw_clip_to_previous_clip;
+                contract.raw_previous_clip_to_clip = frame->raw_previous_clip_to_clip;
+                contract.clip_to_view = frame->camera_clip_to_view;
+                two_frame_capture_guide_contract(contract);
+            }
+            stream.jitter_x = publication.jitter_x;
+            stream.jitter_y = publication.jitter_y;
+            if (stream.first_publication == 0) {
+                stream.first_publication = frame->publication;
+            }
+            stream.previous2 = std::move(stream.previous);
+            stream.previous = std::move(stream.latest);
+            stream.latest = std::move(frame);
+            if (publication.protect_snapshot_lifetime) {
+                stream.luke_origin_history.push_back(stream.latest);
+                while (stream.luke_origin_history.size() > kLukeOriginHistoryCount)
+                    stream.luke_origin_history.pop_front();
+            } else {
+                stream.luke_origin_history.clear();
+            }
+            if (state.statistics.used == 0) {
+                state.statistics.status = DlssMotionVectorStatus::output_not_direct;
+            }
+            return stream.latest;
         }
-        stream.jitter_x = publication.jitter_x;
-        stream.jitter_y = publication.jitter_y;
-        if (stream.first_publication == 0) {
-            stream.first_publication = frame->publication;
-        }
-        stream.previous2 = std::move(stream.previous);
-        stream.previous = std::move(stream.latest);
-        stream.latest = std::move(frame);
-        if (publication.protect_snapshot_lifetime) {
-            stream.luke_origin_history.push_back(stream.latest);
-            while (stream.luke_origin_history.size() > kLukeOriginHistoryCount)
-                stream.luke_origin_history.pop_front();
-        } else {
-            stream.luke_origin_history.clear();
-        }
-        if (state.statistics.used == 0) {
-            state.statistics.status = DlssMotionVectorStatus::output_not_direct;
-        }
-        return stream.latest;
     } catch (...) {
         report_dlss_motion_vector_status(DlssMotionVectorStatus::invalid_input);
         return {};
@@ -1241,8 +1551,8 @@ bool attach_dlss_motion_vector_camera(std::uint64_t stream_id, std::uint64_t pub
     } catch (...) { return false; }
 }
 
-void begin_dlss_motion_vector_submission(std::uint32_t count,ID3D12CommandList* const* lists) noexcept {
-    if(!count || !lists || !g_cancelable_snapshots.load(std::memory_order_acquire))return;
+bool begin_dlss_motion_vector_submission(std::uint32_t count,ID3D12CommandList* const* lists) noexcept {
+    if(!count || !lists || !g_cancelable_snapshots.load(std::memory_order_acquire))return false;
     try {
         auto& state=registry();std::scoped_lock lock(state.mutex);
         bool marked=false;
@@ -1267,21 +1577,26 @@ void begin_dlss_motion_vector_submission(std::uint32_t count,ID3D12CommandList* 
                         if(!slot.writer_unknown) {
                             slot.writer_unknown=true;g_cancelable_snapshots.fetch_sub(1,std::memory_order_release);
                         }
-                        slot.submission_started=false;
+                        if(slot.submission_started) {
+                            slot.submission_started=false;
+                            g_pending_submission_receipts.fetch_sub(1,std::memory_order_release);
+                        }
                     }
                 });
-                return;
+                return false;
             }
             visit([&](SnapshotSlot& slot) {
                 if(slot.resource && !slot.writer_unknown && slot.producer_command_list && slot.producer_identity==canonical.Get()) {
                     slot.writer_unknown=true;slot.submission_started=true;
                     g_cancelable_snapshots.fetch_sub(1,std::memory_order_release);
+                    g_pending_submission_receipts.fetch_add(1,std::memory_order_release);
                     marked=true;
                 }
             });
         }
         if(marked)g_submission_ever_started.store(true,std::memory_order_release);
-    }catch(...){}
+        return marked;
+    }catch(...){return false;}
 }
 
 void abandon_dlss_motion_vector_submission(std::uint32_t count,ID3D12CommandList* const* lists) noexcept {
@@ -1302,7 +1617,10 @@ void abandon_dlss_motion_vector_submission(std::uint32_t count,ID3D12CommandList
             const auto canonical=identity(lists[index]);
             visit([&](SnapshotSlot& slot) {
                 if(slot.writer_unknown && slot.submission_started && slot.producer_command_list &&
-                    (!canonical || slot.producer_identity==canonical.Get()))slot.submission_started=false;
+                    (!canonical || slot.producer_identity==canonical.Get())) {
+                    slot.submission_started=false;
+                    g_pending_submission_receipts.fetch_sub(1,std::memory_order_release);
+                }
             });
             if(!canonical)return; // unidentified failure conservatively seals every started attempt
         }
@@ -1353,6 +1671,12 @@ void report_dlss_motion_vector_submission(
     std::uint32_t command_list_count,
     ID3D12CommandList* const* command_lists,bool began_before_execute) noexcept {
     if(!command_list_count || !command_lists)return;
+    // Fast path for native ExecuteCommandLists hooks when no pending snapshot
+    // receipts or stream retirements exist: avoid touching registry().mutex on
+    // unrelated queues (e.g. compositor/OpenXR presenter threads).
+    if(began_before_execute &&
+        !g_pending_submission_receipts.load(std::memory_order_acquire) &&
+        !g_retirement_pending.load(std::memory_order_acquire))return;
     // Legacy/manual reporters have already executed their lists. Mark them
     // without allocation before any receipt bookkeeping can throw. Native
     // reporters consume ONLY the exact pre-call markers, never copies recorded
@@ -1381,6 +1705,7 @@ void report_dlss_motion_vector_submission(
                 // Any error after this point leaves a completed-attempt
                 // quarantine. A later Reset or unrelated receipt cannot clear it.
                 slot->submission_started=false;
+                g_pending_submission_receipts.fetch_sub(1,std::memory_order_release);
             }
             const auto was_submitted = [&](const auto& frame) {
                 if(!frame || !frame->producer_command_list || !list_submitted(identity(frame->producer_command_list.Get()).Get()))return false;

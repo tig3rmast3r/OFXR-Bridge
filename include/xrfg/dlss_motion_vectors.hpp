@@ -462,7 +462,8 @@ void invalidate_dlss_motion_vector_stream_history(std::uint64_t stream) noexcept
 // or guide admission is granted here; it only prevents a reentrant successful
 // Reset inside a proxy Execute from canceling potentially submitted copies.
 // Uses an atomic-only fast path when there are no cancelable recordings.
-void begin_dlss_motion_vector_submission(std::uint32_t,ID3D12CommandList* const*) noexcept;
+// Returns true if at least one pending snapshot slot was marked for receipt.
+bool begin_dlss_motion_vector_submission(std::uint32_t,ID3D12CommandList* const*) noexcept;
 // Original Execute threw before its post-call receipt. Keep resources in an
 // unknown-writer quarantine; a later reuse of the same COM list is not proof
 // that the abandoned attempt completed.
