@@ -191,3 +191,228 @@ void fsr_release_identity_test(bool foveated=false, bool hybrid=false) {
     {std::scoped_lock lock(g_state_mutex);for(auto& chain:chains)g_swapchains.erase(chain->handle);}
     std::cout<<"FSR actual layer: wrong-eye baseline reproduced; right-first releases corrected; learned both-before-release; native switches; reset/layout rejection; exact GPU fences PASS\n";
 }
+
+// MSFS 2024 VR exit -> re-entry regression test:
+// 1. reset_swapchain_bookkeeping clears fsr_eye_identity / release_publication
+//    and session->eye_release_publication.
+// 2. layer_destroy_session_impl (last session) disables DLSS tracking and
+//    retires stale streams + eye_orders so Flight 2 starts clean.
+// 3. On Flight 2 Frame 1 with a tied release on symmetric FOV (Bigscreen Beyond),
+//    refresh_release_bound_projection_guides does NOT permanently latch an
+//    unverified tie into fsr_eye_identity, attaches alternate for pixel-voting,
+//    and locks the true Left/Right streams once verified.
+// 4. On Flight 2 Frame 1 with asymmetric OpenXR FOV and reversed first_publication
+//    + tied releases, refresh_release_bound_projection_guides immediately picks
+//    and latches the true Left/Right streams.
+void msfs_vr_reentry_eye_order_test() {
+    using Microsoft::WRL::ComPtr;
+    const auto original_settings = xrfg::embedded::snapshot().desired;
+    auto make_session = [&](XrSession handle) {
+        auto s = session();
+        s->handle = handle;
+        s->presenter_active = false;
+        s->graphics_binding = SessionGraphicsBinding::d3d12;
+        s->frame_generation_mode = xrfg::D3D12FrameGenerationMode::ofxr;
+        s->hybrid_requested = true;
+        s->dlss_motion_vectors = true;
+        s->menu_enabled = true;
+        s->dispatch->release_swapchain_image = [](XrSwapchain, const XrSwapchainImageReleaseInfo*) -> XrResult { return XR_SUCCESS; };
+        s->dispatch->destroy_session = [](XrSession) -> XrResult { return XR_SUCCESS; };
+        ComPtr<IDXGIFactory4> factory; ComPtr<IDXGIAdapter> adapter;
+        check(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))), "MSFS re-entry WARP adapter");
+        check(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+            IID_PPV_ARGS(&s->d3d12_device))), "MSFS re-entry WARP device");
+        D3D12_COMMAND_QUEUE_DESC queue{};
+        check(SUCCEEDED(s->d3d12_device->CreateCommandQueue(&queue,
+            IID_PPV_ARGS(&s->d3d12_queue))), "MSFS re-entry queue");
+        {
+            std::scoped_lock lock(g_state_mutex);
+            g_sessions[handle] = s;
+        }
+        return s;
+    };
+    auto make_texture = [](ID3D12Device* dev) {
+        D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = d.Height = 32; d.DepthOrArraySize = d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+        D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        ComPtr<ID3D12Resource> r;
+        check(SUCCEEDED(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+            &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r))), "MSFS re-entry texture");
+        return r;
+    };
+    auto make_projection = [](float l, float r, float u, float d) {
+        std::array<float, 16> m{};
+        m[0] = 2.0F / (r - l); m[5] = 2.0F / (u - d);
+        m[8] = -(r + l) / (r - l); m[9] = -(u + d) / (u - d);
+        m[11] = 1.0F; m[14] = 0.1F;
+        return m;
+    };
+    struct Cleanup {
+        xrfg::embedded::Settings previous;
+        ~Cleanup() {
+            xrfg::configure_dlss_motion_vector_tracking(false);
+            xrfg::retire_disabled_dlss_motion_vector_resources();
+            static_cast<void>(xrfg_fixture::request_control(previous));
+            std::scoped_lock lock(g_state_mutex);
+            g_swapchains.clear();
+            g_sessions.clear();
+        }
+    } cleanup{original_settings};
+
+    // Flight 1: create session, establish eye_orders & fsr_eye_identity, then
+    // verify reset_swapchain_bookkeeping and layer_destroy_session_impl clear all.
+    auto s1 = make_session(reinterpret_cast<XrSession>(0x5801));
+    std::array<std::shared_ptr<SwapchainState>, 2> chains1;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        info.width = info.height = 32; info.arraySize = info.faceCount = info.mipCount = info.sampleCount = 1;
+        info.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto chain = std::make_shared<SwapchainState>(s1, info);
+        chain->handle = reinterpret_cast<XrSwapchain>(std::uintptr_t(0x5810 + eye));
+        chain->enumerated_d3d12_images.push_back(make_texture(s1->d3d12_device.Get()));
+        chain->enumerated_image_count = 1;
+        chain->d3d12_history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        ID3D12Resource* img = chain->enumerated_d3d12_images[0].Get();
+        check(SUCCEEDED(chain->d3d12_history->initialize(s1->d3d12_device.Get(), s1->d3d12_queue.Get(),
+            std::span<ID3D12Resource* const>(&img, 1), D3D12_RESOURCE_STATE_COMMON)), "Flight 1 history");
+        chain->fsr_eye_identity = {true, 7001 + eye, 1};
+        chain->release_publication = 42 + eye;
+        chains1[eye] = chain;
+        std::scoped_lock lock(g_state_mutex);
+        g_swapchains[chain->handle] = chain;
+    }
+    s1->eye_release_publication[0].store(42);
+    s1->eye_release_publication[1].store(43);
+    xrfg::configure_dlss_motion_vector_tracking(true);
+    for (int m = 0; m < 200 && xrfg::dlss_eye_order_left(7001, 7002) == 0; ++m)
+        xrfg::report_dlss_eye_order(0, 7001, 7002, 3000, 100, 3200);
+    check(xrfg::dlss_eye_order_left(7001, 7002) == 7001, "Flight 1 eye_orders setup");
+
+    // xrEndSession / xrBeginSession bookkeeping reset must clear swapchain eye identity.
+    reset_swapchain_bookkeeping(s1);
+    check(chains1[0]->fsr_eye_identity.stream == 0 && chains1[1]->fsr_eye_identity.stream == 0 &&
+          chains1[0]->release_publication == 0 && chains1[1]->release_publication == 0 &&
+          s1->eye_release_publication[0].load() == 0 && s1->eye_release_publication[1].load() == 0,
+        "reset_swapchain_bookkeeping did not clear fsr_eye_identity or release watermarks");
+
+    // Destroying the last session must disable tracking and clear eye_orders.
+    check(XR_SUCCEEDED(layer_destroy_session_impl(s1->handle)), "Flight 1 destroy_session");
+    check(xrfg::dlss_eye_order_left(7001, 7002) == 0,
+        "layer_destroy_session_impl did not clear stale Flight 1 eye_orders");
+    check(xrfg::dlss_motion_vector_statistics().status == xrfg::DlssMotionVectorStatus::disabled,
+        "layer_destroy_session_impl did not disable DLSS tracking when last session ended");
+
+    // Flight 2: re-enter VR with a new session, symmetric FOV, reversed first_publication,
+    // and Frame-1 tied release. Must NOT latch swapped fsr_eye_identity on the tie!
+    auto s2 = make_session(reinterpret_cast<XrSession>(0x5802));
+    auto sr_color = make_texture(s2->d3d12_device.Get());
+    auto motion = make_texture(s2->d3d12_device.Get());
+    auto depth = make_texture(s2->d3d12_device.Get());
+    std::array<std::shared_ptr<SwapchainState>, 2> chains2;
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        info.width = info.height = 32; info.arraySize = info.faceCount = info.mipCount = info.sampleCount = 1;
+        info.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto chain = std::make_shared<SwapchainState>(s2, info);
+        chain->handle = reinterpret_cast<XrSwapchain>(std::uintptr_t(0x5820 + eye));
+        chain->enumerated_d3d12_images.push_back(make_texture(s2->d3d12_device.Get()));
+        chain->enumerated_image_count = 1;
+        chain->d3d12_history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+        ID3D12Resource* img = chain->enumerated_d3d12_images[0].Get();
+        check(SUCCEEDED(chain->d3d12_history->initialize(s2->d3d12_device.Get(), s2->d3d12_queue.Get(),
+            std::span<ID3D12Resource* const>(&img, 1), D3D12_RESOURCE_STATE_COMMON)), "Flight 2 history");
+        chains2[eye] = chain;
+        std::scoped_lock lock(g_state_mutex);
+        g_swapchains[chain->handle] = chain;
+    }
+    ProjectionSnapshot proj; proj.layers.resize(1); proj.layers[0].views.resize(2);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        auto& v = proj.layers[0].views[eye];
+        v.pose.orientation.w = 1.0F;
+        v.subImage.swapchain = chains2[eye]->handle;
+        v.subImage.imageRect.extent = {32, 32};
+        v.fov = {-0.785398163F, 0.785398163F, 0.785398163F, -0.785398163F}; // symmetric (Bigscreen Beyond)
+    }
+    auto mappings = build_projection_resource_mappings(proj);
+    check(mappings.ready(), "Flight 2 mappings");
+    note_projection_eyes(proj, mappings);
+    xrfg::configure_dlss_motion_vector_tracking(true);
+
+    ComPtr<ID3D12CommandAllocator> allocator; ComPtr<ID3D12GraphicsCommandList> list; ComPtr<ID3D12Fence> fence;
+    check(SUCCEEDED(s2->d3d12_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+        SUCCEEDED(s2->d3d12_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) &&
+        SUCCEEDED(list->Close()) &&
+        SUCCEEDED(s2->d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "Flight 2 cmd context");
+    std::uint64_t fence_val = 0;
+    auto publish_eye = [&](std::uint64_t stream, float l, float r, float x) {
+        check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "Flight 2 list reset");
+        xrfg::DlssMotionVectorPublication p{};
+        p.stream = stream; p.output = sr_color.Get(); p.motion_vectors = motion.Get(); p.depth = depth.Get();
+        p.output_width = p.output_height = p.motion_width = p.motion_height = p.depth_width = p.depth_height = 32;
+        p.producer_queue = s2->d3d12_queue.Get(); p.producer_command_list = list.Get();
+        p.resource_state = p.depth_resource_state = D3D12_RESOURCE_STATE_COMMON;
+        p.camera_view_to_clip = make_projection(l, r, 1.0F, -1.0F);
+        p.camera_position = {x, 0.0F, 0.0F};
+        p.camera_right = {1.0F, 0.0F, 0.0F}; p.camera_up = {0.0F, 1.0F, 0.0F}; p.camera_forward = {0.0F, 0.0F, 1.0F};
+        p.camera_data_valid = p.camera_matrices_valid = true;
+        check(xrfg::publish_dlss_motion_vectors(p) != nullptr, "Flight 2 publish");
+        check(SUCCEEDED(list->Close()), "Flight 2 list close");
+        ID3D12CommandList* lists[] = {list.Get()};
+        s2->d3d12_queue->ExecuteCommandLists(1, lists);
+        xrfg::report_dlss_motion_vector_submission(s2->d3d12_queue.Get(), 1, lists);
+        check(SUCCEEDED(s2->d3d12_queue->Signal(fence.Get(), ++fence_val)) &&
+              SUCCEEDED(wait_composition_fence(fence.Get(), fence_val)), "Flight 2 fence");
+    };
+    auto release_eye = [&](unsigned eye) {
+        auto& chain = chains2[eye];
+        chain->acquired_indices.push_back(0); chain->waited_count = 1;
+        XrSwapchainImageReleaseInfo info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle, &info)), "Flight 2 release");
+    };
+
+    // Reversed first_publication (RIGHT=7102 before LEFT=7101) + tied releases:
+    publish_eye(7102, -1.0F, 1.0F, 0.03F);
+    publish_eye(7101, -1.0F, 1.0F, -0.03F);
+    release_eye(0);
+    release_eye(1);
+    refresh_release_bound_projection_guides(*s2, proj, mappings);
+    check(chains2[0]->fsr_eye_identity.stream == 0 && chains2[1]->fsr_eye_identity.stream == 0,
+        "unverified tied release latched wrong fsr_eye_identity on Flight 2");
+    check(chains2[0]->last_released_motion_vectors && chains2[0]->last_released_motion_vectors->alternate &&
+          chains2[1]->last_released_motion_vectors && chains2[1]->last_released_motion_vectors->alternate,
+        "symmetric Flight 2 tie did not attach alternate for pixel-voting");
+
+    // Once pixel-voting decides 7101 is left, Flight 2 flips and latches cleanly!
+    for (int m = 0; m < 200 && xrfg::dlss_eye_order_left(7101, 7102) == 0; ++m)
+        xrfg::report_dlss_eye_order(0, 7102, 7101, 100, 3000, 3200);
+    publish_eye(7102, -1.0F, 1.0F, 0.03F);
+    publish_eye(7101, -1.0F, 1.0F, -0.03F);
+    release_eye(0);
+    release_eye(1);
+    refresh_release_bound_projection_guides(*s2, proj, mappings);
+    check(chains2[0]->last_released_motion_vectors && chains2[0]->last_released_motion_vectors->eyes[0]->stream == 7101 &&
+          chains2[1]->last_released_motion_vectors && chains2[1]->last_released_motion_vectors->eyes[0]->stream == 7102 &&
+          chains2[0]->fsr_eye_identity.stream == 7101 && chains2[1]->fsr_eye_identity.stream == 7102,
+        "decided pixel-voting did not correct and latch Flight 2 eyes");
+
+    // Now test asymmetric OpenXR FOV on Frame 1 with reversed first_publication + tied releases:
+    xrfg::retire_dlss_motion_vector_stream(7101);
+    xrfg::retire_dlss_motion_vector_stream(7102);
+    reset_swapchain_bookkeeping(s2);
+    proj.layers[0].views[0].fov = {std::atan(-1.2F), std::atan(0.8F), std::atan(1.0F), std::atan(-1.0F)};
+    proj.layers[0].views[1].fov = {std::atan(-0.8F), std::atan(1.2F), std::atan(1.0F), std::atan(-1.0F)};
+    publish_eye(7202, -0.8F, 1.2F, 0.03F);
+    publish_eye(7201, -1.2F, 0.8F, -0.03F);
+    release_eye(0);
+    release_eye(1);
+    refresh_release_bound_projection_guides(*s2, proj, mappings);
+    check(chains2[0]->last_released_motion_vectors && chains2[0]->last_released_motion_vectors->eyes[0]->stream == 7201 &&
+          chains2[1]->last_released_motion_vectors && chains2[1]->last_released_motion_vectors->eyes[0]->stream == 7202 &&
+          chains2[0]->fsr_eye_identity.stream == 7201 && chains2[1]->fsr_eye_identity.stream == 7202,
+        "asymmetric OpenXR FOV did not immediately resolve and latch Flight 2 eyes on tied release");
+
+    check(XR_SUCCEEDED(layer_destroy_session_impl(s2->handle)), "Flight 2 destroy_session");
+    std::cout << "MSFS VR re-entry eye order: session teardown reset, swapchain reset, symmetric tie voting, asymmetric FOV immediate latch PASS\n";
+}

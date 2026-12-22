@@ -4425,11 +4425,75 @@ void test_view_placed_dlss_guides(D3D12WarpFixture& fixture) {
     const auto sided = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), symmetric_eyes, {both, both});
     require(sided[0] && sided[1] && sided[0]->eyes[0]->stream == 908 && sided[1]->eyes[0]->stream == 907,
         "the camera positions did not decide two equally fitting peripheries");
+    // Large world coordinates (~1e6 m) and canted wide-FOV right axes must
+    // still separate a 6.4 cm IPD cleanly via delta dot mean_right without
+    // float cancellation or rejecting canted displays.
     xrfg::retire_dlss_motion_vector_stream(907);
     xrfg::retire_dlss_motion_vector_stream(908);
+    const auto publish_canted = [&](std::uint64_t stream, const View& v, bool periphery,
+                                    std::array<float, 3> pos, std::array<float, 3> right_axis) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream;
+            p.output = periphery ? periphery_output.Get() : inset_output.Get();
+            p.motion_vectors = periphery ? periphery_motion.Get() : inset_motion.Get();
+            p.output_width = p.output_height = periphery ? 96 : 64;
+            p.motion_width = p.motion_height = periphery ? 48 : 32;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            p.camera_view_to_clip = projection(v.left, v.right, v.up, v.down);
+            p.camera_position = pos;
+            p.camera_right = right_axis;
+            p.camera_up = {0.0F, 1.0F, 0.0F};
+            p.camera_forward = {0.0F, 0.0F, 1.0F};
+            p.camera_data_valid = p.camera_matrices_valid = true;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "canted foveated publication failed");
+        });
+        return xrfg::dlss_motion_vector_publications();
+    };
+    publish_canted(909, periphery_a, true, {1000000.0625F, 5000.0F, 2000000.0F}, {0.866F, 0.0F, -0.5F});
+    const auto canted_both = publish_canted(910, periphery_a, true, {1000000.0F, 5000.0F, 2000000.0F}, {0.866F, 0.0F, 0.5F});
+    const auto canted = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), symmetric_eyes, {canted_both, canted_both});
+    require(canted[0] && canted[1] && canted[0]->eyes[0]->stream == 910 && canted[1]->eyes[0]->stream == 909,
+        "large-world canted symmetric peripheries were not separated cleanly");
+    xrfg::retire_dlss_motion_vector_stream(909);
+    xrfg::retire_dlss_motion_vector_stream(910);
+    // MSFS 2024 foveated frame overlap: Frame N+1's Left eye starts publishing
+    // before Frame N's xrEndFrame resolves guides. Even when camera positions
+    // are inverted (would swap under !by_release), group[index] must classify
+    // Left by its Frame-N previous publication and keep by_release active
+    // without pulling Frame N-1's Right periphery into eye 0.
+    View bad_left = periphery_a; bad_left.x = 0.05F;   // deliberately inverted X
+    View bad_right = periphery_a; bad_right.x = -0.05F;
+    View sym_inset_l{-0.35F, 0.35F, 0.35F, -0.35F, 0.05F};
+    View sym_inset_r{-0.35F, 0.35F, 0.35F, -0.35F, -0.05F};
+    // Frame N-1
+    publish(911, bad_left, true);
+    publish(913, sym_inset_l, false);
+    publish(912, bad_right, true);
+    publish(914, sym_inset_r, false);
+    // Frame N: Left (911, 913) before rel0; Right (912, 914) between rel0 and rel1
+    publish(911, bad_left, true);
+    const auto rel0 = publish(913, sym_inset_l, false);
+    publish(912, bad_right, true);
+    const auto rel1 = publish(914, sym_inset_r, false);
+    // Frame N+1 Left already published before Frame N's xrEndFrame
+    publish(911, bad_left, true);
+    publish(913, sym_inset_l, false);
+    const auto overlapped = xrfg::resolve_view_placed_dlss_guides(fixture.queue(), symmetric_eyes, {rel0, rel1});
+    require(overlapped[0] && overlapped[1] &&
+            overlapped[0]->eyes[0]->stream == 911 && overlapped[0]->eyes[0]->serial == 2 &&
+            overlapped[1]->eyes[0]->stream == 912 && overlapped[1]->eyes[0]->serial == 2 &&
+            overlapped[0]->eyes[0]->foveated_inset && overlapped[0]->eyes[0]->foveated_inset->stream == 913 &&
+            overlapped[0]->eyes[0]->foveated_inset->serial == 2 &&
+            overlapped[1]->eyes[0]->foveated_inset && overlapped[1]->eyes[0]->foveated_inset->stream == 914 &&
+            overlapped[1]->eyes[0]->foveated_inset->serial == 2,
+        "overlapping Frame N+1 dropped out of by_release or mixed up foveated left/right guides");
+    for (const auto stream : {911ULL, 912ULL, 913ULL, 914ULL})
+        xrfg::retire_dlss_motion_vector_stream(stream);
     xrfg::configure_dlss_motion_vector_tracking(false);
     xrfg::retire_disabled_dlss_motion_vector_resources();
-    std::cout << "Foveated guides placed by their cameras: field from projection, periphery per eye, release bound, insets refused, camera side PASS\n";
+    std::cout << "Foveated guides placed by their cameras: field from projection, periphery per eye, release bound, insets refused, camera side, canted/overlap PASS\n";
 }
 
 // Cheeky Foveated DLSS without Streamline: no camera on any stream. Each
@@ -4682,9 +4746,90 @@ void test_hybrid_eye_identity_from_order(D3D12WarpFixture& fixture) {
     for (int measurement = 0; measurement < 100; ++measurement)
         xrfg::report_dlss_eye_order(0, 802, 801, 0, 5000, 5000);
     require(xrfg::dlss_eye_order_left(801, 802) == 802, "a decided eye order was reopened");
+    // Toggling tracking off/on must clear decided eye_orders even before
+    // deferred retirement runs.
+    xrfg::configure_dlss_motion_vector_tracking(false);
+    xrfg::configure_dlss_motion_vector_tracking(true);
+    require(xrfg::dlss_eye_order_left(801, 802) == 0,
+        "re-enabling DLSS tracking did not clear stale eye_orders");
+    for (int measurement = 0; measurement < 200 && xrfg::dlss_eye_order_left(801, 802) == 0; ++measurement) {
+        xrfg::report_dlss_eye_order(0, 801, 802, 100, 3000, 3200);
+        xrfg::report_dlss_eye_order(1, 802, 801, 100, 3000, 3200);
+    }
+    require(xrfg::dlss_eye_order_left(801, 802) == 802, "re-deciding eye order failed");
     xrfg::retire_dlss_motion_vector_stream(801);
     require(xrfg::dlss_eye_order_left(801, 802) == 0, "a retired stream's pair kept its eye order");
     xrfg::retire_dlss_motion_vector_stream(802);
+
+    // Streamline camera eye-matching (MSFS 2024 non-foveated per-eye swapchains):
+    // 1. Asymmetric OpenXR FOV matches Left/Right deterministically on Frame 1
+    //    even with reversed first_publication, tied releases, and a stale swapped
+    //    fsr_eye_identity.
+    // 2. Symmetric OpenXR FOV (e.g. Bigscreen Beyond) enters `untold` pixel
+    //    voting rather than locking a reversed first_publication forever.
+    const auto make_projection = [](float l, float r, float u, float d) {
+        std::array<float, 16> m{};
+        m[0] = 2.0F / (r - l); m[5] = 2.0F / (u - d);
+        m[8] = -(r + l) / (r - l); m[9] = -(u + d) / (u - d);
+        m[11] = 1.0F; m[14] = 0.1F;
+        return m;
+    };
+    const auto publish_cam = [&](std::uint64_t stream, float l, float r, float u, float d, float cam_x) {
+        fixture.execute_and_wait([&](ID3D12GraphicsCommandList* list) {
+            xrfg::DlssMotionVectorPublication p{};
+            p.stream = stream; p.output = color.Get(); p.motion_vectors = motion.Get();
+            p.output_width = 64; p.output_height = 32;
+            p.motion_width = 64; p.motion_height = 32;
+            p.producer_queue = fixture.queue(); p.producer_command_list = list;
+            p.resource_state = D3D12_RESOURCE_STATE_COMMON;
+            p.camera_view_to_clip = make_projection(l, r, u, d);
+            p.camera_position = {cam_x, 0.0F, 0.0F};
+            p.camera_right = {1.0F, 0.0F, 0.0F};
+            p.camera_up = {0.0F, 1.0F, 0.0F};
+            p.camera_forward = {0.0F, 0.0F, 1.0F};
+            p.camera_data_valid = p.camera_matrices_valid = true;
+            require(xrfg::publish_dlss_motion_vectors(p) != nullptr, "streamline eye publication failed");
+        }, true);
+        return xrfg::dlss_motion_vector_publications();
+    };
+    // Publish RIGHT (812) before LEFT (811) so first_publication is reversed.
+    publish_cam(812, -0.8F, 1.2F, 1.0F, -1.0F, 0.03F);
+    const auto asym_rel = publish_cam(811, -1.2F, 0.8F, 1.0F, -1.0F, -0.03F);
+    xrfg::DlssReleasedEyeIdentity asym_id{true, 812, 1}; // deliberately wrong stale pin
+    asym_id.learn_from_order = true;
+    asym_id.has_eye_fovs = true;
+    asym_id.eye_fov_tangents = {{{-1.2F, 0.8F, 1.0F, -1.0F}, {-0.8F, 1.2F, 1.0F, -1.0F}}};
+    const auto asym_l = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0, asym_rel, asym_rel, asym_id);
+    const auto asym_r = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 1, asym_rel, asym_rel, asym_id);
+    require(asym_l && asym_r && stream_of(asym_l) == 811 && stream_of(asym_r) == 812 &&
+            asym_l->eye_identity_exact && asym_r->eye_identity_exact && !asym_l->alternate && !asym_r->alternate,
+        "asymmetric OpenXR FOV did not override reversed first_publication or stale pin");
+    xrfg::retire_dlss_motion_vector_stream(811);
+    xrfg::retire_dlss_motion_vector_stream(812);
+
+    // Symmetric FOV (Bigscreen Beyond): reversed first_publication enters untold
+    // pixel-voting and corrects once votes decide.
+    publish_cam(822, -1.0F, 1.0F, 1.0F, -1.0F, 0.03F);
+    const auto sym_rel = publish_cam(821, -1.0F, 1.0F, 1.0F, -1.0F, -0.03F);
+    xrfg::DlssReleasedEyeIdentity sym_id{true, 0, 0};
+    sym_id.learn_from_order = true;
+    sym_id.has_eye_fovs = true;
+    sym_id.eye_fov_tangents = {{{-1.0F, 1.0F, 1.0F, -1.0F}, {-1.0F, 1.0F, 1.0F, -1.0F}}};
+    const auto sym_l0 = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0, sym_rel, sym_rel, sym_id);
+    const auto sym_r0 = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 1, sym_rel, sym_rel, sym_id);
+    require(sym_l0 && sym_r0 && sym_l0->alternate && sym_r0->alternate && !sym_l0->eye_identity_exact,
+        "symmetric-FOV Streamline pair did not enter pixel-voting eye-order verification");
+    for (int m = 0; m < 200 && xrfg::dlss_eye_order_left(821, 822) == 0; ++m) {
+        xrfg::report_dlss_eye_order(0, 822, 821, 100, 3000, 3200);
+        xrfg::report_dlss_eye_order(1, 821, 822, 100, 3000, 3200);
+    }
+    require(xrfg::dlss_eye_order_left(821, 822) == 821, "pixel voting did not identify symmetric Streamline left stream");
+    const auto sym_l1 = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 0, sym_rel, sym_rel, sym_id);
+    const auto sym_r1 = xrfg::resolve_dlss_motion_vectors(xr_color.Get(), fixture.queue(), 1, sym_rel, sym_rel, sym_id);
+    require(stream_of(sym_l1) == 821 && stream_of(sym_r1) == 822 && !sym_l1->alternate && !sym_r1->alternate,
+        "decided pixel-voting order did not flip symmetric Streamline eyes");
+    xrfg::retire_dlss_motion_vector_stream(821);
+    xrfg::retire_dlss_motion_vector_stream(822);
 }
 
 void test_release_bound_dlss_guides(D3D12WarpFixture& fixture) {

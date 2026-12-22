@@ -501,6 +501,11 @@ struct DlssReleasedEyeIdentity {
     // it is decided. A stream is learned only from a join, and with both eyes
     // evaluated before either release (Star Citizen) strict alone never joins.
     bool learn_from_order{};
+    // Optional OpenXR per-eye FOV tangents ({tan_left, tan_right, tan_up, tan_down})
+    // supplied by xrEndFrame so asymmetric-FOV Streamline cameras separate eyes
+    // deterministically on Frame 1 without falling back to discovery order.
+    bool has_eye_fovs{};
+    std::array<std::array<float, 4>, kDlssMotionVectorEyeCount> eye_fov_tangents{};
 };
 // 0.2 V546: two DLSS streams, one per eye, that nothing tells apart - each eye
 // in a swapchain of its own, both inputs at the same offset, no camera (Star

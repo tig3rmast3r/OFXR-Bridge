@@ -8652,12 +8652,18 @@ XrResult layer_destroy_session_impl(XrSession session) {
         }
         g_sessions.erase(session);
         remaining_sessions = g_sessions.size();
+        if (!remaining_sessions) {
+            // Reset global DLSS guide tracking under g_state_mutex so a
+            // concurrent xrCreateSession cannot have its re-enable overwritten.
+            xrfg::configure_dlss_motion_vector_tracking(false);
+        }
         std::erase_if(g_observed_spaces, [&](const auto& entry) {
             const auto owner = entry.second.session.lock();
             return !owner || owner->handle == session;
         });
     }
     if (XR_SUCCEEDED(result) && !remaining_sessions) {
+        xrfg::retire_disabled_dlss_motion_vector_resources();
         auto report = xrfg::autonomous::snapshot().runtime;
         report.sessions = 0;
         report.aer_input_warning=false;
@@ -8735,6 +8741,10 @@ void reset_frame_bookkeeping(const std::shared_ptr<SessionState>& state) {
 
 void reset_swapchain_bookkeeping(const std::shared_ptr<SessionState>& session) noexcept {
     try {
+        if (session) {
+            for (auto& release : session->eye_release_publication)
+                release.store(0, std::memory_order_relaxed);
+        }
         for (const auto& state : find_swapchains(session)) {
             std::scoped_lock call_lock(state->call_mutex);
             std::scoped_lock gpu_lock(session->gpu_mutex);
@@ -8747,6 +8757,8 @@ void reset_swapchain_bookkeeping(const std::shared_ptr<SessionState>& session) n
                 // only history and generation state, not image ownership.
                 state->last_released_capture.reset();
                 state->last_released_motion_vectors.reset();
+                state->fsr_eye_identity = {};
+                state->release_publication = 0;
                 history = state->d3d12_history;
                 generation = state->frame_generation;
             }
@@ -8785,6 +8797,7 @@ XrResult layer_begin_session_impl(
     if (XR_SUCCEEDED(result)) {
         reset_frame_bookkeeping(state);
         reset_swapchain_bookkeeping(state);
+        configure_session_guide_capture(*state);
         if(state->private_runtime)return state->private_runtime->start();
     }
     return result;
@@ -8804,6 +8817,18 @@ XrResult layer_end_session_impl(XrSession session) {
     if (XR_SUCCEEDED(result)) {
         reset_frame_bookkeeping(state);
         reset_swapchain_bookkeeping(state);
+        bool pause_guides = false;
+        if (!session_has_independent_guide_consumer(*state)) {
+            std::scoped_lock lock(g_state_mutex);
+            pause_guides = g_sessions.size() <= 1;
+            if (pause_guides) {
+                xrfg::configure_dlss_motion_vector_tracking(false);
+            }
+        }
+        if (pause_guides) {
+            xrfg::configure_ngx_guide_capture(state->d3d12_queue.Get(), false);
+            xrfg::retire_disabled_dlss_motion_vector_resources();
+        }
     }
     return result;
 }
@@ -14459,10 +14484,21 @@ void refresh_release_bound_projection_guides(
             std::scoped_lock lock(chains[eye]->mutex);
             // No watermark means no valid release association, not a request
             // to reuse the legacy newest/odd-even matching on an R15 route.
+            auto identity = released_eye_identity(session, *chains[eye]);
+            if (fovs[0] && fovs[1]) {
+                identity.has_eye_fovs = true;
+                for (std::size_t view_eye = 0; view_eye < 2; ++view_eye) {
+                    identity.eye_fov_tangents[view_eye] = {
+                        std::tan(fovs[view_eye]->angleLeft),
+                        std::tan(fovs[view_eye]->angleRight),
+                        std::tan(fovs[view_eye]->angleUp),
+                        std::tan(fovs[view_eye]->angleDown)};
+                }
+            }
             return releases[eye] ? xrfg::resolve_dlss_motion_vectors(
                 chains[eye]->enumerated_d3d12_images[*chains[eye]->last_released_index].Get(),
                 session.d3d12_queue.Get(), static_cast<int>(eye), releases[eye], releases[1 - eye],
-                released_eye_identity(session, *chains[eye]), tentative) : nullptr;
+                identity, tentative) : nullptr;
         };
         if (chains[0] && chains[1] && chains[0] != chains[1] &&
             strict_release_eye_identity(session)) {
@@ -14572,12 +14608,20 @@ void refresh_release_bound_projection_guides(
                     // guides permanently.
                     chains[eye]->fsr_eye_identity = {};
                 } else if (distinct_eye_streams && guides && guides->eyes[0]) {
-                    const auto& guide = *guides->eyes[0];
-                    chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
-                    // 752: logical eye, verified stream, reset epoch. Guide
-                    // publication remains result751; no additional GPU telemetry.
-                    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
-                        752, eye, guide.stream, guide.epoch);
+                    // Do not permanently latch an unverified tie-frame guess
+                    // (releases[0] == releases[1] with undecided pixel order).
+                    const bool verified_eye_order = !two_eye_chains ||
+                        releases[0] != releases[1] ||
+                        guides->eye_identity_exact ||
+                        xrfg::dlss_eye_order_left(left_stream, right_stream) != 0;
+                    if (verified_eye_order) {
+                        const auto& guide = *guides->eyes[0];
+                        chains[eye]->fsr_eye_identity = {true, guide.stream, guide.epoch};
+                        // 752: logical eye, verified stream, reset epoch. Guide
+                        // publication remains result751; no additional GPU telemetry.
+                        xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,
+                            752, eye, guide.stream, guide.epoch);
+                    }
                 }
             }
             // 751: eye, release watermark, selected guide publication. Only

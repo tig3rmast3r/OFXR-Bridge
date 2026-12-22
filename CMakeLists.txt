@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1360.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1361.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1452,6 +1452,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_interface_cycle_layer PROPERTIES TIMEOUT 30)
         add_test(NAME xrfg_fsr_release_identity COMMAND xrfg_three_slot_director_tests fsr-release-identity)
         set_tests_properties(xrfg_fsr_release_identity PROPERTIES TIMEOUT 30)
+        add_test(NAME xrfg_msfs_vr_reentry_eye_order COMMAND xrfg_three_slot_director_tests msfs-vr-reentry-eye-order)
+        set_tests_properties(xrfg_msfs_vr_reentry_eye_order PROPERTIES TIMEOUT 30)
 
         add_executable(xrfg_d3d11_dlss_guides_tests tests/d3d11_dlss_guides_tests.cpp)
         add_executable(xrfg_daysgone_camera_tests tests/daysgone_camera_tests.cpp)

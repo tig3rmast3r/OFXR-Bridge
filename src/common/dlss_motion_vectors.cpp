@@ -1389,6 +1389,7 @@ void configure_dlss_motion_vector_tracking(bool enabled) noexcept {
             // The layer's drained consumer boundary requests retirement. The
             // per-slot writer receipt will still protect copies recorded on an
             // application list that has not actually executed yet.
+            state.eye_orders.clear();
             g_retirement_pending.store(!state.streams.empty() || !state.retired_streams.empty(),
                 std::memory_order_release);
             state.statistics.status = DlssMotionVectorStatus::disabled;
@@ -1409,6 +1410,7 @@ void configure_dlss_motion_vector_tracking(bool enabled) noexcept {
             stream.latest.reset();
             stream.luke_origin_history.clear();
         }
+        state.eye_orders.clear();
         state.statistics = {};
         state.statistics.status = DlssMotionVectorStatus::waiting_for_dlss;
         collect_retired(state);
@@ -1921,13 +1923,6 @@ constexpr std::uint64_t kMaximumViewPublicationGap = 8;
         std::fabs(static_cast<double>(g.tan_down) - eye.tan_down);
 }
 
-// Along the two cameras' mean right vector: the smaller is the left eye.
-[[nodiscard]] double camera_side(const DlssViewGeometry& g, const std::array<float, 3>& right) noexcept {
-    return static_cast<double>(g.position[0]) * right[0] +
-        static_cast<double>(g.position[1]) * right[1] +
-        static_cast<double>(g.position[2]) * right[2];
-}
-
 // A two-slice XR image can be assembled from separate DLSS textures whose
 // offsets are identical. Publication order has no relationship to eye order.
 [[nodiscard]] std::optional<bool> first_guide_is_left(
@@ -2056,14 +2051,30 @@ resolve_view_placed_dlss_guides(
         }
         if (candidates.empty()) return none;
 
+        const auto frame_at_release = [](const Candidate& cand, std::uint64_t limit)
+            -> std::shared_ptr<const DlssMotionVectorFrame> {
+            if (!cand.frame) return {};
+            if (limit == 0 || cand.frame->publication <= limit) return cand.frame;
+            if (cand.previous && cand.previous->epoch == cand.frame->epoch &&
+                cand.previous->publication <= limit) return cand.previous;
+            return {};
+        };
+
         // The streams whose camera covers each eye, and how well each fits.
         constexpr double kNoFit = 1e30;
         std::vector<std::array<double, kDlssMotionVectorEyeCount>> fit(
             candidates.size(), {kNoFit, kNoFit});
+        std::vector<std::array<std::uint64_t, kDlssMotionVectorEyeCount>> fit_pub(
+            candidates.size(), {0, 0});
         for (std::size_t index = 0; index < candidates.size(); ++index) {
             for (std::uint32_t eye = 0; eye < kDlssMotionVectorEyeCount; ++eye) {
-                if (place_guide_in_view(*candidates[index].frame, eyes[eye]))
-                    fit[index][eye] = view_fit_error(cameras[index], eyes[eye]);
+                const auto selected = frame_at_release(candidates[index], released_at[eye]);
+                if (!selected) continue;
+                const auto cam = dlss_view_geometry(*selected);
+                if (cam.known && place_guide_in_view(*selected, eyes[eye])) {
+                    fit[index][eye] = view_fit_error(cam, eyes[eye]);
+                    fit_pub[index][eye] = selected->publication;
+                }
             }
         }
         // 0.2 V549: the evaluations' order against the two eyes' releases picks
@@ -2083,11 +2094,25 @@ resolve_view_placed_dlss_guides(
         std::uint32_t first_eye = kDlssMotionVectorEyeCount;
         if (released_at[0] != 0 && released_at[1] != 0 && released_at[0] != released_at[1]) {
             first_eye = released_at[0] < released_at[1] ? 0U : 1U;
+            const std::uint64_t first_release = released_at[first_eye];
+            const std::uint64_t second_release = released_at[1 - first_eye];
             for (std::size_t index = 0; index < candidates.size(); ++index) {
-                const std::uint64_t publication = candidates[index].frame->publication;
-                if (publication <= released_at[first_eye]) {
+                const auto& cand = candidates[index];
+                std::uint64_t publication = cand.frame->publication;
+                // If Frame N+1 already evaluated on this stream before Frame N's
+                // xrEndFrame resolved guides, classify using its Frame-N previous
+                // evaluation so overlapping submissions keep by_release active
+                // without ever pulling an earlier frame's opposite eye into group 0.
+                if (publication > second_release && cand.previous &&
+                    cand.previous->epoch == cand.frame->epoch &&
+                    cand.previous->publication <= second_release &&
+                    second_release - cand.previous->publication <= kMaximumViewPublicationGap) {
+                    publication = cand.previous->publication;
+                }
+                if (publication <= first_release &&
+                    first_release - publication <= kMaximumViewPublicationGap) {
                     group[index] = static_cast<std::uint8_t>(first_eye);
-                } else if (publication <= released_at[1 - first_eye]) {
+                } else if (publication > first_release && publication <= second_release) {
                     group[index] = static_cast<std::uint8_t>(1 - first_eye);
                 }
             }
@@ -2105,8 +2130,7 @@ resolve_view_placed_dlss_guides(
                     if (left == right || fit[left][0] >= kNoFit || fit[right][1] >= kNoFit ||
                         !allowed(left, right)) continue;
                     const double cost = fit[left][0] + fit[right][1];
-                    const std::uint64_t recency =
-                        candidates[left].frame->publication + candidates[right].frame->publication;
+                    const std::uint64_t recency = fit_pub[left][0] + fit_pub[right][1];
                     if (cost < best - 1e-9 || (std::fabs(cost - best) <= 1e-9 && recency > best_recency)) {
                         best = cost;
                         best_recency = recency;
@@ -2237,16 +2261,21 @@ resolve_view_placed_dlss_guides(
                 return none;
             }
             if (!inset_by_release && inset_fit[inset_right][0].valid && inset_fit[inset_left][1].valid) {
-                const auto& a = cameras[inset_left];
-                const auto& b = cameras[inset_right];
-                const std::array<float, 3> right{
-                    a.right[0] + b.right[0], a.right[1] + b.right[1], a.right[2] + b.right[2]};
-                const double side_a = camera_side(a, right), side_b = camera_side(b, right);
-                if (std::fabs(side_a - side_b) > 1e-6) {
-                    if (side_a > side_b) std::swap(inset_left, inset_right);
+                const auto& cur_a = inset_fit[inset_left][0].cur;
+                const auto& cur_b = inset_fit[inset_right][1].cur;
+                const auto a = dlss_view_geometry(*cur_a);
+                const auto b = dlss_view_geometry(*cur_b);
+                const double right_x = static_cast<double>(a.right[0]) + b.right[0];
+                const double right_y = static_cast<double>(a.right[1]) + b.right[1];
+                const double right_z = static_cast<double>(a.right[2]) + b.right[2];
+                const double diff =
+                    (static_cast<double>(a.position[0]) - b.position[0]) * right_x +
+                    (static_cast<double>(a.position[1]) - b.position[1]) * right_y +
+                    (static_cast<double>(a.position[2]) - b.position[2]) * right_z;
+                if (std::fabs(diff) > 1e-6) {
+                    if (diff > 0.0) std::swap(inset_left, inset_right);
                 } else {
-                    const auto order = first_guide_is_left(
-                        *inset_fit[inset_left][0].cur, *inset_fit[inset_right][1].cur);
+                    const auto order = first_guide_is_left(*cur_a, *cur_b);
                     if (!order) {
                         ++state.statistics.resolve_stale_pairs;
                         state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
@@ -2322,19 +2351,42 @@ resolve_view_placed_dlss_guides(
         }
         // Two cameras that fit both eyes alike (a symmetric field): the
         // camera further left is the left eye, where the releases said nothing.
+        // Compare the same-frame watermark-selected cameras via delta dot mean
+        // right so large world coordinates (e.g. flight sims) avoid float
+        // cancellation and cross-frame aircraft motion cannot flip IPD.
         if (!by_release && fit[best_right][0] < kNoFit && fit[best_left][1] < kNoFit &&
             std::fabs((fit[best_right][0] + fit[best_left][1]) - best) < 1e-4) {
-            const auto& a = cameras[best_left];
-            const auto& b = cameras[best_right];
-            const std::array<float, 3> right{
-                a.right[0] + b.right[0], a.right[1] + b.right[1], a.right[2] + b.right[2]};
-            const double side_a = camera_side(a, right), side_b = camera_side(b, right);
-            if (!(std::fabs(side_a - side_b) > 1e-6)) {
+            const std::uint64_t common_limit = std::max(released_at[0], released_at[1]);
+            const auto frame_a = frame_at_release(candidates[best_left], common_limit);
+            const auto frame_b = frame_at_release(candidates[best_right], common_limit);
+            if (!frame_a || !frame_b) {
                 ++state.statistics.resolve_stale_pairs;
                 state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
                 return none;
             }
-            if (side_a > side_b) std::swap(best_left, best_right);
+            const std::uint64_t pub_gap = frame_a->publication >= frame_b->publication
+                ? frame_a->publication - frame_b->publication
+                : frame_b->publication - frame_a->publication;
+            if (pub_gap > kMaximumStereoPublicationGap) {
+                ++state.statistics.resolve_stale_pairs;
+                state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
+                return none;
+            }
+            const auto a = dlss_view_geometry(*frame_a);
+            const auto b = dlss_view_geometry(*frame_b);
+            const double right_x = static_cast<double>(a.right[0]) + b.right[0];
+            const double right_y = static_cast<double>(a.right[1]) + b.right[1];
+            const double right_z = static_cast<double>(a.right[2]) + b.right[2];
+            const double diff =
+                (static_cast<double>(a.position[0]) - b.position[0]) * right_x +
+                (static_cast<double>(a.position[1]) - b.position[1]) * right_y +
+                (static_cast<double>(a.position[2]) - b.position[2]) * right_z;
+            if (!(std::fabs(diff) > 1e-6)) {
+                ++state.statistics.resolve_stale_pairs;
+                state.statistics.status = DlssMotionVectorStatus::temporal_mismatch;
+                return none;
+            }
+            if (diff > 0.0) std::swap(best_left, best_right);
         }
 
         // Each eye's evaluation: its stream's newest by the eye's release.
@@ -2385,8 +2437,8 @@ resolve_view_placed_dlss_guides(
             const auto base_mr = guide_motion_rect(base);
             const double base_density_x = base_mr[2] / std::max<double>(eyes[eye].width, 1.0);
             const double base_density_y = base_mr[3] / std::max<double>(eyes[eye].height, 1.0);
-            const auto& own_cam = cameras[chosen_streams[eye]];
-            const auto& other_cam = cameras[chosen_streams[1 - eye]];
+            const auto own_cam = dlss_view_geometry(base);
+            const auto other_cam = dlss_view_geometry(*result[1 - eye]->eyes[0]);
             std::size_t best_inset = candidates.size();
             double best_density = 0.0;
             std::uint64_t best_pub = 0;
@@ -3149,14 +3201,62 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             // a valid pair that chains, and a double image on every head move.
             // Every route takes the same order: strict FSR too, where these
             // pairs had no identity to learn and were refused for good.
+            // Two separate eye-sized streams with identical input offsets:
+            // first check whether OpenXR eye FOV asymmetry unambiguously
+            // identifies the two Streamline cameras on Frame 1. If the headset
+            // FOV is symmetric (e.g. Bigscreen Beyond) or cameras are absent,
+            // fall through to V546 pixel-voting (`untold`) instead of guessing
+            // from `first_publication` and permanently locking a wrong swap.
+            int fov_left_candidate = -1;
+            if (!identity.both_eyes && candidates.size() == 2 &&
+                candidates[0].frame->stream != candidates[1].frame->stream &&
+                input_offset(*candidates[0].frame) == input_offset(*candidates[1].frame) &&
+                identity.has_eye_fovs) {
+                const auto g0 = dlss_view_geometry(*candidates[0].frame);
+                const auto g1 = dlss_view_geometry(*candidates[1].frame);
+                if (g0.known && g1.known) {
+                    const auto fov_err = [](const DlssViewGeometry& g, const std::array<float, 4>& f) {
+                        return std::fabs(static_cast<double>(g.tan_left) - f[0]) +
+                            std::fabs(static_cast<double>(g.tan_right) - f[1]) +
+                            std::fabs(static_cast<double>(g.tan_up) - f[2]) +
+                            std::fabs(static_cast<double>(g.tan_down) - f[3]);
+                    };
+                    const double direct_cost =
+                        fov_err(g0, identity.eye_fov_tangents[0]) + fov_err(g1, identity.eye_fov_tangents[1]);
+                    const double swapped_cost =
+                        fov_err(g1, identity.eye_fov_tangents[0]) + fov_err(g0, identity.eye_fov_tangents[1]);
+                    if (direct_cost + 0.02 < swapped_cost && direct_cost < 0.25) {
+                        fov_left_candidate = 0;
+                    } else if (swapped_cost + 0.02 < direct_cost && swapped_cost < 0.25) {
+                        fov_left_candidate = 1;
+                    }
+                }
+            }
             const bool untold = !identity.both_eyes && candidates.size() == 2 &&
                 candidates[0].frame->stream != candidates[1].frame->stream &&
                 input_offset(*candidates[0].frame) == input_offset(*candidates[1].frame) &&
-                !dlss_view_geometry(*candidates[0].frame).known &&
-                !dlss_view_geometry(*candidates[1].frame).known;
+                fov_left_candidate < 0;
             std::shared_ptr<const DlssMotionVectorFrame> alternate;
             std::uint64_t accept_limit = released_at;
-            if (untold) {
+            if (fov_left_candidate >= 0) {
+                const std::size_t selected = static_cast<std::size_t>(
+                    eye == 0 ? fov_left_candidate : 1 - fov_left_candidate);
+                const Candidate& own = candidates[selected];
+                const std::uint64_t limit =
+                    other_released_at != 0 ? std::max(released_at, other_released_at) : released_at;
+                if (own.frame->publication <= released_at) {
+                    chosen = own.frame;
+                } else if (own.frame->publication <= limit) {
+                    chosen = own.frame;
+                    accept_limit = limit;
+                } else if (own.previous && own.previous->epoch == own.frame->epoch &&
+                           own.previous->publication <= limit) {
+                    chosen = own.previous;
+                    accept_limit = limit;
+                } else {
+                    chosen.reset();
+                }
+            } else if (untold) {
                 std::sort(candidates.begin(), candidates.end(),
                     [](const Candidate& a, const Candidate& b) {
                         return a.first_publication < b.first_publication;
@@ -3234,7 +3334,8 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             // Distinct release watermarks can still select the opposite
             // stream when native evaluation order changes. A known active
             // stream remains this eye's, including during an epoch reset.
-            if (!untold && identity.strict && identity.stream && chosen && chosen->stream != identity.stream) {
+            if (!untold && fov_left_candidate < 0 && identity.strict && identity.stream && chosen &&
+                chosen->stream != identity.stream) {
                 const auto known = std::find_if(candidates.begin(), candidates.end(),
                     [&](const Candidate& c) { return c.frame->stream == identity.stream; });
                 if (known != candidates.end()) {
@@ -3301,7 +3402,8 @@ std::shared_ptr<const DlssMotionVectorSet> resolve_dlss_motion_vectors(
             result->eyes[0] = std::move(frame);
             result->eye_identity_exact = !untold && !shared_stream &&
                 candidates.size() == 2 &&
-                input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame);
+                (fov_left_candidate >= 0 ||
+                 input_offset(*candidates[0].frame) != input_offset(*candidates[1].frame));
             if (alternate && alternate->stream != chosen->stream && synchronize(alternate)) {
                 result->alternate = std::move(alternate);
                 result->resolved_eye = eye;
