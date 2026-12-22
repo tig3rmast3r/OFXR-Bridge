@@ -7,6 +7,21 @@ import ctypes as C
 import uuid
 
 
+def cuda_device_luid(device):
+    """Read the binary Windows LUID after cuInit, preserving all eight bytes."""
+    # cuda-bindings 12.9.10 treats the output as a NUL-terminated string.
+    # An embedded zero can alias two distinct D3D adapters.
+    get_luid = C.WinDLL("nvcuda.dll").cuDeviceGetLuid
+    get_luid.argtypes = (C.POINTER(C.c_ubyte), C.POINTER(C.c_uint), C.c_int)
+    get_luid.restype = C.c_int
+    identity = (C.c_ubyte * 8)()
+    mask = C.c_uint()
+    status = get_luid(identity, C.byref(mask), int(device))
+    if status:
+        raise RuntimeError(f"cuDeviceGetLuid failed ({status})")
+    return int.from_bytes(identity, "little")
+
+
 class Luid(C.Structure):
     _fields_ = [("low", C.c_uint32), ("high", C.c_int32)]
 

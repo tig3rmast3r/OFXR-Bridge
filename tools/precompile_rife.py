@@ -77,6 +77,7 @@ def build_plan(games, adapters):
 def cuda_adapters():
     import torch
     from cuda.bindings import driver as cu
+    from gpu_memory import cuda_device_luid
     if cu.cuInit(0)[0] != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError("NVIDIA CUDA initialization failed")
     out = {}
@@ -84,9 +85,10 @@ def cuda_adapters():
         code, device = cu.cuDeviceGet(index)
         if code != cu.CUresult.CUDA_SUCCESS:
             continue
-        code, luid, _ = cu.cuDeviceGetLuid(device)
-        if code == cu.CUresult.CUDA_SUCCESS:
-            out[int.from_bytes(luid, "little")] = index
+        try:
+            out[cuda_device_luid(device)] = index
+        except RuntimeError:
+            continue
     if not out:
         raise RuntimeError("No supported NVIDIA CUDA adapter is available")
     return out

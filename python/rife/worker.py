@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import torch
 import torch.nn.functional as F
 from cuda.bindings import driver as cu
-from gpu_memory import GpuMemory
+from gpu_memory import GpuMemory, cuda_device_luid
 from trt_backend import Backend
 
 ROOT = Path(sys.executable).resolve().parent.parent
@@ -119,8 +119,11 @@ class Runner:
         cuda(cu.cuInit(0))
         for index in range(torch.cuda.device_count()):
             device = cuda(cu.cuDeviceGet(index))
-            identity, _ = cuda(cu.cuDeviceGetLuid(device))
-            if int.from_bytes(identity, "little") == luid:
+            try:
+                identity = cuda_device_luid(device)
+            except RuntimeError:
+                continue
+            if identity == luid:
                 self.device = index
                 torch.cuda.set_device(index)
                 torch.cuda.init()
