@@ -80,6 +80,9 @@ function Invoke-OwnedPython([string]$Python,[string[]]$Arguments,[int]$TimeoutMi
 }
 try{
  $lock=Get-Content -LiteralPath (Join-Path $sourceRoot 'python/rife/runtime-lock.json') -Raw|ConvertFrom-Json
+ if($UpdateOverlay -and -not (Test-Path -LiteralPath (Join-Path $runtimeRoot 'vulkan/backend.json') -PathType Leaf)){
+  Write-Result 'missing' 'Radeon Vulkan RIFE is not installed.';exit 10
+ }
  Recover-Runtime
  if(($Check -or $UpdateOverlay) -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'vulkan/backend.json'))){
   $arguments=@('-I','-B',(Join-Path $PSScriptRoot 'install_rife_vulkan.py'),'--root',$runtimeRoot,'--package',$sourceRoot,'--result',$ResultJson,'--check')
@@ -88,13 +91,7 @@ try{
   exit $code
  }
  if($Check -or $UpdateOverlay){
-  $python=Join-Path $runtimeRoot 'python/python.exe'
-  if(-not $UpdateOverlay -or -not (Test-Path -LiteralPath $python)){
-   Write-Result 'missing' 'Radeon Vulkan RIFE is not installed.';exit 10
-  }
-  $arguments=@('-I','-B',(Join-Path $sourceRoot 'tools/update_rife_overlay.py'),'--root',$runtimeRoot,'--package',$sourceRoot,'--result',$ResultJson)
-  $code=Invoke-OwnedPython $python $arguments 30000 $false
-  exit $code
+  Write-Result 'missing' 'Radeon Vulkan RIFE is not installed.';exit 10
  }
  if($Backend -eq 'vulkan' -and -not (Test-Path -LiteralPath (Join-Path $sourceRoot 'rife-vulkan/manifest.json'))){throw 'This package has no Radeon Vulkan payload.'}
  $ownedCache=(-not $CacheRoot)

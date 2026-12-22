@@ -1229,6 +1229,15 @@ void poll_rife_operation(AppState& state) {
     }
 }
 
+bool should_update_rife_on_startup(unsigned vendor,const std::filesystem::path& runtime) {
+    // A retained NVIDIA Python installation may belong to FUNK or another
+    // OFXR version. Python alone is never evidence of a Radeon installation.
+    if(!xrfg::radeon_gpu(vendor) || !runtime.is_absolute())return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(runtime/L"vulkan/backend.json",ec) &&
+        std::filesystem::is_regular_file(runtime/L"python/python.exe",ec);
+}
+
 bool radeon_rife_menu() {
     return xrfg::radeon_gpu(xrfg::settings_gpu_vendor(xrfg::autonomous::snapshot()));
 }
@@ -2212,7 +2221,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     std::wstring auto_arm_error;
     announce_airframe(state);
     const auto installed_rife=xrfg::managed_rife_runtime();
-    if(!installed_rife.empty() && std::filesystem::is_regular_file(installed_rife/L"python/python.exe") &&
+    if(should_update_rife_on_startup(xrfg::rendering_gpu_vendor(),installed_rife) &&
         begin_rife_operation(state,false,&auto_arm_error,false,false,true)) {
         state.startup_arm_pending=true; // align code before registering this build
     }else {

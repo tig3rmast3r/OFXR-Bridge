@@ -8,6 +8,9 @@ TensorRT compilation is needed. The Advanced option **Legacy RIFE fallback**
 uses a retained NVIDIA Python runtime for that game and enables its model picker.
 Basic mode returns to AirFrameXR. Older cards need the legacy runtime.
 
+On NVIDIA the tray skips automatic runtime updates. The previous Python
+worker stays available to other applications that depend on it.
+
 Choose **No** at first launch to keep the runtime for fallback or older builds.
 Cleanup considers only `%LOCALAPPDATA%\ofxr-bridge\RIFE\runtime` with an NVIDIA
 receipt and recognized TensorRT files in `%LOCALAPPDATA%\ofxr-bridge\RIFECache`.
