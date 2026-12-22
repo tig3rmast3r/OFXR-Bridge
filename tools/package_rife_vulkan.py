@@ -30,7 +30,8 @@ def package(build, deps, output):
     shutil.copy2(deps / "json-LICENSE.MIT", output / "licenses/json.txt")
     (output / "licenses/pnnx.txt").write_bytes((deps / "ncnn/LICENSE.txt").read_bytes())
     source_files = ("native/rife_vulkan/worker.cpp", "native/rife_vulkan/fused_warp.hpp", "native/rife_vulkan/CMakeLists.txt",
-                    "tools/prepare_rife_vulkan_deps.py", "tools/vulkan_compile.py", "tools/install_rife_vulkan.py")
+                    "tools/prepare_rife_vulkan_deps.py", "tools/vulkan_compile.py", "tools/install_rife_vulkan.py",
+                    "tools/rife_install_common.py", "tools/rife_archive.py")
     manifest = {"schema": 1, "backend": "vulkan", "experimental": True,
                 "files": {p.relative_to(output).as_posix(): digest(p) for p in output.rglob("*") if p.is_file()},
                 "source": {name: digest(PACKAGE / name) for name in source_files}}

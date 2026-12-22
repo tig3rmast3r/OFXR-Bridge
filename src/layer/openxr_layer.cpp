@@ -8044,6 +8044,7 @@ XrResult layer_create_session_impl(
     state->independent_aer_double_requested=initial_control.desired.independent_aer_double;
     state->independent_pacing_priority.store(initial_control.desired.pacing_priority,std::memory_order_release);
     state->nvidia_options.rife_model=initial_control.desired.rife_model;
+    state->nvidia_options.rife_legacy=initial_control.desired.rife_legacy;
     state->nvidia_options.rife_resolution_percent=initial_control.desired.rife_resolution;
     state->nvidia_options.rife_multiplier=initial_control.desired.rife_multiplier;
     state->auto_multiplier_requested=initial_control.desired.auto_multiplier;
@@ -21060,6 +21061,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
         enhanced_nvidia_input, flow_encoding, enhanced_nvidia_input, control.desired.native_scale};
     options.ofr=control.desired.ofr&&control.desired.enabled;options.ofr_swap=control.desired.ofr_swap;
     options.rife_model=control.desired.rife_model;
+    options.rife_legacy=control.desired.rife_legacy;
     options.rife_resolution_percent=control.desired.rife_resolution;
     options.rife_multiplier=control.desired.rife_multiplier;
     options.retain_native_outputs=control.desired.auto_multiplier;
@@ -21083,7 +21085,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     const bool aer_direct_changed = state->independent_pacing &&
         ((options.ofr && control.desired.independent_aer_double) !=
          (state->nvidia_options.ofr && state->independent_aer_double_requested));
-    const bool changed = options.ofr!=state->nvidia_options.ofr || options.ofr_swap!=state->nvidia_options.ofr_swap || aer_direct_changed || options.rife_resolution_percent!=state->nvidia_options.rife_resolution_percent || options.rife_multiplier!=state->nvidia_options.rife_multiplier || options.rife_async!=state->nvidia_options.rife_async || options.rife_model!=state->nvidia_options.rife_model || options.hybrid!=state->nvidia_options.hybrid || options.retain_native_outputs!=state->nvidia_options.retain_native_outputs ||
+    const bool changed = options.ofr!=state->nvidia_options.ofr || options.ofr_swap!=state->nvidia_options.ofr_swap || aer_direct_changed || options.rife_resolution_percent!=state->nvidia_options.rife_resolution_percent || options.rife_multiplier!=state->nvidia_options.rife_multiplier || options.rife_async!=state->nvidia_options.rife_async || options.rife_model!=state->nvidia_options.rife_model || options.rife_legacy!=state->nvidia_options.rife_legacy || options.hybrid!=state->nvidia_options.hybrid || options.retain_native_outputs!=state->nvidia_options.retain_native_outputs ||
         control.desired.hybrid!=state->hybrid_requested || force_startup_rendezvous || state->control_reconfigure_required || backend != state->optical_flow_backend ||
         options.preset != state->nvidia_options.preset ||
         options.input_scale != state->nvidia_options.input_scale ||

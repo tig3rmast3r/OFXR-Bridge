@@ -3403,7 +3403,7 @@ struct D3D12FrameSynthesizer::Impl {
             result=rife->initialize(device.Get(),queue.Get(),view_format,nvidia_options.rife_model,
                 nvidia_options.rife_resolution_percent>0
                     ? float(std::clamp(nvidia_options.rife_resolution_percent,10,40))/100.F
-                    : scales[std::clamp(static_cast<int>(nvidia_options.input_scale),0,6)]);
+                    : scales[std::clamp(static_cast<int>(nvidia_options.input_scale),0,6)],nvidia_options.rife_legacy);
             if(FAILED(result))return result;
         }
         if(rife && nvidia_options.rife_async)rife_thread=std::thread([this]{run_rife_work();});

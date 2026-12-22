@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "tools"))
 sys.path.insert(0, str(PACKAGE / "python/rife"))
-import install_rife_runtime as base
+import rife_install_common as base
 from runtime_lease import RuntimeLease, RuntimeBusy
 
 

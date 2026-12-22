@@ -41,7 +41,7 @@ A game running in 3X:
   "display_hz": 90.0,
   "latency_ms": 41.3,
   "updated": "2026-10-28T09:12:03.512Z",
-  "ofxr": { "build": 1356 },
+  "ofxr": { "build": 1357 },
   "session": {
     "process": "FlightSimulator2024.exe",
     "pid": 23456,
@@ -65,7 +65,7 @@ With no game running, the game's fields are `null`:
   "display_hz": null,
   "latency_ms": null,
   "updated": "2026-10-28T09:15:41.007Z",
-  "ofxr": { "build": 1356 },
+  "ofxr": { "build": 1357 },
   "session": null
 }
 ```
@@ -101,6 +101,10 @@ should read those and ignore everything else.
   the file a few seconds after it stopped reporting.
 - **One game at a time:** if two OpenXR games run at once, the file describes
   the one that reported last; `session.pid` says which.
+
+The `rife_backend` field reports the last active engine as `airframe`,
+`tensorrt`, `torch` or `vulkan`. Inactive sessions report `null`.
+This value comes from the worker after inference.
 
 ## Telling when frame generation is struggling
 

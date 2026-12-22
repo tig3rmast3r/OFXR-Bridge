@@ -227,6 +227,7 @@ inline Settings benchmark_settings(Settings saved, const BenchmarkStep& step) {
     if (step.generation == 4) {
         // Keep the user's selected RIFE model instead of forcing 4.4.
         saved.rife_model = original.rife_model;
+        saved.rife_legacy = original.rife_legacy;
         saved.rife_resolution = step.rife_quality;
         saved.rife_multiplier = step.multiplier;
         saved.triple_frame_gen = false;

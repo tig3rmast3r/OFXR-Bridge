@@ -396,7 +396,7 @@ std::string build_status_json(const StatusInputs& inputs) {
     json += std::string("  \"rife_optimizing\": ") +
         json_bool(rife_active && running.rife_optimizing) + ",\n";
     json += "  \"rife_backend\": " + (rife_active
-        ? json_string(running.rife_vulkan ? "vulkan" : running.rife_tensorrt ? "tensorrt" : "torch") : "null") + ",\n";
+        ? json_string(running.rife_vulkan ? "vulkan" : running.rife_airframe_active ? "airframe" : running.rife_tensorrt ? "tensorrt" : "torch") : "null") + ",\n";
     json += "  \"app_fps\": " +
         (session && running.rates_valid ? json_rate(running.app_fps) : "null") + ",\n";
     json += "  \"output_fps\": " +
@@ -748,6 +748,7 @@ std::string build_runtime_ini(
     const auto first_section = result.find("\r\n\r\n[diagnostics]");
     result.insert(first_section,
         "\r\nAdvancedMode=" + std::to_string(desired.advanced_mode) +
+        "\r\nrife_legacy=" + std::to_string(desired.advanced_mode && desired.frame_generation==4 && desired.rife_legacy) +
         "\r\nindependent_pacing=" + std::to_string(desired.independent_pacing) +
         "\r\nenabled=" + std::string(desired.enabled ? "1" : "0") +
         "\r\nnvidia_route=" + route+"\r\nrife_multiplier="+std::to_string(multiplier)+"\r\nrife_model="+std::to_string(desired.frame_generation==4?desired.rife_model:-1)+"\r\nrife_resolution="+std::to_string(desired.rife_resolution));

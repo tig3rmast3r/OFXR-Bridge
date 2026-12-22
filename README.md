@@ -67,7 +67,7 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 > - **DLSS-G** requires a supported NVIDIA RTX 40 or 50-series card and DLSS
 >   in the game. Available multipliers depend on the GPU.
 > - **RIFE** works from the game image on NVIDIA and, experimentally, on AMD
->   Radeon. Set it up from the tray before selecting it in game.
+>   Radeon. Only Radeon requires installation through the tray.
 >   See [RIFE installation](#rife-installation).
 > - **AER framegen:** requires **plain alternate-eye rendering**, without the
 >   mod's additional AER reconstruction or interpolation fixes. In UEVR this
@@ -168,7 +168,7 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 2. If you want DLSS 5 Neural Rendering on NVIDIA, add `nvngx_dlssnr.dll` (in
    `ofxr` or the game folder) or the hosted `nvfp4` model pack as described
    below.
-3. Run `OFXRBridgeTray.exe` and select **Enable**. To use RIFE, complete
+3. Run `OFXRBridgeTray.exe` and select **Enable**. For Radeon RIFE, complete
    [RIFE installation](#rife-installation) before starting the game.
 4. Optional: select **Configure keybinds...** in the tray to change the shortcuts.
 5. Start the game. With injectors such as UEVR, leave OFXR enabled while the
@@ -198,32 +198,19 @@ compatible D3D12 games, set up OptiScaler first.
 
 ### RIFE installation
 
-RIFE is installed in **`%LOCALAPPDATA%\ofxr-bridge\RIFE\runtime`** and is shared
-by your OFXR installations. Allow about **8 GB** for the installed NVIDIA runtime
-and at least **14 GB free** during setup. Optimization caches need additional space.
-The experimental Radeon setup needs at least **2 GB free**, plus space for its
-game caches.
+On **NVIDIA RTX 30 series and newer** (SM 8.6+), extract the complete ZIP,
+keep the `airframe` folder next to the tray and select **RIFE** in Frame
+generation. AirFrameXR CUDA runs RIFE 4.4 without Python or TensorRT.
 
-1. Close the game and open **RIFE -> Check RIFE...** in the tray.
-2. If RIFE is missing, accept the installation prompt. To repair an existing
-   installation, choose **RIFE -> Reinstall RIFE...**.
-3. In **Install RIFE**, select **NVIDIA (CUDA / TensorRT)** for NVIDIA cards or
-   **AMD Radeon - Vulkan (experimental)** for Radeon cards, then click **Install**.
-4. Wait for the PowerShell installation window to finish. It shows download
-   and setup progress and needs no further input.
-5. Run **RIFE -> Check RIFE...** again and confirm that the runtime is ready.
-   If it reports a problem, follow its message and check the reported log or
-   consult the [RIFE guide](docs/RIFE.md) before selecting RIFE.
-6. Start the game, select **RIFE** under Frame generation and begin with
-   **Medium** Quality and **2X**.
+On first launch the tray offers to delete the previous managed NVIDIA runtime
+and saved TensorRT builds. Choose **No** if you use older OFXR versions or
+want **Advanced > Legacy RIFE fallback**. That option needs a retained Python
+runtime. This release has no NVIDIA installer.
 
-The first use of a new resolution or Quality can take longer while RIFE prepares
-it. On NVIDIA, the information overlay shows **Optimizing, please wait** and
-reports progress while the TensorRT engine builds.
-Optimizing can take several minutes or fail while in game, you can use 
-**Precompile TensorRT for found games...** from the tray icon while the game is
-closed to speed-up compiling time.
-For further installation and cache guidance, see the [RIFE guide](docs/RIFE.md).
+On **AMD Radeon**, close the game and use **RIFE > Check RIFE** in the tray.
+Install the experimental Vulkan runtime when prompted and check it again
+before playing. Keep 2 GB free, plus space for per-game caches. See the
+[RIFE guide](docs/RIFE.md).
 
 ### Neural Rendering installation
 

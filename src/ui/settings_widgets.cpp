@@ -532,7 +532,7 @@ constexpr std::array<Card,5> kRoutes{{
     {"OpticalFlow","Fast",false,{"OpticalFlow","Optical flow only, no game vectors needed."}},
     {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}},
     {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}},
-    {"RIFE","Slow",false,{"RIFE","NVIDIA uses CUDA/TensorRT. Radeon Vulkan uses RIFE 4.4 with device-specific preparation. Requires the matching RIFE runtime installed in AppData. Radeon hardware validation is pending."}}}};
+    {"RIFE","Slow",false,{"RIFE","NVIDIA uses bundled AirFrameXR CUDA (RTX 30 or newer). Radeon requires the Vulkan runtime from the tray. Radeon hardware validation is pending."}}}};
 constexpr Card kEngineFidelity{"FidelityFX","Optical Flow",false,{"FidelityFX","Optical flow generation. Offers Flow resolution only."}};
 constexpr Card kEngine021{"Nvidia 0.2.1","Low latency, low compat",false,{"Nvidia 0.2.1","Low latency, low compatibility."}};
 constexpr Card kEngine0213{"Nvidia 0.2.13","Medium latency, high compat",false,{"Nvidia 0.2.13","Medium latency, high compatibility. Stops at 3X."}};
@@ -906,7 +906,13 @@ bool generation(Panel& p) {
             show_flow=true;nvidia_flow=draft.backend!=0;
         }
     } else if(draft.frame_generation==4) {
-        if(draft.advanced_mode) {
+        if(draft.advanced_mode && vendor==0x10de) {
+            changed|=toggle_row(p,"Legacy RIFE fallback","RIFE legacy",draft.rife_legacy,
+                {"Legacy RIFE fallback","Use an existing Python / TensorRT installation instead of bundled AirFrameXR CUDA. Keep the legacy runtime to use this option."});
+            if(draft.rife_legacy && !std::filesystem::is_regular_file(xrfg::managed_rife_runtime()/L"app/worker.py"))
+                notice(p,Tone::warn,"Legacy RIFE needs a retained NVIDIA runtime or explicit runtime override.");
+        }
+        if(draft.advanced_mode && (radeon || draft.rife_legacy)) {
             const auto name=xrfg::rife_model_name(draft.rife_model);
             const float width=240;
             row(p,"RIFE model",kHelpRifeModel,width);
@@ -2181,7 +2187,7 @@ bool tests(Panel& p) {
     const bool uevr_osr=state.connected && state.runtime.uevr_osr;
     const bool dlss_detected=state.connected && state.runtime.upscaler_evaluations>0 &&
         state.runtime.upscaler_motion && state.runtime.upscaler_depth;
-    const bool rife_installed=check_rife_installed_cached(ui) || (state.connected && state.runtime.rife_execution_active);
+    const bool rife_installed=(vendor==0x10de && !draft.rife_legacy) || check_rife_installed_cached(ui) || (state.connected && state.runtime.rife_execution_active);
     const bool route_pending=state.connected && ((state.runtime.pacing_mode==kIndependentPacingMode)!=independent);
 
     if(!ui.bench_mode_manual) {

@@ -1,12 +1,9 @@
 # Experimental Radeon Vulkan RIFE
 
-This optional backend targets Radeon on Windows x64. Local validation on NVIDIA
-Vulkan does not establish Radeon, game or headset acceptance. NVIDIA's existing
-CUDA/TensorRT worker remains its normal backend. Select **AMD Radeon - Vulkan
-(experimental)** in the RIFE installation dialog when the package includes the
-sealed `rife-vulkan` payload. The complete V957 ZIP includes it: **RIFE -> Reinstall
-RIFE... -> AMD Radeon - Vulkan (experimental)** selects that installer; NVIDIA is
-the other choice in the same dialog. The first model is **RIFE 4.4** only.
+The Radeon tray offers **Check RIFE**, **Reinstall RIFE** and
+**Prepare Vulkan for found games**. The installer targets Radeon on
+Windows x64 and supports RIFE 4.4. NVIDIA uses bundled AirFrameXR CUDA.
+Radeon hardware validation remains pending.
 
 The worker is native C++/ncnn/Vulkan. Portable CPU-only PyTorch and pnnx are used
 by an isolated offline compiler, not for live inference. The installer needs
@@ -132,6 +129,6 @@ pinned. The payload helper refuses overwrites. From V951, `Package-RifeBuild.ps1
 requires the sealed payload and verifies its files, source hashes and dependency
 pins. Backend changes require rebuilding/resealing before a new distribution can
 be packaged. The default output is one complete OFXR ZIP with the integrated tray installer,
-licenses and compiler tools, without model weights, Python/Torch runtimes or
+licenses and compiler tools, without Radeon weights, Python/Torch runtimes or
 GPU caches. The optional -StandaloneInstaller packaging switch also creates an
 auxiliary installer from that same sealed stage when explicitly requested.

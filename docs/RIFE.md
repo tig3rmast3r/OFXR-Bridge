@@ -1,43 +1,27 @@
 # RIFE frame generation
 
-RIFE generates frames from colour images. It supports NVIDIA CUDA/TensorRT
-and experimental Vulkan support for AMD Radeon. **OSR/AFW** and **Neural
-Rendering** retain their own requirements when used alongside RIFE.
+## NVIDIA
 
-## Install or check RIFE
+AirFrameXR CUDA runs RIFE 4.4 by default on RTX 30 series and newer (SM 8.6+).
+Keep the bundled `airframe` folder next to the tray. No Python installation or
+TensorRT compilation is needed. The Advanced option **Legacy RIFE fallback**
+uses a retained NVIDIA Python runtime for that game and enables its model picker.
+Basic mode returns to AirFrameXR. Older cards need the legacy runtime.
 
-1. Extract the **complete** OFXR archive to a writable folder. Keep its `tools`
-   and `python` folders beside `OFXRBridgeTray.exe`, and close any running games.
-2. Open the tray menu and choose **RIFE > Check RIFE...**.
-3. If the runtime is missing or needs repair, confirm **Install** with
-   **NVIDIA (CUDA / TensorRT)** or **AMD Radeon - Vulkan (experimental)**.
-4. A PowerShell window shows progress. Wait for installation to finish and for
-   the tray to report the result.
-5. Choose **RIFE > Check RIFE...** again. Confirm that it reports a ready runtime
-   and identifies the GPU and available backend. If it reports a problem, use the
-   displayed log path and the [troubleshooting guide](TROUBLESHOOTING.md).
-6. In Frame generation settings, select **RIFE**. Start with **Medium** Quality
-   and **2X**.
+Choose **No** at first launch to keep the runtime for fallback or older builds.
+Cleanup considers only `%LOCALAPPDATA%\ofxr-bridge\RIFE\runtime` with an NVIDIA
+receipt and recognized TensorRT files in `%LOCALAPPDATA%\ofxr-bridge\RIFECache`.
+Custom paths, Vulkan, game records and settings remain. Close games and
+compilers before cleanup. This release has no NVIDIA installer.
 
-The runtime is installed in **`%LOCALAPPDATA%\ofxr-bridge\RIFE\runtime`**.
-NVIDIA RIFE uses about **8 GB** installed and needs at least **14 GB free** during
-setup. Radeon setup needs at least **2 GB free**. Allow additional space for
-game caches and connect to the Internet for initial installation.
+## AMD Radeon
 
-Use **RIFE > Reinstall RIFE...** if you need to reinstall the runtime. To
-prepare RIFE ahead of play, first open each game once so OFXR records its
-resolution, then close the games. In the tray's **RIFE** menu choose
-**Pre-compile TensorRT for found games...** on NVIDIA or **Prepare Vulkan for
-found games...** on Radeon.
-
-**Check RIFE** verifies the installation and runs a small RIFE 4.4 inference.
-If the GPU is busy, unsupported or out of memory, or the check times out, close
-other GPU applications and retry as appropriate. Use the reported log when
-requesting help; a busy check does not necessarily mean reinstallation is needed.
+Close the game. Use **RIFE > Check RIFE** in the tray, accept the experimental
+Vulkan installation and check again after setup. Keep 2 GB free, plus space
+for per-game caches. **Reinstall RIFE** and **Prepare Vulkan for found games**
+are also available on Radeon. See [Radeon setup](RIFE_VULKAN.md).
 
 ## Quality and multipliers
-
-RIFE uses **4.4**. TensorRT optimization runs automatically when available.
 Start with **Medium** Quality and **2X**, then compare the Quality presets and
 supported multipliers in your game.
 
@@ -57,7 +41,7 @@ enlarge a low-resolution generated RGB frame. In ordinary frame generation, real
 compatible setups, **4X**. Speed, image quality and achievable headset frame
 rate depend on the game, GPU, resolution and other enabled features.
 
-## TensorRT optimization and caches
+## Legacy NVIDIA fallback only
 
 For model **4.4**, the runtime can build an FP16 TensorRT engine for the current
 GPU, image dimensions and eye count. The information meter shows **Optimizing,
@@ -80,10 +64,10 @@ are not bundled with a release and are not automatically deleted on upgrade.
 ## Updating and troubleshooting
 
 Close the old game and tray before switching OFXR builds, and keep the tray and
-bridge files from the same archive together. Run **Check RIFE** after moving or
+bridge files from the same archive together. On Radeon, run **Check RIFE** after moving or
 updating a package if RIFE cannot start.
 
-Setup verifies a staged installation before replacing the active runtime. If a
+Radeon setup verifies a staged installation before replacing the active runtime. If a
 worker is using it, replacement reports busy instead of terminating the game.
 Interrupted activation retains or restores the previous installation. The
 installer removes its own default download cache after success; optimization
@@ -115,9 +99,9 @@ manifest verifies the resulting files. Original model weights are unchanged;
 model code retains its MIT license. Newer upstream releases are not substituted.
 
 Release packages also include the pinned app-local Microsoft CRT files and
-their license. Python environments, downloaded wheels, weights and generated
-engines are installed or created separately; they are not copied into the
-OFXR release archive.
+their license. The converted AirFrameXR weights ship with OFXR. Python
+environments, downloaded wheels, legacy weights and generated engines remain
+separate.
 
 For building and assembling a complete package, see
 [`BUILDING_RIFE.md`](BUILDING_RIFE.md). For general OFXR setup and diagnostic

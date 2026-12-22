@@ -1,9 +1,22 @@
 # Building and packaging the RIFE distribution
 
+## Distribution with native NVIDIA RIFE
+
+Configure x64 with `-DXRFG_BUILD_RIFE_CUDA=ON` and build `ofxr_rife_cuda`
+in Release with the CUDA toolkit (tested with 11.8). Both layers use this
+x64 worker. CMake verifies the pinned nlohmann JSON header and license.
+
+Pass `-AirFrameSource` to `tools/Package-RifeBuild.ps1` with the reviewed
+[AirFrameXR 2.0.0](https://github.com/jfbobier/AirFrameXR/releases/tag/v2.0.0)
+directory. The script checks the engine DLL, converted 4.4 weights, attribution
+and licenses against fixed hashes. Keep binary assets outside Git. Seal the
+Radeon payload with `tools/package_rife_vulkan.py` before packaging.
+The NVIDIA Python setup scripts below are for legacy development only.
+
 Use Windows x64, Visual Studio 2022 C++ Build Tools, CMake and a Windows SDK
 providing `fxc.exe`. The existing prepared OFXR dependency tree is required;
 this helper does not fetch new SDK versions or copy a Python/model runtime.
-The normal RIFE setup downloads its separately pinned dependencies for each user.
+The Radeon RIFE setup downloads its separately pinned dependencies for each user.
 
 ## Release build
 
@@ -11,10 +24,10 @@ From the source root, substitute your existing SDK location:
 
 ```powershell
 cmake -S . -B build-rife -G "Visual Studio 17 2022" -A x64 `
-  -DXRFG_DEPENDENCY_ROOT="C:/ofxr-deps"
+  -DXRFG_BUILD_RIFE_CUDA=ON -DXRFG_DEPENDENCY_ROOT="C:/ofxr-deps"
 cmake --build build-rife --config Release --parallel 4 --target `
   OFXRBridgeTray XR_APILAYER_XRFrameBridge_diagnostic OFXR_vulkan_queue_layer `
-  xrfg_dlssg_forwarder xrfg_neural_forwarder
+  xrfg_dlssg_forwarder xrfg_neural_forwarder ofxr_rife_cuda
 ```
 
 To reuse already prepared SafetyHook/Zydis sources, pass their existing directories
@@ -47,7 +60,7 @@ Building the tray alone does **not** supply the installer overlay, scripts or CR
 After building matching binaries and source, run:
 
 ```powershell
-.\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages -Version 951
+.\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages -Version 1357 -AirFrameSource "C:/ofxr-deps/airframe"
 ```
 
 The script discovers the pinned Microsoft.VC143.CRT **14.44.35112** folder in the
@@ -55,19 +68,19 @@ installed Visual Studio redist directory, or accepts it explicitly:
 
 ```powershell
 .\tools\Package-RifeBuild.ps1 -BuildDir .\build-rife -OutDir .\packages `
-  -Version 951 -CrtSource "C:/pinned-redist/x64/Microsoft.VC143.CRT"
+  -Version 1357 -AirFrameSource "C:/ofxr-deps/airframe" -CrtSource "C:/pinned-redist/x64/Microsoft.VC143.CRT"
 ```
 
 Every CRT DLL is checked against the existing runtime lock. A missing pinned
 version is an error; no mutable `latest` redistributable is substituted. Its
 original Microsoft license is included from `licenses/MSVC_CRT_LICENSE.rtf`.
 
-The helper copies the five first-party Release binaries, three pinned providers,
-the complete 17-file same-release RIFE overlay and manifest, four setup tools,
+The helper copies the first-party Release binaries, three pinned providers,
+the complete 17-file same-release RIFE overlay and manifest, Radeon setup tools,
 ten CRT DLLs, notices and documentation. It verifies binary architecture/version,
 all source/model-overlay pins, every file copy and ZIP member, and writes
 `SHA256SUMS.txt`, `BUILD_PROVENANCE.json` and a ZIP SHA256 receipt. Existing numbered
-packages are preserved. No Python environment, model weights, engine cache, user
+packages are preserved. No Python environment, legacy weights, engine cache, user
 INI, PDB or log is bundled. `-SourceDir` exists for source-archive or packaging
 validation overrides; it defaults to the directory containing the script's
 `tools` folder.
@@ -87,9 +100,7 @@ See [Radeon build and preparation](RIFE_VULKAN.md) for the separately pinned nat
 worker and CPU-only compiler. From V951, `Package-RifeBuild.ps1` requires a sealed
 `rife-vulkan/manifest.json` beside the source. It verifies the payload, its recorded
 source hashes and dependency pins before packaging, so changed backend sources
-require rebuilding/resealing first. The complete package enables **AMD Radeon -
-Vulkan (experimental)** beside NVIDIA in the normal RIFE installation dialog.
-The same command also creates `RIFE-Vulkan-Installer-V951.zip` (using the requested
-version) from exactly the same sealed stage, keeping both installers synchronized.
-Model/Python runtimes and prepared GPU caches remain separate downloads; the
-payload contains the native worker, pnnx and licenses.
+require rebuilding/resealing first. The complete package offers the Vulkan
+installer on Radeon only. Use -StandaloneInstaller for an additional
+Radeon installer ZIP from the same sealed stage. The Vulkan payload
+contains the native worker, pnnx and licenses.

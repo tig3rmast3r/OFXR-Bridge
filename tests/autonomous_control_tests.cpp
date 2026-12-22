@@ -562,6 +562,17 @@ void route_profiles() {
     auto basic=explicit_rife;basic.advanced_mode=false;
     require(sanitize(basic).rife_model==3,"leaving Advanced mode selects 4.4");
     require(minimal_rife.rife_resolution==18,"RIFE resolution defaults to Medium");
+    auto afx=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=3\nrife_legacy=1\n");
+    require(!minimal_rife.rife_legacy && afx.rife_legacy && parse_settings(serialize_settings(afx,true)).rife_legacy,
+        "Legacy fallback is opt-in and persists for Advanced RIFE 4.4");
+    const auto afx_profile=serialize_settings(afx);
+    require(afx_profile.find("rife_legacy=1")!=std::string::npos && afx_profile.find("AdvancedMode=")==std::string::npos &&
+        !parse_settings(afx_profile).rife_legacy && parse_settings(afx_profile+"\n[ofxr]\nAdvancedMode=1\n").rife_legacy,
+        "per-game fallback obeys global Advanced mode");
+    afx.rife_model=2;
+    require(sanitize(afx).rife_legacy,"legacy supports other models");
+    afx.rife_model=3;afx.advanced_mode=false;
+    require(!sanitize(afx).rife_legacy,"Basic mode clears fallback");
     for(int percent:{10,15,18,21,25,30,36}) {
         auto slider=minimal_rife;slider.rife_resolution=percent;
         require(parse_settings(serialize_settings(slider)).rife_resolution==percent,"RIFE preset percentage roundtrip");

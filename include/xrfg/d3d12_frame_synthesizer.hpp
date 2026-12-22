@@ -186,6 +186,7 @@ struct D3D12NvidiaOpticalFlowOptions {
     bool pose_compensated_input{}; // Optional djules input/composition contract.
     std::uint32_t native_scale{100};
     bool hybrid{}; // explicit optional Hybrid route only
+    bool rife_legacy{};
     int rife_model{-1}; // experimental Python/CUDA generator, no OFA/engine guides
     int rife_multiplier{2};
     int rife_resolution_percent{}; //0 legacy exact fraction; otherwise10..40

@@ -79,6 +79,7 @@ inline void apply_runtime_settings() {
     set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;
+    e.rife_legacy=s.advanced_mode && s.rife_legacy;
     e.rife_resolution=s.rife_resolution;
     if(e.hybrid) e.backend=s.hybrid_backend; // Hybrid's own engine, independent of OFXR's.
     e.native_scale=static_cast<unsigned>(s.native_scale);
@@ -271,6 +272,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
         out.rife_execution_active=rife.active && rife.updated_ms>=rife_after_ms;
         out.rife_optimizing=rife.active && rife.optimizing;
         out.rife_tensorrt=rife.active && rife.tensorrt;
+        out.rife_airframe_active=out.rife_execution_active && rife.airframe;
         out.rife_vulkan=rife.active && rife.vulkan;
         out.rife_error=rife.active?rife.error:0U;
         if (out.rife_execution_active) out.rife_compile=rife.compile;

@@ -17,6 +17,7 @@ struct RifeExecutionStatus {
     unsigned error{}; // 0 none, 1 timeout, 2 unavailable, 3 other optimization failure
     bool vulkan{};
     RifeCompileProgress compile{};
+    bool airframe{};
 };
 // CPU-only cached worker receipts, independent of logging and memory sampling.
 RifeExecutionStatus rife_execution_status() noexcept;
@@ -31,7 +32,7 @@ public:
     struct Timing {ID3D12QueryHeap* queries{};ID3D12Resource* readback{};UINT base{};bool first{true},last{true};ID3D12QueryHeap* input_queries{};};
     D3D12Rife();
     ~D3D12Rife();
-    HRESULT initialize(ID3D12Device*, ID3D12CommandQueue*, DXGI_FORMAT, int model, float scale) noexcept;
+    HRESULT initialize(ID3D12Device*, ID3D12CommandQueue*, DXGI_FORMAT, int model, float scale, bool legacy=false) noexcept;
     HRESULT generate(ID3D12Resource* a, ID3D12Resource* b, ID3D12Resource* output,
         std::span<const D3D12ReprojectionView> av, std::span<const D3D12ReprojectionView> bv,
         std::span<const D3D12ReprojectionView> target,

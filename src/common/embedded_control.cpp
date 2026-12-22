@@ -65,6 +65,8 @@ struct Control {
         settings.frame_generation = _wcsicmp(generation, L"fsr3") == 0 ? 1 : _wcsicmp(generation, L"dlss") == 0 ? 2 : 0;
         settings.rife_model=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_model",-1,ini().c_str())),-1,4);
         settings.ofr=GetPrivateProfileIntW(L"experimental",L"ofr_enabled",0,ini().c_str())!=0;
+        settings.rife_legacy=GetPrivateProfileIntW(L"ofxr",L"AdvancedMode",0,ini().c_str()) &&
+            GetPrivateProfileIntW(L"ofxr",L"rife_legacy",0,ini().c_str());
         const int max_optical_mult = (settings.rife_model < 0 && settings.frame_generation == 0 && !settings.ofr &&
             (settings.independent_pacing || settings.backend != 3)) ? 6 : 4;
         settings.rife_resolution=xrfg::rife_resolution_preset(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_resolution",18,ini().c_str())));
@@ -197,6 +199,7 @@ bool request(Settings s) {
     if(old.auto_allow_1x!=s.auto_allow_1x)ok &= write(L"ofxr",L"auto_allow_1x",s.auto_allow_1x?L"1":L"0");
     if(old.auto_max_multiplier!=s.auto_max_multiplier){wchar_t value[16]{};swprintf_s(value,L"%d",s.auto_max_multiplier);ok &= write(L"ofxr",L"auto_max_multiplier",value);}
     if(old.rife_resolution!=s.rife_resolution){wchar_t value[16]{};swprintf_s(value,L"%d",s.rife_resolution);ok &= write(L"ofxr",L"rife_resolution",value);}
+    if(old.rife_legacy!=s.rife_legacy)ok &= write(L"ofxr",L"rife_legacy",s.rife_legacy?L"1":L"0");
     if(old.rife_model!=s.rife_model){wchar_t value[16]{};swprintf_s(value,L"%d",s.rife_model);ok &= write(L"ofxr",L"rife_model",value);}
     if (old.native_scale != s.native_scale) {
         wchar_t value[16]{}; swprintf_s(value,L"%u",s.native_scale);

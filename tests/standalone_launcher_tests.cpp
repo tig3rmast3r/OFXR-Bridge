@@ -23,7 +23,7 @@ static int status_json_tests() {
     {
         StatusInputs idle;
         idle.armed = true;
-        idle.build = 1356;
+        idle.build = 1357;
         idle.updated = "2026-10-28T09:12:03.512Z";
         const std::string without = build_status_json(idle);
         StatusInputs running = idle;
@@ -52,7 +52,7 @@ static int status_json_tests() {
             !contains(without, "\"rife_backend\": null,") ||
             !contains(without, "\"output_fps\": null,") ||
             !contains(without, "\"latency_ms\": null,") ||
-            !contains(without, "\"build\": 1356") ||
+            !contains(without, "\"build\": 1357") ||
             !contains(without, "\"updated\": \"2026-10-28T09:12:03.512Z\"") ||
             !contains(with, "\"paused\": true,") || !contains(with, "\"multiplier\": 3,") ||
             !contains(with, "\"generating\": true,") ||
@@ -100,6 +100,10 @@ static int status_json_tests() {
         optimized.session.rife_optimizing = false;
         optimized.session.rife_tensorrt = true;
         const auto tensorrt = build_status_json(optimized);
+        auto airframe = optimized;
+        airframe.session.rife_tensorrt = false;
+        airframe.session.rife_airframe_active = true;
+        if(!contains(build_status_json(airframe), "\"rife_backend\": \"airframe\""))return 1;
         auto unknown = optimized;
         unknown.session.rife_execution_active = false;
         unknown.session.rife_optimizing = true; // stale payload cannot invent a backend.

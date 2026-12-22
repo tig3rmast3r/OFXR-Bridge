@@ -1,4 +1,5 @@
 #include "xrfg/d3d12_rife.hpp"
+#include "xrfg/gpu_route_support.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/rife_runtime_locator.hpp"
 #include "xrfg/rife_runtime_lease.hpp"
@@ -39,13 +40,28 @@ struct Handle {
     Handle()=default; Handle(const Handle&)=delete; Handle& operator=(const Handle&)=delete;
     void reset(HANDLE h=nullptr){if(value)CloseHandle(value);value=h;}
 };
-std::filesystem::path runtime_path() {
+std::filesystem::path runtime_path(bool native) {
     HMODULE module{};
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(&runtime_path),&module);
     wchar_t file[32768]{}; if(!GetModuleFileNameW(module,file,32768))throw E_FAIL;
-    const auto runtime=staged_rife_runtime(std::filesystem::path(file).parent_path());
-    if(!runtime.empty())return runtime;
+    const auto directory=std::filesystem::path(file).parent_path();
+    if(!native){
+        const auto runtime=staged_rife_runtime(directory);
+        if(!runtime.empty())return runtime;
+        throw HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+    }
+    std::ifstream ini(directory/L"ofxr_bridge.ini",std::ios::binary);
+    for(std::string line;std::getline(ini,line);){
+        constexpr std::string_view key="rife_airframe_dir=";
+        if(!line.empty() && line.back()=='\r')line.pop_back();
+        if(line.starts_with(key) && line.size()<32000){
+            const auto path=std::filesystem::u8path(line.substr(key.size()));
+            if(path.is_absolute())return path;
+            break;
+        }
+    }
+    if(std::filesystem::is_regular_file(directory/L"airframe/ofxr_rife_cuda.exe"))return directory/L"airframe";
     throw HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
 }
 class Worker {
@@ -57,7 +73,7 @@ class Worker {
     bool fraction_batch_{};
     bool vulkan_{};
     bool memory_after_inference_{}; // protected by the transaction mutex
-    std::atomic<bool> optimizing_{}, tensorrt_{};
+    std::atomic<bool> optimizing_{}, tensorrt_{}, airframe_{};
     std::atomic<unsigned> optimization_error_{};
     std::atomic<RifeCompileProgress> compile_progress_{};
     std::atomic<std::uint64_t> execution_updated_ms_{};
@@ -130,10 +146,10 @@ class Worker {
         process_.reset();output_.reset();job_.reset();
     }
 public:
-    Worker(){
-        auto root=runtime_path();
-        vulkan_=std::filesystem::is_regular_file(root/L"vulkan/backend.json");
-        if(!runtime_lease_.acquire(root))throw HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
+    explicit Worker(bool native){
+        auto root=runtime_path(native);
+        vulkan_=!native && std::filesystem::is_regular_file(root/L"vulkan/backend.json");
+        if(!native && !runtime_lease_.acquire(root))throw HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION);
         SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};
         Handle child_input,child_output;
         HANDLE parent_write{};
@@ -182,8 +198,8 @@ public:
         if(GetEnvironmentVariableW(L"LOCALAPPDATA",local_appdata,32768))
             vars.push_back(L"LOCALAPPDATA="+std::wstring(local_appdata));
         std::sort(vars.begin(),vars.end());std::wstring environment;for(auto& var:vars){environment+=var;environment+=L'\0';}environment+=L'\0';
-        auto python=root/(vulkan_?L"vulkan/ofxr_rife_vulkan.exe":L"python/python.exe");
-        std::wstring command=vulkan_?L"\""+python.wstring()+L"\" --worker \""+root.wstring()+L"\"":
+        auto python=root/(native?L"ofxr_rife_cuda.exe":vulkan_?L"vulkan/ofxr_rife_vulkan.exe":L"python/python.exe");
+        std::wstring command=(native||vulkan_)?L"\""+python.wstring()+L"\" --worker \""+root.wstring()+L"\"":
             L"\""+python.wstring()+L"\" -I -u \""+(root/L"app/worker.py").wstring()+L"\"";
         PROCESS_INFORMATION info{};
         auto created=CreateProcessW(python.c_str(),command.data(),nullptr,nullptr,TRUE,
@@ -217,7 +233,8 @@ public:
         return {updated,active,optimizing,
             active && tensorrt_.load(std::memory_order_relaxed),
             active?optimization_error_.load(std::memory_order_relaxed):0U,active&&vulkan_,
-            optimizing && !vulkan_ ? compile_progress_.load(std::memory_order_relaxed) : RifeCompileProgress{}};
+            optimizing && !vulkan_ ? compile_progress_.load(std::memory_order_relaxed) : RifeCompileProgress{},
+            active && airframe_.load(std::memory_order_relaxed)};
     }
     RifeMemoryStatus memory(bool request) noexcept {
         const auto now=GetTickCount64();
@@ -271,6 +288,8 @@ private:
                 const auto value=backend==std::string::npos?backend:reply.find('"',backend+1);
                 const bool tensorrt=value!=std::string::npos && reply.compare(value,10,"\"tensorrt\"")==0;
                 tensorrt_.store(tensorrt,std::memory_order_relaxed);
+                const bool airframe=value!=std::string::npos && reply.compare(value,10,"\"airframe\"")==0;
+                airframe_.store(airframe,std::memory_order_relaxed);
                 const auto error_at=reply.find("\"optimization_error\"");
                 const unsigned error=error_at==std::string::npos?0U:
                     reply.find("timed out",error_at)!=std::string::npos?1U:
@@ -293,7 +312,7 @@ private:
                 execution_updated_ms_.store(updated,std::memory_order_release);
                 if(backend_flags){
                     std::uint64_t profile{};if(vulkan_)number(reply,"\"precision_profile\"",profile);
-                    *backend_flags=(tensorrt?1:0)|(optimizing?2:0)|4|(error?8:0)|(vulkan_?16:0)|
+                    *backend_flags=(tensorrt?1:0)|(optimizing?2:0)|4|(error?8:0)|(vulkan_?16:0)|(airframe?32:0)|
                         (profile<=255?static_cast<std::int32_t>(profile<<8):0);
                 }
             }
@@ -308,10 +327,10 @@ private:
     }
 };
 std::mutex registry_mutex;
-std::map<std::uint64_t,std::weak_ptr<Worker>> workers;
-std::shared_ptr<Worker> worker_for(std::uint64_t luid){
-    std::scoped_lock lock(registry_mutex);auto worker=workers[luid].lock();
-    if(!worker || !worker->alive()){worker=std::make_shared<Worker>();workers[luid]=worker;}return worker;
+std::map<std::pair<std::uint64_t,bool>,std::weak_ptr<Worker>> workers;
+std::shared_ptr<Worker> worker_for(std::uint64_t luid,bool native){
+    std::scoped_lock lock(registry_mutex);auto worker=workers[{luid,native}].lock();
+    if(!worker || !worker->alive()){worker=std::make_shared<Worker>(native);workers[{luid,native}]=worker;}return worker;
 }
 std::atomic_uint64_t identifiers{1};
 D3D12_RESOURCE_BARRIER barrier(ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
@@ -334,7 +353,8 @@ RifeMemoryStatus rife_memory_for_adapter(LUID adapter,bool request) noexcept {
         std::unique_lock lock(registry_mutex,std::try_to_lock);
         if(!lock.owns_lock())return {0,0,0,0,true,false};
         std::uint64_t key{};std::memcpy(&key,&adapter,sizeof(key));
-        const auto found=workers.find(key);if(found==workers.end())return {};
+        auto found=workers.find({key,true});
+        if(found==workers.end()||found->second.expired())found=workers.find({key,false});if(found==workers.end())return {};
         auto worker=found->second.lock();lock.unlock();
         return worker?worker->memory(request):RifeMemoryStatus{};
     }catch(...){return {};}
@@ -351,7 +371,7 @@ RifeExecutionStatus rife_execution_status() noexcept {
                 if(!value.active)continue;
                 result.updated_ms=std::max(result.updated_ms,value.updated_ms);
                 result.active=true;result.optimizing|=value.optimizing;result.tensorrt|=value.tensorrt;
-                result.vulkan|=value.vulkan;
+                result.vulkan|=value.vulkan;result.airframe|=value.airframe;
                 result.error=std::max(result.error,value.error);
                 if (value.compile.limit_seconds && value.updated_ms >= compile_updated) {
                     result.compile=value.compile;
@@ -374,7 +394,7 @@ struct D3D12Rife::Impl{
     std::vector<ComPtr<ID3D12Resource>> inflight_images;
     std::shared_ptr<Worker> worker;
     std::array<std::unique_ptr<D3D12Rife>,2> fractional;
-    DXGI_FORMAT format{};int model{};float scale{};UINT width{},height{},eyes{},proxy{};
+    DXGI_FORMAT format{};int model{};bool legacy{};float scale{};UINT width{},height{},eyes{},proxy{};
     std::uint64_t id{identifiers.fetch_add(1)},luid{},value{},submitted{};
     bool configured{};
     HRESULT failure{S_OK};
@@ -463,11 +483,15 @@ struct D3D12Rife::Impl{
     }
 };
 D3D12Rife::D3D12Rife()=default;D3D12Rife::~D3D12Rife()=default;
-HRESULT D3D12Rife::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,DXGI_FORMAT format,int model,float scale)noexcept{
+HRESULT D3D12Rife::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,DXGI_FORMAT format,int model,float scale,bool legacy)noexcept{
     try{
         if(!device||!queue||model<0||model>4||scale<=0||scale>1)return E_INVALIDARG;
         auto p=std::make_unique<Impl>();p->device=device;p->queue=queue;p->format=format;p->model=model;p->scale=scale;
-        auto luid=device->GetAdapterLuid();std::memcpy(&p->luid,&luid,sizeof(luid));p->worker=worker_for(p->luid);
+        auto luid=device->GetAdapterLuid();std::memcpy(&p->luid,&luid,sizeof(luid));
+        p->legacy=legacy;
+        const bool native=!legacy && rendering_gpu_vendor()==0x10de;
+        if(native)p->model=3;
+        p->worker=worker_for(p->luid,native);
         if(p->worker->vulkan() && model!=3)return E_NOTIMPL; // Radeon starts with validated RIFE4.4 only.
         p->proxy=format==DXGI_FORMAT_R16G16B16A16_FLOAT||format==DXGI_FORMAT_R32G32B32A32_FLOAT?1:
             format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB?2:0;
@@ -633,7 +657,7 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
         for(const auto& o:outputs)if(!a||!b||!o.image||av.empty()||av.size()>2||bv.size()!=av.size()||o.views.size()!=av.size()||o.a_rotations.size()!=av.size()||o.b_rotations.size()!=av.size()||!(o.fraction>=.05F&&o.fraction<=.95F))return E_INVALIDARG;
         for(size_t i=1;i<outputs.size();++i){
             auto& g=impl_->fractional[i-1];
-            if(!g){auto candidate=std::make_unique<D3D12Rife>();check(candidate->initialize(impl_->device.Get(),impl_->queue.Get(),impl_->format,impl_->model,impl_->scale));g=std::move(candidate);}
+            if(!g){auto candidate=std::make_unique<D3D12Rife>();check(candidate->initialize(impl_->device.Get(),impl_->queue.Get(),impl_->format,impl_->model,impl_->scale,impl_->legacy));g=std::move(candidate);}
             generators[i]=g.get();
         }
         for(size_t i=0;i<outputs.size();++i){const auto& o=outputs[i];

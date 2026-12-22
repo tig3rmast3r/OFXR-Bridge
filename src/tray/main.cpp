@@ -1,6 +1,8 @@
 #include "xrfg/implicit_layer.hpp"
 #include "xrfg/standalone_launcher.hpp"
 #include "xrfg/rife_runtime_locator.hpp"
+#include "xrfg/gpu_route_support.hpp"
+#include "xrfg/rife_migration.hpp"
 #include "xrfg/rife_setup.hpp"
 #include "xrfg/autonomous_control.hpp"
 #include "xrfg/desktop_profiles.hpp"
@@ -276,6 +278,10 @@ void log_lifecycle(const std::filesystem::path& local_directory,
         source.empty() ? destination.c_str() : source.c_str()) != 0;
     std::string configuration = xrfg::standalone::build_runtime_ini(
         state.settings, xrfg::autonomous::snapshot().desired, max_file_mb, flush_each_event);
+    // The bundled CUDA files belong to this extracted package, outside managed Python.
+    const auto assets=(state.executable_directory/L"airframe").u8string();
+    configuration.insert(std::string("[ofxr]\r\n").size(),
+        "rife_airframe_dir=" + std::string(assets.begin(),assets.end()) + "\r\n");
     if (!manifest.empty()) {
         const auto control = xrfg::implicit_layer::arm_signal_name(manifest);
         std::string ascii_control;
@@ -1015,6 +1021,39 @@ void change_keybinds(AppState& state) {
     if(answer==IDOK && !apply_keybinds(state,dialog.settings))show_error(state.window,L"Unable to save the keybinds. The previous bindings are still active.");
 }
 
+void announce_airframe(AppState& state) {
+    if(xrfg::rendering_gpu_vendor()!=0x10de)return;
+    namespace fs=std::filesystem;
+    namespace migration=xrfg::rife_migration;
+    try {
+        const auto base=xrfg::managed_rife_runtime().parent_path().parent_path();
+        if(!base.is_absolute())return;
+        fs::create_directories(base);
+        const auto marker=base/L"airframe-v2-notice.seen";
+        if(!migration::plain(base) || fs::exists(marker))return;
+        const auto files=migration::inspect(base);
+        const wchar_t* title=L"OFXR - NVIDIA RIFE";
+        std::wstring text=L"RIFE now uses bundled AirFrameXR CUDA by default on RTX 30 series and newer. "
+            L"No Python installation or TensorRT compilation is needed.\n\n"
+            L"Advanced mode offers a legacy fallback if you keep the previous NVIDIA runtime.";
+        if(files.empty()) {
+            if(!MessageBoxW(state.window,text.c_str(),title,MB_OK|MB_ICONINFORMATION))return;
+        } else {
+            text+=L"\n\nPermanently delete the following shared files for all OFXR versions?\n";
+            if(files.runtime)text+=L"\nOld NVIDIA runtime (including models): "+(base/L"RIFE/runtime").wstring();
+            if(!files.cache.empty())text+=L"\nTensorRT engines and build files: "+(base/L"RIFECache").wstring();
+            text+=L"\n\nOlder builds may still need these files. Choose No to keep them.";
+            const int answer=MessageBoxW(state.window,text.c_str(),title,MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION);
+            if(answer==IDYES)migration::remove_confirmed(base,files);
+            else if(answer!=IDNO)return;
+        }
+        HANDLE seen=CreateFileW(marker.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(seen!=INVALID_HANDLE_VALUE)CloseHandle(seen);
+    } catch(...) {
+        show_error(state.window,L"Could not finish RIFE migration. Close games and RIFE tools, then reopen the tray to retry.");
+    }
+}
+
 struct RifeInstallDialog {
     std::filesystem::path destination;
     std::wstring reason;
@@ -1029,19 +1068,15 @@ INT_PTR CALLBACK rife_install_dialog_procedure(HWND dialog,UINT message,WPARAM w
         SetWindowLongPtrW(dialog,DWLP_USER,lparam);
         SetDlgItemTextW(dialog,IDC_RIFE_REASON,state->reason.c_str());
         SetDlgItemTextW(dialog,IDC_RIFE_DESTINATION,state->destination.c_str());
-        CheckRadioButton(dialog,IDC_RIFE_NVIDIA,IDC_RIFE_AMD,IDC_RIFE_NVIDIA);
-        EnableWindow(GetDlgItem(dialog,IDC_RIFE_AMD),rife_vulkan_installation_available(*state));
-        state->vulkan_selected=false;
-        SetDlgItemTextW(dialog,IDC_RIFE_SPACE,L"NVIDIA: about 8 GB installed, 14 GB free for setup. Radeon Vulkan: keep 2 GB free for setup. Per-game caches need additional space.");
+        EnableWindow(GetDlgItem(dialog,IDOK),rife_vulkan_installation_available(*state));
+        state->vulkan_selected=true;
         return TRUE;
     }
     if(message==WM_COMMAND) {
         const auto id=LOWORD(wparam);
         if(id==IDOK) {
             auto* state=reinterpret_cast<RifeInstallDialog*>(GetWindowLongPtrW(dialog,DWLP_USER));
-            const bool vulkan_available=rife_vulkan_installation_available(*state);
-            if(IsDlgButtonChecked(dialog,IDC_RIFE_AMD)==BST_CHECKED&&!vulkan_available)return TRUE;
-            state->vulkan_selected=vulkan_available && IsDlgButtonChecked(dialog,IDC_RIFE_AMD)==BST_CHECKED;
+            if(!rife_vulkan_installation_available(*state))return TRUE;
             EndDialog(dialog,IDOK);return TRUE;
         }
         if(id==IDCANCEL){EndDialog(dialog,IDCANCEL);return TRUE;}
@@ -1078,6 +1113,8 @@ bool begin_rife_operation(AppState& state,bool installing,std::wstring* error,bo
         if(!std::filesystem::is_regular_file(script))throw std::runtime_error("Missing tools/Setup-RifeRuntime.ps1. Extract the complete OFXR archive first.");
         const auto root=xrfg::managed_rife_runtime();
         if(root.empty())throw std::runtime_error("Local application data is unavailable.");
+        if(precompiling && !std::filesystem::is_regular_file(root/L"vulkan/backend.json"))
+            throw std::runtime_error("Install Radeon Vulkan RIFE first.");
         const auto status=state.local_directory/L"RIFE/status";
         std::filesystem::create_directories(status);
         static std::atomic_uint request{};
@@ -1165,7 +1202,7 @@ void report_rife_completion(AppState& state,const RifeCompletion& completion) {
     if(!log.empty())text+=L"\r\n\r\nLog: "+log.wstring();
     if(result.status==xrfg::rife_setup::Status::ready) {
         if(text.empty())text=L"RIFE is ready.";
-        MessageBoxW(state.window,text.c_str(),completion.precompiling?L"Pre-compile TensorRT":L"Check RIFE",MB_OK|MB_ICONINFORMATION);return;
+        MessageBoxW(state.window,text.c_str(),completion.precompiling?L"Prepare Vulkan":L"Check RIFE",MB_OK|MB_ICONINFORMATION);return;
     }
     if(!completion.installing&&!completion.updating_overlay&&xrfg::rife_setup::offers_install(result.status)) {
         RifeInstallDialog dialog{xrfg::managed_rife_runtime(),result.message};
@@ -1177,7 +1214,7 @@ void report_rife_completion(AppState& state,const RifeCompletion& completion) {
         }
         return;
     }
-    MessageBoxW(state.window,text.c_str(),completion.precompiling?L"Pre-compile TensorRT":L"Check RIFE",MB_OK|MB_ICONWARNING);
+    MessageBoxW(state.window,text.c_str(),completion.precompiling?L"Prepare Vulkan":L"Check RIFE",MB_OK|MB_ICONWARNING);
 }
 void poll_rife_operation(AppState& state) {
     if(auto completion=collect_rife_completion(state)) {
@@ -1192,13 +1229,16 @@ void poll_rife_operation(AppState& state) {
     }
 }
 
+bool radeon_rife_menu() {
+    return xrfg::radeon_gpu(xrfg::settings_gpu_vendor(xrfg::autonomous::snapshot()));
+}
 HMENU append_rife_menu(HMENU menu,const AppState& state) {
     const auto child=CreatePopupMenu();if(!child)return nullptr;
     const auto flags=MF_STRING|(state.rife.process?MF_GRAYED:0);
     AppendMenuW(child,flags,check_rife,L"Check RIFE...");
     AppendMenuW(child,flags,reinstall_rife,L"Reinstall RIFE...");
     const bool vulkan=std::filesystem::is_regular_file(xrfg::managed_rife_runtime()/L"vulkan/backend.json");
-    AppendMenuW(child,flags,precompile_rife,vulkan?L"Prepare Vulkan for found games...":L"Pre-compile TensorRT for found games...");
+    AppendMenuW(child,flags|(vulkan?0:MF_GRAYED),precompile_rife,L"Prepare Vulkan for found games...");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(child),L"RIFE");return child;
 }
 
@@ -1229,7 +1269,7 @@ void show_context_menu(AppState& state) {
         toggle_keep_openxr_layer_registered,
         L"Keep OpenXR layer registered on exit/disable");
     AppendMenuW(menu, MF_STRING, configure_keybinds, L"Configure keybinds...");
-    append_rife_menu(menu,state);
+    if(radeon_rife_menu())append_rife_menu(menu,state);
     append_legacy_pacing_menu(menu,state,xrfg::autonomous::snapshot().desired.advanced_mode);
     AppendMenuW(menu,MF_STRING | (state.settings.crash_debug ? MF_CHECKED : MF_UNCHECKED),
         toggle_crash_debug,L"Crash debug (restart game)");
@@ -1421,6 +1461,7 @@ void write_status(const AppState& state, bool final = false) {
                 runtime.rife_execution_active;
             session.rife_optimizing = session.rife_execution_active && runtime.rife_optimizing;
             session.rife_tensorrt = session.rife_execution_active && runtime.rife_tensorrt;
+            session.rife_airframe_active = session.rife_execution_active && runtime.rife_airframe_active;
             session.rife_vulkan = session.rife_execution_active && runtime.rife_vulkan;
             // Frames generated in the last second, by OFXR or by AFW alone.
             session.generating = (fresh && m.generating) ||
@@ -1472,13 +1513,15 @@ void handle_command(AppState& state, UINT command) {
         change_keybinds(state);
         break;
     case check_rife: {
+        if(!radeon_rife_menu())break;
         std::wstring error;
         if(!begin_rife_operation(state,false,&error))show_error(state.window,error);
         break;
     }
     case reinstall_rife: {
+        if(!radeon_rife_menu())break;
         RifeInstallDialog dialog{xrfg::managed_rife_runtime(),
-            L"Choose the RIFE backend to reinstall. Recorded games are preserved. Radeon Vulkan retains the previous runtime."};
+            L"Reinstall Radeon Vulkan RIFE. Recorded games and the previous runtime are preserved."};
         dialog.vulkan_available=std::filesystem::is_regular_file(state.executable_directory/L"rife-vulkan/manifest.json");
         if(DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_RIFE_INSTALL),state.window,
             rife_install_dialog_procedure,reinterpret_cast<LPARAM>(&dialog))==IDOK) {
@@ -1487,6 +1530,7 @@ void handle_command(AppState& state, UINT command) {
         break;
     }
     case precompile_rife: {
+        if(!radeon_rife_menu())break;
         const auto snapshot=xrfg::autonomous::snapshot();const auto now=GetTickCount64();
         if(snapshot.connected && snapshot.runtime.heartbeat_ms && now>=snapshot.runtime.heartbeat_ms && now-snapshot.runtime.heartbeat_ms<2000) {
             show_error(state.window,L"Close the VR game before preparing RIFE engines.");break;
@@ -2166,6 +2210,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int) {
     SetTimer(window,kBenchmarkTimer,100,nullptr);
     // Settings-only/preview and watchdog helpers returned before this point.
     std::wstring auto_arm_error;
+    announce_airframe(state);
     const auto installed_rife=xrfg::managed_rife_runtime();
     if(!installed_rife.empty() && std::filesystem::is_regular_file(installed_rife/L"python/python.exe") &&
         begin_rife_operation(state,false,&auto_arm_error,false,false,true)) {
