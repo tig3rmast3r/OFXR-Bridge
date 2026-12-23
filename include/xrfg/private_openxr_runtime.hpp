@@ -197,7 +197,7 @@ public:
     [[nodiscard]] std::size_t buffer_capacity() const noexcept;
     struct IndependentLoad {std::size_t pending{};std::int64_t reserve{},period{};std::uint64_t expired{};std::int64_t cycle_ns{};
         std::size_t prepared{};std::int64_t ready_residence{};std::uint64_t delivered{},idle{};
-        IndependentPairHead pair_head{};std::uint64_t starved{};bool runtime_half_rate{};};
+        IndependentPairHead pair_head{};std::uint64_t starved{};bool runtime_half_rate{};std::uint64_t severe_starved{};};
     [[nodiscard]] IndependentLoad independent_load() const;
     [[nodiscard]] std::int64_t consume_wait_boundary_slew_ns() noexcept;
     // One-off generator construction is not recurring source lateness. Expire

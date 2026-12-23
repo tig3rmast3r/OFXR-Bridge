@@ -230,7 +230,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::uint64_t binding_write{}; // mutex; current scoped packet on the D3D11 binding context
     std::weak_ptr<Packet> independent_preparing; // guarded by mutex
     std::atomic<std::uint64_t> independent_expired_count{};
-    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{};
+    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{},independent_severe_starved_count{};
     std::atomic<std::int64_t> independent_clean_subcap_until_ns{};
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
@@ -1949,6 +1949,7 @@ struct PrivateOpenXrRuntime::Impl {
                 std::shared_ptr<Packet> packet;
                 const auto ready_wait_start=clock_ns();
                 std::int64_t ready_wait_ns{};
+                std::int64_t active_replay_grace{};
                 auto wait_deadline=readiness_deadline;
                 auto active_window=window;
                 auto active_entry_deadline=entry_deadline;
@@ -2000,6 +2001,7 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     const auto grace_deadline=std::min(wait_deadline,ready_wait_start+replay_grace);
                     if(grace_deadline>ready_wait_start) {
+                        active_replay_grace=grace_deadline-ready_wait_start;
                         wait_deadline=grace_deadline;
                     } else {
                         std::scoped_lock lock(mutex);
@@ -2202,9 +2204,16 @@ struct PrivateOpenXrRuntime::Impl {
                     continue;
                 }
                 consecutive_idle_replays=0;
-                if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4)) {
+                const auto base_starved_ns=std::min<std::int64_t>(2'000'000,physical/4);
+                if(ready_wait_ns>=base_starved_ns) {
                     ++independent_starved_count;
                     note_independent_clean_starved(clock_ns());
+                    // Only escalate the dynamic jitter cushion when a late frame
+                    // actually crowds the active replay-grace ceiling (>=60%),
+                    // so transient 2-5ms VDXR/Pimax grace saves do not arm +1P
+                    // pose latency (wider ATW black borders) needlessly.
+                    const auto severe_starved_ns=std::max(base_starved_ns,active_replay_grace*3/5);
+                    if(ready_wait_ns>=severe_starved_ns)++independent_severe_starved_count;
                 }
                 if(clock_ns()>=active_entry_deadline && steamvr_physical_session && prediction.shouldRender &&
                    predicted_qpc && active_entry_deadline<*predicted_qpc-250'000) {
@@ -2988,7 +2997,7 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_misses.clear();s.independent_preparing.reset();
     s.copying.clear();s.preparer_done=false;s.copy_completion_active=false;s.d11_deferred_publications=0;
     for(auto& bank:s.copy_banks)bank.busy=false;
-    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_starved_count=0;s.independent_ready_residence=0;
+    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_starved_count=0;s.independent_severe_starved_count=0;s.independent_ready_residence=0;
     s.independent_runtime_half_rate=false;
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
@@ -3168,7 +3177,7 @@ PrivateOpenXrRuntime::IndependentLoad PrivateOpenXrRuntime::independent_load() c
     const auto physical=observed>0?observed:11'111'111;
     return {s.pending,std::min(s.independent_reserve.load(),physical*cap),physical,s.independent_expired_count.load(),s.independent_cycle_at.load(),
         s.prepared.size(),s.independent_ready_residence.load(),s.independent_delivered_count.load(),s.independent_idle_count.load(),s.independent_pair_head,
-        s.independent_starved_count.load(),s.independent_runtime_half_rate.load(std::memory_order_relaxed)};
+        s.independent_starved_count.load(),s.independent_runtime_half_rate.load(std::memory_order_relaxed),s.independent_severe_starved_count.load()};
 }
 std::int64_t PrivateOpenXrRuntime::consume_wait_boundary_slew_ns() noexcept {
     return impl_->independent_wait_slew_ns.exchange(0,std::memory_order_acq_rel);

@@ -9014,7 +9014,7 @@ void pace_independent_source_appointment(SessionState& state,
                 // chasing normal copy/physical-slot jitter after settling.
                 xrfg::independent_phase_ready_count(recover_aer || stereo, load.pending, load.prepared),
                 load.ready_residence, load.delivered, load.expired, load.idle, recover_aer,
-                (paired || stereo) ? &load.pair_head : nullptr, stereo, load.starved, load.pending);
+                (paired || stereo) ? &load.pair_head : nullptr, stereo, load.starved, load.pending, load.severe_starved);
             cushion = state.independent_source_phase.cushion();
             state.independent_source_cushion.store(cushion, std::memory_order_relaxed);
             if (step > 0) {

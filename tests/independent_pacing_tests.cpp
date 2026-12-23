@@ -532,7 +532,7 @@ static void dynamic_jitter_cushion_tests() {
    // Recurring disturbances while already at 1P (past 4s cooldown) escalate to 2P,
    // advance smoothly up to 2P, rebuild after a mid-flight freeze drains the
    // buffer (pid18808 t=53s regression), hold while spikes dip below base_target + 1P,
-   // and then shrink asymmetrically (2P -> 1P in 6s, 1P -> 0 in 10s).
+   // and then shrink asymmetrically (2P -> 1P in 3s, 1P -> 0 in 5s).
    inject_two_glitches(600'000'000LL);
    check(phase.cushion()==2*p);
    for(unsigned i=0;i<30;++i) {
@@ -595,18 +595,19 @@ static void dynamic_jitter_cushion_tests() {
     }
     check(lead>=base_target+2*p-p/4 && lead<=base_target+2*p);
    }
-   // Spikes dipping into the 2P tier (< base_target + p) hold 2P over 25s.
-   for(unsigned i=0;i<static_cast<unsigned>(25'000'000'000LL/(divisor*p));++i) {
+   // Spikes dipping into the 2P tier (< base_target + p) every ~2.5s hold 2P over 15s.
+   const auto spike_interval_2p=static_cast<unsigned>(2'500'000'000LL/(divisor*p));
+   for(unsigned i=0;i<static_cast<unsigned>(15'000'000'000LL/(divisor*p));++i) {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
-    const auto sample_age=(i%100==50)?(base_target+p-2'000'000):lead;
+    const auto sample_age=(i%spike_interval_2p==spike_interval_2p/2)?(base_target+p-2'000'000):lead;
     const auto copy_age=std::min(sample_age,p);
     const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-sample_age};
     check(phase.observe(now,p,divisor,1,sample_age,delivered,0,0,false,&head,true,starved,2)==0);
     check(phase.cushion()==2*p);
    }
    // Anchor clean_since_ with one final 2P dip, then verify asymmetric decay:
-   // 2P -> 1P after 6s, 1P -> 0 after another 10s, trimming lead back to base_target.
+   // 2P -> 1P after 3s, 1P -> 0 after another 5s, trimming lead back to base_target.
    {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
@@ -618,7 +619,7 @@ static void dynamic_jitter_cushion_tests() {
    }
    const auto clean_start=now;
    std::int64_t t_1p=0,t_0=0;
-   for(unsigned i=0;i<static_cast<unsigned>(20'000'000'000LL/(divisor*p));++i) {
+   for(unsigned i=0;i<static_cast<unsigned>(14'000'000'000LL/(divisor*p));++i) {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
     const auto copy_age=std::min(lead,p);
@@ -628,9 +629,82 @@ static void dynamic_jitter_cushion_tests() {
     if(!t_0 && phase.cushion()==0)t_0=now-clean_start;
     if(step>0)lead-=step;
    }
-   check(t_1p>=6'000'000'000LL && t_1p<=6'500'000'000LL);
-   check(t_0-t_1p>=10'000'000'000LL && t_0-t_1p<=10'500'000'000LL);
+   check(t_1p>=3'000'000'000LL && t_1p<=3'500'000'000LL);
+   check(t_0-t_1p>=5'000'000'000LL && t_0-t_1p<=5'500'000'000LL);
    check(phase.cushion()==0 && lead<=base_target+p/4);
+  }
+  // 3b. Mild grace-rescued starvation (starved increments, severe_starved does
+  //     not) must NOT arm cushion from 0 -> 1P or escalate 1P -> 2P, while
+  //     still unlocking post-freeze rebuild when cushion > 0.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0,starved=0,severe=0;
+   for(unsigned i=0;i<static_cast<unsigned>(1'500'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe);
+   }
+   // Multiple mild grace saves >500ms apart stay at cushion=0.
+   for(unsigned g=0;g<4;++g) {
+    for(unsigned k=0;k<static_cast<unsigned>(700'000'000LL/(divisor*p));++k) {
+     now+=divisor*p;delivered+=divisor;
+     const auto entered=now-p/4;
+     const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+     check(phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe)==0);
+    }
+    now+=divisor*p;delivered+=divisor;++starved;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    check(phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1,severe)==0);
+    check(phase.cushion()==0);
+   }
+   // Two severe disturbances >=500ms apart arm 1P.
+   for(unsigned s=0;s<2;++s) {
+    if(s>0) {
+     for(unsigned k=0;k<static_cast<unsigned>(600'000'000LL/(divisor*p)+1);++k) {
+      now+=divisor*p;delivered+=divisor;
+      const auto entered=now-p/4;
+      const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+      phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe);
+     }
+    }
+    now+=divisor*p;delivered+=divisor;++starved;++severe;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1,severe);
+   }
+   check(phase.cushion()==p);
+   std::int64_t lead=base_target;
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe);
+    if(step<0)lead+=-step;
+   }
+   check(lead>=base_target+p-p/4);
+   // A mild starved drain while cushion==1P still unlocks post-freeze rebuild
+   // without escalating cushion to 2P.
+   now+=divisor*p;delivered+=divisor;++starved;
+   lead=500'000;
+   {
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-lead,entered,-1,entered-lead,entered-lead};
+    check(phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe)==0);
+   }
+   std::int64_t mild_rebuilt=0;
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe);
+    if(step<0){lead+=-step;mild_rebuilt+=-step;}
+   }
+   check(mild_rebuilt>=p/2 && phase.cushion()==p);
   }
   // 4. Hard cap: cushion never exceeds 2P, respects 4s escalation cooldown, and
   //    cumulative advance never loops even if observed age refuses to rise.

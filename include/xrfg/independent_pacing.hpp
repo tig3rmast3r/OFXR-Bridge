@@ -127,7 +127,8 @@ public:
     std::int64_t cushion() const noexcept {return cushion_;}
     std::int64_t observe(std::int64_t now,std::int64_t p,unsigned divisor,
         const IndependentPairHead& head,std::uint64_t fresh,bool missed,
-        bool starved=false,std::int64_t elapsed=0,std::size_t pending=0) noexcept {
+        bool starved=false,std::int64_t elapsed=0,std::size_t pending=0,
+        bool severe_starved=true) noexcept {
         const auto base_target=p/2+2'000'000;
         const auto max_cushion=2*p;
         const bool pause_gap=!elapsed || elapsed>std::int64_t(divisor)*p*4 || !fresh;
@@ -146,9 +147,10 @@ public:
             if(cushion_>0 && !advance_stuck_ && (missed || !in_starved_streak_)) {
                 advanced_=0;advance_start_age_=0;
             }
-            // Only steady full-rate sessions (past startup/loading) may arm the cushion.
+            // Only steady full-rate sessions (past startup/loading) may arm the cushion,
+            // and only on actual replays/expiries or waits crowding the grace ceiling.
             const bool armed=healthy_since_>0 && now-healthy_since_>=1'000'000'000LL;
-            if(!pause_gap && armed && now>=cushion_cooldown_until_) {
+            if((missed || severe_starved) && !pause_gap && armed && now>=cushion_cooldown_until_) {
                 if(!disturbance_window_start_ || now-disturbance_window_start_>6'000'000'000LL) {
                     disturbance_window_start_=now;last_disturbance_=now;disturbances_=1;
                 } else if(now-last_disturbance_>=500'000'000LL) {
@@ -218,10 +220,11 @@ public:
         if(cushion_>0) {
             // Reset the decay timer only when a frame actually dipped into the
             // active top cushion tier (below base_target + cushion_ - p).
-            // Decay asymmetrically: shed 2P quickly (6s) once spikes ease, and
-            // hold the 1P shield longer (10s) to avoid flapping on streaming spikes.
+            // Decay asymmetrically: shed 2P quickly (3s) once deep spikes ease,
+            // and hold the 1P shield for 5s (> 4s escalation cooldown) to bridge
+            // back-to-back head turns without lingering ATW pose latency.
             const auto tier_floor=base_target+std::max<std::int64_t>(0,cushion_-p);
-            const auto decay_window=cushion_>p?6'000'000'000LL:10'000'000'000LL;
+            const auto decay_window=cushion_>p?3'000'000'000LL:5'000'000'000LL;
             if(age<tier_floor) {
                 clean_since_=0;
             } else if(!clean_since_) {
@@ -300,7 +303,7 @@ public:
 // a quarter-refresh hysteresis band distinguishes extra age from steady jitter.
 class IndependentSourcePhase {
     std::int64_t period_{},last_{},trimmed_{};
-    std::uint64_t delivered_{},expired_{},idle_{},starved_{};
+    std::uint64_t delivered_{},expired_{},idle_{},starved_{},severe_starved_{};
     IndependentRecoveryWindow recovery_;
     IndependentPhaseAcquisition acquisition_;
     bool split_aer_{},one_recovering_{},stereo_mode_{};
@@ -317,15 +320,17 @@ public:
         std::size_t ready,std::int64_t residence,std::uint64_t delivered,
         std::uint64_t expired,std::uint64_t idle,bool split_aer=false,
         const IndependentPairHead* head=nullptr,bool stereo_recovery=false,
-        std::uint64_t starved=0,std::size_t pending=0) noexcept {
+        std::uint64_t starved=0,std::size_t pending=0,
+        std::uint64_t severe_starved=~std::uint64_t{0}) noexcept {
         if((divisor<1 || divisor>6) || physical<2'000'000 || physical>50'000'000 || now<=0){reset();return 0;}
+        const auto eff_severe=severe_starved==~std::uint64_t{0}?starved:severe_starved;
         const bool paired=head && divisor==2 && !split_aer && !stereo_recovery;
         const bool stereo=stereo_recovery && divisor>=2 && !split_aer && !paired;
         const bool one_ready=split_aer || stereo;
         const auto period_diff=period_>physical?period_-physical:physical-period_;
         if(!period_ || period_diff>physical/20 || split_aer_!=split_aer || paired_head_mode_!=paired || stereo_mode_!=stereo ||
             (stereo && stereo_divisor_!=divisor) ||
-            delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_) {
+            delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_ || eff_severe<severe_starved_) {
             reset();period_=physical;split_aer_=split_aer;
             paired_head_mode_=paired;stereo_mode_=stereo;stereo_divisor_=stereo?divisor:0;
             if(paired)last_head_=head->entered;
@@ -338,9 +343,10 @@ public:
         const auto lost=expired-expired_;
         const bool missed=lost || idle!=idle_;
         const bool starved_now=starved!=starved_;
-        delivered_=delivered;expired_=expired;idle_=idle;starved_=starved;
+        const bool severe_starved_now=eff_severe!=severe_starved_;
+        delivered_=delivered;expired_=expired;idle_=idle;starved_=starved;severe_starved_=eff_severe;
         if(stereo && head) {
-            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed,starved_now,elapsed,pending);
+            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed,starved_now,elapsed,pending,severe_starved_now);
             if(step>0)trimmed_+=step;
             return step;
         }

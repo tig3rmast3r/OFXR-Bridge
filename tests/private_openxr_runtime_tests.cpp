@@ -4085,12 +4085,16 @@ void independent_v1353_vdxr_blocking_grace_test() {
         independent_fixture_vdxr=true;
         std::mutex wake_mutex2;
         std::condition_variable wake_cv2;
-        bool wait3_returned=false;
+        bool wait3_returned=false,wait4_returned2=false;
+        std::int64_t wait3_returned_at=0,wait4_returned_at2=0;
         Fixture f2(true,true,[](unsigned n){return n>1?12'000:0;},false,true,false,8,false);
         f2.throttled=false;
         f2.wait_return_callback=[&](unsigned n) {
             if(n==3) {
-                {std::scoped_lock lock(wake_mutex2);wait3_returned=true;}
+                {std::scoped_lock lock(wake_mutex2);wait3_returned=true;wait3_returned_at=ns();}
+                wake_cv2.notify_all();
+            } else if(n==4) {
+                {std::scoped_lock lock(wake_mutex2);wait4_returned2=true;wait4_returned_at2=ns();}
                 wake_cv2.notify_all();
             }
         };
@@ -4102,28 +4106,53 @@ void independent_v1353_vdxr_blocking_grace_test() {
             f2.wait_count(k);
             xr_ok(f2.transport->drain(),"VDXR blocking-wait seed drain");
         }
+        const auto load_seed=f2.transport->independent_load();
         f2.write(chain2,99);f2.begin_virtual();
+        std::int64_t delay_until2=0;
         {
             std::unique_lock lock(wake_mutex2);
             check(wake_cv2.wait_for(lock,2s,[&]{return wait3_returned;}),"VDXR blocking-wait Wait #3 returned");
+            delay_until2=wait3_returned_at+2'200'000;
         }
-        const auto delay_until2=ns()+4'500'000;
         while(ns()<delay_until2)YieldProcessor();
-        xr_ok(f2.submit(chain2,3),"4.5ms late fresh frame on VDXR blocking-wait");
+        xr_ok(f2.submit(chain2,3),"2.2ms late fresh frame on VDXR blocking-wait");
         f2.wait_count(3);
+        const auto load_mild=f2.transport->independent_load();
         const auto replays_at_delivery2=f2.replayed_ends.load();
+        // Wait for Wait #4 and submit 5.0ms late (crowding VDXR's 8.33ms transient
+        // grace ceiling >= 5.0ms, leaving ~3.3ms for D3D12 copy + preparer):
+        // must still deliver fresh with 0 replays AND increment severe_starved
+        // so cushion can arm proactively before replay.
+        f2.write(chain2,111);f2.begin_virtual();
+        std::int64_t delay_until3=0;
+        {
+            std::unique_lock lock(wake_mutex2);
+            check(wake_cv2.wait_for(lock,2s,[&]{return wait4_returned2;}),"VDXR blocking-wait Wait #4 returned");
+            delay_until3=wait4_returned_at2+5'000'000;
+        }
+        while(ns()<delay_until3)YieldProcessor();
+        xr_ok(f2.submit(chain2,4),"5.0ms late fresh frame crowding VDXR grace ceiling");
+        f2.wait_count(4);
+        const auto load_severe=f2.transport->independent_load();
+        const auto replays_at_delivery3=f2.replayed_ends.load();
         std::this_thread::sleep_for(65ms);
         const auto replays_after_idle2=f2.replayed_ends.load();
         f2.transport->stop();
-        check(replays_at_delivery2==0,"VDXR blocking-wait must catch 4.5ms-late fresh frame with 0 replays");
+        check(replays_at_delivery2==0 && replays_at_delivery3==0,"VDXR blocking-wait must catch 2.2ms and 5.0ms late fresh frames with 0 replays");
+        check(load_mild.starved>load_seed.starved && load_mild.severe_starved==load_seed.severe_starved,"VDXR 2.2ms transient grace save must record starved without severe_starved");
+        check(load_severe.severe_starved>load_mild.severe_starved,"VDXR 5.0ms grace save crowding ceiling must record severe_starved");
         check(replays_after_idle2>=2,"VDXR sustained idle must drop back to fast heartbeat cadence");
-        check(f2.pixels==std::vector<unsigned>({50,60,99}),"VDXR blocking-wait grace exact pixels");
+        check(f2.pixels==std::vector<unsigned>({50,60,99,111}),"VDXR blocking-wait grace exact pixels");
         xr_ok(f2.transport->destroy_swapchain(chain2),"VDXR blocking-wait grace destroy");
         independent_fixture_vdxr=false;
         independent_fixture_mode=false;
         period=saved_period;
-        std::printf("VDXR blocking-wait transient grace: replays_on_4.5ms_late=%u idle_replays=%u PASS\n",
-            replays_at_delivery2,replays_after_idle2);
+        std::printf("VDXR blocking-wait transient grace: replays_on_2.2ms_and_5.0ms_late=%u/%u mild_starved=%llu/%llu severe=%llu idle_replays=%u PASS\n",
+            replays_at_delivery2,replays_at_delivery3,
+            static_cast<unsigned long long>(load_mild.starved),
+            static_cast<unsigned long long>(load_mild.severe_starved),
+            static_cast<unsigned long long>(load_severe.severe_starved),
+            replays_after_idle2);
     }
 }
 
