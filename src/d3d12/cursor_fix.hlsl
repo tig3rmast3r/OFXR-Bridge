@@ -157,18 +157,26 @@ float4 sample_previous(float2 coord) {
 }
 
 bool is_pure_black(float3 rgb) {
-    return max(rgb.r, max(rgb.g, rgb.b)) < 0.004;
+    // True cleared HAM black is 0/255 (~0.0); 0.004 in linear/sRGB space equals
+    // ~14/255 sRGB and falsely wipes out cursors over dark leather seats / footwells / pedals.
+    return max(rgb.r, max(rgb.g, rgb.b)) <= 1.0e-5;
 }
 
 bool near_ham_border(float2 p, float2 a_coord, float pad_px) {
+    // Hidden Area Mesh only lives around the outer lens periphery; never blank
+    // dark cockpit shadows in the central 65% of the eye.
+    float2 eye_uv = (p - TargetRect.xy + 0.5) / max(TargetRect.zw, float2(1.0, 1.0));
+    float2 centered = eye_uv * 2.0 - 1.0;
     bool black = false;
-    static const float2 kDirs[4] = {
-        float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
-    };
-    [loop] for (uint k = 0u; k < 4u; ++k) {
-        float2 o = kDirs[k] * pad_px;
-        if (is_pure_black(sample_current(p + o).rgb) || is_pure_black(sample_previous(a_coord + o).rgb)) {
-            black = true;
+    if (dot(centered, centered) >= 0.4225) {
+        static const float2 kDirs[4] = {
+            float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
+        };
+        [loop] for (uint k = 0u; k < 4u; ++k) {
+            float2 o = kDirs[k] * pad_px;
+            if (is_pure_black(sample_current(p + o).rgb) || is_pure_black(sample_previous(a_coord + o).rgb)) {
+                black = true;
+            }
         }
     }
     return black;
@@ -389,6 +397,48 @@ uint pack_diag(uint reject_reason, float err, float iou, float dir_cos) {
     return r | (eq << 8u) | (iq << 16u) | (cq << 24u);
 }
 
+float2 compute_max_half_px() {
+    // Anchor MaxSizeFraction to a reference 115 deg FOV so a VR cursor with fixed
+    // angular size (~1.5-3.0 deg) gets consistent pixel headroom across narrow FOVs,
+    // wide FOVs, and non-square eyes, with a low-res pixel floor for fixed-pixel UI cursors.
+    static const float kRefFovDeg = 115.0;
+    static const float kRadToDeg = 57.2957795;
+    float ang_half_deg = MaxSizeFraction * kRefFovDeg * 0.5;
+    float floor_px = max(8.0, 26.0 * (MaxSizeFraction / 0.03));
+
+    float2 max_half = TargetRect.zw * (MaxSizeFraction * 0.5);
+    if (abs(TargetTangents.y - TargetTangents.x) > 1.0e-3) {
+        float fov_x_deg = abs(atan(TargetTangents.y) - atan(TargetTangents.x)) * kRadToDeg;
+        if (fov_x_deg >= 20.0 && fov_x_deg <= 179.0) {
+            float px_per_deg_x = TargetRect.z / clamp(fov_x_deg, 40.0, 170.0);
+            max_half.x = px_per_deg_x * ang_half_deg;
+        }
+    }
+    if (abs(TargetTangents.w - TargetTangents.z) > 1.0e-3) {
+        float fov_y_deg = abs(atan(TargetTangents.w) - atan(TargetTangents.z)) * kRadToDeg;
+        if (fov_y_deg >= 20.0 && fov_y_deg <= 179.0) {
+            float px_per_deg_y = TargetRect.w / clamp(fov_y_deg, 40.0, 170.0);
+            max_half.y = px_per_deg_y * ang_half_deg;
+        }
+    }
+
+    float2 hi_cap = max(TargetRect.zw * 0.12, float2(8.0, 8.0));
+    float2 lo_floor = min(float2(floor_px, floor_px), hi_cap);
+    return clamp(max_half, lo_floor, hi_cap);
+}
+
+float compute_small_scale(float res_scale) {
+    return clamp(sqrt(res_scale), 0.85, 1.6);
+}
+
+float compute_r_jit(float mv_pitch, float res_scale, float base_px, float max_px) {
+    // Sublinear sqrt(res_scale) floor + local render-to-output mv_pitch scaling:
+    // absorbs DLSS/TAA/MV edge shimmer without expanding to 6-11 px at 5K-6K and erasing thin cursors.
+    float floor_px = base_px * compute_small_scale(res_scale);
+    float hi_px = max(floor_px, max_px);
+    return clamp(max(floor_px, mv_pitch * 1.15), floor_px, hi_px);
+}
+
 // Stage 0: Build 256x256 jitter-immune & HAM-filtered novelty grid per eye.
 [numthreads(8, 8, 1)]
 void CursorDetectCS(uint3 id : SV_DispatchThreadID) {
@@ -413,9 +463,8 @@ void CursorDetectCS(uint3 id : SV_DispatchThreadID) {
     float res_scale = max(eye_dim / 2000.0, 0.5);
     float detect_thresh = lerp(0.28, 0.08, saturate(Sensitivity));
     float mv_pitch = local_mv_pitch(cell_center);
-    // Cap r_jit so peripheral MV shimmer vanishes without swallowing slow 12-25px cursor moves.
-    float r_jit = clamp(max(2.0 * res_scale, mv_pitch * 1.1), 2.0 * res_scale, 3.5 * res_scale);
-    float ham_pad = 14.0 * res_scale;
+    float r_jit = compute_r_jit(mv_pitch, res_scale, 2.0, 5.0);
+    float ham_pad = 14.0 * compute_small_scale(res_scale);
 
     uint hits = 0u;
     float sum_d = 0.0;
@@ -523,27 +572,38 @@ void CursorBlobsCS(uint3 id : SV_DispatchThreadID) {
     float core_score_min = lerp(0.28, 0.06, saturate(Sensitivity));
     if (core_hits < 1u || core_score < core_score_min) return;
 
-    // Perimeter ring isolation check scaled to MaxSizeFraction (rejects large moving
-    // terrain / propeller / airplane patches in external view).
-    int ring_r = clamp(int(ceil(MaxSizeFraction * 0.55 * float(kGridSize))) + 2, 4, 15);
-    uint ring_max_active = uint(ring_r + 2);
+    // Per-axis perimeter ring isolation check scaled to angular max_half_px
+    // (rejects large moving terrain / propeller / airplane patches in external view).
+    float2 max_half_px = compute_max_half_px();
+    int2 ring_r = clamp(
+        int2(ceil((max_half_px * 1.10) / max(cell_size, float2(1.0, 1.0)))) + int2(2, 2),
+        int2(4, 4),
+        int2(20, 20));
+    uint ring_max_active = uint(max(ring_r.x, ring_r.y) + 2);
     uint ring_active = 0u;
     uint ring_total = 0u;
-    [loop] for (int r = -ring_r; r <= ring_r; ++r) {
-        int2 ring_pts[4] = {
-            ci + int2(r, -ring_r),
-            ci + int2(r, ring_r),
-            ci + int2(-ring_r, r),
-            ci + int2(ring_r, r)
-        };
-        [unroll] for (uint k = 0u; k < 4u; ++k) {
-            if (k >= 2u && (r == -ring_r || r == ring_r)) continue;
-            int2 n = ring_pts[k];
-            if (n.x < 0 || n.y < 0 || n.x >= int(kGridSize) || n.y >= int(kGridSize)) continue;
+    [loop] for (int rx = -ring_r.x; rx <= ring_r.x; ++rx) {
+        int2 top_n = ci + int2(rx, -ring_r.y);
+        if (top_n.x >= 0 && top_n.y >= 0 && top_n.x < int(kGridSize) && top_n.y < int(kGridSize)) {
             ++ring_total;
-            uint nw = CoarseGrid.Load(int3(n, 0));
-            uint nh = nw & 31u;
-            if (nh >= 2u) ++ring_active;
+            if ((CoarseGrid.Load(int3(top_n, 0)) & 31u) >= 2u) ++ring_active;
+        }
+        int2 bot_n = ci + int2(rx, ring_r.y);
+        if (bot_n.x >= 0 && bot_n.y >= 0 && bot_n.x < int(kGridSize) && bot_n.y < int(kGridSize)) {
+            ++ring_total;
+            if ((CoarseGrid.Load(int3(bot_n, 0)) & 31u) >= 2u) ++ring_active;
+        }
+    }
+    [loop] for (int ry = -ring_r.y + 1; ry <= ring_r.y - 1; ++ry) {
+        int2 left_n = ci + int2(-ring_r.x, ry);
+        if (left_n.x >= 0 && left_n.y >= 0 && left_n.x < int(kGridSize) && left_n.y < int(kGridSize)) {
+            ++ring_total;
+            if ((CoarseGrid.Load(int3(left_n, 0)) & 31u) >= 2u) ++ring_active;
+        }
+        int2 right_n = ci + int2(ring_r.x, ry);
+        if (right_n.x >= 0 && right_n.y >= 0 && right_n.x < int(kGridSize) && right_n.y < int(kGridSize)) {
+            ++ring_total;
+            if ((CoarseGrid.Load(int3(right_n, 0)) & 31u) >= 2u) ++ring_active;
         }
     }
     if (ring_total > 0u && ring_active > ring_max_active) return;
@@ -594,7 +654,7 @@ void evaluate_sprite_pair(
     float2 cB,
     float2 half_r,
     float res_scale,
-    float max_half_px,
+    float2 max_half_px,
     float fg_thresh,
     float max_sprite_err,
     out float avg_sprite_err,
@@ -610,10 +670,14 @@ void evaluate_sprite_pair(
     fg_sum = 0.0;
     fg_count = 0u;
 
-    float min_span = 10.0 * res_scale;
-    float2 span = clamp(half_r + float2(6.0, 6.0) * res_scale, float2(min_span, min_span), float2(max_half_px, max_half_px));
+    float small_scale = compute_small_scale(res_scale);
+    float min_span = 8.0 * small_scale;
+    float2 lo_span = min(float2(min_span, min_span), max_half_px);
+    float2 span = clamp(half_r + float2(4.0, 4.0) * small_scale, lo_span, max_half_px);
     float sprite_err_sum = 0.0;
     float swap_err_sum = 0.0;
+    float inter_sprite_err_sum = 0.0;
+    float inter_swap_err_sum = 0.0;
     float inter_sum = 0.0;
     float union_sum = 0.0;
     float cov_sum = 0.0;
@@ -628,20 +692,28 @@ void evaluate_sprite_pair(
             if (!okA || !okB) continue;
             float w = max(mA, mB);
             if (w > fg_thresh) {
+                float iw = min(mA, mB);
                 float se = perceptual_diff(aA.rgb, bB.rgb);
+                float swe = perceptual_diff(bA.rgb, aB.rgb);
                 fg_sum += w;
                 ++fg_count;
                 sprite_err_sum += w * se;
-                swap_err_sum += w * perceptual_diff(bA.rgb, aB.rgb);
-                inter_sum += min(mA, mB);
+                swap_err_sum += w * swe;
+                inter_sprite_err_sum += iw * se;
+                inter_swap_err_sum += iw * swe;
+                inter_sum += iw;
                 union_sum += w;
                 if (se < max_sprite_err) cov_sum += w;
             }
         }
     }
     if (fg_sum > 1.0e-4) {
-        avg_sprite_err = sprite_err_sum / fg_sum;
-        avg_swap_err = swap_err_sum / fg_sum;
+        // Measure sprite color error over overlapping foreground pixels (min(mA, mB)) when
+        // overlap is substantial so a 1-2 px coarse centroid offset on thin ring cursors is
+        // not double-penalized (mask_iou already gates spatial alignment).
+        bool use_inter = inter_sum > fg_sum * 0.15;
+        avg_sprite_err = use_inter ? (inter_sprite_err_sum / inter_sum) : (sprite_err_sum / fg_sum);
+        avg_swap_err = use_inter ? (inter_swap_err_sum / inter_sum) : (swap_err_sum / fg_sum);
         mask_iou = inter_sum / max(union_sum, 1.0e-4);
         sprite_cov = cov_sum / fg_sum;
     }
@@ -714,7 +786,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
 
     float2 cell_size = TargetRect.zw / float(kGridSize);
     float res_scale = max(eye_dim / 2000.0, 0.5);
-    float max_half_px = clamp(eye_dim * MaxSizeFraction * 0.5, 6.0 * res_scale, eye_dim * 0.12);
+    float2 max_half_px = compute_max_half_px();
     float fg_thresh = lerp(0.16, 0.05, saturate(Sensitivity));
     float tol = saturate(Tolerance);
     float max_sprite_err = lerp(0.12, 0.34, tol);
@@ -727,14 +799,17 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
     if (tid < count) {
         float2 p0 = gs_pos[tid];
         uint my_pol = gs_pol[tid];
-        float r_scan = clamp(max(cell_size.x, cell_size.y) * 1.5, 14.0 * res_scale, max_half_px);
-        float r_jit_ref = 1.8 * res_scale;
-        float ham_pad_ref = 14.0 * res_scale;
+        float small_scale_ref = compute_small_scale(res_scale);
+        float2 r_scan_lo = min(float2(14.0, 14.0) * small_scale_ref, max_half_px);
+        float2 r_scan = clamp(cell_size * 1.8, r_scan_lo, max_half_px * 0.75);
+        float r_jit_ref = compute_r_jit(local_mv_pitch(p0), res_scale, 1.8, 4.2);
+        float ham_pad_ref = 14.0 * small_scale_ref;
         float2 wsum = float2(0.0, 0.0);
         float mass = 0.0;
         float2 pmin = p0;
         float2 pmax = p0;
         bool any = false;
+        bool touched_outer = false;
         [loop] for (int sy = -5; sy <= 5; ++sy) {
             [loop] for (int sx = -5; sx <= 5; ++sx) {
                 float2 p = p0 + float2(float(sx), float(sy)) * (r_scan / 5.0);
@@ -744,6 +819,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 if (d > fg_thresh) {
                     wsum += p * d;
                     mass += d;
+                    if (abs(sx) == 5 || abs(sy) == 5) touched_outer = true;
                     if (!any) {
                         pmin = p;
                         pmax = p;
@@ -756,11 +832,66 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             }
         }
         float2 refined_c = mass > 1.0e-4 ? (wsum / mass) : p0;
+
+        // Shared Pass-2 refinement (one single sample_novelty call site to keep DXBC compact):
+        // - Expand to +-0.85 * max_half_px when Pass 1 hit its outer boundary (large flat-top cursor)
+        // - Zoom in tightly when Pass 1 stayed small (15-26 px cursor at 6K) so centroid accuracy
+        //   improves from ~8 px to ~2-3 px before Phase A scores pairs.
+        bool do_pass2 = false;
+        bool replace_bounds = false;
+        float2 r_scan2 = r_scan;
+        if (any && touched_outer && max(max_half_px.x, max_half_px.y) > max(r_scan.x, r_scan.y) * 1.05) {
+            do_pass2 = true;
+            r_scan2 = max(r_scan, max_half_px * 0.85);
+        } else if (any && !touched_outer) {
+            float2 raw_he1 = (pmax - pmin) * 0.5;
+            if (max(raw_he1.x, raw_he1.y) < max(r_scan.x, r_scan.y) * 0.65) {
+                float2 min_tight = float2(8.0, 8.0) * small_scale_ref;
+                do_pass2 = true;
+                replace_bounds = true;
+                r_scan2 = clamp(max(raw_he1 * 1.45, min_tight), min_tight, r_scan * 0.65);
+            }
+        }
+        if (do_pass2) {
+            float2 wsum2 = float2(0.0, 0.0);
+            float mass2 = 0.0;
+            float2 pmin2 = refined_c;
+            float2 pmax2 = refined_c;
+            bool any2 = false;
+            [loop] for (int sy2 = -4; sy2 <= 4; ++sy2) {
+                [loop] for (int sx2 = -4; sx2 <= 4; ++sx2) {
+                    float2 p = refined_c + float2(float(sx2), float(sy2)) * (r_scan2 / 4.0);
+                    float nA, nB;
+                    sample_novelty(p, fg_thresh, r_jit_ref, ham_pad_ref, nA, nB);
+                    if (my_pol == 1u && nB > nA * 1.25) continue;
+                    if (my_pol == 2u && nA > nB * 1.25) continue;
+                    float d = (my_pol == 1u) ? nA : ((my_pol == 2u) ? nB : max(nA, nB));
+                    if (d > fg_thresh) {
+                        wsum2 += p * d;
+                        mass2 += d;
+                        if (!any2) {
+                            pmin2 = p;
+                            pmax2 = p;
+                            any2 = true;
+                        } else {
+                            pmin2 = min(pmin2, p);
+                            pmax2 = max(pmax2, p);
+                        }
+                    }
+                }
+            }
+            if (any2 && mass2 > 1.0e-4) {
+                refined_c = wsum2 / mass2;
+                mass = max(mass, mass2);
+                pmin = replace_bounds ? pmin2 : min(pmin, pmin2);
+                pmax = replace_bounds ? pmax2 : max(pmax, pmax2);
+            }
+        }
         gs_pos[tid] = refined_c;
 
         // Check 16 perimeter taps at 1.15 * max_half_px around refined_c: a compact cursor
         // has a clean outer boundary, whereas moving ground/airplane patches stay active.
-        float perim_r = max_half_px * 1.15;
+        float2 perim_r = max_half_px * 1.15;
         uint perim_hits = 0u;
         [loop] for (uint pk = 0u; pk < 16u; ++pk) {
             float ang = float(pk) * (6.2831853 / 16.0);
@@ -770,15 +901,17 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             if (max(pnA, pnB) > fg_thresh) ++perim_hits;
         }
 
-        float min_he = 5.0 * res_scale;
+        float2 min_he = min(float2(5.0, 5.0) * res_scale, max_half_px);
         float2 raw_he = any ? (pmax - pmin) * 0.5 : float2(10.0 * res_scale, 10.0 * res_scale);
-        float aspect = max(raw_he.x, raw_he.y) / max(min(raw_he.x, raw_he.y), 4.0 * res_scale);
+        float2 ang_he = raw_he / max(max_half_px, float2(1.0, 1.0));
+        float ang_floor = (4.0 * res_scale) / max(min(max_half_px.x, max_half_px.y), 1.0);
+        float aspect = max(ang_he.x, ang_he.y) / max(min(ang_he.x, ang_he.y), ang_floor);
         // Allow up to 3 stray dial taps on the outer ring (so real cursors over busy cockpit
         // instruments are never dropped); full 1D cockpit edges are rejected in the final bbox check.
-        bool size_ok = raw_he.x <= max_half_px * 1.05 && raw_he.y <= max_half_px * 1.05 &&
+        bool size_ok = raw_he.x <= max_half_px.x * 1.05 && raw_he.y <= max_half_px.y * 1.05 &&
             aspect <= 2.4 && perim_hits <= 3u;
-        float2 he = max(raw_he, float2(min_he, min_he));
-        gs_half[tid] = clamp(he, float2(min_he, min_he), float2(max_half_px, max_half_px));
+        float2 he = max(raw_he, min_he);
+        gs_half[tid] = clamp(he, min_he, max_half_px);
         gs_mass[tid] = size_ok ? mass : 0.0;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -812,7 +945,8 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             float2 cA = gs_pos[i];
             float2 cB = gs_pos[j];
             float dist = length(cB - cA);
-            if (dist < max(5.0 * res_scale, 0.4 * min(cell_size.x, cell_size.y)) || dist > 0.24 * eye_dim) continue;
+            float min_pair_dist = max(4.0 * compute_small_scale(res_scale), 0.30 * min(cell_size.x, cell_size.y));
+            if (dist < min_pair_dist || dist > 0.24 * eye_dim) continue;
 
             // Head-rotation-invariant mouse direction check:
             // cB - cA is cursor motion relative to the cockpit background (head rotation already
@@ -985,9 +1119,9 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
     // never starts a cold lock on mode=2, eliminating single-eye/noisy-scene hallucinations).
     if (!found && has_mouse && PrevCursorWeight > 0.0) {
         uint cand_n = min(count, 8u);
+        float small_scale_b = compute_small_scale(res_scale);
         float dip_detect = lerp(0.18, 0.06, saturate(Sensitivity));
-        float ham_pad_b = 14.0 * res_scale;
-        float r_jit_dip = 1.5 * res_scale;
+        float ham_pad_b = 14.0 * small_scale_b;
         float min_dip_bal = lerp(0.18, 0.06, tol);
         float min_dip_cos = lerp(0.45, 0.00, tol);
 
@@ -1000,8 +1134,10 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 prev_cursor_dist(gs_pos[tid]) <= 0.12 * eye_dim) {
                 float2 bpos0 = gs_pos[tid];
                 float2 bhalf0 = gs_half[tid];
-                float2 dspan = clamp(bhalf0 + float2(12.0, 12.0) * res_scale,
-                    float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px * 1.25, max_half_px * 1.25));
+                float r_jit_dip = compute_r_jit(local_mv_pitch(bpos0), res_scale, 1.5, 3.8);
+                float2 dspan_hi = max_half_px * 1.25;
+                float2 dspan_lo = min(float2(10.0, 10.0) * small_scale_b, dspan_hi);
+                float2 dspan = clamp(bhalf0 + float2(8.0, 8.0) * small_scale_b, dspan_lo, dspan_hi);
                 float sumA = 0.0;
                 float sumB = 0.0;
                 float2 wA = float2(0.0, 0.0);
@@ -1019,7 +1155,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                     float bal = min(sumA, sumB) / max(sumA, sumB);
                     float2 disp_ab = (wB / sumB) - (wA / sumA);
                     float dlen = length(disp_ab);
-                    if (bal >= min_dip_bal && dlen >= 1.5 * res_scale) {
+                    if (bal >= min_dip_bal && dlen >= 1.5 * small_scale_b) {
                         float2 ddir = disp_ab / dlen;
                         float dcos = dot(ddir, mdir);
                         if (dcos >= min_dip_cos) {
@@ -1048,11 +1184,13 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             float2 bpos = gs_pos[blob_k];
             float2 bhalf = gs_half[blob_k];
             float2 sdir = gs_dip_dir[blob_k];
-            float dist = kSlowDists[dist_k] * res_scale;
+            float r_jit_dip_s = compute_r_jit(local_mv_pitch(bpos), res_scale, 1.5, 3.8);
+            float dist = kSlowDists[dist_k] * small_scale_b;
             float2 shift = sdir * dist;
 
-            float2 span = clamp(bhalf + float2(10.0, 10.0) * res_scale,
-                float2(14.0 * res_scale, 14.0 * res_scale), float2(max_half_px * 1.15, max_half_px * 1.15));
+            float2 span_hi = max_half_px * 1.15;
+            float2 span_lo = min(float2(10.0, 10.0) * small_scale_b, span_hi);
+            float2 span = clamp(bhalf + float2(8.0, 8.0) * small_scale_b, span_lo, span_hi);
             float unshifted_sum = 0.0;
             float shifted_sum = 0.0;
             uint lead_cnt = 0u;
@@ -1062,7 +1200,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 [loop] for (int bsx = -4; bsx <= 4; ++bsx) {
                     float2 p = bpos + float2(float(bsx), float(bsy)) * 0.25 * span;
                     float nA, nB;
-                    sample_novelty(p, dip_detect, r_jit_dip, ham_pad_b, nA, nB);
+                    sample_novelty(p, dip_detect, r_jit_dip_s, ham_pad_b, nA, nB);
                     float d0 = max(nA, nB);
                     if (d0 <= dip_detect) continue;
                     if (nB >= nA) {
@@ -1179,11 +1317,16 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
     // Thread 0 measures tight sprite-consistent bounding box out to max_half_px and writes final CursorTrack.
     // Rejects locks whose matched foreground extends all the way to the max_half_px ceiling
     // (1D cockpit window/panel edges rather than a compact isolated cursor).
+    // For separated tracks (track_mode == 1u), require BOTH mA and mB > bbox_thresh so a real
+    // cursor moving by ~1.0 * max_half_px over a uniform background cannot self-collide with its
+    // own Frame-B ghost at u = +D (where mB == 0), while translating 1D cockpit edges stay active
+    // in both mA and mB all the way to the outer ring and remain strictly rejected.
     if (tid == 0u) {
-        float2 scan = float2(max_half_px, max_half_px);
+        float2 scan = max_half_px;
         float2 max_ext = float2(8.0 * res_scale, 8.0 * res_scale);
         float bbox_thresh = max(fg_thresh * 0.7, 0.04);
         float sprite_box_err = max(max_sprite_err * 1.15, 0.24);
+        float2 track_dir = ref_cB - ref_cA;
         [loop] for (int esy = -6; esy <= 6; ++esy) {
             [loop] for (int esx = -6; esx <= 6; ++esx) {
                 float2 u = float2(float(esx), float(esy)) * (scan / 6.0);
@@ -1191,13 +1334,22 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
                 bool okA, okB;
                 float mA = sample_disagreement(ref_cA + u, aA, bA, okA);
                 float mB = sample_disagreement(ref_cB + u, aB, bB, okB);
-                if (okA && okB && (mA > bbox_thresh || mB > bbox_thresh) &&
+                bool fg_match = false;
+                if (mA > bbox_thresh && mB > bbox_thresh) {
+                    fg_match = true;
+                } else if (track_mode == 2u) {
+                    // For slow overlapping moves, only allow trailing-side mA or leading-side mB
+                    // so the cursor never self-collides with its own ghost at u = +-D.
+                    float proj = dot(u, track_dir);
+                    fg_match = (mA > bbox_thresh && proj <= 0.0) || (mB > bbox_thresh && proj >= 0.0);
+                }
+                if (okA && okB && fg_match &&
                     perceptual_diff(aA.rgb, bB.rgb) < sprite_box_err) {
                     max_ext = max(max_ext, abs(u));
                 }
             }
         }
-        if (max_ext.x >= max_half_px * 0.88 || max_ext.y >= max_half_px * 0.88) {
+        if (max_ext.x >= max_half_px.x * 0.88 || max_ext.y >= max_half_px.y * 0.88) {
             CursorTrack rej_tr = (CursorTrack)0;
             rej_tr.valid = 0u;
             rej_tr.mode = 0u;
@@ -1210,8 +1362,8 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
             return;
         }
         float pad_ext = 6.0 * res_scale;
-        float2 final_half = clamp(max_ext + float2(pad_ext, pad_ext),
-            float2(12.0 * res_scale, 12.0 * res_scale), float2(max_half_px, max_half_px));
+        float2 min_final = min(float2(12.0, 12.0) * res_scale, max_half_px);
+        float2 final_half = clamp(max_ext + float2(pad_ext, pad_ext), min_final, max_half_px);
 
         MappedCoord a_img = prev_image_for_current(ref_cA);
         float2 posA_camB = ref_cA;
@@ -1490,8 +1642,8 @@ float4 CursorApplyPS(CursorApplyVertex input) : SV_Target {
     float mB = sample_disagreement(qB, bgB, fgB, okB);
     if (!okA || !okB) discard;
 
-    float r_jit_st = 1.5 * res_scale;
-    float ham_pad_st = 10.0 * res_scale;
+    float r_jit_st = compute_r_jit(local_mv_pitch(qB), res_scale, 1.5, 3.8);
+    float ham_pad_st = 10.0 * compute_small_scale(res_scale);
     float nA_at_A, nB_at_A, nA_at_B, nB_at_B;
     sample_novelty(qA, matte_lo * 0.6, r_jit_st, ham_pad_st, nA_at_A, nB_at_A);
     sample_novelty(qB, matte_lo * 0.6, r_jit_st, ham_pad_st, nA_at_B, nB_at_B);
