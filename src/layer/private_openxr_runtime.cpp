@@ -1629,8 +1629,10 @@ struct PrivateOpenXrRuntime::Impl {
             std::int64_t vdxr_grid_anchor{};
             std::int64_t vdxr_end_block_ns{};
             std::int64_t pimax_wake_anchor{};
+            std::int64_t serial_cycle_anchor{};
             std::int64_t prev_wait_leave_ns{};
             unsigned consecutive_nonblocking_waits{};
+            unsigned consecutive_idle_replays{};
             bool prev_cycle_slept_grid{};
             RuntimeHalfRateDetector half_rate;
             const auto observe_vdxr_end_block=[&](std::int64_t end_dur,std::int64_t grace_waited) {
@@ -1754,7 +1756,13 @@ struct PrivateOpenXrRuntime::Impl {
                 // without prior inter-wait work explaining the short wait.
                 const bool nonblocking_wait=!streaming_physical_clock && !clean_demand_cycle &&
                     cadence.delivered() && wait_cost<1'000'000 && consecutive_nonblocking_waits>=2;
-                independent_cycle_at=nonblocking_wait?cadence.target():cycle_start;
+                if(!serial_cycle_anchor || std::abs(cycle_start-(serial_cycle_anchor+physical))>physical/2) {
+                    serial_cycle_anchor=cycle_start;
+                } else {
+                    serial_cycle_anchor+=physical;
+                    serial_cycle_anchor+=(cycle_start-serial_cycle_anchor)/16;
+                }
+                independent_cycle_at=nonblocking_wait?cadence.target():serial_cycle_anchor;
                 auto cutoff=window-1'250'000;
                 auto entry_deadline=window-250'000;
                 const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
@@ -1954,21 +1962,43 @@ struct PrivateOpenXrRuntime::Impl {
                 // never sleep ~10.8ms waiting out the refresh on an empty queue.
                 if(prediction.shouldRender) {
                     auto replay_grace=std::min<std::int64_t>(1'500'000,physical/6);
-                    if(options.virtual_desktop_runtime && vdxr_end_block_ns>2'500'000) {
-                        // On VDXR, xrWaitFrame's P-2ms running-start escape can
-                        // wake well before asyncSubmissionThread finishes
-                        // PoseUpdatedEvent, leaving xrEndFrame blocked for
-                        // 3-12 ms. Waiting up to (vdxr_end_block_ns - 2 ms),
-                        // bounded by remaining refresh budget, lets late fresh
-                        // frames land before VDXR could even consume a replay.
-                        const auto vdxr_margin=std::min<std::int64_t>(2'000'000,physical/5);
-                        const auto remaining_budget=std::max<std::int64_t>(0,physical-wait_cost-vdxr_margin);
-                        const auto vdxr_grace=std::min({vdxr_end_block_ns-vdxr_margin,remaining_budget,physical*3/4});
-                        if(vdxr_grace>replay_grace)replay_grace=vdxr_grace;
+                    if(options.virtual_desktop_runtime) {
+                        if(consecutive_idle_replays==0) {
+                            // On VDXR, once PoseUpdatedEvent fires asyncSubmissionThread
+                            // sits idle for the rest of the refresh. Let a transient late
+                            // frame land inside the same refresh instead of replaying
+                            // 1-7 ms before synthesis completes; once idle replays once,
+                            // drop back to fast heartbeat cadence.
+                            replay_grace=std::max(replay_grace,physical*3/5);
+                        }
+                        if(vdxr_end_block_ns>2'500'000) {
+                            // On VDXR, xrWaitFrame's P-2ms running-start escape can
+                            // wake well before asyncSubmissionThread finishes
+                            // PoseUpdatedEvent, leaving xrEndFrame blocked for
+                            // 3-12 ms. Waiting up to (vdxr_end_block_ns - 2 ms),
+                            // bounded by remaining refresh budget, lets late fresh
+                            // frames land before VDXR could even consume a replay.
+                            const auto vdxr_margin=std::min<std::int64_t>(2'000'000,physical/5);
+                            const auto remaining_budget=std::max<std::int64_t>(0,physical-wait_cost-vdxr_margin);
+                            const auto vdxr_grace=std::min({vdxr_end_block_ns-vdxr_margin,remaining_budget,physical*3/4});
+                            if(vdxr_grace>replay_grace)replay_grace=vdxr_grace;
+                        }
+                    } else if(options.pimax_runtime) {
+                        // On Pimax, xrBeginFrame is called after this wait so Smart
+                        // Smoothing (doneTime - beginTime) stays minimal. Avoid clamping
+                        // late wakes to pimax_wake_anchor + pimax_cushion (which yielded
+                        // 0 ms grace after sleep_until(granted) or on late wakes); allow
+                        // up to P/2 total wait from wake during active rendering and
+                        // fall back to fast heartbeat on sustained idle.
+                        const auto pimax_slept=pimax_held
+                            ? std::max<std::int64_t>(0,ready_wait_start-entry_checked)
+                            : std::int64_t{};
+                        const auto pimax_budget=consecutive_idle_replays==0
+                            ? std::max(replay_grace,physical/2)
+                            : replay_grace;
+                        replay_grace=std::max<std::int64_t>(0,pimax_budget-pimax_slept);
                     }
-                    const auto grace_deadline=pimax_cushion>0
-                        ? std::min(wait_deadline,pimax_wake_anchor+pimax_cushion)
-                        : std::min(wait_deadline,ready_wait_start+replay_grace);
+                    const auto grace_deadline=std::min(wait_deadline,ready_wait_start+replay_grace);
                     if(grace_deadline>ready_wait_start) {
                         wait_deadline=grace_deadline;
                     } else {
@@ -2108,6 +2138,7 @@ struct PrivateOpenXrRuntime::Impl {
                         note_independent_clean_starved(idle_at);
                         if(options.trace)options.trace(68,0,idle_at,reserve.reserve());
                     }
+                    ++consecutive_idle_replays;
                     // Call xrBeginFrame immediately before xrEndFrame so we
                     // never hold an open begun cycle or emit XR_FRAME_DISCARDED.
                     XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
@@ -2170,6 +2201,7 @@ struct PrivateOpenXrRuntime::Impl {
                     }
                     continue;
                 }
+                consecutive_idle_replays=0;
                 if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4)) {
                     ++independent_starved_count;
                     note_independent_clean_starved(clock_ns());
@@ -2967,8 +2999,8 @@ XrResult PrivateOpenXrRuntime::start() {
     if(!s.options.independent_pacing && (!s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only))s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
         s.copy_completer=std::thread([&s]{s.complete_copies();});
-    s.preparer=std::thread([&s]{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);s.prepare();});
-    s.consumer=std::thread([&s]{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);s.run();});return XR_SUCCESS;
+    s.preparer=std::thread([&s]{s.prepare();});
+    s.consumer=std::thread([&s]{s.run();});return XR_SUCCESS;
 }
 void PrivateOpenXrRuntime::stop(bool destroying) {
     auto& s=*impl_;

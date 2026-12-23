@@ -3953,6 +3953,64 @@ void independent_v1350_pimax_and_grace_test() {
         std::printf("v1350 bounded replay grace (guided=%d): replays_on_late_fresh=%u idle_replays=%u PASS\n",
             guided?1:0,replays_at_delivery,replays_after_idle);
     }
+    // 3. Pimax late-wake replay grace: even when a blocking Pimax wake lands
+    //    +2.4 ms past pimax_wake_anchor (shrinking pre-Begin cushion to 0 ms),
+    //    a fresh frame arriving ~2.5 ms later must still deliver fresh with
+    //    0 replays rather than falling through to 0 ms grace.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_pimax=true;
+        std::mutex wake_mutex;
+        std::condition_variable wake_cv;
+        bool wait5_returned=false;
+        std::int64_t pimax_grid_origin{};
+        auto pimax_wait=[&](unsigned n) -> int {
+            if(n==1)return 0;
+            const auto now=ns();
+            if(!pimax_grid_origin)pimax_grid_origin=now+8'000'000;
+            const auto target=pimax_grid_origin+static_cast<std::int64_t>(n-2)*period+(n==5?2'400'000:0);
+            return static_cast<int>(std::max<std::int64_t>(2'000,(target-now)/1000));
+        };
+        Fixture f(true,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        f.wait_return_callback=[&](unsigned n) {
+            if(n==5) {
+                {std::scoped_lock lock(wake_mutex);wait5_returned=true;}
+                wake_cv.notify_all();
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=4;++k) {
+            f.write(chain,20*(k+1));f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"Pimax late-grace seed frame");
+        }
+        f.wait_count(4);
+        xr_ok(f.transport->drain(),"Pimax late-grace seed drain");
+        f.write(chain,120);f.begin_virtual();
+        {
+            std::unique_lock lock(wake_mutex);
+            check(wake_cv.wait_for(lock,2s,[&]{return wait5_returned;}),"Pimax Wait #5 returned");
+        }
+        const auto delay_until=ns()+2'500'000;
+        while(ns()<delay_until)YieldProcessor();
+        xr_ok(f.submit(chain,5),"2.5ms late fresh frame after late Pimax wake");
+        f.wait_count(5);
+        const auto replays_at_delivery=f.replayed_ends.load();
+        std::this_thread::sleep_for(55ms);
+        const auto replays_after_idle=f.replayed_ends.load();
+        f.transport->stop();
+        check(replays_at_delivery==0,"Pimax late wake must still catch 2.5ms-late fresh frame with 0 replays");
+        check(replays_after_idle>=2,"Pimax sustained idle must still replay promptly");
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120}),"Pimax late-grace exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"Pimax late-grace destroy");
+        independent_fixture_pimax=false;
+        independent_fixture_mode=false;
+        std::printf("Pimax late-wake replay grace: replays_on_2.5ms_late=%u idle_replays=%u PASS\n",
+            replays_at_delivery,replays_after_idle);
+    }
     period=saved_period;
 }
 
@@ -4018,6 +4076,55 @@ void independent_v1353_vdxr_blocking_grace_test() {
     period=saved_period;
     std::printf("v1353 VDXR blocking-end adaptive grace: replays_on_3.5ms_late=%u idle_replays=%u PASS\n",
         replays_at_delivery,replays_after_idle);
+    // 2. VDXR blocking-wait (eCost ~1.4ms < 2.5ms, wCost ~12ms): a transient
+    //    4.5ms-late fresh frame must still deliver fresh with 0 replays, while
+    //    sustained idle drops back to fast ~1P heartbeat cadence after 1 replay.
+    {
+        period=13'888'888;
+        independent_fixture_mode=true;
+        independent_fixture_vdxr=true;
+        std::mutex wake_mutex2;
+        std::condition_variable wake_cv2;
+        bool wait3_returned=false;
+        Fixture f2(true,true,[](unsigned n){return n>1?12'000:0;},false,true,false,8,false);
+        f2.throttled=false;
+        f2.wait_return_callback=[&](unsigned n) {
+            if(n==3) {
+                {std::scoped_lock lock(wake_mutex2);wait3_returned=true;}
+                wake_cv2.notify_all();
+            }
+        };
+        const auto chain2=f2.make_chain();
+        f2.unblock();
+        for(unsigned k=1;k<=2;++k) {
+            f2.write(chain2,40+k*10);f2.begin_virtual();
+            xr_ok(f2.submit(chain2,float(k)),"VDXR blocking-wait seed frame");
+            f2.wait_count(k);
+            xr_ok(f2.transport->drain(),"VDXR blocking-wait seed drain");
+        }
+        f2.write(chain2,99);f2.begin_virtual();
+        {
+            std::unique_lock lock(wake_mutex2);
+            check(wake_cv2.wait_for(lock,2s,[&]{return wait3_returned;}),"VDXR blocking-wait Wait #3 returned");
+        }
+        const auto delay_until2=ns()+4'500'000;
+        while(ns()<delay_until2)YieldProcessor();
+        xr_ok(f2.submit(chain2,3),"4.5ms late fresh frame on VDXR blocking-wait");
+        f2.wait_count(3);
+        const auto replays_at_delivery2=f2.replayed_ends.load();
+        std::this_thread::sleep_for(65ms);
+        const auto replays_after_idle2=f2.replayed_ends.load();
+        f2.transport->stop();
+        check(replays_at_delivery2==0,"VDXR blocking-wait must catch 4.5ms-late fresh frame with 0 replays");
+        check(replays_after_idle2>=2,"VDXR sustained idle must drop back to fast heartbeat cadence");
+        check(f2.pixels==std::vector<unsigned>({50,60,99}),"VDXR blocking-wait grace exact pixels");
+        xr_ok(f2.transport->destroy_swapchain(chain2),"VDXR blocking-wait grace destroy");
+        independent_fixture_vdxr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        std::printf("VDXR blocking-wait transient grace: replays_on_4.5ms_late=%u idle_replays=%u PASS\n",
+            replays_at_delivery2,replays_after_idle2);
+    }
 }
 
 int main(int argc,char** argv){
