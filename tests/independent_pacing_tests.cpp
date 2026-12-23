@@ -706,6 +706,28 @@ static void dynamic_jitter_cushion_tests() {
    }
    check(mild_rebuilt>=p/2 && phase.cushion()==p);
   }
+  // 3c. v1364: Empty queue (pending == 0) MUST veto trimming even when a stale
+  //     previous-batch head had high age, and trimming resumes once pending >= 1.
+  {
+   xrfg::IndependentSourcePhase empty_q;
+   auto t3=base;
+   std::uint64_t d3=0;
+   const auto high_age=base_target+p;
+   for(unsigned i=0;i<10;++i) {
+    t3+=divisor*p;d3+=divisor;
+    const auto entered=t3-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-high_age,entered,-1,entered-high_age,entered-high_age};
+    check(empty_q.observe(t3,p,divisor,0,high_age,d3,0,0,false,&head,true,0,0)==0);
+   }
+   bool trimmed_when_nonempty=false;
+   for(unsigned i=0;i<10;++i) {
+    t3+=divisor*p;d3+=divisor;
+    const auto entered=t3-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-high_age,entered,-1,entered-high_age,entered-high_age};
+    if(empty_q.observe(t3,p,divisor,1,high_age,d3,0,0,false,&head,true,0,1)>0)trimmed_when_nonempty=true;
+   }
+   check(trimmed_when_nonempty);
+  }
   // 4. Hard cap: cushion never exceeds 2P, respects 4s escalation cooldown, and
   //    cumulative advance never loops even if observed age refuses to rise.
   {

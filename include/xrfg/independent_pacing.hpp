@@ -280,7 +280,7 @@ public:
         // injecting a single +1P game-frame hitch when cushion decays.
         const auto trim_band=cushion_>0?p/2:p/4;
         const auto copy_floor=std::min(base_target,p*3/4);
-        if(head.source_due<=cooldown_due_ || age<=target+trim_band || copy_age<=copy_floor) {clear();return 0;}
+        if(!pending || head.source_due<=cooldown_due_ || age<=target+trim_band || copy_age<=copy_floor) {clear();return 0;}
         if(!first_ || head.entered-last_>std::int64_t(divisor)*p*2) {
             clear();first_=head.entered;minimum_=age;copy_minimum_=copy_age;
         }
