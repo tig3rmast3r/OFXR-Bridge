@@ -15236,42 +15236,16 @@ constexpr float kMaxSyntheticCameraMoveMeters = 0.5F;
     };
 }
 
-[[nodiscard]] bool synthetic_pose_interpolation_denylisted_runtime(
-    std::string_view runtime_name) noexcept {
-    // Runtimes/streamers known not to reproject cleanly from per-frame
-    // interpolated synthetic view.pose values (causing head-movement shake).
-    constexpr std::array<std::string_view, 1> kDenylistedRuntimes{
-        "strandxr",
-    };
-    const auto lower = [](char c) noexcept -> unsigned char {
-        const auto uc = static_cast<unsigned char>(c);
-        return (uc >= 'A' && uc <= 'Z') ? static_cast<unsigned char>(uc - 'A' + 'a') : uc;
-    };
-    for (const auto needle : kDenylistedRuntimes) {
-        if (needle.empty() || runtime_name.size() < needle.size()) {
-            continue;
-        }
-        for (std::size_t i = 0; i + needle.size() <= runtime_name.size(); ++i) {
-            bool match = true;
-            for (std::size_t j = 0; j < needle.size(); ++j) {
-                if (lower(runtime_name[i + j]) != lower(needle[j])) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
+static_assert(xrfg::kStrandXrPoseSnapVersion == XR_MAKE_VERSION(0, 6, 101));
 
 [[nodiscard]] bool synthetic_pose_interpolation_active(const SessionState& state) noexcept {
     if (state.nvidia_options.ofr) {
         return true;
     }
-    if (state.dispatch && synthetic_pose_interpolation_denylisted_runtime(state.dispatch->runtime_name)) {
+    if (state.dispatch &&
+        xrfg::synthetic_pose_interpolation_denylisted_runtime(
+            state.dispatch->runtime_name,
+            state.dispatch->runtime_version)) {
         return false;
     }
     return xrfg::autonomous::synthetic_camera_enabled.load(std::memory_order_acquire);

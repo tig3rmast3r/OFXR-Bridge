@@ -1053,7 +1053,7 @@ bool generation(Panel& p) {
             : (draft.r19_camera ? "Pose lead on" : "Pose interpolation off");
         if(disclosure(p,"Advanced",advanced_summary)) {
             changed|=toggle_row(p,"Interpolate synthetic pose","Interpolate synthetic pose",draft.synthetic_camera,
-                {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtimes such as StrandXR). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
+                {"Interpolate synthetic pose","Generate each synthetic frame in its interpolated pose between real frames and submit that pose to OpenXR (automatically disabled on known incompatible runtime builds such as StrandXR 0.6.101). Eliminates 1/2-1/4 FPS lateral head-movement stepping and reduces trailing-edge black bars during head turns."});
             changed|=toggle_row(p,"Advance pose prediction","Advance pose prediction",draft.r19_camera,
                 {"Advance pose prediction","Experimental. Adaptively shifts OpenXR predicted display time forward to compensate for frame generation latency (non-Independent pacing only). Can reduce trailing black bars during fast head turns, but may cause overshoot on some headsets."});
             disclosure_end();

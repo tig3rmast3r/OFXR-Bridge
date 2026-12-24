@@ -1136,6 +1136,35 @@ int main() {
     expect(uevr_nvidia_cooldowns == 0,
            "retained low-rate UEVR timing replay causes no cooldowns");
 
+    {
+        constexpr auto make_xr_version = [](std::uint64_t major, std::uint64_t minor, std::uint64_t patch) {
+            return ((major & 0xffffULL) << 48) | ((minor & 0xffffULL) << 32) | (patch & 0xffffffffULL);
+        };
+        const auto strandxr_06101 = make_xr_version(0, 6, 101);
+        expect(strandxr_06101 == xrfg::kStrandXrPoseSnapVersion && strandxr_06101 == 25769803877ULL,
+               "StrandXR 0.6.101 XrVersion matches flight-log encoding");
+        expect(xrfg::synthetic_pose_interpolation_denylisted_runtime("StrandXR", strandxr_06101),
+               "StrandXR 0.6.101 remains denylisted for synthetic pose interpolation");
+        expect(xrfg::synthetic_pose_interpolation_denylisted_runtime("strandxr openxr", strandxr_06101),
+               "StrandXR 0.6.101 matching is case-insensitive");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("StrandXR", make_xr_version(0, 6, 102)),
+               "StrandXR 0.6.102 enables synthetic pose interpolation");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("StrandXR", make_xr_version(0, 7, 0)),
+               "StrandXR 0.7.0 enables synthetic pose interpolation");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("StrandXR", make_xr_version(1, 0, 0)),
+               "StrandXR 1.0.0 enables synthetic pose interpolation");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("StrandXR", 0),
+               "StrandXR version 0 enables synthetic pose interpolation");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("SteamVR/OpenXR", strandxr_06101),
+               "non-StrandXR runtimes are never denylisted");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("VirtualDesktopXR", strandxr_06101),
+               "VDXR is never denylisted");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("Oculus", strandxr_06101),
+               "Oculus is never denylisted");
+        expect(!xrfg::synthetic_pose_interpolation_denylisted_runtime("", strandxr_06101),
+               "empty runtime name is never denylisted");
+    }
+
     if (failures != 0) {
         std::cerr << failures << " test(s) failed\n";
         return EXIT_FAILURE;
