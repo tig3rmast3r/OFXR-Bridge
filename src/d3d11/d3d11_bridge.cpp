@@ -607,18 +607,22 @@ struct D3D11BridgeSwapchain::Impl {
     }
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept {
-        if (!d3d12_fence || last_signalled == 0 ||
-            d3d12_fence->GetCompletedValue() >= last_signalled) {
-            return S_OK;
-        }
-        const HRESULT result =
-            d3d12_fence->SetEventOnCompletion(last_signalled, fence_event);
-        if (FAILED(result)) {
-            return result;
-        }
-        return WaitForSingleObject(fence_event, 2000) == WAIT_OBJECT_0
-            ? S_OK
-            : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if (!d3d12_fence || last_signalled == 0) return S_OK;
+        auto completed = d3d12_fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= last_signalled) return S_OK;
+
+        // A timed-out teardown must not wake a later copy-list or retry wait.
+        UniqueHandle done{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        if (!done.value) return HRESULT_FROM_WIN32(GetLastError());
+        const HRESULT result = d3d12_fence->SetEventOnCompletion(last_signalled, done.value);
+        if (FAILED(result)) return result;
+        const auto waited = WaitForSingleObject(done.value, 2000);
+        if (waited == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+        if (waited != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        completed = d3d12_fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        return completed >= last_signalled ? S_OK : E_FAIL;
     }
 };
 

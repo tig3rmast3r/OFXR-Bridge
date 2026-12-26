@@ -93,6 +93,8 @@ void djules_v474_bridge_test() {
     auto s=session();s->presenter_active=false;s->three_slot_director=false;
     s->graphics_binding=SessionGraphicsBinding::d3d12;s->d3d12_device=d12;s->d3d12_queue=queue;
     s->graphics_binding_capabilities|=128ULL|8ULL; // bridged D3D11 + synthesis queue bit, matching layer_create_session_impl
+    s->d3d11_bridge=std::make_unique<SessionState::D3D11Bridge>();
+    s->d3d11_bridge->device=d11;s->d3d11_bridge->context=context;
     s->menu_enabled=true;s->dlss_motion_vectors=false;s->luke_afw_enabled=false;s->djules_history_wait_enabled=false;
     s->dispatch->release_swapchain_image=+[](XrSwapchain,const XrSwapchainImageReleaseInfo*)->XrResult {
         ++v474_runtime_releases;return v474_release_result;
@@ -168,8 +170,32 @@ void djules_v474_bridge_test() {
     v474_release_result=XR_ERROR_RUNTIME_FAILURE;release_pending_bridge_images(s);v474_release_result=XR_SUCCESS;
     check(v474_runtime_releases==7 && !chain->pending_bridge_release && chain->last_released_capture &&
         chain->last_released_capture->serial==last_successful_capture,"failed downstream release does not commit a new history ticket");
-    waited();check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)),"pending before destruction");
-    check(XR_SUCCEEDED(layer_destroy_swapchain_impl(chain->handle)) && v474_runtime_releases==7,"destroy drops deferred release, no phantom copy");
+    check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)),"retry failed runtime release");
+    check(XR_SUCCEEDED(layer_acquire_swapchain_image_impl(chain->handle,&acquire,&index)) &&
+        index==0 && v474_runtime_releases==8,"reacquire after retry");
+    check(XR_SUCCEEDED(layer_wait_swapchain_image_impl(chain->handle,&wait)),"wait before final upload");
+    ComPtr<ID3D11Device5> device5;
+    ComPtr<ID3D11DeviceContext4> context4;
+    ComPtr<ID3D11Fence> uploaded;
+    check(SUCCEEDED(d11.As(&device5)) && SUCCEEDED(context.As(&context4)) &&
+        SUCCEEDED(device5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&uploaded))),"upload witness");
+    std::array<std::uint32_t,64> pixels{};
+    pixels.fill(0xff333333);
+    context->UpdateSubresource(chain->bridge->d3d11_images()[index],0,nullptr,pixels.data(),8*4,0);
+    check(SUCCEEDED(context4->Signal(uploaded.Get(),1)),"mark upload without flushing");
+    check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)) &&
+        chain->pending_bridge_release==0U,"pending before destruction");
+
+    s->generation_steady_state_established=true;
+    s->d3d11_bridge->context.Reset();
+    check(layer_destroy_swapchain_impl(chain->handle)==XR_ERROR_RUNTIME_FAILURE &&
+        find_swapchain(chain->handle)==chain && chain->bridge && chain->pending_bridge_release==0U &&
+        s->generation_steady_state_established && v474_runtime_releases==8,"failed drain preserves pending image and continuity");
+    s->d3d11_bridge->context=context;
+    check(XR_SUCCEEDED(layer_destroy_swapchain_impl(chain->handle)) && v474_runtime_releases==8 &&
+        !find_swapchain(chain->handle),"destroy drops deferred release, no phantom copy");
+    check(uploaded->GetCompletedValue()==1,"destroy retires the discarded D3D11 upload");
+    check(red_byte(runtime.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET)==observed_runtime,"discard preserved runtime pixels");
     std::cout<<"V474 actual D11 bridge late runtime/history GPU pixels and ordering PASS\n";
 }
 
