@@ -5,6 +5,7 @@
 // is what that texture holds after a release.
 
 #include "xrfg/d3d11_bridge.hpp"
+#include "../src/d3d11/d3d11_copy_fence.hpp"
 
 #include <array>
 #include <cstdint>
@@ -182,6 +183,42 @@ struct Devices {
     return true;
 }
 
+void test_copy_fence(const Devices& devices) {
+    using xrfg::detail::wait_for_copy_fence;
+    constexpr HRESULT timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    ComPtr<ID3D12Fence> fence;
+    const HRESULT created = devices.d3d12->CreateFence(
+        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    expect(SUCCEEDED(created), "copy fence: create");
+    if (FAILED(created)) return;
+    fence->SetName(L"D3D11BridgeTest::CopyComplete");
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    expect(event != nullptr, "copy fence: create event");
+    if (!event) return;
+
+    // Completing slot 1 after its timeout leaves a wake pending for slot 2.
+    expect(wait_for_copy_fence(fence.Get(), 1, event, 0) == timeout, "copy fence: first timeout");
+    expect(SUCCEEDED(fence->Signal(1)), "copy fence: late completion");
+    expect(wait_for_copy_fence(fence.Get(), 2, event, 0) == timeout,
+        "copy fence: an earlier wake cannot retire the next allocator");
+    expect(SUCCEEDED(fence->Signal(2)), "copy fence: second completion");
+    expect(wait_for_copy_fence(fence.Get(), 2, event, 0) == S_OK, "copy fence: retry");
+
+    struct RemovedFence {
+        std::uint64_t completed{};
+        std::uint64_t GetCompletedValue() const { return completed; }
+        HRESULT SetEventOnCompletion(std::uint64_t, HANDLE wake) {
+            completed = UINT64_MAX;
+            return SetEvent(wake) ? S_OK : E_FAIL;
+        }
+    } removed;
+    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED,
+        "copy fence: device removed while waiting");
+    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED,
+        "copy fence: device already removed");
+    CloseHandle(event);
+}
+
 void test_direct(const Devices& devices) {
     std::array<ComPtr<ID3D12Resource>, 2> runtime;
     for (auto& image : runtime) {
@@ -269,7 +306,21 @@ void test_direct_skip_runtime_copy(const Devices& devices) {
     expect(!bytes.empty() && bytes[0] == 0,
         "skip copy: runtime image remains untouched when copy_to_runtime=false");
 
+    // A render on image 0 can finish while the queue still owes a copy of image 1.
+    ComPtr<ID3D12Fence> gate;
+    const HRESULT created = devices.d3d12->CreateFence(
+        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate));
+    expect(SUCCEEDED(created), "skip copy: create queue gate");
+    if (FAILED(created)) return;
+    gate->SetName(L"D3D11BridgeTest::QueueGate");
+    expect(SUCCEEDED(devices.queue->Wait(gate.Get(), 1)), "skip copy: hold queue");
     expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
+    expect(SUCCEEDED(bridge.before_write(0)), "skip copy: before second render");
+    expect(SUCCEEDED(bridge.release(0, false)), "skip copy: signal another render");
+    const HRESULT blocked = bridge.wait_for_idle();
+    expect(SUCCEEDED(gate->Signal(1)), "skip copy: resume queue");
+    expect(blocked == HRESULT_FROM_WIN32(ERROR_TIMEOUT),
+        "skip copy: a D3D11 signal cannot retire the blocked D3D12 copy");
     expect(SUCCEEDED(bridge.wait_for_idle()), "skip copy: idle after explicit copy");
     expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
     expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
@@ -478,6 +529,7 @@ int main() {
         std::cerr << "no hardware D3D11 and D3D12 device on one adapter; skipping\n";
         return 77;
     }
+    test_copy_fence(devices);
     test_direct(devices);
     test_direct_skip_runtime_copy(devices);
     test_mipmapped(devices);

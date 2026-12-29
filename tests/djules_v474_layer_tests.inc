@@ -161,8 +161,11 @@ void djules_v474_bridge_test() {
     check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)) && v474_runtime_releases==4,"unknown EndFrame thread remains immediate");
     waited();s->application_end_thread=GetCurrentThreadId();s->luke_afw_enabled=true;
     check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)) && v474_runtime_releases==5,"Luke bridge release remains immediate");s->luke_afw_enabled=false;
+    // The failed-release check needs a committed ticket even when all history slots were busy.
+    check(SUCCEEDED(chain->d3d12_history->wait_for_idle()),"retire prior captures before cross-thread release");
     waited();std::thread other([&]{check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)),"cross-thread release");});other.join();
     check(v474_runtime_releases==6 && !chain->pending_bridge_release,"cross-thread bridge release remains immediate");
+    check(chain->last_released_capture.has_value(),"cross-thread release committed a history ticket");
     const auto last_successful_capture=chain->last_released_capture->serial;
     waited();check(XR_SUCCEEDED(layer_release_swapchain_image_impl(chain->handle,&release)),"pending failed release");
     v474_release_result=XR_ERROR_RUNTIME_FAILURE;release_pending_bridge_images(s);v474_release_result=XR_SUCCESS;
