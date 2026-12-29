@@ -12,6 +12,7 @@ template<class Fence>
 [[nodiscard]] HRESULT wait_for_copy_fence(Fence* fence, std::uint64_t value,
     HANDLE event, DWORD timeout_ms = 2000) noexcept {
     if (!value) return S_OK;
+    if (!fence) return E_POINTER;
     const auto status = [&]() noexcept -> HRESULT {
         const auto completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
@@ -20,6 +21,8 @@ template<class Fence>
     auto ready = status();
     if (ready != S_FALSE) return ready;
 
+    // A null event makes SetEventOnCompletion block without a timeout.
+    if (!event || event == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
     const auto start = GetTickCount64();
     const HRESULT result = fence->SetEventOnCompletion(value, event);
     if (FAILED(result)) return result;

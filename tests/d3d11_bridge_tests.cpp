@@ -204,17 +204,34 @@ void test_copy_fence(const Devices& devices) {
     expect(SUCCEEDED(fence->Signal(2)), "copy fence: second completion");
     expect(wait_for_copy_fence(fence.Get(), 2, event, 0) == S_OK, "copy fence: retry");
 
-    struct RemovedFence {
+    struct ScriptedFence {
         std::uint64_t completed{};
-        std::uint64_t GetCompletedValue() const { return completed; }
+        std::uint64_t next{};
+        unsigned registrations{};
+        HANDLE event{};
+        std::uint64_t GetCompletedValue() {
+            const auto observed = completed;
+            if (event && completed < next) {
+                completed = next;
+                expect(SetEvent(event) != FALSE, "copy fence: signal current registration");
+            }
+            return observed;
+        }
         HRESULT SetEventOnCompletion(std::uint64_t, HANDLE wake) {
-            completed = UINT64_MAX;
+            ++registrations;
+            event = wake;
             return SetEvent(wake) ? S_OK : E_FAIL;
         }
-    } removed;
-    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED,
-        "copy fence: device removed while waiting");
-    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED,
+    };
+    ScriptedFence delayed{1, 2};
+    expect(wait_for_copy_fence(&delayed, 2, nullptr) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)
+        && !delayed.registrations, "copy fence: reject an unbounded null-event wait");
+    expect(wait_for_copy_fence(&delayed, 2, event, 100) == S_OK && delayed.registrations == 1,
+        "copy fence: stale wake preserves the current registration");
+    ScriptedFence removed{0, UINT64_MAX};
+    expect(wait_for_copy_fence(&removed, 1, event, 100) == DXGI_ERROR_DEVICE_REMOVED,
+        "copy fence: removal after a stale wake");
+    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED && removed.registrations == 1,
         "copy fence: device already removed");
     CloseHandle(event);
 }
@@ -313,18 +330,28 @@ void test_direct_skip_runtime_copy(const Devices& devices) {
     expect(SUCCEEDED(created), "skip copy: create queue gate");
     if (FAILED(created)) return;
     gate->SetName(L"D3D11BridgeTest::QueueGate");
-    expect(SUCCEEDED(devices.queue->Wait(gate.Get(), 1)), "skip copy: hold queue");
-    expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
-    expect(SUCCEEDED(bridge.before_write(0)), "skip copy: before second render");
-    expect(SUCCEEDED(bridge.release(0, false)), "skip copy: signal another render");
-    const HRESULT blocked = bridge.wait_for_idle();
-    expect(SUCCEEDED(gate->Signal(1)), "skip copy: resume queue");
-    expect(blocked == HRESULT_FROM_WIN32(ERROR_TIMEOUT),
-        "skip copy: a D3D11 signal cannot retire the blocked D3D12 copy");
+    for (UINT64 target : {1ULL, 2ULL}) {
+        expect(SUCCEEDED(devices.queue->Wait(gate.Get(), target)), "skip copy: hold queue");
+        expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
+        if (target == 1) {
+            expect(SUCCEEDED(bridge.before_write(0)), "skip copy: before second render");
+            expect(SUCCEEDED(bridge.release(0, false)), "skip copy: signal another render");
+        }
+        const HRESULT blocked = bridge.wait_for_idle();
+        expect(SUCCEEDED(gate->Signal(target)), "skip copy: resume queue");
+        expect(blocked == HRESULT_FROM_WIN32(ERROR_TIMEOUT), target == 1
+            ? "skip copy: a D3D11 signal cannot retire a blocked D3D12 copy"
+            : "skip copy: a late idle event cannot retire the next copy");
+        // Readback proves the old signal arrived before the next gated copy.
+        expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
+        expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
+            "skip copy: explicit copy_to_runtime copies painted pixel to runtime image");
+    }
+    // Wrap the allocator ring after both timeouts to exercise normal reuse.
+    for (unsigned i = 0; i < 5; ++i) {
+        expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: reuse retired copy list");
+    }
     expect(SUCCEEDED(bridge.wait_for_idle()), "skip copy: idle after explicit copy");
-    expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
-    expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
-        "skip copy: explicit copy_to_runtime copies painted pixel to runtime image");
 }
 
 // Cyberpunk 2077 asks for four mip levels on its colour swapchains, and
