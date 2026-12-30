@@ -1,8 +1,8 @@
 #include "xrfg/d3d11_bridge.hpp"
 #include "xrfg/two_frame_capture.hpp"
+#include "d3d11_copy_fence.hpp"
 
 #include <array>
-#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -16,6 +16,10 @@ namespace {
 
 struct UniqueHandle {
     HANDLE value{};
+    UniqueHandle() = default;
+    explicit UniqueHandle(HANDLE handle) noexcept : value(handle) {}
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
     ~UniqueHandle() {
         if (value != nullptr) {
             CloseHandle(value);
@@ -69,11 +73,15 @@ struct D3D11BridgeSwapchain::Impl {
     ComPtr<ID3D11DeviceContext4> d3d11_context4;
     ComPtr<ID3D12Device> d3d12_device;
     ComPtr<ID3D12CommandQueue> d3d12_queue;
+    // A later D3D11 signal must never retire a D3D12 allocator or reader.
+    ComPtr<ID3D12Fence> rendered_fence12;
+    ComPtr<ID3D11Fence> rendered_fence11;
     ComPtr<ID3D12Fence> d3d12_fence;
     ComPtr<ID3D11Fence> d3d11_fence;
-    HANDLE fence_event{};
+    UniqueHandle copy_event;
     std::uint64_t next_fence_value{1};
     std::uint64_t last_signalled{};
+    HRESULT reader_failure{S_OK};
     D3D11BridgePath path{D3D11BridgePath::direct};
     DXGI_FORMAT shared_format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT resolve_format{DXGI_FORMAT_UNKNOWN};
@@ -94,17 +102,13 @@ struct D3D11BridgeSwapchain::Impl {
     std::size_t next_copy_list{};
     bool enabled{};
 
-    ~Impl() {
-        if (fence_event != nullptr) {
-            CloseHandle(fence_event);
-        }
-    }
-
-    [[nodiscard]] std::uint64_t allocate() noexcept {
-        if (next_fence_value == std::numeric_limits<std::uint64_t>::max()) {
+    [[nodiscard]] HRESULT allocate_fence_value(std::uint64_t& value) noexcept {
+        if (next_fence_value == 0 || next_fence_value == UINT64_MAX) {
             enabled = false;
+            return HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW);
         }
-        return next_fence_value++;
+        value = next_fence_value++;
+        return S_OK;
     }
 
     [[nodiscard]] HRESULT create_shared_texture(
@@ -364,31 +368,40 @@ struct D3D11BridgeSwapchain::Impl {
         } else {
             for (const auto& image : d3d11_own) application_views.push_back(image.Get());
         }
+        // Private depth never crosses the API boundary or uses a copy list.
+        if (path == D3D11BridgePath::depth_private) {
+            enabled = true;
+            return S_OK;
+        }
         last_read.assign(runtime_images.size(), 0);
 
-        result = d3d12_device->CreateFence(
-            0, D3D12_FENCE_FLAG_SHARED,
-            IID_PPV_ARGS(d3d12_fence.GetAddressOf()));
-        if (FAILED(result)) {
-            *failure_stage = 20;
-            return result;
-        }
-        UniqueHandle fence_handle;
-        result = d3d12_device->CreateSharedHandle(
-            d3d12_fence.Get(), nullptr, GENERIC_ALL, nullptr,
-            &fence_handle.value);
-        if (FAILED(result)) {
-            *failure_stage = 21;
-            return result;
-        }
-        result = device5->OpenSharedFence(
-            fence_handle.value, IID_PPV_ARGS(d3d11_fence.GetAddressOf()));
-        if (FAILED(result)) {
-            *failure_stage = 22;
-            return result;
-        }
-        fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (fence_event == nullptr) {
+        const auto create_timeline = [&](ComPtr<ID3D12Fence>& fence12,
+                                         ComPtr<ID3D11Fence>& fence11,
+                                         const wchar_t* name) noexcept -> HRESULT {
+            HRESULT hr = d3d12_device->CreateFence(
+                0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(fence12.GetAddressOf()));
+            if (FAILED(hr)) {
+                *failure_stage = 20;
+                return hr;
+            }
+            fence12->SetName(name);
+            UniqueHandle handle;
+            hr = d3d12_device->CreateSharedHandle(
+                fence12.Get(), nullptr, GENERIC_ALL, nullptr, &handle.value);
+            if (FAILED(hr)) {
+                *failure_stage = 21;
+                return hr;
+            }
+            hr = device5->OpenSharedFence(handle.value, IID_PPV_ARGS(fence11.GetAddressOf()));
+            if (FAILED(hr)) *failure_stage = 22;
+            return hr;
+        };
+        result = create_timeline(d3d12_fence, d3d11_fence, L"D3D11Bridge::ReadComplete");
+        if (FAILED(result)) return result;
+        result = create_timeline(rendered_fence12, rendered_fence11, L"D3D11Bridge::Rendered");
+        if (FAILED(result)) return result;
+        copy_event.value = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!copy_event.value) {
             *failure_stage = 23;
             return HRESULT_FROM_WIN32(GetLastError());
         }
@@ -417,25 +430,20 @@ struct D3D11BridgeSwapchain::Impl {
         return S_OK;
     }
 
-    // A copy list whose previous use the queue has finished with. Bounded
-    // by the ring: if every list is still in flight this waits on the
-    // oldest, which cannot happen while the application's own frame loop
-    // paces the releases four per swapchain apart.
+    // The allocator must stay intact until the queue retires this slot.
     [[nodiscard]] HRESULT take_copy_list(CopyList** output) noexcept {
         CopyList& copy = copy_lists[next_copy_list];
         next_copy_list = (next_copy_list + 1) % kCopyListCount;
-        if (copy.fence_value != 0 &&
-            d3d12_fence->GetCompletedValue() < copy.fence_value) {
-            const HRESULT result = d3d12_fence->SetEventOnCompletion(
-                copy.fence_value, fence_event);
-            if (FAILED(result)) {
-                return result;
+        HRESULT result = detail::wait_for_copy_fence(
+            d3d12_fence.Get(), copy.fence_value, copy_event.value);
+        if (FAILED(result)) {
+            if (result == DXGI_ERROR_DEVICE_REMOVED) {
+                reader_failure = result;
+                enabled = false;
             }
-            if (WaitForSingleObject(fence_event, 2000) != WAIT_OBJECT_0) {
-                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            }
+            return result;
         }
-        HRESULT result = copy.allocator->Reset();
+        result = copy.allocator->Reset();
         if (FAILED(result)) {
             return result;
         }
@@ -486,17 +494,19 @@ struct D3D11BridgeSwapchain::Impl {
         if (path == D3D11BridgePath::depth_private) {
             return S_OK;
         }
+        std::uint64_t rendered{};
+        HRESULT result = allocate_fence_value(rendered);
+        if (FAILED(result)) return result;
         move_own_to_shared(index);
         // The application's rendering into the shared texture, complete on
         // its context, before the layer's queue reads it.
-        const std::uint64_t rendered = allocate();
-        HRESULT result = d3d11_context4->Signal(d3d11_fence.Get(), rendered);
+        result = d3d11_context4->Signal(rendered_fence11.Get(), rendered);
         if (FAILED(result)) {
             enabled = false;
             return result;
         }
         d3d11_context4->Flush();
-        result = d3d12_queue->Wait(d3d12_fence.Get(), rendered);
+        result = d3d12_queue->Wait(rendered_fence12.Get(), rendered);
         if (FAILED(result)) {
             enabled = false;
             return result;
@@ -559,36 +569,38 @@ struct D3D11BridgeSwapchain::Impl {
         if (FAILED(result)) {
             return result;
         }
-        ID3D12CommandList* const lists[] = {copy->list.Get()};
-        d3d12_queue->ExecuteCommandLists(1, lists);
-        const std::uint64_t copied = allocate();
-        result = d3d12_queue->Signal(d3d12_fence.Get(), copied);
+        return signal_read(index, copy);
+    }
+
+    [[nodiscard]] HRESULT signal_read(std::uint32_t index, CopyList* copy) noexcept {
+        std::uint64_t value{};
+        HRESULT result = allocate_fence_value(value);
         if (FAILED(result)) {
+            // External readers are already queued when mark_read is called.
+            if (!copy) reader_failure = result;
+            return result;
+        }
+        if (copy) {
+            ID3D12CommandList* const lists[] = {copy->list.Get()};
+            d3d12_queue->ExecuteCommandLists(1, lists);
+        }
+        result = d3d12_queue->Signal(d3d12_fence.Get(), value);
+        if (FAILED(result)) {
+            // The previous fence cannot prove completion of this submission.
+            reader_failure = result;
             enabled = false;
             return result;
         }
-        copy->fence_value = copied;
-        last_signalled = copied;
-        last_read[index] = copied;
+        if (copy) copy->fence_value = value;
+        last_signalled = value;
+        last_read[index] = value;
         return S_OK;
     }
 
     [[nodiscard]] HRESULT mark_read(std::uint32_t index) noexcept {
-        if (!enabled || index >= runtime_images.size()) {
-            return E_INVALIDARG;
-        }
-        if (path == D3D11BridgePath::depth_private) {
-            return S_OK;
-        }
-        const std::uint64_t value = allocate();
-        const HRESULT result = d3d12_queue->Signal(d3d12_fence.Get(), value);
-        if (FAILED(result)) {
-            enabled = false;
-            return result;
-        }
-        last_signalled = value;
-        last_read[index] = value;
-        return S_OK;
+        if (!enabled || index >= runtime_images.size()) return E_INVALIDARG;
+        if (path == D3D11BridgePath::depth_private) return S_OK;
+        return signal_read(index, nullptr);
     }
 
     [[nodiscard]] HRESULT before_write(std::uint32_t index) noexcept {
@@ -607,18 +619,22 @@ struct D3D11BridgeSwapchain::Impl {
     }
 
     [[nodiscard]] HRESULT wait_for_idle() noexcept {
-        if (!d3d12_fence || last_signalled == 0 ||
-            d3d12_fence->GetCompletedValue() >= last_signalled) {
-            return S_OK;
-        }
-        const HRESULT result =
-            d3d12_fence->SetEventOnCompletion(last_signalled, fence_event);
-        if (FAILED(result)) {
-            return result;
-        }
-        return WaitForSingleObject(fence_event, 2000) == WAIT_OBJECT_0
-            ? S_OK
-            : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        if (!d3d12_fence || last_signalled == 0) return S_OK;
+        auto completed = d3d12_fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (completed >= last_signalled) return S_OK;
+
+        // A timed-out teardown must not wake a later copy-list or retry wait.
+        UniqueHandle done{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        if (!done.value) return HRESULT_FROM_WIN32(GetLastError());
+        const HRESULT result = d3d12_fence->SetEventOnCompletion(last_signalled, done.value);
+        if (FAILED(result)) return result;
+        const auto waited = WaitForSingleObject(done.value, 2000);
+        if (waited == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+        if (waited != WAIT_OBJECT_0) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        completed = d3d12_fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        return completed >= last_signalled ? S_OK : E_FAIL;
     }
 };
 
@@ -718,6 +734,7 @@ HRESULT D3D11BridgeSwapchain::mark_read(std::uint32_t index) noexcept {
 HRESULT D3D11BridgeSwapchain::wait_for_idle() noexcept {
     try {
         std::scoped_lock lock(impl_->mutex);
+        if (FAILED(impl_->reader_failure)) return impl_->reader_failure;
         return impl_->wait_for_idle();
     } catch (...) {
         return E_FAIL;

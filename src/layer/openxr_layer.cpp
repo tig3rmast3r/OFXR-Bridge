@@ -9927,15 +9927,59 @@ XrResult layer_create_swapchain_impl(
     return result;
 }
 
+// A discarded direct image never goes through bridge->release(). Only the
+// application context can order a marker after that final shared-texture write.
+[[nodiscard]] HRESULT wait_for_discarded_d3d11_write(const SessionState::D3D11Bridge& bridge) {
+    if (!bridge.device || !bridge.context) return E_UNEXPECTED;
+    Microsoft::WRL::ComPtr<ID3D11Device5> device;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+    HRESULT result = bridge.device.As(&device);
+    if (SUCCEEDED(result)) result = bridge.context.As(&context);
+    // A private fence cannot be advanced by the D3D12 reader or a previous attempt.
+    if (SUCCEEDED(result)) result = device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    if (SUCCEEDED(result)) result = context->Signal(fence.Get(), 1);
+    if (FAILED(result)) return result;
+    context->Flush();
+    constexpr DWORD timeout_ms = 2000;
+    result = wait_composition_fence(fence.Get(), 1, timeout_ms);
+    const auto reason = device->GetDeviceRemovedReason();
+    if (FAILED(reason)) return reason;
+    if (FAILED(result)) return result;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    return completed == 1 ? S_OK : E_FAIL;
+}
+
+// The presenter guard stabilizes the EndFrame thread. The call lock must
+// be released before clear_generation_continuity takes it again.
+[[nodiscard]] HRESULT retire_discarded_bridge_write(SwapchainState& state) {
+    const auto& session = *state.session;
+    if (!session.d3d11_bridge ||
+        session.application_end_thread.load(std::memory_order_relaxed) != GetCurrentThreadId()) return S_FALSE;
+
+    std::scoped_lock call_lock(state.call_mutex);
+    if (!state.pending_bridge_release) return S_FALSE;
+    {
+        std::scoped_lock lock(state.mutex);
+        if (!state.bridge || state.bridge->path() != xrfg::D3D11BridgePath::direct) return S_FALSE;
+    }
+    const auto result = wait_for_discarded_d3d11_write(*session.d3d11_bridge);
+    // Stage 6: discarded write, swapchain, image and completion HRESULT.
+    xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::d3d11_bridge,
+        6, handle_value(state.handle), *state.pending_bridge_release, static_cast<std::uint32_t>(result));
+    return result;
+}
+
 XrResult layer_destroy_swapchain_impl(XrSwapchain swapchain) {
     const auto state = find_swapchain(swapchain);
     if (!state || state->session->dispatch->destroy_swapchain == nullptr) {
         return XR_ERROR_HANDLE_INVALID;
     }
 
-    xrfg::unregister_d3d11_sr_destinations(handle_value(swapchain));
-
     PresenterResourceLifetimeGuard presenter_guard(state->session);
+    const HRESULT discarded_write = retire_discarded_bridge_write(*state);
+    if (FAILED(discarded_write)) return XR_ERROR_RUNTIME_FAILURE;
     const bool active_color_reconfiguration =
         state->session->generation_steady_state_established &&
         (state->create_info.usageFlags &
@@ -9986,7 +10030,9 @@ XrResult layer_destroy_swapchain_impl(XrSwapchain swapchain) {
     state->session->independent_aer_direct_4x.reset();
     state->session->independent_aer_double_unavailable=false;
     xrfg::embedded::independent_aer_double_state=0;
-    drain_swapchain_gpu(state);
+    const HRESULT drained = drain_swapchain_gpu(state);
+    if (discarded_write == S_OK && FAILED(drained)) return XR_ERROR_RUNTIME_FAILURE;
+    xrfg::unregister_d3d11_sr_destinations(handle_value(swapchain));
     destroy_composition_capture(state);
     destroy_frame_generation_swapchains(state);
     const XrResult result = state->session->dispatch->destroy_swapchain(swapchain);

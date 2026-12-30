@@ -61,8 +61,8 @@ struct D3D11BridgeSwapchainDescription {
 // shared one. See SessionState::d3d11_bridge in the layer for why the
 // runtime is handed a D3D12 session at all.
 //
-// Every method returns immediately; the two sides are ordered on one shared
-// fence, and the only CPU wait is wait_for_idle at teardown.
+// Each side signals its own shared fence. CPU waits are limited to
+// reusing an in-flight copy list and draining the queue at teardown.
 class D3D11BridgeSwapchain final {
 public:
     D3D11BridgeSwapchain();
