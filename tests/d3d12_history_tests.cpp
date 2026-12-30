@@ -22,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include "xrfg/d3d12_frame_synthesizer.hpp"
+#include "xrfg/autonomous_control.hpp"
 #include "../src/d3d12/d3d12_fsr_frame_generator.hpp"
 
 #include <windows.h>
@@ -7926,6 +7927,12 @@ int main(int argc, char** argv) {
             D3D12WarpFixture hybrid_fixture(true);
             test_hybrid_depth_slices(hybrid_fixture);
             hybrid_fixture.require_no_debug_errors();
+            return 0;
+        }
+        if (argc>1 && std::string_view(argv[1])=="pso-gating") {
+            D3D12WarpFixture pso_fixture(true);
+            test_pso_gating_and_lazy_cursor_fix(pso_fixture);
+            pso_fixture.require_no_debug_errors();
             return 0;
         }
         if (argc>1 && std::string_view(argv[1])=="hybrid") {

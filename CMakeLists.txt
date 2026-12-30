@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1367.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1368.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -2472,6 +2472,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         add_test(NAME xrfg_hybrid_occlusion_wall COMMAND xrfg_d3d12_history_tests aer-guide-occlusion)
         set_tests_properties(xrfg_hybrid_occlusion_wall PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
         add_test(NAME xrfg_hybrid_composition_gpu COMMAND xrfg_d3d12_history_tests hybrid)
+        add_test(NAME xrfg_pso_gating_and_lazy_cursor_fix COMMAND xrfg_d3d12_history_tests pso-gating)
+        set_tests_properties(xrfg_pso_gating_and_lazy_cursor_fix PROPERTIES RUN_SERIAL TRUE TIMEOUT 60)
         add_test(NAME xrfg_hybrid_hud_gpu COMMAND xrfg_d3d12_history_tests hybrid-hud)
         add_test(NAME xrfg_synthetic_camera_gpu COMMAND xrfg_d3d12_history_tests r19-camera)
         set_tests_properties(xrfg_hybrid_composition_gpu xrfg_hybrid_hud_gpu xrfg_synthetic_camera_gpu

@@ -2867,3 +2867,280 @@ void test_hybrid_skyrim_and_viewmodel_repro(D3D12WarpFixture& fixture) {
                 std::to_string(green_holes) + ", max_g=" + std::to_string(max_g) + ")");
     }
 }
+
+namespace pso_gating_shaders {
+#include "cursor_fix_detect_shader.hpp"
+#include "cursor_fix_blobs_shader.hpp"
+#include "cursor_fix_match_shader.hpp"
+#include "cursor_fix_apply_ps_shader.hpp"
+#include "nvidia_pack_flow_input_shader.hpp"
+#include "nvidia_pack_luma_input_shader.hpp"
+#include "hybrid_nvidia_pack_flow_input_shader.hpp"
+#include "hybrid_nvidia_pack_luma_input_shader.hpp"
+#include "nvidia_synthesize_midpoint_pixel_shader.hpp"
+#include "nvidia_fast_synthesize_midpoint_pixel_shader.hpp"
+#include "nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_pack_flow_input_shader.hpp"
+#include "hybrid_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_depth_synthesize_midpoint_pixel_shader.hpp"
+#include "hybrid_foveated_synthesize_midpoint_pixel_shader.hpp"
+#include "pack_flow_input_shader.hpp"
+#include "still_mask_build_shader.hpp"
+
+inline bool matches(const D3D12_SHADER_BYTECODE& bc, const BYTE* data, std::size_t size) noexcept {
+    return bc.pShaderBytecode != nullptr && bc.BytecodeLength == size &&
+        std::memcmp(bc.pShaderBytecode, data, size) == 0;
+}
+} // namespace pso_gating_shaders
+
+class PsoCountingDevice final : public ReportedDeviceAlias {
+    LONG refs_{1};
+public:
+    std::atomic<unsigned> cursor_cs_count{};
+    std::atomic<unsigned> cursor_ps_count{};
+    std::atomic<unsigned> nvidia_pso_count{};
+    std::atomic<unsigned> ffx_non_hybrid_pack_count{};
+    std::atomic<unsigned> ffx_hybrid_pso_count{};
+    std::atomic<unsigned> still_mask_build_count{};
+    std::atomic_bool fail_cursor_pso{};
+
+    explicit PsoCountingDevice(ID3D12Device* native) : ReportedDeviceAlias(native, true) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&refs_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG left = InterlockedDecrement(&refs_);
+        if (!left) delete this;
+        return static_cast<ULONG>(left);
+    }
+    void reset_counts() noexcept {
+        cursor_cs_count = 0;
+        cursor_ps_count = 0;
+        nvidia_pso_count = 0;
+        ffx_non_hybrid_pack_count = 0;
+        ffx_hybrid_pso_count = 0;
+        still_mask_build_count = 0;
+    }
+    HRESULT STDMETHODCALLTYPE CreateComputePipelineState(
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID iid, void** out) override {
+        namespace s = pso_gating_shaders;
+        if (d) {
+            const auto& cs = d->CS;
+            const bool is_cursor =
+                s::matches(cs, s::g_xrfg_cursor_fix_detect_shader, sizeof(s::g_xrfg_cursor_fix_detect_shader)) ||
+                s::matches(cs, s::g_xrfg_cursor_fix_blobs_shader, sizeof(s::g_xrfg_cursor_fix_blobs_shader)) ||
+                s::matches(cs, s::g_xrfg_cursor_fix_match_shader, sizeof(s::g_xrfg_cursor_fix_match_shader));
+            if (is_cursor) {
+                ++cursor_cs_count;
+                if (fail_cursor_pso.load()) {
+                    if (out) *out = nullptr;
+                    return E_OUTOFMEMORY;
+                }
+            }
+            if (s::matches(cs, s::g_xrfg_nvidia_pack_flow_input_shader, sizeof(s::g_xrfg_nvidia_pack_flow_input_shader)) ||
+                s::matches(cs, s::g_xrfg_nvidia_pack_luma_input_shader, sizeof(s::g_xrfg_nvidia_pack_luma_input_shader)) ||
+                s::matches(cs, s::g_xrfg_hybrid_nvidia_pack_flow_input_shader, sizeof(s::g_xrfg_hybrid_nvidia_pack_flow_input_shader)) ||
+                s::matches(cs, s::g_xrfg_hybrid_nvidia_pack_luma_input_shader, sizeof(s::g_xrfg_hybrid_nvidia_pack_luma_input_shader))) {
+                ++nvidia_pso_count;
+            }
+            if (s::matches(cs, s::g_xrfg_pack_flow_input_shader, sizeof(s::g_xrfg_pack_flow_input_shader))) {
+                ++ffx_non_hybrid_pack_count;
+            }
+            if (s::matches(cs, s::g_xrfg_hybrid_pack_flow_input_shader, sizeof(s::g_xrfg_hybrid_pack_flow_input_shader))) {
+                ++ffx_hybrid_pso_count;
+            }
+            if (s::matches(cs, s::g_xrfg_still_mask_build_shader, sizeof(s::g_xrfg_still_mask_build_shader))) {
+                ++still_mask_build_count;
+            }
+        }
+        return ReportedDeviceAlias::CreateComputePipelineState(d, iid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID iid, void** out) override {
+        namespace s = pso_gating_shaders;
+        if (d) {
+            const auto& ps = d->PS;
+            if (s::matches(ps, s::g_xrfg_cursor_fix_apply_ps_shader, sizeof(s::g_xrfg_cursor_fix_apply_ps_shader))) {
+                ++cursor_ps_count;
+                if (fail_cursor_pso.load()) {
+                    if (out) *out = nullptr;
+                    return E_OUTOFMEMORY;
+                }
+            }
+            if (s::matches(ps, s::g_xrfg_nvidia_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_nvidia_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_bidirectional_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_bidirectional_depth_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_bidirectional_foveated_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_bidirectional_depth_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_nvidia_fast_bidirectional_foveated_synthesize_midpoint_pixel_shader))) {
+                ++nvidia_pso_count;
+            }
+            if (s::matches(ps, s::g_xrfg_hybrid_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader)) ||
+                s::matches(ps, s::g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader, sizeof(s::g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader))) {
+                ++ffx_hybrid_pso_count;
+            }
+        }
+        return ReportedDeviceAlias::CreateGraphicsPipelineState(d, iid, out);
+    }
+};
+
+void test_pso_gating_and_lazy_cursor_fix(D3D12WarpFixture& fixture) {
+    constexpr UINT W = 256, H = 128;
+    const bool saved_cursor_fix = xrfg::hybrid_mouse_cursor_fix_enabled();
+    xrfg::set_hybrid_mouse_cursor_fix(false);
+
+    ComPtr<PsoCountingDevice> counting_device;
+    counting_device.Attach(new PsoCountingDevice(fixture.device()));
+    ComPtr<QueueWithReportedDeviceAlias> queue_alias;
+    queue_alias.Attach(new QueueWithReportedDeviceAlias(fixture.queue(), counting_device.Get()));
+
+    auto src_a = create_source_texture(fixture, W, H);
+    auto src_b = create_source_texture(fixture, W, H);
+    auto dst_cur = create_source_texture(fixture, W, H);
+    auto dst_syn = create_source_texture(fixture, W, H);
+    upload_pattern(fixture, src_a.Get(), translated_motion_pattern(W, H, {0, 0}));
+    upload_pattern(fixture, src_b.Get(), translated_motion_pattern(W, H, {4, 0}));
+    auto mv_tex = create_and_upload_game_motion_field(fixture, W, H,
+        [](UINT, UINT, UINT) { return std::array<float, 2>{-4.0F, 0.0F}; });
+
+    ID3D12Resource* sources[]{src_a.Get(), src_b.Get()};
+    ID3D12Resource* currents[]{dst_cur.Get()};
+    ID3D12Resource* synthetics[]{dst_syn.Get()};
+    auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+    require_hresult(history->initialize(counting_device.Get(), queue_alias.Get(), sources,
+        D3D12_RESOURCE_STATE_RENDER_TARGET), "pso gating history init");
+
+    auto make_guides = [&](std::uint64_t serial) {
+        auto set = std::make_shared<xrfg::DlssMotionVectorSet>();
+        set->eye_count = kEyeCount;
+        for (UINT eye = 0; eye < kEyeCount; ++eye) {
+            auto f = std::make_shared<xrfg::DlssMotionVectorFrame>();
+            f->stream = 910 + eye; f->epoch = 1; f->serial = serial; f->previous_serial = serial - 1;
+            f->motion_vectors = mv_tex;
+            f->producer_queue = queue_alias.Get();
+            f->output_width = f->motion_width = W;
+            f->output_height = f->motion_height = H;
+            f->motion_slice = f->output_slice = eye;
+            f->resource_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            set->eyes[eye] = std::move(f);
+        }
+        return set;
+    };
+
+    const ReprojectionViews views = make_reprojection_views();
+    auto run_pair = [&](xrfg::D3D12FrameSynthesizer& synth, bool with_guides, const char* label,
+                        bool poke_mouse = false) {
+        xrfg::D3D12HistoryCaptureTicket ca{}, cb{};
+        require_hresult(history->capture(0, &ca), label);
+        require_hresult(history->commit(ca), label);
+        xrfg::D3D12FrameSynthesisTicket prime{}, pair{};
+        require_hresult(synth.submit_prime(ca, views, 0, &prime, with_guides ? make_guides(1) : nullptr), label);
+        require_frame_start_gate(synth, label);
+        require_hresult(history->capture(1, &cb), label);
+        require_hresult(history->commit(cb), label);
+        if (poke_mouse) xrfg::autonomous::note_mouse_motion(16.0F, 0.0F, true);
+        require_hresult(synth.submit_pair(cb, views, views, 0, 0, &pair, std::nullopt, with_guides ? make_guides(2) : nullptr), label);
+        fixture.execute_and_wait([](ID3D12GraphicsCommandList*) {});
+        require_hresult(synth.wait_for_idle(), label);
+        require_hresult(history->invalidate(), label);
+    };
+
+    // 1. FidelityFX non-Hybrid: 0 cursor fix PSOs, 0 NVIDIA PSOs, 0 FFX Hybrid PSOs, 0 StillMask PSOs.
+    xrfg::D3D12NvidiaOpticalFlowOptions non_hybrid{};
+    non_hybrid.hybrid = false;
+    xrfg::D3D12FrameSynthesizer synth;
+    counting_device->reset_counts();
+    require_hresult(synth.initialize(counting_device.Get(), queue_alias.Get(), history, currents, synthetics,
+        kFormat, D3D12_RESOURCE_STATE_RENDER_TARGET, xrfg::D3D12OpticalFlowBackend::fidelity_fx, non_hybrid),
+        "ffx non-hybrid init");
+    require(counting_device->cursor_cs_count == 0 && counting_device->cursor_ps_count == 0,
+        "non-Hybrid FidelityFX compiled cursor_fix PSOs at init");
+    require(counting_device->nvidia_pso_count == 0,
+        "non-Hybrid FidelityFX compiled NVIDIA PSOs");
+    require(counting_device->ffx_non_hybrid_pack_count == 1 && counting_device->ffx_hybrid_pso_count == 0,
+        "non-Hybrid FidelityFX compiled wrong pack/hybrid PSOs");
+    require(counting_device->still_mask_build_count == 0,
+        "non-Hybrid FidelityFX compiled BuildStillMask PSO");
+    run_pair(synth, false, "ffx non-hybrid pair");
+
+    // 2. Reconfigure FidelityFX non-Hybrid -> Hybrid (cursor fix OFF): still 0 cursor fix PSOs and 0 NVIDIA PSOs.
+    xrfg::D3D12NvidiaOpticalFlowOptions hybrid_opts{};
+    hybrid_opts.hybrid = true;
+    hybrid_opts.input_scale = xrfg::D3D12NvidiaInputScale::half;
+    counting_device->reset_counts();
+    require_hresult(synth.reconfigure(xrfg::D3D12OpticalFlowBackend::fidelity_fx, hybrid_opts),
+        "ffx non-hybrid -> hybrid reconfigure");
+    require(counting_device->cursor_cs_count == 0 && counting_device->cursor_ps_count == 0,
+        "Hybrid FidelityFX compiled cursor_fix PSOs while cursor fix is disabled");
+    require(counting_device->nvidia_pso_count == 0,
+        "Hybrid FidelityFX compiled NVIDIA PSOs");
+    require(counting_device->ffx_non_hybrid_pack_count == 0 && counting_device->ffx_hybrid_pso_count == 4,
+        "Hybrid FidelityFX did not compile exact 4 FFX Hybrid PSOs");
+    require(counting_device->still_mask_build_count == 1,
+        "Hybrid FidelityFX did not compile BuildStillMask PSO");
+    run_pair(synth, true, "ffx hybrid cursor-off pair");
+    require(counting_device->cursor_cs_count == 0 && counting_device->cursor_ps_count == 0,
+        "Hybrid FidelityFX compiled cursor_fix PSOs on pair with cursor fix off");
+
+    // 3. Reconfigure Hybrid -> non-Hybrid -> Hybrid cleanly.
+    counting_device->reset_counts();
+    require_hresult(synth.reconfigure(xrfg::D3D12OpticalFlowBackend::fidelity_fx, non_hybrid),
+        "ffx hybrid -> non-hybrid reconfigure");
+    run_pair(synth, false, "ffx non-hybrid after toggle");
+    counting_device->reset_counts();
+    require_hresult(synth.reconfigure(xrfg::D3D12OpticalFlowBackend::fidelity_fx, hybrid_opts),
+        "ffx non-hybrid -> hybrid reconfigure 2");
+    require(counting_device->cursor_cs_count == 0 && counting_device->cursor_ps_count == 0,
+        "Hybrid FidelityFX compiled cursor_fix PSOs after reconfigure back to Hybrid");
+
+    // 4. Lazy cursor_fix creation on first active guided pair with cursor fix enabled.
+    xrfg::set_hybrid_mouse_cursor_fix(true);
+    run_pair(synth, true, "ffx hybrid cursor-on lazy pair", true);
+    require(counting_device->cursor_cs_count == 3 && counting_device->cursor_ps_count == 1,
+        "cursor_fix PSOs were not lazily created (got cs=" +
+            std::to_string(counting_device->cursor_cs_count.load()) +
+            " ps=" + std::to_string(counting_device->cursor_ps_count.load()) +
+            ", expected 3 CS + 1 GFX)");
+
+    // 5. Non-fatal cursor_fix PSO failure (e.g. E_OUTOFMEMORY from driver compiler).
+    counting_device->reset_counts();
+    counting_device->fail_cursor_pso = true;
+    require_hresult(synth.reconfigure(xrfg::D3D12OpticalFlowBackend::fidelity_fx, hybrid_opts),
+        "ffx hybrid init with failing cursor PSO");
+    run_pair(synth, true, "ffx hybrid pair survives cursor_fix PSO OOM", true);
+    run_pair(synth, true, "ffx hybrid second pair after cursor_fix PSO OOM", true);
+    require(counting_device->cursor_cs_count == 1,
+        "failed cursor_fix PSO creation should abort cleanly on first failure and not retry every pair");
+
+    xrfg::set_hybrid_mouse_cursor_fix(saved_cursor_fix);
+    std::cout << "DXBC_SIZES"
+              << " detect=" << sizeof(pso_gating_shaders::g_xrfg_cursor_fix_detect_shader)
+              << " blobs=" << sizeof(pso_gating_shaders::g_xrfg_cursor_fix_blobs_shader)
+              << " match=" << sizeof(pso_gating_shaders::g_xrfg_cursor_fix_match_shader)
+              << " apply_ps=" << sizeof(pso_gating_shaders::g_xrfg_cursor_fix_apply_ps_shader)
+              << " still_mask=" << sizeof(pso_gating_shaders::g_xrfg_still_mask_build_shader)
+              << "\n";
+    std::cout << "PSO_GATING_AND_LAZY_CURSOR_FIX: PASS\n";
+}

@@ -165,7 +165,7 @@ bool near_ham_border(float2 p, float2 a_coord, float pad_px) {
     static const float2 kDirs[4] = {
         float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
     };
-    [unroll] for (uint k = 0u; k < 4u; ++k) {
+    [loop] for (uint k = 0u; k < 4u; ++k) {
         float2 o = kDirs[k] * pad_px;
         if (is_pure_black(sample_current(p + o).rgb) || is_pure_black(sample_previous(a_coord + o).rgb)) {
             black = true;
@@ -332,7 +332,7 @@ void sample_novelty(
         float2(0.5, 0.0), float2(-0.5, 0.0), float2(0.0, 0.5), float2(0.0, -0.5),
         float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0)
     };
-    [unroll] for (uint k = 0u; k < 8u; ++k) {
+    [loop] for (uint k = 0u; k < 8u; ++k) {
         float2 o = kOffsets[k] * r_jit;
         float4 na = sample_previous(a.coordinate + o);
         float4 nb = sample_current(p + o);
@@ -344,7 +344,7 @@ void sample_novelty(
         static const float2 kDiag[4] = {
             float2(0.75, 0.75), float2(-0.75, 0.75), float2(0.75, -0.75), float2(-0.75, -0.75)
         };
-        [unroll] for (uint d = 0u; d < 4u; ++d) {
+        [loop] for (uint d = 0u; d < 4u; ++d) {
             float2 o = kDiag[d] * r_jit;
             float4 na = sample_previous(a.coordinate + o);
             float4 nb = sample_current(p + o);
@@ -424,8 +424,8 @@ void CursorDetectCS(uint3 id : SV_DispatchThreadID) {
     float peak_d = 0.0;
     float2 weighted_sub = float2(0.0, 0.0);
 
-    [unroll] for (uint sy = 0u; sy < 4u; ++sy) {
-        [unroll] for (uint sx = 0u; sx < 4u; ++sx) {
+    [loop] for (uint sy = 0u; sy < 4u; ++sy) {
+        [loop] for (uint sx = 0u; sx < 4u; ++sx) {
             float2 sub = (float2(float(sx), float(sy)) + 0.5) * 0.25;
             float2 p = cell_origin + sub * cell_size;
             float nA, nB;
@@ -1141,7 +1141,7 @@ void CursorMatchCS(uint3 gtid : SV_GroupThreadID) {
         : gs_half[gs_best_i[0]];
 
     if (track_mode == 1u) {
-        [unroll] for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
+        [loop] for (uint pass_i = 0u; pass_i < 2u; ++pass_i) {
             float step_px = pass_i == 0u ? max(2.0, round(res_scale * 1.5)) : 1.0;
             float err_val = 1.0e6;
             float2 cand_cB = ref_cB;

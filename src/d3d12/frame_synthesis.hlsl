@@ -4180,7 +4180,7 @@ uint find_moving_hud_delta(
                 float vals[14];
                 bool val_ok[14];
                 int2 base_int = int2(base_a);
-                [unroll] for (int k = 0; k < 14; ++k) {
+                [loop] for (int k = 0; k < 14; ++k) {
                     int off = k - 6;
                     if (!use_pose) {
                         bool ok = false;
@@ -4195,7 +4195,7 @@ uint find_moving_hud_delta(
 
                 int best_s = 0;
                 float best_score = 1.0e9;
-                [unroll] for (int m = 0; m < 13; ++m) {
+                [loop] for (int m = 0; m < 13; ++m) {
                     int off = m - 6;
                     if (off != 0 && val_ok[m] && val_ok[m + 1] && abs(float(off) - res_along) >= 2.5) {
                         float g1d = vals[m + 1] - vals[m];

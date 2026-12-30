@@ -72,6 +72,14 @@
 #include "game_motion_synthesize_midpoint_pixel_shader.hpp"
 #include "synthesize_midpoint_pixel_shader.hpp"
 
+// Guard against [unroll] regressions that bloat DXBC and stall/OOM AMD's D3D12 shader compiler.
+static_assert(sizeof(g_xrfg_cursor_fix_detect_shader) <= 32768U,
+    "CursorDetectCS DXBC grew unexpectedly large; keep loops non-unrolled.");
+static_assert(sizeof(g_xrfg_cursor_fix_match_shader) <= 163840U,
+    "CursorMatchCS DXBC grew unexpectedly large; keep loops non-unrolled.");
+static_assert(sizeof(g_xrfg_still_mask_build_shader) <= 163840U,
+    "BuildStillMask DXBC grew unexpectedly large; keep loops non-unrolled.");
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1301,11 +1309,13 @@ struct D3D12FrameSynthesizer::Impl {
     UINT current_rtv_base{};
     ComPtr<ID3D12RootSignature> root_signature;
     ComPtr<ID3D12RootSignature> fsr_cinema_root_signature;
+    UINT pipeline_node_mask{};
     ComPtr<ID3D12RootSignature> cursor_fix_root_signature;
     ComPtr<ID3D12PipelineState> cursor_fix_detect_pipeline;
     ComPtr<ID3D12PipelineState> cursor_fix_blobs_pipeline;
     ComPtr<ID3D12PipelineState> cursor_fix_match_pipeline;
     ComPtr<ID3D12PipelineState> cursor_fix_apply_pipeline;
+    bool cursor_fix_pipelines_tried{};
     POINT last_os_cursor_pos{};
     bool has_last_os_cursor_pos{};
     bool cursor_fix_logged_active{};
@@ -1632,7 +1642,157 @@ struct D3D12FrameSynthesizer::Impl {
         }
     }
 
+    [[nodiscard]] bool ensure_cursor_fix_pipelines() noexcept {
+        if (cursor_fix_root_signature && cursor_fix_detect_pipeline &&
+            cursor_fix_blobs_pipeline && cursor_fix_match_pipeline &&
+            cursor_fix_apply_pipeline) {
+            return true;
+        }
+        if (cursor_fix_pipelines_tried) {
+            return false;
+        }
+        cursor_fix_pipelines_tried = true;
+        auto reset_all = [&]() noexcept {
+            cursor_fix_apply_pipeline.Reset();
+            cursor_fix_match_pipeline.Reset();
+            cursor_fix_blobs_pipeline.Reset();
+            cursor_fix_detect_pipeline.Reset();
+            cursor_fix_root_signature.Reset();
+        };
+
+        D3D12_DESCRIPTOR_RANGE cursor_srv_range{};
+        cursor_srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        cursor_srv_range.NumDescriptors = kCursorFixSrvCount;
+        cursor_srv_range.BaseShaderRegister = 0;
+        cursor_srv_range.OffsetInDescriptorsFromTableStart = 0;
+        D3D12_DESCRIPTOR_RANGE cursor_uav_range{};
+        cursor_uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        cursor_uav_range.NumDescriptors = kCursorFixUavCount;
+        cursor_uav_range.BaseShaderRegister = 0;
+        cursor_uav_range.OffsetInDescriptorsFromTableStart = 0;
+        std::array<D3D12_ROOT_PARAMETER, 3> cursor_params{};
+        cursor_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        cursor_params[0].DescriptorTable = {1, &cursor_srv_range};
+        cursor_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        cursor_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        cursor_params[1].DescriptorTable = {1, &cursor_uav_range};
+        cursor_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        cursor_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        cursor_params[2].Constants.ShaderRegister = 0;
+        cursor_params[2].Constants.Num32BitValues = kCursorFixConstantCount;
+        cursor_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_STATIC_SAMPLER_DESC cursor_sampler{};
+        cursor_sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        cursor_sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        cursor_sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        cursor_sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        cursor_sampler.MaxAnisotropy = 1;
+        cursor_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        cursor_sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        cursor_sampler.MinLOD = 0.0F;
+        cursor_sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        cursor_sampler.ShaderRegister = 0;
+        cursor_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC cursor_root_desc{};
+        cursor_root_desc.NumParameters = static_cast<UINT>(cursor_params.size());
+        cursor_root_desc.pParameters = cursor_params.data();
+        cursor_root_desc.NumStaticSamplers = 1;
+        cursor_root_desc.pStaticSamplers = &cursor_sampler;
+        cursor_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        ComPtr<ID3DBlob> serialized;
+        ComPtr<ID3DBlob> error;
+        HRESULT result = D3D12SerializeRootSignature(
+            &cursor_root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1,
+            serialized.GetAddressOf(),
+            error.GetAddressOf());
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+        result = device->CreateRootSignature(
+            pipeline_node_mask,
+            serialized->GetBufferPointer(),
+            serialized->GetBufferSize(),
+            IID_PPV_ARGS(cursor_fix_root_signature.GetAddressOf()));
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cursor_cs{};
+        cursor_cs.pRootSignature = cursor_fix_root_signature.Get();
+        cursor_cs.NodeMask = pipeline_node_mask;
+        cursor_cs.CS = {g_xrfg_cursor_fix_detect_shader, sizeof(g_xrfg_cursor_fix_detect_shader)};
+        result = device->CreateComputePipelineState(&cursor_cs,
+            IID_PPV_ARGS(cursor_fix_detect_pipeline.GetAddressOf()));
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+        cursor_cs.CS = {g_xrfg_cursor_fix_blobs_shader, sizeof(g_xrfg_cursor_fix_blobs_shader)};
+        result = device->CreateComputePipelineState(&cursor_cs,
+            IID_PPV_ARGS(cursor_fix_blobs_pipeline.GetAddressOf()));
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+        cursor_cs.CS = {g_xrfg_cursor_fix_match_shader, sizeof(g_xrfg_cursor_fix_match_shader)};
+        result = device->CreateComputePipelineState(&cursor_cs,
+            IID_PPV_ARGS(cursor_fix_match_pipeline.GetAddressOf()));
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC cursor_gfx{};
+        cursor_gfx.pRootSignature = cursor_fix_root_signature.Get();
+        cursor_gfx.VS = {g_xrfg_cursor_fix_apply_vs_shader, sizeof(g_xrfg_cursor_fix_apply_vs_shader)};
+        cursor_gfx.PS = {g_xrfg_cursor_fix_apply_ps_shader, sizeof(g_xrfg_cursor_fix_apply_ps_shader)};
+        cursor_gfx.BlendState.AlphaToCoverageEnable = FALSE;
+        cursor_gfx.BlendState.IndependentBlendEnable = FALSE;
+        auto& cb = cursor_gfx.BlendState.RenderTarget[0];
+        cb.BlendEnable = TRUE;
+        cb.LogicOpEnable = FALSE;
+        cb.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        cb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        cb.BlendOp = D3D12_BLEND_OP_ADD;
+        cb.SrcBlendAlpha = D3D12_BLEND_ZERO;
+        cb.DestBlendAlpha = D3D12_BLEND_ONE;
+        cb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        cb.LogicOp = D3D12_LOGIC_OP_NOOP;
+        cb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        cursor_gfx.SampleMask = std::numeric_limits<UINT>::max();
+        cursor_gfx.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        cursor_gfx.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        cursor_gfx.RasterizerState.FrontCounterClockwise = FALSE;
+        cursor_gfx.RasterizerState.DepthClipEnable = TRUE;
+        cursor_gfx.DepthStencilState.DepthEnable = FALSE;
+        cursor_gfx.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        cursor_gfx.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        cursor_gfx.DepthStencilState.StencilEnable = FALSE;
+        cursor_gfx.InputLayout = {nullptr, 0};
+        cursor_gfx.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+        cursor_gfx.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        cursor_gfx.NumRenderTargets = 1;
+        cursor_gfx.RTVFormats[0] = view_format;
+        cursor_gfx.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        cursor_gfx.SampleDesc.Count = 1;
+        cursor_gfx.SampleDesc.Quality = 0;
+        cursor_gfx.NodeMask = pipeline_node_mask;
+        result = device->CreateGraphicsPipelineState(&cursor_gfx,
+            IID_PPV_ARGS(cursor_fix_apply_pipeline.GetAddressOf()));
+        if (FAILED(result)) {
+            reset_all();
+            return false;
+        }
+        return true;
+    }
+
     [[nodiscard]] HRESULT create_root_signature_and_pipelines(UINT node_mask) noexcept {
+        pipeline_node_mask = node_mask;
+        const bool nvidia_backend = backend == D3D12OpticalFlowBackend::nvidia;
+        const bool ffx_backend = backend == D3D12OpticalFlowBackend::fidelity_fx;
         std::array<D3D12_DESCRIPTOR_RANGE, 2> ranges{};
         ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         ranges[0].NumDescriptors = kSrvDescriptorCount;
@@ -1749,150 +1909,54 @@ struct D3D12FrameSynthesizer::Impl {
             IID_PPV_ARGS(fsr_cinema_root_signature.GetAddressOf()));
         if (FAILED(result)) return result;
 
-        // Dedicated root signature & pipelines for Hybrid mouse cursor fix.
-        {
-            D3D12_DESCRIPTOR_RANGE cursor_srv_range{};
-            cursor_srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            cursor_srv_range.NumDescriptors = kCursorFixSrvCount;
-            cursor_srv_range.BaseShaderRegister = 0;
-            cursor_srv_range.OffsetInDescriptorsFromTableStart = 0;
-            D3D12_DESCRIPTOR_RANGE cursor_uav_range{};
-            cursor_uav_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            cursor_uav_range.NumDescriptors = kCursorFixUavCount;
-            cursor_uav_range.BaseShaderRegister = 0;
-            cursor_uav_range.OffsetInDescriptorsFromTableStart = 0;
-            std::array<D3D12_ROOT_PARAMETER, 3> cursor_params{};
-            cursor_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            cursor_params[0].DescriptorTable = {1, &cursor_srv_range};
-            cursor_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            cursor_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            cursor_params[1].DescriptorTable = {1, &cursor_uav_range};
-            cursor_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            cursor_params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            cursor_params[2].Constants.ShaderRegister = 0;
-            cursor_params[2].Constants.Num32BitValues = kCursorFixConstantCount;
-            cursor_params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            D3D12_STATIC_SAMPLER_DESC cursor_sampler = cinema_sampler;
-            cursor_sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            D3D12_ROOT_SIGNATURE_DESC cursor_root_desc{};
-            cursor_root_desc.NumParameters = static_cast<UINT>(cursor_params.size());
-            cursor_root_desc.pParameters = cursor_params.data();
-            cursor_root_desc.NumStaticSamplers = 1;
-            cursor_root_desc.pStaticSamplers = &cursor_sampler;
-            cursor_root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-            serialized.Reset();
-            error.Reset();
-            result = D3D12SerializeRootSignature(
-                &cursor_root_desc,
-                D3D_ROOT_SIGNATURE_VERSION_1,
-                serialized.GetAddressOf(),
-                error.GetAddressOf());
-            if (FAILED(result)) return result;
-            result = device->CreateRootSignature(
-                node_mask,
-                serialized->GetBufferPointer(),
-                serialized->GetBufferSize(),
-                IID_PPV_ARGS(cursor_fix_root_signature.GetAddressOf()));
-            if (FAILED(result)) return result;
-
-            D3D12_COMPUTE_PIPELINE_STATE_DESC cursor_cs{};
-            cursor_cs.pRootSignature = cursor_fix_root_signature.Get();
-            cursor_cs.NodeMask = node_mask;
-            cursor_cs.CS = {g_xrfg_cursor_fix_detect_shader, sizeof(g_xrfg_cursor_fix_detect_shader)};
-            result = device->CreateComputePipelineState(&cursor_cs,
-                IID_PPV_ARGS(cursor_fix_detect_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-            cursor_cs.CS = {g_xrfg_cursor_fix_blobs_shader, sizeof(g_xrfg_cursor_fix_blobs_shader)};
-            result = device->CreateComputePipelineState(&cursor_cs,
-                IID_PPV_ARGS(cursor_fix_blobs_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-            cursor_cs.CS = {g_xrfg_cursor_fix_match_shader, sizeof(g_xrfg_cursor_fix_match_shader)};
-            result = device->CreateComputePipelineState(&cursor_cs,
-                IID_PPV_ARGS(cursor_fix_match_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC cursor_gfx{};
-            cursor_gfx.pRootSignature = cursor_fix_root_signature.Get();
-            cursor_gfx.VS = {g_xrfg_cursor_fix_apply_vs_shader, sizeof(g_xrfg_cursor_fix_apply_vs_shader)};
-            cursor_gfx.PS = {g_xrfg_cursor_fix_apply_ps_shader, sizeof(g_xrfg_cursor_fix_apply_ps_shader)};
-            cursor_gfx.BlendState.AlphaToCoverageEnable = FALSE;
-            cursor_gfx.BlendState.IndependentBlendEnable = FALSE;
-            auto& cb = cursor_gfx.BlendState.RenderTarget[0];
-            cb.BlendEnable = TRUE;
-            cb.LogicOpEnable = FALSE;
-            cb.SrcBlend = D3D12_BLEND_SRC_ALPHA;
-            cb.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-            cb.BlendOp = D3D12_BLEND_OP_ADD;
-            cb.SrcBlendAlpha = D3D12_BLEND_ZERO;
-            cb.DestBlendAlpha = D3D12_BLEND_ONE;
-            cb.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            cb.LogicOp = D3D12_LOGIC_OP_NOOP;
-            cb.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-            cursor_gfx.SampleMask = std::numeric_limits<UINT>::max();
-            cursor_gfx.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-            cursor_gfx.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-            cursor_gfx.RasterizerState.FrontCounterClockwise = FALSE;
-            cursor_gfx.RasterizerState.DepthClipEnable = TRUE;
-            cursor_gfx.DepthStencilState.DepthEnable = FALSE;
-            cursor_gfx.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-            cursor_gfx.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            cursor_gfx.DepthStencilState.StencilEnable = FALSE;
-            cursor_gfx.InputLayout = {nullptr, 0};
-            cursor_gfx.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-            cursor_gfx.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            cursor_gfx.NumRenderTargets = 1;
-            cursor_gfx.RTVFormats[0] = view_format;
-            cursor_gfx.DSVFormat = DXGI_FORMAT_UNKNOWN;
-            cursor_gfx.SampleDesc.Count = 1;
-            cursor_gfx.SampleDesc.Quality = 0;
-            cursor_gfx.NodeMask = node_mask;
-            result = device->CreateGraphicsPipelineState(&cursor_gfx,
-                IID_PPV_ARGS(cursor_fix_apply_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-        }
-
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute_description{};
         compute_description.pRootSignature = root_signature.Get();
-        compute_description.CS = {
-            g_xrfg_pack_flow_input_shader,
-            sizeof(g_xrfg_pack_flow_input_shader),
-        };
         compute_description.NodeMask = node_mask;
-        result = device->CreateComputePipelineState(
-            &compute_description,
-            IID_PPV_ARGS(pack_pipeline.GetAddressOf()));
-        if (FAILED(result)) {
-            return result;
+        if (ffx_backend && !nvidia_options.hybrid) {
+            compute_description.CS = {
+                g_xrfg_pack_flow_input_shader,
+                sizeof(g_xrfg_pack_flow_input_shader),
+            };
+            result = device->CreateComputePipelineState(
+                &compute_description,
+                IID_PPV_ARGS(pack_pipeline.GetAddressOf()));
+            if (FAILED(result)) {
+                return result;
+            }
         }
 
-        compute_description.CS = {
-            g_xrfg_nvidia_pack_flow_input_shader,
-            sizeof(g_xrfg_nvidia_pack_flow_input_shader),
-        };
-        result = device->CreateComputePipelineState(
-            &compute_description,
-            IID_PPV_ARGS(nvidia_pack_pipeline.GetAddressOf()));
-        if (FAILED(result)) {
-            return result;
+        if (nvidia_backend && !nvidia_options.hybrid) {
+            compute_description.CS = {
+                g_xrfg_nvidia_pack_flow_input_shader,
+                sizeof(g_xrfg_nvidia_pack_flow_input_shader),
+            };
+            result = device->CreateComputePipelineState(
+                &compute_description,
+                IID_PPV_ARGS(nvidia_pack_pipeline.GetAddressOf()));
+            if (FAILED(result)) {
+                return result;
+            }
+
+            compute_description.CS = {g_xrfg_nvidia_pack_luma_input_shader,
+                sizeof(g_xrfg_nvidia_pack_luma_input_shader)};
+            result = device->CreateComputePipelineState(&compute_description,
+                IID_PPV_ARGS(nvidia_luma_pack_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
         }
 
-        compute_description.CS = {g_xrfg_nvidia_pack_luma_input_shader,
-            sizeof(g_xrfg_nvidia_pack_luma_input_shader)};
-        result = device->CreateComputePipelineState(&compute_description,
-            IID_PPV_ARGS(nvidia_luma_pack_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
+        if (nvidia_backend && nvidia_options.hybrid) {
+            compute_description.CS = {g_xrfg_hybrid_nvidia_pack_flow_input_shader,
+                sizeof(g_xrfg_hybrid_nvidia_pack_flow_input_shader)};
+            result = device->CreateComputePipelineState(&compute_description,
+                IID_PPV_ARGS(hybrid_nvidia_pack_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
 
-        compute_description.CS = {g_xrfg_hybrid_nvidia_pack_flow_input_shader,
-            sizeof(g_xrfg_hybrid_nvidia_pack_flow_input_shader)};
-        result = device->CreateComputePipelineState(&compute_description,
-            IID_PPV_ARGS(hybrid_nvidia_pack_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
-
-        compute_description.CS = {g_xrfg_hybrid_nvidia_pack_luma_input_shader,
-            sizeof(g_xrfg_hybrid_nvidia_pack_luma_input_shader)};
-        result = device->CreateComputePipelineState(&compute_description,
-            IID_PPV_ARGS(hybrid_nvidia_luma_pack_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
+            compute_description.CS = {g_xrfg_hybrid_nvidia_pack_luma_input_shader,
+                sizeof(g_xrfg_hybrid_nvidia_pack_luma_input_shader)};
+            result = device->CreateComputePipelineState(&compute_description,
+                IID_PPV_ARGS(hybrid_nvidia_luma_pack_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+        }
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_description{};
         graphics_description.pRootSignature = root_signature.Get();
@@ -2010,25 +2074,6 @@ struct D3D12FrameSynthesizer::Impl {
             sizeof(g_xrfg_fullscreen_vertex_shader),
         };
 
-        graphics_description.pRootSignature = fsr_cinema_root_signature.Get();
-        graphics_description.VS = {
-            g_xrfg_fsr_cinema_vertex_shader,
-            sizeof(g_xrfg_fsr_cinema_vertex_shader),
-        };
-        graphics_description.PS = {
-            g_xrfg_fsr_cinema_pixel_shader,
-            sizeof(g_xrfg_fsr_cinema_pixel_shader),
-        };
-        result = device->CreateGraphicsPipelineState(
-            &graphics_description,
-            IID_PPV_ARGS(fsr_cinema_panel_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
-        graphics_description.pRootSignature = root_signature.Get();
-        graphics_description.VS = {
-            g_xrfg_fullscreen_vertex_shader,
-            sizeof(g_xrfg_fullscreen_vertex_shader),
-        };
-
         // The eye-order measurement serves Hybrid, DLSS-G and FSR alike.
         auto order_description = compute_description;
         order_description.CS = {g_xrfg_eye_order_clear_shader, sizeof(g_xrfg_eye_order_clear_shader)};
@@ -2041,13 +2086,15 @@ struct D3D12FrameSynthesizer::Impl {
         if (FAILED(result)) return result;
 
         if (nvidia_options.hybrid) {
-            auto hybrid_pack_description = compute_description;
-            hybrid_pack_description.CS = {
-                g_xrfg_hybrid_pack_flow_input_shader,
-                sizeof(g_xrfg_hybrid_pack_flow_input_shader)};
-            result = device->CreateComputePipelineState(&hybrid_pack_description,
-                IID_PPV_ARGS(hybrid_pack_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
+            if (ffx_backend) {
+                auto hybrid_pack_description = compute_description;
+                hybrid_pack_description.CS = {
+                    g_xrfg_hybrid_pack_flow_input_shader,
+                    sizeof(g_xrfg_hybrid_pack_flow_input_shader)};
+                result = device->CreateComputePipelineState(&hybrid_pack_description,
+                    IID_PPV_ARGS(hybrid_pack_pipeline.GetAddressOf()));
+                if (FAILED(result)) return result;
+            }
             auto splat_description = compute_description;
             splat_description.CS = {g_xrfg_depth_splat_clear_shader,
                 sizeof(g_xrfg_depth_splat_clear_shader)};
@@ -2080,83 +2127,94 @@ struct D3D12FrameSynthesizer::Impl {
             result = device->CreateComputePipelineState(&still_description,
                 IID_PPV_ARGS(still_mask_global_pipeline.GetAddressOf()));
             if (FAILED(result)) return result;
-            graphics_description.PS = {
-                g_xrfg_hybrid_synthesize_midpoint_pixel_shader,
-                sizeof(g_xrfg_hybrid_synthesize_midpoint_pixel_shader)};
-            result = device->CreateGraphicsPipelineState(&graphics_description,
-                IID_PPV_ARGS(hybrid_graphics_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-            graphics_description.PS = {
-                g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader,
-                sizeof(g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader)};
-            result = device->CreateGraphicsPipelineState(&graphics_description,
-                IID_PPV_ARGS(hybrid_depth_graphics_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
-            graphics_description.PS = {
-                g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader,
-                sizeof(g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader)};
-            result = device->CreateGraphicsPipelineState(&graphics_description,
-                IID_PPV_ARGS(hybrid_foveated_graphics_pipeline.GetAddressOf()));
-            if (FAILED(result)) return result;
+            if (ffx_backend) {
+                graphics_description.PS = {
+                    g_xrfg_hybrid_synthesize_midpoint_pixel_shader,
+                    sizeof(g_xrfg_hybrid_synthesize_midpoint_pixel_shader)};
+                result = device->CreateGraphicsPipelineState(&graphics_description,
+                    IID_PPV_ARGS(hybrid_graphics_pipeline.GetAddressOf()));
+                if (FAILED(result)) return result;
+                graphics_description.PS = {
+                    g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader,
+                    sizeof(g_xrfg_hybrid_depth_synthesize_midpoint_pixel_shader)};
+                result = device->CreateGraphicsPipelineState(&graphics_description,
+                    IID_PPV_ARGS(hybrid_depth_graphics_pipeline.GetAddressOf()));
+                if (FAILED(result)) return result;
+                graphics_description.PS = {
+                    g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader,
+                    sizeof(g_xrfg_hybrid_foveated_synthesize_midpoint_pixel_shader)};
+                result = device->CreateGraphicsPipelineState(&graphics_description,
+                    IID_PPV_ARGS(hybrid_foveated_graphics_pipeline.GetAddressOf()));
+                if (FAILED(result)) return result;
+            }
         }
-        graphics_description.PS = {
-            g_xrfg_nvidia_synthesize_midpoint_pixel_shader,
-            sizeof(g_xrfg_nvidia_synthesize_midpoint_pixel_shader),
-        };
-        if (nvidia_options.preset == D3D12NvidiaPerformancePreset::fast) {
-            graphics_description.PS = {
-                g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader,
-                sizeof(g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader),
-            };
+        if (!nvidia_backend) {
+            return S_OK;
         }
-        result = device->CreateGraphicsPipelineState(
-            &graphics_description,
-            IID_PPV_ARGS(nvidia_graphics_pipeline.GetAddressOf()));
-        if (FAILED(result)) {
-            return result;
-        }
-
-        graphics_description.PS = {
-            g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader,
-            sizeof(g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader),
-        };
-        if (nvidia_options.preset == D3D12NvidiaPerformancePreset::fast) {
-            graphics_description.PS = {
-                g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader,
-                sizeof(g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader),
-            };
-        }
-        result = device->CreateGraphicsPipelineState(
-            &graphics_description,
-            IID_PPV_ARGS(
-                nvidia_bidirectional_graphics_pipeline.GetAddressOf()));
-        if (FAILED(result) || !nvidia_options.hybrid) return result;
-
         const bool fast = nvidia_options.preset == D3D12NvidiaPerformancePreset::fast;
-        graphics_description.PS = fast
-            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader)}
-            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader)};
-        result = device->CreateGraphicsPipelineState(&graphics_description,
-            IID_PPV_ARGS(hybrid_nvidia_graphics_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
-        graphics_description.PS = fast
-            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader)}
-            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader)};
-        result = device->CreateGraphicsPipelineState(&graphics_description,
-            IID_PPV_ARGS(hybrid_nvidia_depth_graphics_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
-        graphics_description.PS = fast
-            ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader)}
-            : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader,
-                  sizeof(g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader)};
-        result = device->CreateGraphicsPipelineState(&graphics_description,
-            IID_PPV_ARGS(hybrid_nvidia_foveated_graphics_pipeline.GetAddressOf()));
-        if (FAILED(result)) return result;
+        if (!nvidia_options.bidirectional) {
+            graphics_description.PS = {
+                g_xrfg_nvidia_synthesize_midpoint_pixel_shader,
+                sizeof(g_xrfg_nvidia_synthesize_midpoint_pixel_shader),
+            };
+            if (fast) {
+                graphics_description.PS = {
+                    g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader,
+                    sizeof(g_xrfg_nvidia_fast_synthesize_midpoint_pixel_shader),
+                };
+            }
+            result = device->CreateGraphicsPipelineState(
+                &graphics_description,
+                IID_PPV_ARGS(nvidia_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) {
+                return result;
+            }
+        } else {
+            graphics_description.PS = {
+                g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader,
+                sizeof(g_xrfg_nvidia_bidirectional_synthesize_midpoint_pixel_shader),
+            };
+            if (fast) {
+                graphics_description.PS = {
+                    g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader,
+                    sizeof(g_xrfg_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader),
+                };
+            }
+            result = device->CreateGraphicsPipelineState(
+                &graphics_description,
+                IID_PPV_ARGS(
+                    nvidia_bidirectional_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) {
+                return result;
+            }
+        }
+        if (!nvidia_options.hybrid) return S_OK;
+
+        if (!nvidia_options.bidirectional) {
+            graphics_description.PS = fast
+                ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_fast_synthesize_midpoint_pixel_shader)}
+                : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_synthesize_midpoint_pixel_shader)};
+            result = device->CreateGraphicsPipelineState(&graphics_description,
+                IID_PPV_ARGS(hybrid_nvidia_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            graphics_description.PS = fast
+                ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_fast_depth_synthesize_midpoint_pixel_shader)}
+                : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_depth_synthesize_midpoint_pixel_shader)};
+            result = device->CreateGraphicsPipelineState(&graphics_description,
+                IID_PPV_ARGS(hybrid_nvidia_depth_graphics_pipeline.GetAddressOf()));
+            if (FAILED(result)) return result;
+            graphics_description.PS = fast
+                ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_fast_foveated_synthesize_midpoint_pixel_shader)}
+                : D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader,
+                      sizeof(g_xrfg_hybrid_nvidia_foveated_synthesize_midpoint_pixel_shader)};
+            return device->CreateGraphicsPipelineState(&graphics_description,
+                IID_PPV_ARGS(hybrid_nvidia_foveated_graphics_pipeline.GetAddressOf()));
+        }
         graphics_description.PS = fast
             ? D3D12_SHADER_BYTECODE{g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader,
                   sizeof(g_xrfg_hybrid_nvidia_fast_bidirectional_synthesize_midpoint_pixel_shader)}
@@ -5375,9 +5433,6 @@ struct D3D12FrameSynthesizer::Impl {
         flush_retired_cursor_readback(slot, now_ms);
         if (!hybrid_mouse_cursor_fix_enabled() ||
             (draw_parameters.synthesis_flags & 1U) != 0U ||
-            !cursor_fix_root_signature || !cursor_fix_detect_pipeline ||
-            !cursor_fix_blobs_pipeline || !cursor_fix_match_pipeline ||
-            !cursor_fix_apply_pipeline ||
             !previous_resource || !current_resource ||
             target_views.empty() || target_views.size() > kMaxReprojectionViews) {
             return false;
@@ -5406,6 +5461,7 @@ struct D3D12FrameSynthesizer::Impl {
             }
             return false;
         }
+        if (!ensure_cursor_fix_pipelines()) return false;
         if (!ensure_cursor_fix_slot_resources(slot)) return false;
 
         if (!cursor_fix_logged_active) {
