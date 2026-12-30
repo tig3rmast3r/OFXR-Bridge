@@ -3989,6 +3989,111 @@ void independent_steamframe_end_paced_test() {
         independent_fixture_mode=false;
         std::puts("Independent passthrough admission backpressure (FG off + NR on) PASS");
     }
+    // 3. Steam Frame 72 Hz clean_bypass after transient sub-cap starve:
+    //    must never chain speculative discards into empty EndFrames, must keep
+    //    steamvr_end_paced_grid engaged to prevent bursts when EndFrame shortens,
+    //    and must exit sub-cap mode once superseding triggers.
+    {
+        const auto saved_period=period;
+        period=13'888'889; // 72 Hz
+        independent_fixture_mode=true;
+        independent_fixture_steamvr=true;
+        Fixture f(true,true,[](unsigned){return 0;},true,true,false,8,false,true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        f.end_work_us=[](unsigned delivered) -> int {
+            return delivered<=5 ? 10'000 : 3'500;
+        };
+        std::atomic<unsigned> superseded_count{0};
+        f.diagnostic_work=[&](int stage,std::uint64_t,std::int64_t) {
+            if(stage==112)++superseded_count;
+        };
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,50);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"steamframe clean_bypass initial frame");
+        f.wait_count(1);
+        // Pause ~35 ms (> 72 Hz period) to trigger transient sub-cap starve.
+        std::this_thread::sleep_for(35ms);
+        // Submit 16 fast frames spaced ~5 ms apart (faster than 72 Hz).
+        for(unsigned k=2;k<=17;++k) {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass fast Wait");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass fast Begin");
+            f.write(chain,50+k);
+            xr_ok(f.submit(chain,float(k)),"steamframe clean_bypass fast submit");
+            std::this_thread::sleep_for(5ms);
+        }
+        // Snapshot burst handoffs after parking frame 97 inside real.end(),
+        // then overlap frames 98 and 99 while clean_subcap_active is latched so
+        // superseding fires and clears sub-cap mode immediately.
+        unsigned ends_before{};
+        {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+        {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass overlap Wait 97");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass overlap Begin 97");
+            f.write(chain,97);
+            xr_ok(f.submit(chain,97),"steamframe clean_bypass overlap submit 97");
+        }
+        f.wait_entered();
+        const auto empty_count=f.empty_ends.load();
+        const auto handoffs=f.handoffs;
+        {std::scoped_lock lock(f.mutex);ends_before=f.real_ends;}
+        for(unsigned k=98;k<=99;++k) {
+            auto w=std::async(std::launch::async,[&]{
+                XrFrameState prediction{XR_TYPE_FRAME_STATE};
+                return f.transport->wait_frame(nullptr,&prediction);
+            });
+            check(w.wait_for(200ms)==std::future_status::ready,"steamframe clean_bypass subcap overlaps frame");
+            xr_ok(w.get(),"steamframe clean_bypass overlap Wait");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass overlap Begin");
+            f.write(chain,k);
+            xr_ok(f.submit(chain,float(k)),"steamframe clean_bypass overlap submit");
+        }
+        std::this_thread::sleep_for(30ms);
+        f.unblock();
+        f.wait_count(ends_before+2);
+        // Immediately park frame 100 and confirm pending<1 backpressure is restored.
+        {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+        {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass bp Wait 1");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass bp Begin 1");
+            f.write(chain,100);
+            xr_ok(f.submit(chain,100),"steamframe clean_bypass bp submit 1");
+        }
+        f.wait_entered();
+        auto bp_wait=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        const auto bp_status=bp_wait.wait_for(40ms);
+        f.unblock();
+        check(bp_wait.wait_for(2s)==std::future_status::ready,"steamframe clean_bypass bp Wait 2 completes");
+        xr_ok(bp_wait.get(),"steamframe clean_bypass bp Wait 2");
+        xr_ok(f.transport->drain(),"steamframe clean_bypass final drain");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"steamframe clean_bypass destroy");
+        independent_fixture_steamvr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        check(empty_count==0,"steamframe clean_bypass emits zero 0-layer empty EndFrames");
+        check(handoffs.size()>=8,"steamframe clean_bypass delivers >= 8 frames without collapsing");
+        // Deliveries after the 5th blocking 10ms EndFrame run at 3.5ms; grid
+        // pacing must prevent <3/4P bursts while xrWaitFrame returns in 0ms.
+        for(std::size_t i=6;i<handoffs.size();++i) {
+            check(handoffs[i]-handoffs[i-1]>=period*3/4,
+                "steamframe clean_bypass keeps steamvr_end_paced_grid engaged and prevents bursts");
+        }
+        check(superseded_count.load()>=1,"steamframe clean_bypass superseded overlapped frame");
+        check(bp_status==std::future_status::timeout,"steamframe clean_bypass restores pending<1 backpressure after superseding");
+        std::puts("Independent Steam Frame clean_bypass anti-collapse and backpressure recovery PASS");
+    }
 }
 
 void independent_v1350_pimax_and_grace_test() {

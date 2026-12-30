@@ -1671,6 +1671,7 @@ struct PrivateOpenXrRuntime::Impl {
             };
             while(!stopping) {
                 bool clean_demand_cycle=false;
+                bool waited_for_clean_demand=false;
                 if(!pending_seed_wait &&
                    clean_bypass.load(std::memory_order_acquire) && clean_subcap_active(clock_ns())) {
                     clean_demand_cycle=true;
@@ -1680,6 +1681,7 @@ struct PrivateOpenXrRuntime::Impl {
                         // real game frame instead of spinning full-rate replays.
                         // Keep a ~5 Hz (200 ms) keep-alive heartbeat so runtimes
                         // stay connected during pauses or headset home switches.
+                        waited_for_clean_demand=true;
                         changed.wait_for(lock,std::chrono::milliseconds(200),[&]{
                             return stopping || !clean_bypass.load(std::memory_order_acquire) || !prepared.empty();
                         });
@@ -1766,16 +1768,17 @@ struct PrivateOpenXrRuntime::Impl {
                     consecutive_nonblocking_waits=0;
                     consecutive_end_blocked_fast_waits=0;
                     steamvr_end_paced_grid=false;
-                } else if(clean_demand_cycle) {
+                } else if(waited_for_clean_demand) {
+                    // Keep steamvr_end_paced_grid latched across transient
+                    // demand waits: EndFrame blocking is a runtime property.
                     consecutive_end_blocked_fast_waits=0;
-                    steamvr_end_paced_grid=false;
                 } else {
-                    if(!prev_cycle_slept_grid &&
+                    if(!clean_demand_cycle && !prev_cycle_slept_grid &&
                        (prev_wait_leave_ns==0 || inter_wait_ns<physical*3/4)) {
                         ++consecutive_nonblocking_waits;
                     }
                     if(steamvr_physical_session && !steamvr_end_paced_grid && !prev_cycle_slept_grid) {
-                        if(last_end_duration_ns>=physical/2) {
+                        if(last_end_duration_ns>=physical/3) {
                             if(++consecutive_end_blocked_fast_waits>=3) {
                                 steamvr_end_paced_grid=true;
                             }
@@ -1786,7 +1789,8 @@ struct PrivateOpenXrRuntime::Impl {
                 }
                 prev_wait_leave_ns=wait_leave;
                 const auto cycle_start=clock_ns();
-                if(steamvr_end_paced_grid && has_physical_clock && phys_anchor_at>0) {
+                const bool steamvr_end_grid_active=steamvr_end_paced_grid && !waited_for_clean_demand;
+                if(steamvr_end_grid_active && has_physical_clock && phys_anchor_at>0) {
                     const auto step=cadence.sync_physical_clock(
                         phys_anchor_at,phys_anchor_period?phys_anchor_period:physical);
                     if(step && tracing())options.trace(107,0,step,cadence.target());
@@ -1809,7 +1813,7 @@ struct PrivateOpenXrRuntime::Impl {
                     serial_cycle_anchor+=physical;
                     serial_cycle_anchor+=(cycle_start-serial_cycle_anchor)/16;
                 }
-                const bool use_grid=nonblocking_wait || steamvr_end_paced_grid;
+                const bool use_grid=nonblocking_wait || steamvr_end_grid_active;
                 independent_cycle_at=use_grid?cadence.target():serial_cycle_anchor;
                 auto cutoff=window-1'250'000;
                 auto entry_deadline=window-250'000;
@@ -2007,6 +2011,8 @@ struct PrivateOpenXrRuntime::Impl {
                 bool idle_recorded=false;
                 bool pinned_replay=false;
                 bool superseded_clean=false;
+                bool superseded_this_cycle=false;
+                bool clean_cap_proven=false;
                 // Allow a short bounded grace wait when prepared is empty so
                 // sub-ms late fresh frames are not lost to an immediate replay,
                 // while staying inside Pimax's pre-Begin cushion budget. Applies
@@ -2110,7 +2116,7 @@ struct PrivateOpenXrRuntime::Impl {
                              if(wait_deadline<horizon_cutoff && now<horizon_cutoff) {
                                  if(!idle_recorded) {
                                      ++independent_idle_count;
-                                     note_independent_clean_starved_locked(now);
+                                     if(!clean_cap_proven)note_independent_clean_starved_locked(now);
                                      if(options.trace)options.trace(68,0,now,reserve.reserve());
                                      idle_recorded=true;
                                  }
@@ -2124,16 +2130,28 @@ struct PrivateOpenXrRuntime::Impl {
                      }
                      packet=std::move(prepared.front());prepared.pop_front();
                      if(options.independent_pacing && packet->clean_bypass && !options.hold_shared_sink_until_end) {
-                         if(!prepared.empty() && prepared.front()->clean_bypass) {
-                             superseded_clean=true;
-                         } else if(now+1'500'000<active_entry_deadline) {
+                         const bool has_prepared_next=!prepared.empty() && prepared.front()->clean_bypass;
+                         bool has_ready_preparing=false;
+                         if(!has_prepared_next) {
                              if(const auto next=independent_preparing.lock();
                                 next && next!=packet && next->clean_bypass &&
                                 (next->source_ready.load(std::memory_order_acquire) ||
                                  (next->used_producer_copy && d12() && ready12 &&
                                   ready12->GetCompletedValue()!=UINT64_MAX &&
                                   ready12->GetCompletedValue()>=next->ready)))
-                                 superseded_clean=true;
+                                 has_ready_preparing=true;
+                         }
+                         if(has_prepared_next || has_ready_preparing) {
+                             // A newer ready frame is already waiting behind this one: the producer
+                             // is at/above headset cap, so exit sub-cap mode and restore pending < 1
+                             // backpressure immediately (even when grid-paced delivery is near cutoff).
+                             clean_cap_proven=true;
+                             independent_clean_subcap_until_ns.store(0,std::memory_order_release);
+                         }
+                         if(has_prepared_next ||
+                            (has_ready_preparing && !idle_recorded && !superseded_this_cycle && now+1'500'000<cutoff)) {
+                             superseded_clean=true;
+                             superseded_this_cycle=true;
                          }
                      }}
                     if(readiness_deadline>cutoff && packet->prepared_at>=cutoff && tracing())
@@ -2188,7 +2206,7 @@ struct PrivateOpenXrRuntime::Impl {
                     if(!idle_recorded) {
                         const auto idle_at=clock_ns();
                         ++independent_idle_count;
-                        note_independent_clean_starved(idle_at);
+                        if(!clean_cap_proven)note_independent_clean_starved(idle_at);
                         if(options.trace)options.trace(68,0,idle_at,reserve.reserve());
                     }
                     ++consecutive_idle_replays;
@@ -2265,7 +2283,7 @@ struct PrivateOpenXrRuntime::Impl {
                 const auto base_starved_ns=std::min<std::int64_t>(2'000'000,physical/4);
                 if(ready_wait_ns>=base_starved_ns) {
                     ++independent_starved_count;
-                    note_independent_clean_starved(clock_ns());
+                    if(!clean_cap_proven)note_independent_clean_starved(clock_ns());
                     // Only escalate the dynamic jitter cushion when a late frame
                     // actually crowds the active replay-grace ceiling (>=60%),
                     // so transient 2-5ms VDXR/Pimax grace saves do not arm +1P
@@ -2345,7 +2363,7 @@ struct PrivateOpenXrRuntime::Impl {
                     cycle.handed=entered;
                     cycle.pair_head=packet->phase_head;
                     cycle.protect_next=packet->recovery.protect_next_output ||
-                        ((streaming_physical_clock || steamvr_end_paced_grid) && wait_cost<1'000'000);
+                        ((streaming_physical_clock || steamvr_end_grid_active) && wait_cost<1'000'000);
                 }
                 const auto returned=clock_ns();begun=false;
                 last_end_duration_ns=(result==XR_SUCCESS && end.layerCount)
