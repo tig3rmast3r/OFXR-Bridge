@@ -28,19 +28,71 @@ static void check(CUresult status) {
         throw runtime_error(description ? description : "CUDA driver error");
     }
 }
-static void verify(const fs::path& path, const string& expected) {
+static string hash_ranges(const vector<unsigned char>& data,
+                          const vector<pair<size_t, size_t>>& ranges) {
+    BCRYPT_ALG_HANDLE alg{};
+    BCRYPT_HASH_HANDLE hash{};
+    require(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0,
+            "Cannot open SHA256 provider");
+    struct Guard {
+        BCRYPT_ALG_HANDLE& a; BCRYPT_HASH_HANDLE& h;
+        ~Guard() { if (h) BCryptDestroyHash(h); if (a) BCryptCloseAlgorithmProvider(a, 0); }
+    } guard{alg, hash};
+    require(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0, "Cannot create hash");
+    for (auto [offset, len] : ranges) {
+        if (len == 0) continue;
+        require(BCryptHashData(hash, const_cast<PUCHAR>(data.data() + offset), ULONG(len), 0) == 0,
+                "Cannot hash asset");
+    }
+    unsigned char digest[32];
+    require(BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0, "Cannot finish hash");
+    constexpr char digits[] = "0123456789abcdef";
+    string actual;
+    for (auto byte : digest) { actual += digits[byte >> 4]; actual += digits[byte & 15]; }
+    return actual;
+}
+static vector<unsigned char> read_asset(const fs::path& path) {
     ifstream input(path, ios::binary | ios::ate);
     auto size = input.tellg();
     require(size > 0 && size <= 128 * 1024 * 1024, "Invalid AirFrameXR file");
     vector<unsigned char> data(static_cast<size_t>(size));
     require(bool(input.seekg(0).read(reinterpret_cast<char*>(data.data()), size)), "Cannot read asset");
-    unsigned char hash[32];
-    require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, data.data(), ULONG(data.size()), hash, 32) == 0,
-            "Cannot hash asset");
-    constexpr char digits[] = "0123456789abcdef";
-    string actual;
-    for (auto byte : hash) { actual += digits[byte >> 4]; actual += digits[byte & 15]; }
-    require(actual == expected, "AirFrameXR v2.0.0 asset mismatch");
+    return data;
+}
+static void verify(const fs::path& path, const string& expected) {
+    auto data = read_asset(path);
+    require(hash_ranges(data, {{0, data.size()}}) == expected, "AirFrameXR v2.0.0 asset mismatch");
+}
+static void verify_pe_dll(const fs::path& path, const string& expected_raw, const string& expected_auth) {
+    auto data = read_asset(path);
+    require(data.size() >= 0x40 && data[0] == 'M' && data[1] == 'Z', "Invalid AirFrameXR PE");
+    uint32_t pe{}; memcpy(&pe, data.data() + 0x3C, 4);
+    require(size_t(pe) + 24 + 112 + 40 <= data.size(), "Truncated AirFrameXR PE");
+    uint32_t sig{}; memcpy(&sig, data.data() + pe, 4);
+    uint16_t magic{}; memcpy(&magic, data.data() + pe + 24, 2);
+    require(sig == 0x00004550U && magic == 0x20BU, "Invalid AirFrameXR PE32+");
+    const size_t chk_off = size_t(pe) + 24 + 64;
+    const size_t sec_dir_off = size_t(pe) + 24 + 112 + 32;
+    uint32_t sec_va{}, sec_sz{};
+    memcpy(&sec_va, data.data() + sec_dir_off, 4);
+    memcpy(&sec_sz, data.data() + sec_dir_off + 4, 4);
+    size_t end = data.size();
+    if (sec_sz != 0) {
+        require(sec_va >= sec_dir_off + 8 && size_t(sec_va) + sec_sz == data.size(),
+                "Invalid AirFrameXR security directory");
+        end = sec_va;
+    } else {
+        require(sec_va == 0, "Invalid AirFrameXR security directory");
+    }
+    const string auth = hash_ranges(data, {
+        {0, chk_off},
+        {chk_off + 4, sec_dir_off - (chk_off + 4)},
+        {sec_dir_off + 8, end - (sec_dir_off + 8)},
+    });
+    require(auth == expected_auth, "AirFrameXR v2.0.0 PE digest mismatch");
+    if (sec_sz == 0) {
+        require(hash_ranges(data, {{0, data.size()}}) == expected_raw, "AirFrameXR v2.0.0 asset mismatch");
+    }
 }
 
 struct Engine {
@@ -63,7 +115,9 @@ struct Engine {
     void open(const fs::path& root) {
         const auto dll = root / "airframexr_rife.dll";
         weights = root / "rife44.afxw";
-        verify(dll, "bb187ba39d43615a1fc7e547534f3aa68928383c63bdf62f5037e3bb1d8f9eb9");
+        verify_pe_dll(dll,
+            "bb187ba39d43615a1fc7e547534f3aa68928383c63bdf62f5037e3bb1d8f9eb9",
+            "609f6dcf7ab17adefb7bf45c5d10b1fb4ddc6fa055c66ff16ea8e4e66ef364a4");
         verify(weights, "c844ab0f69a154abafa840bc7906c7084bb5299950a65aeb585b15742e78e18f");
         library = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         require(library != nullptr, "Cannot load AirFrameXR");

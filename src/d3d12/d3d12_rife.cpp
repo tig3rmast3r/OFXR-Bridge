@@ -1,4 +1,5 @@
 #include "xrfg/d3d12_rife.hpp"
+#include "rife_airframe_inproc.hpp"
 #include "xrfg/gpu_route_support.hpp"
 #include "xrfg/bridge_flight_logger.hpp"
 #include "xrfg/rife_runtime_locator.hpp"
@@ -61,8 +62,18 @@ std::filesystem::path runtime_path(bool native) {
             break;
         }
     }
-    if(std::filesystem::is_regular_file(directory/L"airframe/ofxr_rife_cuda.exe"))return directory/L"airframe";
+    if(std::filesystem::is_regular_file(directory/L"airframe/airframexr_rife.dll") ||
+       std::filesystem::is_regular_file(directory/L"airframe/ofxr_rife_cuda.exe"))return directory/L"airframe";
     throw HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+}
+bool use_inproc_airframe() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(L"OFXR_RIFE_OUT_OF_PROCESS", value, 16);
+    return !(length > 0 && value[0] == L'1');
+#else
+    return false;
+#endif
 }
 class Worker {
     RifeRuntimeReadLease runtime_lease_;
@@ -350,9 +361,12 @@ D3D12ImageRect rect_of(const D3D12ReprojectionView& view,const D3D12_RESOURCE_DE
 }
 RifeMemoryStatus rife_memory_for_adapter(LUID adapter,bool request) noexcept {
     try{
+        std::uint64_t key{};std::memcpy(&key,&adapter,sizeof(key));
+#if defined(_M_X64) || defined(__x86_64__)
+        if(auto inproc=rife_inproc::inproc_memory_for_adapter(key); inproc.active)return inproc;
+#endif
         std::unique_lock lock(registry_mutex,std::try_to_lock);
         if(!lock.owns_lock())return {0,0,0,0,true,false};
-        std::uint64_t key{};std::memcpy(&key,&adapter,sizeof(key));
         auto found=workers.find({key,true});
         if(found==workers.end()||found->second.expired())found=workers.find({key,false});if(found==workers.end())return {};
         auto worker=found->second.lock();lock.unlock();
@@ -361,9 +375,12 @@ RifeMemoryStatus rife_memory_for_adapter(LUID adapter,bool request) noexcept {
 }
 RifeExecutionStatus rife_execution_status() noexcept {
     try {
-        std::unique_lock lock(registry_mutex,std::try_to_lock);
-        if(!lock.owns_lock())return {};
         RifeExecutionStatus result;
+#if defined(_M_X64) || defined(__x86_64__)
+        result=rife_inproc::inproc_execution_status();
+#endif
+        std::unique_lock lock(registry_mutex,std::try_to_lock);
+        if(!lock.owns_lock())return result;
         std::uint64_t compile_updated{};
         for(const auto& [luid,weak]:workers) {
             if(auto worker=weak.lock()) {
@@ -390,9 +407,14 @@ struct D3D12Rife::Impl{
     std::array<ComPtr<ID3D12GraphicsCommandList>,2> lists;
     ID3D12GraphicsCommandList* commands{};
     ComPtr<ID3D12Fence> fence;Handle event;
+    ComPtr<ID3D12Fence> interop_fence;
+    std::uint64_t interop_value{};
     std::array<ComPtr<ID3D12Resource>,3> buffers;
     std::vector<ComPtr<ID3D12Resource>> inflight_images;
     std::shared_ptr<Worker> worker;
+#if defined(_M_X64) || defined(__x86_64__)
+    std::shared_ptr<rife_inproc::Engine> inproc;
+#endif
     std::array<std::unique_ptr<D3D12Rife>,2> fractional;
     DXGI_FORMAT format{};int model{};bool legacy{};float scale{};UINT width{},height{},eyes{},proxy{};
     std::uint64_t id{identifiers.fetch_add(1)},luid{},value{},submitted{};
@@ -404,9 +426,12 @@ struct D3D12Rife::Impl{
             fence->SetEventOnCompletion(submitted,event.value);
             safe=WaitForSingleObject(event.value,30000)==WAIT_OBJECT_0 || FAILED(device->GetDeviceRemovedReason());
         }
+#if defined(_M_X64) || defined(__x86_64__)
+        if(configured && inproc)inproc->release(id);
+#endif
         if(configured && worker)worker->request("{\"op\":\"release\",\"id\":"+std::to_string(id)+"}");
         // An unresponsive live GPU must retain objects referenced by its list.
-        if(!safe){for(auto& b:buffers)b.Detach();for(auto& image:inflight_images)image.Detach();heap.Detach();rtvs.Detach();for(auto& a:allocators)a.Detach();for(auto& l:lists)l.Detach();root.Detach();pack.Detach();unpack.Detach();fence.Detach();}
+        if(!safe){for(auto& b:buffers)b.Detach();for(auto& image:inflight_images)image.Detach();heap.Detach();rtvs.Detach();for(auto& a:allocators)a.Detach();for(auto& l:lists)l.Detach();root.Detach();pack.Detach();unpack.Detach();fence.Detach();interop_fence.Detach();}
     }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(UINT i){auto h=heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=i*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);return h;}
     D3D12_GPU_DESCRIPTOR_HANDLE gpu(UINT i){auto h=heap->GetGPUDescriptorHandleForHeapStart();h.ptr+=i*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);return h;}
@@ -439,14 +464,21 @@ struct D3D12Rife::Impl{
     }
     void size(UINT w,UINT h,UINT count){
         if(w==width&&h==height&&count==eyes&&configured)return;
-        if(worker->vulkan()){
+        if(worker && worker->vulkan()){
             std::ostringstream prepare;prepare<<"{\"op\":\"prepare\",\"luid\":"<<luid<<",\"width\":"<<w<<",\"height\":"<<h<<",\"eyes\":"<<count<<'}';
             check(worker->request(prepare.str()));
         }
         // Reconfiguration must not release CUDA buffers/descriptors still read
         // by the last queued composition.
         wait_submitted();inflight_images.clear();
-        if(configured){check(worker->request("{\"op\":\"release\",\"id\":"+std::to_string(id)+"}"));configured=false;}
+        if(configured){
+#if defined(_M_X64) || defined(__x86_64__)
+            if(inproc)check(inproc->release(id));
+            else
+#endif
+            if(worker)check(worker->request("{\"op\":\"release\",\"id\":"+std::to_string(id)+"}"));
+            configured=false;
+        }
         for(auto& b:buffers)b.Reset();width=w;height=h;eyes=count;
         auto bytes=static_cast<UINT64>(w)*h*count*5*2;
         if(bytes>UINT_MAX*2ULL)throw E_INVALIDARG;
@@ -454,6 +486,37 @@ struct D3D12Rife::Impl{
         desc.Height=1;desc.DepthOrArraySize=1;desc.MipLevels=1;desc.SampleDesc.Count=1;
         desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         D3D12_HEAP_PROPERTIES properties{};properties.Type=D3D12_HEAP_TYPE_DEFAULT;
+#if defined(_M_X64) || defined(__x86_64__)
+        if(inproc){
+            if(!interop_fence)check(device->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&interop_fence)));
+            std::array<rife_inproc::BankBufferImport,3> imports{};
+            HANDLE sem_handle{};
+            try{
+                for(UINT i=0;i<3;++i){
+                    const auto elements=static_cast<UINT64>(w)*h*count*(i==2?5:3);
+                    desc.Width=elements*2;
+                    check(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_SHARED,&desc,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&buffers[i])));
+                    HANDLE shared{};
+                    check(device->CreateSharedHandle(buffers[i].Get(),nullptr,GENERIC_ALL,nullptr,&shared));
+                    const auto allocation=device->GetResourceAllocationInfo(0,1,&desc);
+                    imports[i]={shared,allocation.SizeInBytes,static_cast<std::size_t>(elements*2)};
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R16_FLOAT;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.NumElements=static_cast<UINT>(elements);
+                    for(UINT base:{0U,6U,12U})device->CreateUnorderedAccessView(buffers[i].Get(),nullptr,&uav,cpu(base+3+i));
+                }
+                check(device->CreateSharedHandle(interop_fence.Get(),nullptr,GENERIC_ALL,nullptr,&sem_handle));
+            }catch(...){
+                for(auto& imp:imports)if(imp.nt_handle){CloseHandle(imp.nt_handle);imp.nt_handle=nullptr;}
+                if(sem_handle)CloseHandle(sem_handle);
+                throw;
+            }
+            check(inproc->configure(id,static_cast<int>(w),static_cast<int>(h),static_cast<int>(count),imports,sem_handle));
+            configured=true;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Format=DXGI_FORMAT_R16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Buffer.NumElements=w*h*count*5;
+            for(UINT base:{0U,6U,12U})device->CreateShaderResourceView(buffers[2].Get(),&srv,cpu(base+2));
+            return;
+        }
+#endif
         std::ostringstream message;message<<"{\"op\":\"configure\",\"optimize\":true,\"id\":"<<id<<",\"luid\":"<<luid<<",\"width\":"<<w<<",\"height\":"<<h<<",\"eyes\":"<<count<<",\"buffers\":[";
         // NT handles are duplicated only into our child, never inherited by
         // the game or exposed by name. CUDA closes them after importing.
@@ -491,8 +554,15 @@ HRESULT D3D12Rife::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,DXG
         p->legacy=legacy;
         const bool native=!legacy && rendering_gpu_vendor()==0x10de;
         if(native)p->model=3;
-        p->worker=worker_for(p->luid,native);
-        if(p->worker->vulkan() && model!=3)return E_NOTIMPL; // Radeon starts with validated RIFE4.4 only.
+#if defined(_M_X64) || defined(__x86_64__)
+        if(native && use_inproc_airframe()){
+            p->inproc=rife_inproc::engine_for(runtime_path(true),p->luid);
+        }else
+#endif
+        {
+            p->worker=worker_for(p->luid,native);
+            if(p->worker->vulkan() && model!=3)return E_NOTIMPL; // Radeon starts with validated RIFE4.4 only.
+        }
         p->proxy=format==DXGI_FORMAT_R16G16B16A16_FLOAT||format==DXGI_FORMAT_R32G32B32A32_FLOAT?1:
             format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB?2:0;
         D3D12_DESCRIPTOR_RANGE ranges[2]{};
@@ -540,8 +610,20 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
         const UINT raw_w=std::max(32U,static_cast<UINT>(std::ceil(roi.width*p.scale))),raw_h=std::max(32U,static_cast<UINT>(std::ceil(roi.height*p.scale)));
         // Vulkan tensors have aligned planar channel strides. Use the same
         // 32-pixel graph alignment in the offline compiler and shared buffers.
-        const UINT w=p.worker->vulkan()?(raw_w+31)/32*32:raw_w,h=p.worker->vulkan()?(raw_h+31)/32*32:raw_h;
+        const bool is_vulkan=p.worker && p.worker->vulkan();
+        const UINT w=is_vulkan?(raw_w+31)/32*32:raw_w,h=is_vulkan?(raw_h+31)/32*32:raw_h;
         p.size(w,h,static_cast<UINT>(av.size()));
+#if defined(_M_X64) || defined(__x86_64__)
+        const bool is_inproc=p.inproc!=nullptr;
+#else
+        constexpr bool is_inproc=false;
+#endif
+        if(is_inproc && stage!=2){
+            // Drain any prior frame's deferred compose before reusing
+            // allocators, descriptors, or shared buffers. Usually 0 us.
+            p.wait_submitted();
+            p.inflight_images.clear();
+        }
         // Keep the preceding deferred output and the current transaction alive
         // until pack's receipt proves the preceding compose has retired.
         if(stage!=2)for(auto* image:{a,b,out})p.inflight_images.emplace_back(image);
@@ -586,17 +668,33 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
         }
         if(timing.first)mark(1);
         if(timing.input_queries)p.commands->EndQuery(timing.input_queries,D3D12_QUERY_TYPE_TIMESTAMP,5);
-        p.execute(diagnostic,fraction_eyes,false,stage!=1);
+        p.execute(diagnostic,fraction_eyes,false,!is_inproc && stage!=1);
         if(stage==1)return S_OK;
         }
         p.inflight_images={a,b,out};
         std::int32_t backend_flags{};
         const auto dimensions=(static_cast<std::uint64_t>(w)<<32)|h;
-        if(stage==0){rife_phase(diagnostic,BridgeFlightOperation::rife_infer,p.id,dimensions,fraction_eyes,[&]{
-            check(p.worker->request("{\"op\":\"infer\",\"id\":"+std::to_string(p.id)+",\"model\":"+std::to_string(p.model)+",\"fraction\":"+std::to_string(fraction)+"}",diagnostic?&backend_flags:nullptr));
-        });
-        if(diagnostic)diagnostic->event(BridgeFlightOperation::rife_backend,
-            backend_flags,p.id,dimensions,fraction_eyes);
+        if(stage==0){
+#if defined(_M_X64) || defined(__x86_64__)
+            if(p.inproc){
+                const auto pack_signal=++p.interop_value;
+                check(p.queue->Signal(p.interop_fence.Get(),pack_signal));
+                const auto cuda_signal=++p.interop_value;
+                rife_phase(diagnostic,BridgeFlightOperation::rife_infer,p.id,dimensions,fraction_eyes,[&]{
+                    check(p.inproc->infer(p.id,p.model,fraction,pack_signal,cuda_signal,diagnostic?&backend_flags:nullptr));
+                });
+                if(diagnostic)diagnostic->event(BridgeFlightOperation::rife_backend,
+                    backend_flags,p.id,dimensions,fraction_eyes);
+                check(p.queue->Wait(p.interop_fence.Get(),cuda_signal));
+            }else
+#endif
+            {
+                rife_phase(diagnostic,BridgeFlightOperation::rife_infer,p.id,dimensions,fraction_eyes,[&]{
+                    check(p.worker->request("{\"op\":\"infer\",\"id\":"+std::to_string(p.id)+",\"model\":"+std::to_string(p.model)+",\"fraction\":"+std::to_string(fraction)+"}",diagnostic?&backend_flags:nullptr));
+                });
+                if(diagnostic)diagnostic->event(BridgeFlightOperation::rife_backend,
+                    backend_flags,p.id,dimensions,fraction_eyes);
+            }
         }
         // Restore full-resolution A/B descriptors after both reduced-input
         // packs have retired. Only flow/mask planes return from Python.
@@ -644,7 +742,12 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
     std::span<const D3D12ReprojectionView> av,std::span<const D3D12ReprojectionView> bv,
     std::span<const Output> outputs,D3D12_RESOURCE_STATES state,Completion completion) noexcept {
     if(!impl_||outputs.empty()||outputs.size()>3)return E_INVALIDARG;
-    if(!impl_->worker->fraction_batch()){
+#if defined(_M_X64) || defined(__x86_64__)
+    const bool supports_batch=impl_->inproc || (impl_->worker && impl_->worker->fraction_batch());
+#else
+    const bool supports_batch=impl_->worker && impl_->worker->fraction_batch();
+#endif
+    if(!supports_batch){
         for(const auto& o:outputs){const auto hr=generate(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,completion);if(FAILED(hr))return hr;}
         return S_OK;
     }
@@ -669,12 +772,29 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
         // Low word 2/3 denotes a fractional batch rather than float fraction
         // bits; high word keeps the existing number-of-views contract.
         const auto batch_identity=(std::uint64_t(last.eyes)<<32)|outputs.size();
-        rife_phase(diagnostic,BridgeFlightOperation::rife_pack_wait,impl_->id,dimensions,batch_identity,[&]{last.wait_submitted();});
-        std::ostringstream request;request<<"{\"op\":\"infer_batch\",\"requests\":[";
-        for(size_t i=0;i<outputs.size();++i){if(i)request<<',';request<<"{\"id\":"<<generators[i]->impl_->id<<",\"model\":"<<impl_->model<<",\"fraction\":"<<outputs[i].fraction<<'}';}
-        request<<"]}";std::int32_t flags{};
-        rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{check(impl_->worker->request(request.str(),diagnostic?&flags:nullptr));});
-        if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,flags,impl_->id,dimensions,batch_identity);
+        std::int32_t flags{};
+#if defined(_M_X64) || defined(__x86_64__)
+        if(impl_->inproc){
+            const auto pack_signal=++last.interop_value;
+            check(last.queue->Signal(last.interop_fence.Get(),pack_signal));
+            const auto cuda_signal=++last.interop_value;
+            std::array<rife_inproc::BatchInferItem,3> items{};
+            for(size_t i=0;i<outputs.size();++i)items[i]={generators[i]->impl_->id,impl_->model,outputs[i].fraction};
+            rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{
+                check(impl_->inproc->infer_batch(last.id,{items.data(),outputs.size()},pack_signal,cuda_signal,diagnostic?&flags:nullptr));
+            });
+            if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,flags,impl_->id,dimensions,batch_identity);
+            check(last.queue->Wait(last.interop_fence.Get(),cuda_signal));
+        }else
+#endif
+        {
+            rife_phase(diagnostic,BridgeFlightOperation::rife_pack_wait,impl_->id,dimensions,batch_identity,[&]{last.wait_submitted();});
+            std::ostringstream request;request<<"{\"op\":\"infer_batch\",\"requests\":[";
+            for(size_t i=0;i<outputs.size();++i){if(i)request<<',';request<<"{\"id\":"<<generators[i]->impl_->id<<",\"model\":"<<impl_->model<<",\"fraction\":"<<outputs[i].fraction<<'}';}
+            request<<"]}";
+            rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{check(impl_->worker->request(request.str(),diagnostic?&flags:nullptr));});
+            if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,flags,impl_->id,dimensions,batch_identity);
+        }
         for(size_t i=0;i<outputs.size();++i){const auto& o=outputs[i];
             check(generators[i]->generate_impl(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,Completion::queue_ordered,2));
         }

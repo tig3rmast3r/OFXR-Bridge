@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1366,
+    [int]$Version=1367,
     [string]$SourceDir,
     [string]$CrtSource,
     [string]$AirFrameSource,
@@ -16,6 +16,29 @@ $OutDir=[IO.Path]::GetFullPath($OutDir)
 $release=Join-Path $BuildDir 'Release'
 if(-not (Test-Path -LiteralPath (Join-Path $release 'OFXRBridgeTray.exe'))){$release=$BuildDir}
 function Hash([string]$Path){return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+function PeAuthenticodeHash([string]$Path){
+    $data=[IO.File]::ReadAllBytes($Path)
+    if($data.Length -lt 64 -or $data[0] -ne 77 -or $data[1] -ne 90){throw "Not a PE binary: $Path"}
+    $pe=[BitConverter]::ToInt32($data,60)
+    if($pe -lt 0 -or $pe+24+112+40 -gt $data.Length -or [BitConverter]::ToUInt32($data,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($data,$pe+24) -ne 0x20b){throw "Not a PE32+ binary: $Path"}
+    $chkOff=$pe+24+64
+    $secDirOff=$pe+24+112+32
+    $secVa=[BitConverter]::ToUInt32($data,$secDirOff)
+    $secSz=[BitConverter]::ToUInt32($data,$secDirOff+4)
+    $end=$data.Length
+    if($secSz -gt 0){
+        if($secVa -lt $secDirOff+8 -or ([int64]$secVa+$secSz) -ne $data.Length){throw "Invalid PE security directory: $Path"}
+        $end=$secVa
+    }elseif($secVa -ne 0){throw "Invalid PE security directory: $Path"}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $ms=[IO.MemoryStream]::new()
+    try{
+        $ms.Write($data,0,$chkOff)
+        $ms.Write($data,$chkOff+4,$secDirOff-($chkOff+4))
+        $ms.Write($data,$secDirOff+8,$end-($secDirOff+8))
+        return ([BitConverter]::ToString($sha.ComputeHash($ms.ToArray()))).Replace('-','').ToLowerInvariant()
+    }finally{$ms.Dispose();$sha.Dispose()}
+}
 function Assert-RifeVulkanPayload([string]$Root){
     $rootPath=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $payload=Join-Path $rootPath 'rife-vulkan'
@@ -87,8 +110,12 @@ $airframe=[ordered]@{
     'third_party/licenses/vs-rife-LICENSE.txt'='aea942caf766b16e6ef0b26e033fa92c0dea3124f6f7ad4a18ca1fb43e010d40'
     'THIRD_PARTY_NOTICES.md'='9d65fbe69774f65e0bf8ae4ae3850d68f05fcc723f401bded31c66f877b3788c'
 }
+$airframeDllAuthHash='609f6dcf7ab17adefb7bf45c5d10b1fb4ddc6fa055c66ff16ea8e4e66ef364a4'
 foreach($entry in $airframe.GetEnumerator()){
-    if((Hash (Join-Path $AirFrameSource $entry.Key)) -ne $entry.Value){throw "AirFrameXR v2.0.0 asset mismatch: $($entry.Key)"}
+    $assetPath=Join-Path $AirFrameSource $entry.Key
+    if($entry.Key -eq 'airframexr_rife.dll'){
+        if((PeAuthenticodeHash $assetPath) -ne $airframeDllAuthHash){throw "AirFrameXR v2.0.0 PE digest mismatch: $($entry.Key)"}
+    }elseif((Hash $assetPath) -ne $entry.Value){throw "AirFrameXR v2.0.0 asset mismatch: $($entry.Key)"}
 }
 $binaries=[ordered]@{
     'airframe/ofxr_rife_cuda.exe'='ofxr_rife_cuda.exe'

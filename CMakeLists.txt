@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1366.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1367.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -756,6 +756,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         src/d3d12/d3d12_guide_composer.cpp
         src/d3d12/aer_motion_interval.cpp
         src/d3d12/d3d12_rife.cpp
+        src/d3d12/rife_airframe_inproc.cpp
         src/d3d12/d3d12_history.cpp
         src/d3d12/d3d12_fsr_frame_generator.cpp
         ${XRFG_SYNTHESIS_SOURCE}
@@ -961,6 +962,7 @@ if(WIN32 AND XRFG_BUILD_LAYER)
     target_compile_options(xrfg_d3d12_history PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/ffx_private_symbols.h")
     target_link_libraries(xrfg_d3d12_history PUBLIC
         xrfg_core
+        bcrypt
         d3d11
         d3dcompiler
         d3d12
@@ -3276,6 +3278,14 @@ if(WIN32 AND XRFG_BUILD_TESTS)
     target_link_libraries(xrfg_rife_dependency_timing_tests PRIVATE xrfg_bridge_flight_logger d3d12 dxgi)
     add_test(NAME xrfg_rife_dependency_timing COMMAND xrfg_rife_dependency_timing_tests)
     set_tests_properties(xrfg_rife_dependency_timing PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE)
+
+    add_executable(xrfg_rife_inproc_tests tests/rife_inproc_tests.cpp)
+    target_include_directories(xrfg_rife_inproc_tests PRIVATE include)
+    target_compile_features(xrfg_rife_inproc_tests PRIVATE cxx_std_20)
+    target_compile_definitions(xrfg_rife_inproc_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(xrfg_rife_inproc_tests PRIVATE xrfg_d3d12_history d3d12 dxgi bcrypt)
+    add_test(NAME xrfg_rife_inproc_unit COMMAND xrfg_rife_inproc_tests)
+    set_tests_properties(xrfg_rife_inproc_unit PROPERTIES TIMEOUT 30)
 endif()
 
 if(TARGET xrfg_three_slot_director_tests)
