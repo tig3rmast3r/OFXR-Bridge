@@ -187,6 +187,8 @@ public:
     void set_output_retirement_observer(std::function<void(std::int64_t,std::int64_t,std::int64_t,std::int64_t)>);
     void set_clean_bypass(bool);
     [[nodiscard]] bool clean_bypass_enabled() const noexcept;
+    void set_passthrough_admission(bool);
+    [[nodiscard]] bool passthrough_admission_enabled() const noexcept;
     // Admission only: virtual callers retain their presenter's Wait/Begin owner.
     XrResult wait_for_clean_admission();
     void set_ready_clock(bool) noexcept;

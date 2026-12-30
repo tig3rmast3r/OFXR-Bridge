@@ -1490,6 +1490,13 @@ bool private_clean_presentation(const SessionState& state) {
     return recovery || (all_image_effects_off(state) && !state.menu_enabled);
 }
 
+bool private_passthrough_admission(const SessionState& state, bool clean_bypass) {
+    if (!state.independent_pacing || clean_bypass || state.menu_enabled) return false;
+    const bool afw_active = state.luke_afw_enabled &&
+        xrfg::embedded::afw_snapshot().desired.mode != 0;
+    return !afw_active && !session_afr_osr_active(state);
+}
+
 bool blackbar_gate(SessionState& state) {
     auto& t=state.blackbar_timing;
     const bool enabled=xrfg::autonomous::r19_camera_enabled.load(std::memory_order_acquire) && !all_image_effects_off(state);
@@ -9090,7 +9097,10 @@ XrResult layer_wait_frame_impl(
     seal_outlaws_initialization(*state);
     initialize_late_luke_context(state);
     const bool clean_bypass = state->private_runtime && private_clean_presentation(*state);
-    if(state->private_runtime)state->private_runtime->set_clean_bypass(clean_bypass);
+    if(state->private_runtime){
+        state->private_runtime->set_clean_bypass(clean_bypass);
+        state->private_runtime->set_passthrough_admission(private_passthrough_admission(*state, clean_bypass));
+    }
     XrResult result = XR_SUCCESS;
     if(state->independent_pacing && state->private_runtime && !clean_bypass) {
         XrFrameState seed{XR_TYPE_FRAME_STATE};
@@ -22758,7 +22768,9 @@ XrResult layer_end_frame_impl(
                     {std::scoped_lock lock(state->optical_pressure_mutex);
                      state->resource_recovery.released(GetTickCount64());state->optical_pressure.recover_after_ms=0;}
                     configure_session_guide_capture(*state);
-                    state->private_runtime->set_clean_bypass(private_clean_presentation(*state));
+                    const bool clean_bypass = private_clean_presentation(*state);
+                    state->private_runtime->set_clean_bypass(clean_bypass);
+                    state->private_runtime->set_passthrough_admission(private_passthrough_admission(*state, clean_bypass));
                     xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98483,handle_value(session),state->private_runtime->clean_bypass_enabled()?1:0,0);
                 }
             }
@@ -22780,7 +22792,9 @@ XrResult layer_end_frame_impl(
                 return result;
             }
             state->pressure_resources_active.store(false,std::memory_order_release);
-            state->private_runtime->set_clean_bypass(private_clean_presentation(*state));
+            const bool clean_bypass = private_clean_presentation(*state);
+            state->private_runtime->set_clean_bypass(clean_bypass);
+            state->private_runtime->set_passthrough_admission(private_passthrough_admission(*state, clean_bypass));
             for(const auto& chain:find_swapchains(state))chain->projection_history_needed.store(true,std::memory_order_release);
             configure_session_guide_capture(*state);
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::presenter_transition,98484,handle_value(session),0,0);

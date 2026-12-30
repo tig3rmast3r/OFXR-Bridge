@@ -3858,6 +3858,139 @@ void independent_fast_wait_no_latch_test() {
     period=saved_period;
 }
 
+void independent_steamframe_end_paced_test() {
+    // 1. Steam Frame / streaming SteamVR phase inversion:
+    //    xrWaitFrame returns in <1 ms while xrEndFrame blocks >= P/2.
+    //    After 3 consecutive blocking-EndFrame fast waits, steamvr_end_paced_grid
+    //    latches, slews to the physical VSync anchor, and keeps short-EndFrame
+    //    bursts spaced >= 3/4 P apart. Once xrWaitFrame resumes blocking, it
+    //    disengages cleanly with no further open-loop slews.
+    {
+        const auto saved_period=period;
+        period=13'888'889; // 72 Hz
+        independent_fixture_mode=true;
+        independent_fixture_steamvr=true;
+        std::atomic<unsigned> physical_slews{0};
+        std::atomic<unsigned> slews_after_recovery{0};
+        std::atomic_bool wait_blocking_resumed{false};
+        auto steamframe_wait=[&](unsigned n) -> int {
+            if(n<=8)return 0;
+            wait_blocking_resumed.store(true,std::memory_order_release);
+            return 10'000;
+        };
+        Fixture f(true,true,steamframe_wait,true,true,false,8,false,true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        f.end_work_us=[](unsigned delivered) -> int {
+            if(delivered<=3)return 10'000;
+            if(delivered<=7)return 3'500;
+            return 200;
+        };
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && seq==0) {
+                ++physical_slews;
+                if(wait_blocking_resumed.load(std::memory_order_acquire))
+                    ++slews_after_recovery;
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned k=1;k<=11;++k) {
+            const unsigned v=20+k*15;
+            expected.push_back(v);
+            f.write(chain,v);
+            f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"steamframe end-paced frame");
+        }
+        f.wait_count(11);
+        xr_ok(f.transport->drain(),"steamframe end-paced drain");
+        f.transport->stop();
+        check(f.overlapped_wait_count.load()==0,"steamframe end-paced has zero overlapped waits");
+        check(f.discarded_clocks.load()==0,"steamframe end-paced emits zero XR_FRAME_DISCARDED cycles");
+        check(f.pixels==expected,"steamframe end-paced preserves exact FIFO pixel order");
+        check(physical_slews.load()>=1,"steamframe end-paced slews grid onto physical VSync anchor after 3 blocking-EndFrame fast waits");
+        check(slews_after_recovery.load()==0,"steamframe end-paced disengages immediately once xrWaitFrame resumes blocking");
+        check(f.handoffs.size()==11,"all 11 steamframe frames handed off");
+        // Frames 5..8 (indices 4..7) run with short 3.5 ms EndFrames while
+        // xrWaitFrame still returns in 0 ms; grid pacing must prevent bursts.
+        for(std::size_t i=4;i<=7;++i) {
+            check(f.handoffs[i]-f.handoffs[i-1]>=period*3/4,
+                "steamframe end-paced prevents <3/4P bursts when EndFrame shortens");
+        }
+        xr_ok(f.transport->destroy_swapchain(chain),"steamframe end-paced destroy");
+        independent_fixture_steamvr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        std::puts("Independent Steam Frame blocking-EndFrame grid pacing and recovery PASS");
+    }
+    // 2. Independent passthrough admission (!clean_bypass && passthrough_admission):
+    //    FG OFF + NR/effects ON must still apply pending<1 backpressure before
+    //    the next game render and wake immediately when FG turns back ON.
+    {
+        independent_fixture_mode=true;
+        Fixture f(true,true,{},true);
+        f.throttled=false;
+        auto chain=f.make_chain();
+        f.transport->set_clean_bypass(false);
+        f.transport->set_passthrough_admission(true);
+        check(!f.transport->clean_bypass_enabled() && f.transport->passthrough_admission_enabled(),
+            "passthrough admission enabled independently of clean_bypass");
+        f.write(chain,91);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"passthrough admission frame 1");
+        f.wait_entered();
+        auto wait2=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        check(wait2.wait_for(40ms)==std::future_status::timeout,
+            "passthrough admission blocks second WaitFrame while frame 1 is pending");
+        f.unblock();
+        check(wait2.wait_for(2s)==std::future_status::ready,"delivery of frame 1 releases blocked passthrough WaitFrame");
+        xr_ok(wait2.get(),"passthrough admission frame 2 Wait");
+        xr_ok(f.transport->begin_frame(nullptr),"passthrough admission frame 2 Begin");
+        f.write(chain,92);
+        xr_ok(f.submit(chain,2),"passthrough admission frame 2");
+        f.wait_count(2);
+        // Block frame 3 and toggle passthrough_admission OFF (FG turning ON live).
+        xr_ok(f.transport->drain(),"passthrough admission drain 1-2");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"passthrough admission destroy 1");
+        independent_fixture_mode=false;
+    }
+    {
+        independent_fixture_mode=true;
+        Fixture f(true,true,{},true);
+        f.throttled=false;
+        auto chain=f.make_chain();
+        f.transport->set_clean_bypass(false);
+        f.transport->set_passthrough_admission(true);
+        f.write(chain,93);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,3),"passthrough admission frame 3");
+        f.wait_entered();
+        auto wait4=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        check(wait4.wait_for(40ms)==std::future_status::timeout,
+            "passthrough admission blocks second WaitFrame while frame 3 is pending");
+        f.transport->set_passthrough_admission(false);
+        check(wait4.wait_for(1s)==std::future_status::ready,
+            "disabling passthrough admission wakes blocked WaitFrame immediately before frame 3 finishes");
+        xr_ok(wait4.get(),"passthrough admission frame 4 Wait after disable");
+        f.unblock();
+        xr_ok(f.transport->drain(),"passthrough admission drain 3");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"passthrough admission destroy 2");
+        independent_fixture_mode=false;
+        std::puts("Independent passthrough admission backpressure (FG off + NR on) PASS");
+    }
+}
+
 void independent_v1350_pimax_and_grace_test() {
     const auto saved_period=period;
     period=11'111'111; // 90 Hz
@@ -4157,6 +4290,7 @@ void independent_v1353_vdxr_blocking_grace_test() {
 }
 
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="independent-steamframe-end-paced") {independent_steamframe_end_paced_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-v1353-vdxr-blocking-grace") {independent_v1353_vdxr_blocking_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-v1350-pimax-and-grace") {independent_v1350_pimax_and_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-fast-wait-no-latch") {independent_fast_wait_no_latch_test();return 0;}
