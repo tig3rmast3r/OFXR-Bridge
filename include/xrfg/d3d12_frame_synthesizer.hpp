@@ -480,6 +480,9 @@ public:
     [[nodiscard]] bool initialized() const noexcept;
     // Observer only: a real native RIFE worker exists, not merely a layer flag.
     [[nodiscard]] bool asynchronous_rife_enabled() const noexcept;
+    // Observer only: stereo NVOF eyes packed into a single shared NvOFHandle atlas.
+    [[nodiscard]] bool nvidia_shared_context_active() const noexcept;
+    [[nodiscard]] UINT nvidia_context_count() const noexcept;
 
     // Panel-only endpoint selection (djules75 V510). Remains off for eye images.
     void set_flat_panel(bool enabled) noexcept;

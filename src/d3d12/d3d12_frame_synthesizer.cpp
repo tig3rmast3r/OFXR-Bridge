@@ -1395,6 +1395,9 @@ struct D3D12FrameSynthesizer::Impl {
     HMODULE nvidia_module{};
     NV_OF_D3D12_API_FUNCTION_LIST nvidia_api{};
     std::array<NvOFHandle, kMaxReprojectionViews> nvidia_contexts{};
+    UINT nvidia_context_count{1};
+    bool nvidia_shared_context{};
+    UINT nvidia_per_eye_packed_height{};
     ComPtr<ID3D12Fence> fence;
     // Each upstream queue owns its own monotonic timeline. Two queues must
     // never Signal the same fence: reverse execution can rewind its value.
@@ -2507,6 +2510,19 @@ struct D3D12FrameSynthesizer::Impl {
             }
         }
 
+        // Share one per-eye NvOFHandle across all stereo array slices when
+        // possible: since disableTemporalHints is NV_OF_TRUE and the GPU has a
+        // single hardware OFA engine, reusing one WxH context sequentially for
+        // Eye 0 then Eye 1 halves NVOF's internal pyramid/cost/SGM VRAM with
+        // zero cross-eye bleed and no stacked height-cap issues.
+        nvidia_shared_context = image_description.DepthOrArraySize > 1 &&
+            GetEnvironmentVariableW(L"XRFG_DISABLE_NVOF_SHARED_CONTEXT", nullptr, 0) == 0;
+        nvidia_context_count = nvidia_shared_context ? 1U : image_description.DepthOrArraySize;
+        if (nvidia_per_eye_packed_height != 0) {
+            packed_height = nvidia_per_eye_packed_height;
+        }
+        packed_eye_stride = 0;
+
         flow_width =
             (packed_width + kNvidiaFlowBlockSize - 1U) /
             kNvidiaFlowBlockSize;
@@ -2520,12 +2536,12 @@ struct D3D12FrameSynthesizer::Impl {
             packed_height,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        const D3D12_RESOURCE_DESC flow_description = texture2d_description(
+        D3D12_RESOURCE_DESC flow_description = texture2d_description(
             flow_width,
             flow_height,
             DXGI_FORMAT_R16G16_SINT,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        const D3D12_RESOURCE_DESC cost_description = texture2d_description(
+        D3D12_RESOURCE_DESC cost_description = texture2d_description(
             flow_width,
             flow_height,
             DXGI_FORMAT_R8_UINT,
@@ -2559,7 +2575,7 @@ struct D3D12FrameSynthesizer::Impl {
         initialization.enableGlobalFlow = NV_OF_FALSE;
         initialization.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
         for (UINT eye_index = 0;
-             eye_index < image_description.DepthOrArraySize;
+             eye_index < nvidia_context_count;
              ++eye_index) {
             NvOFHandle& context = nvidia_contexts[eye_index];
             result = nvidia_result(nvidia_api.nvCreateOpticalFlowD3D12(
@@ -2609,12 +2625,19 @@ struct D3D12FrameSynthesizer::Impl {
             if (FAILED(result)) {
                 return result;
             }
+        }
 
-            // Each command-list work slot owns a complete OFA surface set.
-            // A later application frame can therefore be queued while the
-            // previous slot is still executing without overwriting registered
-            // input, flow or cost resources.  The per-eye contexts remain
-            // independent and fence points preserve submission order.
+        // Each command-list work slot owns a complete OFA surface set per eye.
+        // A later application frame can therefore be queued while the previous
+        // slot is still executing without overwriting registered input, flow or
+        // cost resources. When sharing one NvOFHandle across stereo eyes, all
+        // eye surfaces register against nvidia_contexts[0] and execute in
+        // fence-serialized order.
+        for (UINT eye_index = 0;
+             eye_index < image_description.DepthOrArraySize;
+             ++eye_index) {
+            NvOFHandle const context = nvidia_contexts[
+                eye_index < nvidia_context_count ? eye_index : 0U];
             for (WorkSlot& slot : work_slots) {
                 NvidiaEyeResources& eye = slot.nvidia_eyes[eye_index];
                 const std::array<std::pair<const D3D12_RESOURCE_DESC*,
@@ -3358,6 +3381,7 @@ struct D3D12FrameSynthesizer::Impl {
         packed_width = static_cast<UINT>(packed_width_value);
         packed_height = static_cast<UINT>(packed_height_value);
         packed_eye_stride = static_cast<UINT>(stride);
+        nvidia_per_eye_packed_height = separate_nvidia_eyes ? packed_height : 0U;
 
         device = input_device;
         this->input_queue = input_queue;
@@ -9110,7 +9134,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
 
         const bool split_eye_fences = !nvidia_gpu_timing_enabled &&
-            image_description.DepthOrArraySize > 1;
+            nvidia_context_count > 1;
         std::array<std::uint64_t, kMaxReprojectionViews> eye_fence_values{};
         std::uint64_t preceding_eye_value = 0;
         std::uint64_t eye0_fence_value = 0;
@@ -9167,7 +9191,7 @@ struct D3D12FrameSynthesizer::Impl {
             }
             output.fencePoint = &output_fence_point;
             result = nvidia_result(nvidia_api.nvOFExecuteD3D12(
-                nvidia_contexts[eye_index],
+                nvidia_contexts[eye_index < nvidia_context_count ? eye_index : 0U],
                 &input,
                 &output));
             if (FAILED(result)) {
@@ -9202,7 +9226,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
         if (split_eye_fences) {
             for (UINT eye_index = 0;
-                 eye_index < image_description.DepthOrArraySize;
+                 eye_index < nvidia_context_count;
                  ++eye_index) {
                 ID3D12Fence* const wait_fence =
                     (eye_index > 0 && nvidia_eye_fences[eye_index] != nullptr)
@@ -10991,6 +11015,20 @@ bool D3D12FrameSynthesizer::asynchronous_rife_enabled() const noexcept {
         std::scoped_lock lock(mutex_);
         return impl_ && impl_->rife && impl_->nvidia_options.rife_async && impl_->rife_thread.joinable();
     } catch (...) { return false; }
+}
+
+bool D3D12FrameSynthesizer::nvidia_shared_context_active() const noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_ && impl_->nvidia_shared_context;
+    } catch (...) { return false; }
+}
+
+UINT D3D12FrameSynthesizer::nvidia_context_count() const noexcept {
+    try {
+        std::scoped_lock lock(mutex_);
+        return impl_ ? impl_->nvidia_context_count : 0U;
+    } catch (...) { return 0U; }
 }
 
 bool D3D12FrameSynthesizer::initialized() const noexcept {

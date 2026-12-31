@@ -3925,6 +3925,11 @@ void test_stereo_motion_synthesis_beats_same_pixel_blend(
             nvidia_options,
             backend == xrfg::D3D12OpticalFlowBackend::nvidia)),
         "motion frame synthesizer initialization failed");
+    if (backend == xrfg::D3D12OpticalFlowBackend::nvidia &&
+        GetEnvironmentVariableW(L"XRFG_DISABLE_NVOF_SHARED_CONTEXT", nullptr, 0) == 0) {
+        require(synthesizer.nvidia_shared_context_active() && synthesizer.nvidia_context_count() == 1U,
+            "stereo Texture2DArray NVOF did not share 1 NvOFHandle context across eyes");
+    }
     auto static_views = make_reprojection_views();
     for(UINT eye=0;eye<kEyeCount;++eye)static_views[eye].logical_eye=eye;
 
@@ -4051,7 +4056,8 @@ void test_stereo_motion_synthesis_beats_same_pixel_blend(
                   << " synthetic_mae=" << synthetic_error
                   << " blend_mae=" << blend_error
                   << " previous_mae=" << previous_duplicate_error
-                  << " current_mae=" << current_duplicate_error << '\n';
+                  << " current_mae=" << current_duplicate_error
+                  << '\n';
         require(
             synthetic_error <= blend_error * 1.10 &&
                 synthetic_error < previous_duplicate_error &&
