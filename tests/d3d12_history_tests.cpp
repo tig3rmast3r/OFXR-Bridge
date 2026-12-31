@@ -1844,6 +1844,10 @@ void require_private_resource_shape(
         expected_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+    if (expected_description.SampleDesc.Count == 1 &&
+        (expected_description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
+        expected_description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    }
     require(
         same_description(expected_description, history_resource->GetDesc()),
         "private history texture description does not match the source");
@@ -3522,13 +3526,13 @@ void test_rolling_frame_synthesizer(D3D12WarpFixture& fixture) {
             fixture.device(),
             fixture.queue(),
             history,
-            {},
             std::span<ID3D12Resource* const>(
-                synthetic_destination_pointers.data(),
-                synthetic_destination_pointers.size()),
+                current_destination_pointers.data(),
+                current_destination_pointers.size()),
+            {},
             kFormat,
             D3D12_RESOURCE_STATE_RENDER_TARGET)),
-        "synthesizer accepted an empty current-destination set");
+        "synthesizer accepted an empty synthetic-destination set");
 
     ComPtr<ID3D12Fence> gate;
     require_hresult(
@@ -8471,6 +8475,70 @@ int main(int argc, char** argv) {
             test_capture_is_async_and_consumer_fence_blocks_reuse(fixture);
             fixture.require_no_debug_errors();
             std::cout << "Ordered retained-eye reader: GPU dependency, cancellation, exclusive lease and pixels PASS\n";
+            return 0;
+        }
+        if (argc > 1 && std::string_view(argv[1]) == "direct-history-no-current") {
+            D3D12WarpFixture fixture;
+            {
+                constexpr UINT kW = 64, kH = 64;
+                std::array<ComPtr<ID3D12Resource>, 2> sources{
+                    create_source_texture(fixture, kW, kH),
+                    create_source_texture(fixture, kW, kH),
+                };
+                std::array<ComPtr<ID3D12Resource>, 1> synthetics{
+                    create_source_texture(fixture, kW, kH),
+                };
+                std::array<ID3D12Resource*, 2> source_ptrs{sources[0].Get(), sources[1].Get()};
+                std::array<ID3D12Resource*, 1> synth_ptrs{synthetics[0].Get()};
+                auto history = std::make_shared<xrfg::D3D12SwapchainHistory>();
+                require(operation_succeeded(history->initialize(
+                    fixture.device(), fixture.queue(), source_ptrs, D3D12_RESOURCE_STATE_RENDER_TARGET)),
+                    "direct-history synth: history init failed");
+                xrfg::D3D12FrameSynthesizer synthesizer;
+                require(operation_succeeded(synthesizer.initialize(
+                    fixture.device(), fixture.queue(), history,
+                    std::span<ID3D12Resource* const>{},
+                    std::span<ID3D12Resource* const>(synth_ptrs.data(), synth_ptrs.size()),
+                    kFormat, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    xrfg::D3D12OpticalFlowBackend::fidelity_fx)),
+                    "direct-history synth: empty current_destinations initialize failed");
+                const StereoPattern pat_a = translated_motion_pattern(kW, kH, {0, 0});
+                const StereoPattern pat_b = translated_motion_pattern(kW, kH, {4, 0});
+                upload_pattern(fixture, sources[0].Get(), pat_a);
+                upload_pattern(fixture, sources[1].Get(), pat_b);
+                auto views = make_reprojection_views();
+                for (auto& v : views) {
+                    v.image_rect = {0, 0, kW, kH};
+                }
+                xrfg::D3D12HistoryCaptureTicket cap_a{};
+                require(operation_succeeded(history->capture(0, &cap_a)) && operation_succeeded(history->commit(cap_a)),
+                    "direct-history synth: capture A failed");
+                require(operation_succeeded(history->pin_capture(cap_a)), "direct-history synth: pin A failed");
+                ComPtr<ID3D12Resource> pinned_a;
+                ComPtr<ID3D12Fence> pinned_fence;
+                require(operation_succeeded(history->resolve_pinned_resource(cap_a, pinned_a.GetAddressOf(), pinned_fence.GetAddressOf())) &&
+                    pinned_a != nullptr && pinned_fence != nullptr &&
+                    (pinned_a->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0,
+                    "direct-history synth: pinned history resource missing ALLOW_SIMULTANEOUS_ACCESS");
+                xrfg::D3D12FrameSynthesisTicket prime{};
+                require_hresult(synthesizer.submit_prime(cap_a, views, 0, &prime),
+                    "direct-history synth: submit_prime with empty current_destinations");
+                require_frame_start_gate(synthesizer, "direct-history synth: wait prime");
+                history->unpin_capture(cap_a);
+                xrfg::D3D12HistoryCaptureTicket cap_b{};
+                require_hresult(history->capture(1, &cap_b), "direct-history synth: capture B");
+                require_hresult(history->commit(cap_b), "direct-history synth: commit B");
+                require_hresult(history->pin_capture(cap_b), "direct-history synth: pin B");
+                xrfg::D3D12FrameSynthesisTicket pair{};
+                require_hresult(synthesizer.submit_pair(cap_b, views, views, 0, 0, &pair),
+                    "direct-history synth: submit_pair with empty current_destinations");
+                require_frame_start_gate(synthesizer, "direct-history synth: wait pair");
+                history->unpin_capture(cap_b);
+                require_hresult(synthesizer.wait_for_idle(), "direct-history synth: wait_for_idle");
+                require_hresult(history->wait_for_idle(), "direct-history synth: history idle");
+            }
+            fixture.require_no_debug_errors();
+            std::cout << "Direct-history empty current_destinations synthesis test passed\n";
             return 0;
         }
         if (argc > 1 && std::string_view(argv[1]) == "copy-only") {

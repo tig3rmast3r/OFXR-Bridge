@@ -2870,6 +2870,10 @@ struct FrameGenerationSwapchainState {
     // real and one synthetic XR sink per source. Counts below still name work slots.
     bool pooled_native_outputs{};
     bool separate_native_publications{};
+    // Publish real frames directly from pinned D3D12SwapchainHistory slots via
+    // 0-allocation external_backing virtual swapchains, omitting the current[2]
+    // private color ring and its per-frame GPU CopyResource.
+    bool direct_history_current{};
     std::uint32_t current_runtime_rings{2}, synthetic_runtime_rings{2};
     std::uint32_t current_runtime_images_per_ring{}, synthetic_runtime_images_per_ring{};
     std::uint32_t staging_stride{1};
@@ -4659,7 +4663,8 @@ bool queued_luke_rife_publication(const SessionState& state) noexcept {
     const xrfg::D3D11PublicationReceipt* completed_publication=nullptr,
     ID3D11Texture2D* completed_texture=nullptr,bool queued_publication=false,
     ID3D12Resource* completed_texture12=nullptr,ID3D12Fence* completed_fence12=nullptr,
-    std::uint64_t completed_value12=0,XrResult* failure_xr=nullptr) noexcept {
+    std::uint64_t completed_value12=0,XrResult* failure_xr=nullptr,
+    bool external_backing12=false,std::shared_ptr<void> external_keepalive12={}) noexcept {
     try {
         if (image.handle == XR_NULL_HANDLE || image.phase == PrivateOwnershipPhase::idle) {
             return true;
@@ -4700,9 +4705,14 @@ bool queued_luke_rife_publication(const SessionState& state) noexcept {
             static_cast<std::uint64_t>(image.phase));
         const XrResult release_result = with_runtime_entry(session, [&] {
             auto released=XR_ERROR_FUNCTION_UNSUPPORTED;
-            if(completed_texture12 && session && session->private_runtime)
-                released=session->private_runtime->release_completed_image12(image.handle,&release_info,
-                    image.acquired_index,completed_texture12,completed_fence12,completed_value12);
+            if(completed_texture12 && session && session->private_runtime) {
+                released = external_backing12
+                    ? session->private_runtime->release_external_image12(image.handle,&release_info,
+                        image.acquired_index,completed_texture12,completed_fence12,completed_value12,
+                        std::move(external_keepalive12))
+                    : session->private_runtime->release_completed_image12(image.handle,&release_info,
+                        image.acquired_index,completed_texture12,completed_fence12,completed_value12);
+            }
             if(completed_publication && completed_texture && session && session->private_runtime) {
                 if(queued_publication)
                     released=session->private_runtime->release_queued_image(image.handle,&release_info,
@@ -4859,10 +4869,28 @@ bool separate_native_publications(const SessionState& /*session*/) noexcept {
     return false;
 }
 
+[[nodiscard]] bool direct_history_current_enabled(
+    const SessionState& session,
+    const SwapchainState& swapchain,
+    bool staged_outputs,
+    bool pooled_native_outputs) noexcept {
+    return session.independent_pacing &&
+        session.private_runtime != nullptr &&
+        session.graphics_binding == SessionGraphicsBinding::d3d12 &&
+        !session.luke_afw_enabled &&
+        !session.nvidia_options.ofr &&
+        !staged_outputs &&
+        !pooled_native_outputs &&
+        swapchain.pooled_publication &&
+        swapchain.create_info.sampleCount <= 1 &&
+        !session.fsr_cadence.marker_enabled();
+}
+
 struct CreatedPrivateSwapchain {
     PrivateSwapchainState state;
     std::vector<ID3D12Resource*> d3d12_resources;
     std::vector<ID3D11Texture2D*> d3d11_resources;
+    std::uint32_t enumerated_image_count{};
 };
 
 [[nodiscard]] bool create_private_swapchain(
@@ -4871,7 +4899,8 @@ struct CreatedPrivateSwapchain {
     CreatedPrivateSwapchain* output,
     XrResult* refusal = nullptr,
     D3D12_RESOURCE_STATES image_state=D3D12_RESOURCE_STATE_COMMON,
-    bool generation_output=false,bool auxiliary_output=false,unsigned publication_lane=0) {
+    bool generation_output=false,bool auxiliary_output=false,unsigned publication_lane=0,
+    bool external_backing=false) {
     if (refusal != nullptr) {
         *refusal = XR_SUCCESS;
     }
@@ -4904,13 +4933,16 @@ struct CreatedPrivateSwapchain {
           state->session->graphics_binding==SessionGraphicsBinding::d3d12 &&
           !state->session->d3d11_bridge && !state->session->vulkan_bridge));
     const auto publication_source=((generation_output && state->pooled_publication) || luke_publication || auxiliary_publication)?state->handle:XR_NULL_HANDLE;
+    const bool use_external_backing = external_backing && publication_source != XR_NULL_HANDLE &&
+        state->session->private_runtime != nullptr &&
+        state->session->graphics_binding == SessionGraphicsBinding::d3d12;
     XrResult result = state->session->private_runtime && state->background_generation
-        ? state->session->private_runtime->create_background_swapchain(&create_info,&handle,image_state,1,publication_source,publication_lane)
+        ? state->session->private_runtime->create_background_swapchain(&create_info,&handle,image_state,1,publication_source,publication_lane,use_external_backing)
         : state->session->private_runtime
         ? state->session->private_runtime->create_swapchain(&create_info,&handle,image_state,1,
             publication_source,
             generation_output && state->session->graphics_binding==SessionGraphicsBinding::d3d11
-                ? state->session->d3d12_device.Get():nullptr,publication_lane)
+                ? state->session->d3d12_device.Get():nullptr,publication_lane,false,false,use_external_backing)
         : dispatch->create_swapchain(state->session->handle,&create_info,&handle);
     if (XR_FAILED(result) || handle == XR_NULL_HANDLE) {
         // Which error the runtime gave separates a budget it will not exceed
@@ -4969,15 +5001,25 @@ struct CreatedPrivateSwapchain {
             dispatch->destroy_swapchain(handle);
             return false;
         }
-        output->d3d12_resources.resize(image_count);
-        for (std::uint32_t index = 0; index < image_count; ++index) {
-            if (images[index].type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR ||
-                images[index].texture == nullptr) {
-                dispatch->destroy_swapchain(handle);
-                output->d3d12_resources.clear();
-                return false;
+        output->enumerated_image_count = image_count;
+        if (!use_external_backing) {
+            output->d3d12_resources.resize(image_count);
+            for (std::uint32_t index = 0; index < image_count; ++index) {
+                if (images[index].type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR ||
+                    images[index].texture == nullptr) {
+                    dispatch->destroy_swapchain(handle);
+                    output->d3d12_resources.clear();
+                    return false;
+                }
+                output->d3d12_resources[index] = images[index].texture;
             }
-            output->d3d12_resources[index] = images[index].texture;
+        } else {
+            for (std::uint32_t index = 0; index < image_count; ++index) {
+                if (images[index].type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR) {
+                    dispatch->destroy_swapchain(handle);
+                    return false;
+                }
+            }
         }
     }
     output->state.handle = handle;
@@ -5013,7 +5055,8 @@ void destroy_current_ring(
     const XrSwapchainCreateInfo& create_info,
     CreatedCurrentRing* output,
     XrResult* refusal = nullptr,
-    std::size_t slot_count = kCurrentSlotCount,unsigned publication_lane=0) {
+    std::size_t slot_count = kCurrentSlotCount,unsigned publication_lane=0,
+    bool external_backing=false) {
     if (refusal != nullptr) {
         *refusal = XR_SUCCESS;
     }
@@ -5024,13 +5067,15 @@ void destroy_current_ring(
     for (std::size_t slot = 0; slot < slot_count; ++slot) {
         if (!create_private_swapchain(
                 state, create_info, &output->slots[slot], refusal,
-                state->session->d3d12_synthesis_queue?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_RENDER_TARGET,true,false,publication_lane)) {
+                state->session->d3d12_synthesis_queue?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_RENDER_TARGET,true,false,publication_lane,external_backing)) {
             return false;
         }
         const CreatedPrivateSwapchain& created = output->slots[slot];
-        const std::size_t count = created.d3d12_resources.empty()
-            ? created.d3d11_resources.size()
-            : created.d3d12_resources.size();
+        const std::size_t count = !created.d3d12_resources.empty()
+            ? created.d3d12_resources.size()
+            : !created.d3d11_resources.empty()
+                ? created.d3d11_resources.size()
+                : created.enumerated_image_count;
         // A flat destination index assumes one stride for every slot, so a
         // runtime that hands out different image counts is not usable here.
         if (count == 0 ||
@@ -5147,7 +5192,8 @@ create_d3d12_frame_generation_swapchains(
         XrResult refusal = XR_SUCCESS;
         if (!create_current_ring(state, private_info, &current, &refusal,
                 state->session->luke_afw_enabled ? kCurrentSlotCount + 1 :
-                    generation->pooled_native_outputs ? 1U : output_slots)) {
+                    generation->pooled_native_outputs ? 1U : output_slots,
+                0U, generation->direct_history_current)) {
             if (failure_reason != nullptr) {
                 *failure_reason =
                     SwapchainEligibilityReason::current_private_swapchain_failed;
@@ -15829,6 +15875,8 @@ struct PreparedGeneration {
     xrfg::D3D11PublicationReceipt worker_publication, worker_extra_publication, worker_third_publication, worker_fourth_publication, worker_fifth_publication;
     Microsoft::WRL::ComPtr<ID3D12Fence> worker_fence;
     std::uint64_t worker_fence_value{},worker_synthetic_fence_value{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> current_history_resource;
+    std::shared_ptr<void> current_history_keepalive;
     bool aer_streamed{},synthetic_released{},deferred_synthetic_reuse{};
     std::uint32_t current_destination{};
     std::uint32_t synthetic_destination{};
@@ -16179,6 +16227,28 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 (state->session->graphics_binding_capabilities & 8ULL) != 0
             );
             return output;
+        }
+        if (generation->direct_history_current) {
+            if (!state->d3d12_history || FAILED(state->d3d12_history->pin_capture(*capture))) {
+                output.reason = GenerationPrepareReason::synthesis_busy;
+                return output;
+            }
+            struct HistoryPinGuard {
+                std::shared_ptr<xrfg::D3D12SwapchainHistory> history;
+                xrfg::D3D12HistoryCaptureTicket ticket;
+                ~HistoryPinGuard() {
+                    if (history) history->unpin_capture(ticket);
+                }
+            };
+            output.current_history_keepalive = std::make_shared<HistoryPinGuard>(
+                HistoryPinGuard{state->d3d12_history, *capture});
+            if (FAILED(state->d3d12_history->resolve_pinned_resource(
+                    *capture, output.current_history_resource.GetAddressOf(), nullptr)) ||
+                !output.current_history_resource) {
+                output.current_history_keepalive.reset();
+                output.reason = GenerationPrepareReason::synthesis_busy;
+                return output;
+            }
         }
         // AFW scratch is disjoint from both ordinary director output handles.
         // V577 retires the former A-only Luke delayed-publication experiment.
@@ -17297,15 +17367,24 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
         const auto release_output=[&](PrivateSwapchainState& image,bool synthetic,std::size_t slot,
             const xrfg::D3D11PublicationReceipt* receipt=nullptr,ID3D11Texture2D* texture=nullptr) {
             ID3D12Resource* proof12{};
+            bool external12 = false;
+            std::shared_ptr<void> keepalive12;
             if(state->independent_pacing && !g.worker_generation->d3d11_interop) {
-                const auto& images=synthetic?g.worker_generation->synthetic_runtime_images:g.worker_generation->current_runtime_images;
-                const auto per_ring=synthetic?g.worker_generation->synthetic_runtime_images_per_ring:g.worker_generation->current_runtime_images_per_ring;
-                const auto index=slot*per_ring+image.acquired_index;
-                if(index>=images.size())return false;
-                proof12=images[index].Get();
+                if(!synthetic && g.worker_generation->direct_history_current) {
+                    if(!g.current_history_resource)return false;
+                    proof12 = g.current_history_resource.Get();
+                    external12 = true;
+                    keepalive12 = std::move(g.current_history_keepalive);
+                } else {
+                    const auto& images=synthetic?g.worker_generation->synthetic_runtime_images:g.worker_generation->current_runtime_images;
+                    const auto per_ring=synthetic?g.worker_generation->synthetic_runtime_images_per_ring:g.worker_generation->current_runtime_images_per_ring;
+                    const auto index=slot*per_ring+image.acquired_index;
+                    if(index>=images.size())return false;
+                    proof12=images[index].Get();
+                }
             }
             return release_private_image(state.get(),state->dispatch,image,receipt,texture,queued_private,
-                proof12,g.worker_fence.Get(),g.worker_fence_value);
+                proof12,g.worker_fence.Get(),g.worker_fence_value,nullptr,external12,std::move(keepalive12));
         };
         if (g.kind == PreparedGenerationKind::pair && !g.synthetic_released)
             success = release_output(g.worker_generation->synthetic[g.synthetic_slot],true,g.synthetic_slot,
@@ -21387,6 +21466,8 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
             (chain->frame_generation->separate_native_publications != separate_native_publications(*state) ||
              ((state->graphics_binding == SessionGraphicsBinding::d3d12 &&
             (chain->frame_generation->staged_outputs != staged_native_outputs(*state) ||
+             chain->frame_generation->direct_history_current != direct_history_current_enabled(
+                 *state, *chain, staged_native_outputs(*state), native_optical_batch_overlap(*state)) ||
              chain->frame_generation->current_runtime_rings != native_current_rings(*state) ||
              chain->frame_generation->synthetic_runtime_rings != source_synthetic_rings(*state,chain->panel_source,&chain->create_info) ||
              chain->frame_generation->direct_extra_outputs != (!staged_native_outputs(*state) && (extra_output_capacity(*state) || aer_direct_outputs)) ||

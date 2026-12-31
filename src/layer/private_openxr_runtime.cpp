@@ -84,6 +84,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::uint64_t ready12_value{};
         ComPtr<ID3D12Fence> publication_fence;
         std::uint64_t publication_value{};
+        std::shared_ptr<void> external_keepalive;
         bool acquired{},waited{};
     };
     struct Chain {
@@ -107,6 +108,7 @@ struct PrivateOpenXrRuntime::Impl {
         bool optional_ui{};
         bool unshared_d11_depth{};
         bool local_only_depth{};
+        bool external_backing{};
         unsigned cursor{};
         unsigned consumers{}; // retain the real XR chain until every native End finishes
         unsigned replay_users{};
@@ -117,11 +119,13 @@ struct PrivateOpenXrRuntime::Impl {
         D3D12_RESOURCE_STATES image_state{D3D12_RESOURCE_STATE_RENDER_TARGET};
     };
     struct Lease {std::shared_ptr<Chain> chain;unsigned image{};std::uint64_t generation{};bool source_released{};
-        ComPtr<ID3D12Fence> publication_fence;std::uint64_t publication_value{};};
+        ComPtr<ID3D12Fence> publication_fence;std::uint64_t publication_value{};
+        ComPtr<ID3D12Resource> external_d12;std::shared_ptr<void> external_keepalive;};
     struct PreparedTarget {
         std::weak_ptr<Chain> chain;
         unsigned source{},index{},users{};
         std::uint64_t source_generation{};
+        ComPtr<ID3D12Resource> external_d12;
         bool acquired{},waited{},ready_for_release{},released{};
     };
     struct Packet {
@@ -567,6 +571,10 @@ struct PrivateOpenXrRuntime::Impl {
         packet.leases.push_back({it->second,*released,chain.images[*released].generation});
         packet.leases.back().publication_fence=chain.images[*released].publication_fence;
         packet.leases.back().publication_value=chain.images[*released].publication_value;
+        if(chain.external_backing) {
+            packet.leases.back().external_d12=chain.images[*released].d12;
+            packet.leases.back().external_keepalive=chain.images[*released].external_keepalive;
+        }
         if(options.d11_release_readiness && !d12())
             packet.ready=std::max(packet.ready,chain.images[*released].ready11_value);
         if(options.independent_pacing && d12())
@@ -609,11 +617,15 @@ struct PrivateOpenXrRuntime::Impl {
     void release_copied_sources(Packet& packet) {
         // Only the completed copy fence authorizes this transition.
         // Native End retires its own target and FIFO credit independently.
+        std::vector<std::shared_ptr<void>> dropped_keepalives;
         {std::scoped_lock lock(mutex);
          for(auto& lease:packet.leases)if(!lease.source_released) {
              if(lease.chain->images[lease.image].readers)--lease.chain->images[lease.image].readers;
              lease.source_released=true;
+             lease.external_d12.Reset();
+             if(lease.external_keepalive)dropped_keepalives.push_back(std::move(lease.external_keepalive));
          }}
+        dropped_keepalives.clear();
         changed.notify_all();
         if(tracing())trace(26,packet.sequence,static_cast<std::int64_t>(packet.leases.size()));
     }
@@ -743,6 +755,7 @@ struct PrivateOpenXrRuntime::Impl {
             if(!reusable()) {
                 target=std::make_shared<PreparedTarget>();target->chain=chain;target->source=lease.image;
                 target->source_generation=lease.generation;
+                target->external_d12=lease.external_d12;
                 endpoint.latest_target=endpoint.pending_target=target;
                 std::erase_if(endpoint.retained_targets,[](auto& weak){return weak.expired();});
                 endpoint.retained_targets.push_back(target);
@@ -906,18 +919,19 @@ struct PrivateOpenXrRuntime::Impl {
                     if(FAILED(copied))break;
                     auto owner=target->chain.lock();if(!owner){copied=E_INVALIDARG;break;}
                     auto& chain=*owner;auto& endpoint=destination(chain);auto& image=chain.images[target->source];
-                    if(target->index>=endpoint.real12.size()){copied=E_INVALIDARG;break;}
+                    ID3D12Resource* const src_d12=target->external_d12?target->external_d12.Get():image.d12.Get();
+                    if(!src_d12 || target->index>=endpoint.real12.size()){copied=E_INVALIDARG;break;}
                     const auto state=chain.image_state;
                     const auto native_state=native_image_state(endpoint);
                     D3D12_RESOURCE_BARRIER barriers[2]{};
                     for(auto& b:barriers){b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
-                    barriers[0].Transition.pResource=image.d12.Get();barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    barriers[0].Transition.pResource=src_d12;barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
                     barriers[1].Transition.pResource=endpoint.real12[target->index].Get();barriers[1].Transition.StateBefore=native_state;barriers[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
                     commands->ResourceBarrier(2,barriers);
                     const UINT dst_mips=endpoint.real12[target->index]->GetDesc().MipLevels;
-                    const UINT src_mips=image.d12->GetDesc().MipLevels;
+                    const UINT src_mips=src_d12->GetDesc().MipLevels;
                     if(dst_mips==src_mips) {
-                        commands->CopyResource(endpoint.real12[target->index].Get(),image.d12.Get());
+                        commands->CopyResource(endpoint.real12[target->index].Get(),src_d12);
                     } else {
                         const UINT slices=std::max(1U,chain.info.arraySize);
                         for(UINT slice=0;slice<slices;++slice) {
@@ -926,7 +940,7 @@ struct PrivateOpenXrRuntime::Impl {
                             dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                             dst.SubresourceIndex=slice*dst_mips;
                             D3D12_TEXTURE_COPY_LOCATION src{};
-                            src.pResource=image.d12.Get();
+                            src.pResource=src_d12;
                             src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                             src.SubresourceIndex=slice*src_mips;
                             commands->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
@@ -3512,17 +3526,17 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     reservation->accepted();
     s.trace(1,packet->sequence);return XR_SUCCESS;
 }
-XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous,bool native_1x1_sink) {
-    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous,native_1x1_sink);
+XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous,bool native_1x1_sink,bool external_backing) {
+    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous,native_1x1_sink,external_backing);
 }
 XrResult PrivateOpenXrRuntime::create_optional_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output) {
     return create_swapchain_impl(info,output,D3D12_RESOURCE_STATE_RENDER_TARGET,3,XR_NULL_HANDLE,nullptr,0,true);
 }
 XrResult PrivateOpenXrRuntime::create_background_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,
-    D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane) {
-    return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true);
+    D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane,bool external_backing) {
+    return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true,false,false,external_backing);
 }
-XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous,bool native_1x1_sink) {
+XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous,bool native_1x1_sink,bool external_backing) {
     if(!info || !output || info->type!=XR_TYPE_SWAPCHAIN_CREATE_INFO || image_count<1 || image_count>3)return XR_ERROR_VALIDATION_FAILURE;
     const bool pooled=publication_source!=XR_NULL_HANDLE;
     // A packed stereo image or texture array is still one source domain: its
@@ -3630,6 +3644,10 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     const unsigned private_count=(info->createFlags&XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT)?1:image_count;
     chain->images.resize(private_count);HRESULT made=S_OK;
     if(s.d12()) {
+        if(external_backing && pooled) {
+            chain->external_backing=true;
+            chain->image_state=D3D12_RESOURCE_STATE_COMMON;
+        } else {
         auto desc=endpoint.real12.front()->GetDesc();D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
         if(created_1x1_depth) {
             desc.Width=info->width;
@@ -3670,6 +3688,7 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
                 made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
                 image.d12->SetName(L"OFXR private distributor image");
             }
+        }
         }
     } else {
         D3D11_TEXTURE2D_DESC desc{};endpoint.real11.front()->GetDesc(&desc);
@@ -3802,7 +3821,15 @@ XrResult PrivateOpenXrRuntime::acquire_image_impl(XrSwapchain handle,const XrSwa
         return XR_TIMEOUT_EXPIRED;
     s.changed.wait(lock,[&]{return (s.running && s.stopping) || chain->destroying || available().has_value();});
     if(s.running && s.stopping)return XR_FAILED(s.failure)?s.failure:XR_ERROR_SESSION_NOT_RUNNING;if(chain->destroying)return XR_ERROR_HANDLE_INVALID;
-    auto index=*available();chain->images[index].acquired=true;chain->images[index].waited=false;chain->acquired.push_back(index);chain->cursor=(index+1)%chain->images.size();*output=index;return XR_SUCCESS;
+    auto index=*available();chain->images[index].acquired=true;chain->images[index].waited=false;chain->acquired.push_back(index);chain->cursor=(index+1)%chain->images.size();*output=index;
+    std::shared_ptr<void> released_keepalive;
+    if(chain->external_backing) {
+        chain->images[index].d12.Reset();
+        released_keepalive=std::move(chain->images[index].external_keepalive);
+    }
+    lock.unlock();
+    released_keepalive.reset();
+    return XR_SUCCESS;
 }
 XrResult PrivateOpenXrRuntime::wait_image(XrSwapchain handle,const XrSwapchainImageWaitInfo* info) {
     if(!info || info->type!=XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO || info->next)return XR_ERROR_VALIDATION_FAILURE;
@@ -3850,6 +3877,34 @@ XrResult PrivateOpenXrRuntime::release_completed_image12(XrSwapchain handle,
     released.publication_fence.Reset();released.publication_value=0;
     chain.acquired.pop_front();released.acquired=false;released.waited=false;
     ++released.generation;chain.released=index;s.changed.notify_all();return XR_SUCCESS;
+}
+XrResult PrivateOpenXrRuntime::release_external_image12(XrSwapchain handle,
+    const XrSwapchainImageReleaseInfo* info,std::uint32_t index,ID3D12Resource* image,
+    ID3D12Fence* fence,std::uint64_t value,std::shared_ptr<void> keepalive) {
+    if(!valid(info,XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO) || !image || !fence || !value || value==UINT64_MAX)
+        return XR_ERROR_VALIDATION_FAILURE;
+    std::shared_ptr<void> previous_keepalive;
+    {
+        auto& s=*impl_;std::scoped_lock lock(s.mutex);
+        if(!s.options.independent_pacing || !s.d12())return XR_ERROR_FUNCTION_UNSUPPORTED;
+        auto it=s.chains.find(handle);if(it==s.chains.end())return XR_ERROR_HANDLE_INVALID;
+        auto& chain=*it->second;
+        if(!chain.external_backing || chain.acquired.empty() || chain.acquired.front()!=index ||
+            !chain.images[index].waited)return XR_ERROR_CALL_ORDER_INVALID;
+        const auto completed=fence->GetCompletedValue();
+        if(completed==UINT64_MAX)return XR_ERROR_RUNTIME_FAILURE;
+        if(completed<value)return XR_ERROR_CALL_ORDER_INVALID;
+        auto& released=chain.images[index];
+        released.d12=image;
+        previous_keepalive=std::move(released.external_keepalive);
+        released.external_keepalive=std::move(keepalive);
+        released.ready12_value=0;
+        released.publication_fence.Reset();released.publication_value=0;
+        chain.acquired.pop_front();released.acquired=false;released.waited=false;
+        ++released.generation;chain.released=index;s.changed.notify_all();
+    }
+    previous_keepalive.reset();
+    return XR_SUCCESS;
 }
 XrResult PrivateOpenXrRuntime::release_completed_image(XrSwapchain handle,
     const XrSwapchainImageReleaseInfo* info,std::uint32_t index,ID3D11Texture2D* published_image,

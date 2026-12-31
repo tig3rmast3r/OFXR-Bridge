@@ -3203,7 +3203,7 @@ struct D3D12FrameSynthesizer::Impl {
         };
         if (input_device == nullptr || input_queue == nullptr ||
             input_history == nullptr || !input_history->initialized() ||
-            input_current_images.empty() || input_synthetic_images.empty() ||
+            input_synthetic_images.empty() ||
             (input_release_state != D3D12_RESOURCE_STATE_RENDER_TARGET &&
              input_release_state != D3D12_RESOURCE_STATE_COMMON) ||
             input_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -3216,7 +3216,9 @@ struct D3D12FrameSynthesizer::Impl {
             return invalid_argument(1);
         }
 
-        ID3D12Resource* const first = input_current_images.front();
+        ID3D12Resource* const first = input_current_images.empty()
+            ? input_synthetic_images.front()
+            : input_current_images.front();
         if (first == nullptr || !same_adapter(input_device, first)) {
             return invalid_argument(2,0,first);
         }
@@ -4590,7 +4592,7 @@ struct D3D12FrameSynthesizer::Impl {
         }
         if (slice_count == 0) {
             clear_depth_splat_descriptors(slot);
-            return flags;
+            return plan;
         }
         if (!depth_splat || depth_splat_width < width ||
             depth_splat_height < height || depth_splat_slices != slice_count) {
@@ -4608,7 +4610,7 @@ struct D3D12FrameSynthesizer::Impl {
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(splat.GetAddressOf())))) {
                 clear_depth_splat_descriptors(slot);
-                return flags;
+                return plan;
             }
             splat->SetName(L"OFXR Depth Splat");
             retire_splat_resource(depth_splat);
@@ -4634,7 +4636,7 @@ struct D3D12FrameSynthesizer::Impl {
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(mask.GetAddressOf())))) {
                 clear_depth_splat_descriptors(slot);
-                return flags;
+                return plan;
             }
             mask->SetName(L"OFXR Graze Mask");
             retire_splat_resource(graze_mask);
@@ -4804,7 +4806,7 @@ struct D3D12FrameSynthesizer::Impl {
             bridge_flight_logger().event(BridgeFlightOperation::embedded_configuration, 867, a,
                 outputs, depth_splat_slices);
         }
-        return flags;
+        return plan;
     }
 
     // 0.2 V546: the eye-order measurement (frame_synthesis.hlsl, MeasureEyeOrder)
@@ -5977,13 +5979,14 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12Resource* const previous_resource = previous_source.resource.Get();
         ID3D12Resource* const current_resource = current_source.resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         ID3D12Resource* const synthetic_destination =
             synthetic_destinations[synthetic_destination_index].resource.Get();
         for (UINT eye = 0; eye < guides->eye_count; ++eye) {
             ID3D12Resource* const motion_resource = guides->eyes[eye]->motion_vectors.Get();
             if (motion_resource == previous_resource || motion_resource == current_resource ||
-                motion_resource == current_destination ||
+                (current_destination != nullptr && motion_resource == current_destination) ||
                 motion_resource == synthetic_destination) {
                 return E_INVALIDARG;
             }
@@ -6136,9 +6139,12 @@ struct D3D12FrameSynthesizer::Impl {
         after[after_count++] = transition_barrier(previous_resource,
             kShaderReadState, D3D12_RESOURCE_STATE_COMMON);
         after[after_count++] = transition_barrier(current_resource,
-            kShaderReadState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        after[after_count++] = transition_barrier(current_destination,
-            release_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            kShaderReadState,
+            current_destination != nullptr ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON);
+        if (current_destination != nullptr) {
+            after[after_count++] = transition_barrier(current_destination,
+                release_state, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         for (UINT eye = 0; eye < guides->eye_count; ++eye) {
             const auto& guide = guides->eyes[eye];
             if (guide->resource_state != kShaderReadState &&
@@ -6149,14 +6155,16 @@ struct D3D12FrameSynthesizer::Impl {
             }
         }
         slot.command_list->ResourceBarrier(after_count, after.data());
-        dred_marker(slot.command_list.Get(), "OFXR DLSS-vector current copy");
-        slot.command_list->CopyResource(current_destination, current_resource);
-        const std::array<D3D12_RESOURCE_BARRIER, 2> finish{
-            transition_barrier(current_resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(current_destination, D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state)};
-        slot.command_list->ResourceBarrier(static_cast<UINT>(finish.size()), finish.data());
+        if (current_destination != nullptr) {
+            dred_marker(slot.command_list.Get(), "OFXR DLSS-vector current copy");
+            slot.command_list->CopyResource(current_destination, current_resource);
+            const std::array<D3D12_RESOURCE_BARRIER, 2> finish{
+                transition_barrier(current_resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(current_destination, D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state)};
+            slot.command_list->ResourceBarrier(static_cast<UINT>(finish.size()), finish.data());
+        }
         dred_marker(slot.command_list.Get(), "OFXR DLSS-vector complete");
         return S_OK;
     }
@@ -6716,7 +6724,8 @@ struct D3D12FrameSynthesizer::Impl {
 
         ID3D12Resource* const current_resource = current_source.resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         create_source_views(slot, generated, current_resource,
             cinema_projection
                 ? linear_color_view_format(generated->GetDesc().Format, view_format)
@@ -6883,25 +6892,31 @@ struct D3D12FrameSynthesizer::Impl {
                 D3D12_RESOURCE_STATE_COMMON);
             slot.command_list->ResourceBarrier(1, &scene_to_common);
         }
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
-            transition_barrier(current_resource, kShaderReadState,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(current_destination, release_state,
-                               D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(before_copy.size()), before_copy.data());
-        slot.command_list->CopyResource(current_destination, current_resource);
-        const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
-            transition_barrier(current_resource,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE,
-                               D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(current_destination,
-                               D3D12_RESOURCE_STATE_COPY_DEST,
-                               release_state),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(after_copy.size()), after_copy.data());
+        if (current_destination != nullptr) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
+                transition_barrier(current_resource, kShaderReadState,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(current_destination, release_state,
+                                   D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(before_copy.size()), before_copy.data());
+            slot.command_list->CopyResource(current_destination, current_resource);
+            const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
+                transition_barrier(current_resource,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(current_destination,
+                                   D3D12_RESOURCE_STATE_COPY_DEST,
+                                   release_state),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(after_copy.size()), after_copy.data());
+        } else {
+            const auto current_to_common = transition_barrier(
+                current_resource, kShaderReadState, D3D12_RESOURCE_STATE_COMMON);
+            slot.command_list->ResourceBarrier(1, &current_to_common);
+        }
         return S_OK;
     }
 
@@ -6976,11 +6991,48 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12Resource* destination) noexcept {
         if (backend == D3D12OpticalFlowBackend::nvidia ||
             generation_mode != D3D12FrameGenerationMode::ofxr) {
+            if (destination != nullptr) {
+                const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
+                    transition_barrier(
+                        source.resource.Get(),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition_barrier(
+                        destination,
+                        release_state,
+                        D3D12_RESOURCE_STATE_COPY_DEST),
+                };
+                slot.command_list->ResourceBarrier(
+                    static_cast<UINT>(before_copy.size()),
+                    before_copy.data());
+                slot.command_list->CopyResource(destination, source.resource.Get());
+                const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
+                    transition_barrier(
+                        source.resource.Get(),
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COMMON),
+                    transition_barrier(
+                        destination,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        release_state),
+                };
+                slot.command_list->ResourceBarrier(
+                    static_cast<UINT>(after_copy.size()),
+                    after_copy.data());
+            }
+            return slot.synthesis_command_list ? slot.synthesis_command_list->Close() : S_OK;
+        }
+
+        create_source_views(
+            slot,
+            source.resource.Get(),
+            source.resource.Get());
+        if (destination != nullptr) {
             const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
                 transition_barrier(
                     source.resource.Get(),
                     D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    kShaderReadState),
                 transition_barrier(
                     destination,
                     release_state,
@@ -6989,40 +7041,13 @@ struct D3D12FrameSynthesizer::Impl {
             slot.command_list->ResourceBarrier(
                 static_cast<UINT>(before_copy.size()),
                 before_copy.data());
-            slot.command_list->CopyResource(destination, source.resource.Get());
-            const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
-                transition_barrier(
-                    source.resource.Get(),
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON),
-                transition_barrier(
-                    destination,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    release_state),
-            };
-            slot.command_list->ResourceBarrier(
-                static_cast<UINT>(after_copy.size()),
-                after_copy.data());
-            return slot.synthesis_command_list ? slot.synthesis_command_list->Close() : S_OK;
-        }
-
-        create_source_views(
-            slot,
-            source.resource.Get(),
-            source.resource.Get());
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
-            transition_barrier(
+        } else {
+            const auto source_to_read = transition_barrier(
                 source.resource.Get(),
                 D3D12_RESOURCE_STATE_COMMON,
-                kShaderReadState),
-            transition_barrier(
-                destination,
-                release_state,
-                D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(before_copy.size()),
-            before_copy.data());
+                kShaderReadState);
+            slot.command_list->ResourceBarrier(1, &source_to_read);
+        }
 
         if(fidelityfx_packed_readable) {
             const auto to_write=transition_barrier(packed_color.Get(),
@@ -7092,25 +7117,33 @@ struct D3D12FrameSynthesizer::Impl {
                 return seed_result;
             }
         }
-        const D3D12_RESOURCE_BARRIER before_source_copy = transition_barrier(
-            source.resource.Get(),
-            kShaderReadState,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        slot.command_list->ResourceBarrier(1, &before_source_copy);
-        slot.command_list->CopyResource(destination, source.resource.Get());
-        const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
-            transition_barrier(
+        if (destination != nullptr) {
+            const D3D12_RESOURCE_BARRIER before_source_copy = transition_barrier(
                 source.resource.Get(),
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(
-                destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(after_copy.size()),
-            after_copy.data());
+                kShaderReadState,
+                D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot.command_list->ResourceBarrier(1, &before_source_copy);
+            slot.command_list->CopyResource(destination, source.resource.Get());
+            const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
+                transition_barrier(
+                    source.resource.Get(),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(
+                    destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(after_copy.size()),
+                after_copy.data());
+        } else {
+            const auto source_to_common = transition_barrier(
+                source.resource.Get(),
+                kShaderReadState,
+                D3D12_RESOURCE_STATE_COMMON);
+            slot.command_list->ResourceBarrier(1, &source_to_common);
+        }
         return S_OK;
     }
 
@@ -7213,7 +7246,8 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12Resource* const previous_resource = previous_source.resource.Get();
         ID3D12Resource* const current_resource = current_source.resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         create_source_views(slot, previous_resource, current_resource, DXGI_FORMAT_UNKNOWN,
             guides ? guides->eye_count : 0);
         if (guides) {
@@ -7694,82 +7728,88 @@ struct D3D12FrameSynthesizer::Impl {
         } else {
         // The copy's own transitions travel with the copy, so the resources
         // are left in their normal states while it waits to be submitted.
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy_states{
-            transition_barrier(
-                current_resource,
-                kShaderReadState,
-                D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(
+        if (current_destination != nullptr) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy_states{
+                transition_barrier(
+                    current_resource,
+                    kShaderReadState,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(
+                    current_destination,
+                    release_state,
+                    D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            slot.current_copy_command_list->ResourceBarrier(
+                static_cast<UINT>(before_copy_states.size()),
+                before_copy_states.data());
+            // Recorded here but submitted only after the synthetic frame has gone
+            // to the runtime; see flush_current_copy.
+            dred_marker(slot.current_copy_command_list.Get(), "OFXR NVIDIA current copy");
+            if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
                 current_destination,
-                release_state,
-                D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.current_copy_command_list->ResourceBarrier(
-            static_cast<UINT>(before_copy_states.size()),
-            before_copy_states.data());
-        // Recorded here but submitted only after the synthetic frame has gone
-        // to the runtime; see flush_current_copy.
-        dred_marker(slot.current_copy_command_list.Get(), "OFXR NVIDIA current copy");
-        if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
-            current_destination,
-            current_resource);
+                current_resource);
 
-        // DIAGNOSTIC. The real frame is otherwise indistinguishable from one
-        // that never arrived: the purple marker rides only on the synthetic,
-        // so a steady purple square means either "only synthetics are shown"
-        // or "both are shown and 45 Hz reads as steady". Green, offset to the
-        // right of the purple one, separates those two readings in one look.
-        if (debug_marker) {
-            constexpr float green[4]{0.0F, 0.9F, 0.2F, 1.0F};
-            const auto marker_to_rt = transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_RENDER_TARGET);
-            slot.current_copy_command_list->ResourceBarrier(1, &marker_to_rt);
-            const D3D12_CPU_DESCRIPTOR_HANDLE marker_rtv_start =
-                rtv_heap->GetCPUDescriptorHandleForHeapStart();
-            const UINT marker_first_rtv = current_rtv_base +
-                current_destination_index * image_description.DepthOrArraySize;
-            for (UINT marker_view = 0;
-                 marker_view < static_cast<UINT>(target_views.size());
-                 ++marker_view) {
-                const UINT marker_slice = resolved_array_slice(
-                    target_views[marker_view],
-                    marker_view,
-                    target_views.size(),
-                    image_description.DepthOrArraySize);
-                clear_synthetic_marker(
-                    slot.current_copy_command_list.Get(),
-                    offset_cpu_handle(
-                        marker_rtv_start,
-                        marker_first_rtv + marker_slice,
-                        rtv_increment),
-                    target_views[marker_view],
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height,
-                    debug_marker,
-                    green,
-                    1.6F);
+            // DIAGNOSTIC. The real frame is otherwise indistinguishable from one
+            // that never arrived: the purple marker rides only on the synthetic,
+            // so a steady purple square means either "only synthetics are shown"
+            // or "both are shown and 45 Hz reads as steady". Green, offset to the
+            // right of the purple one, separates those two readings in one look.
+            if (debug_marker) {
+                constexpr float green[4]{0.0F, 0.9F, 0.2F, 1.0F};
+                const auto marker_to_rt = transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+                slot.current_copy_command_list->ResourceBarrier(1, &marker_to_rt);
+                const D3D12_CPU_DESCRIPTOR_HANDLE marker_rtv_start =
+                    rtv_heap->GetCPUDescriptorHandleForHeapStart();
+                const UINT marker_first_rtv = current_rtv_base +
+                    current_destination_index * image_description.DepthOrArraySize;
+                for (UINT marker_view = 0;
+                     marker_view < static_cast<UINT>(target_views.size());
+                     ++marker_view) {
+                    const UINT marker_slice = resolved_array_slice(
+                        target_views[marker_view],
+                        marker_view,
+                        target_views.size(),
+                        image_description.DepthOrArraySize);
+                    clear_synthetic_marker(
+                        slot.current_copy_command_list.Get(),
+                        offset_cpu_handle(
+                            marker_rtv_start,
+                            marker_first_rtv + marker_slice,
+                            rtv_increment),
+                        target_views[marker_view],
+                        static_cast<UINT>(image_description.Width),
+                        image_description.Height,
+                        debug_marker,
+                        green,
+                        1.6F);
+                }
+                const auto marker_from_rt = transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST);
+                slot.current_copy_command_list->ResourceBarrier(1, &marker_from_rt);
             }
-            const auto marker_from_rt = transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_DEST);
-            slot.current_copy_command_list->ResourceBarrier(1, &marker_from_rt);
+            const std::array<D3D12_RESOURCE_BARRIER, 2> after_current_copy{
+                transition_barrier(
+                    current_resource,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state),
+            };
+            slot.current_copy_command_list->ResourceBarrier(
+                static_cast<UINT>(after_current_copy.size()),
+                after_current_copy.data());
+        } else {
+            const auto to_common = transition_barrier(
+                current_resource, kShaderReadState, D3D12_RESOURCE_STATE_COMMON);
+            slot.current_copy_command_list->ResourceBarrier(1, &to_common);
         }
-        const std::array<D3D12_RESOURCE_BARRIER, 2> after_current_copy{
-            transition_barrier(
-                current_resource,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state),
-        };
-        slot.current_copy_command_list->ResourceBarrier(
-            static_cast<UINT>(after_current_copy.size()),
-            after_current_copy.data());
         }
         if (nvidia_gpu_timing_enabled) {
             synthesis->EndQuery(
@@ -7824,12 +7864,15 @@ struct D3D12FrameSynthesizer::Impl {
                     rife_pair.br[output][eye]=target_to_current_rotation(current_source.views[eye],view);
                 }
             }
-            auto* source=current_source.resource.Get();auto* destination=current_destinations[current_destination_index].resource.Get();
-            const std::array before{transition_barrier(source,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE),transition_barrier(destination,release_state,D3D12_RESOURCE_STATE_COPY_DEST)};
-            slot.current_copy_command_list->ResourceBarrier(2,before.data());
-            if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(destination,source);
-            const std::array after{transition_barrier(source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),transition_barrier(destination,D3D12_RESOURCE_STATE_COPY_DEST,release_state)};
-            slot.current_copy_command_list->ResourceBarrier(2,after.data());
+            auto* source=current_source.resource.Get();
+            auto* destination=current_destinations.empty()?nullptr:current_destinations[current_destination_index].resource.Get();
+            if(destination!=nullptr){
+                const std::array before{transition_barrier(source,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE),transition_barrier(destination,release_state,D3D12_RESOURCE_STATE_COPY_DEST)};
+                slot.current_copy_command_list->ResourceBarrier(2,before.data());
+                if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(destination,source);
+                const std::array after{transition_barrier(source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),transition_barrier(destination,D3D12_RESOURCE_STATE_COPY_DEST,release_state)};
+                slot.current_copy_command_list->ResourceBarrier(2,after.data());
+            }
             if(slot.rife_fallback_list){
                 auto status=slot.rife_fallback_list->Reset(slot.rife_fallback_allocator.Get(),nullptr);
                 if(FAILED(status))return status;
@@ -7925,7 +7968,9 @@ struct D3D12FrameSynthesizer::Impl {
             // This list is submitted after the synthetic when requested by the
             // presenter. Keeping the real copy out of the synthesis span also
             // makes its timing and completion fence reflect the actual order.
-            copy(slot.current_copy_command_list.Get(), current_destinations[current_destination_index].resource.Get());
+            if (!current_destinations.empty()) {
+                copy(slot.current_copy_command_list.Get(), current_destinations[current_destination_index].resource.Get());
+            }
             if (slot.synthesis_command_list) {
                 const HRESULT closed=slot.synthesis_command_list->Close();
                 if (FAILED(closed)) return closed;
@@ -8013,7 +8058,8 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12Resource* const previous_resource = previous_source.resource.Get();
         ID3D12Resource* const current_resource = current_source.resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         const DlssMotionVectorSet* const guides = hybrid ? current_source.motion_vectors.get() : nullptr;
         create_source_views(slot, previous_resource, current_resource, DXGI_FORMAT_UNKNOWN, guides ? guides->eye_count : 0);
         if (guides) {
@@ -8357,82 +8403,88 @@ struct D3D12FrameSynthesizer::Impl {
         }
         // The copy's own transitions travel with the copy, so the resources
         // are left in their normal states while it waits to be submitted.
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy_states{
-            transition_barrier(
-                current_resource,
-                kShaderReadState,
-                D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(
+        if (current_destination != nullptr) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy_states{
+                transition_barrier(
+                    current_resource,
+                    kShaderReadState,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(
+                    current_destination,
+                    release_state,
+                    D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            slot.current_copy_command_list->ResourceBarrier(
+                static_cast<UINT>(before_copy_states.size()),
+                before_copy_states.data());
+            // Recorded here but submitted only after the synthetic frame has gone
+            // to the runtime; see flush_current_copy.
+            dred_marker(slot.current_copy_command_list.Get(), "OFXR FidelityFX current copy");
+            if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
                 current_destination,
-                release_state,
-                D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.current_copy_command_list->ResourceBarrier(
-            static_cast<UINT>(before_copy_states.size()),
-            before_copy_states.data());
-        // Recorded here but submitted only after the synthetic frame has gone
-        // to the runtime; see flush_current_copy.
-        dred_marker(slot.current_copy_command_list.Get(), "OFXR FidelityFX current copy");
-        if(!slot.omit_current_write)slot.current_copy_command_list->CopyResource(
-            current_destination,
-            current_resource);
+                current_resource);
 
-        // DIAGNOSTIC. The real frame is otherwise indistinguishable from one
-        // that never arrived: the purple marker rides only on the synthetic,
-        // so a steady purple square means either "only synthetics are shown"
-        // or "both are shown and 45 Hz reads as steady". Green, offset to the
-        // right of the purple one, separates those two readings in one look.
-        if (debug_marker) {
-            constexpr float green[4]{0.0F, 0.9F, 0.2F, 1.0F};
-            const auto marker_to_rt = transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_RENDER_TARGET);
-            slot.current_copy_command_list->ResourceBarrier(1, &marker_to_rt);
-            const D3D12_CPU_DESCRIPTOR_HANDLE marker_rtv_start =
-                rtv_heap->GetCPUDescriptorHandleForHeapStart();
-            const UINT marker_first_rtv = current_rtv_base +
-                current_destination_index * image_description.DepthOrArraySize;
-            for (UINT marker_view = 0;
-                 marker_view < static_cast<UINT>(target_views.size());
-                 ++marker_view) {
-                const UINT marker_slice = resolved_array_slice(
-                    target_views[marker_view],
-                    marker_view,
-                    target_views.size(),
-                    image_description.DepthOrArraySize);
-                clear_synthetic_marker(
-                    slot.current_copy_command_list.Get(),
-                    offset_cpu_handle(
-                        marker_rtv_start,
-                        marker_first_rtv + marker_slice,
-                        rtv_increment),
-                    target_views[marker_view],
-                    static_cast<UINT>(image_description.Width),
-                    image_description.Height,
-                    debug_marker,
-                    green,
-                    1.6F);
+            // DIAGNOSTIC. The real frame is otherwise indistinguishable from one
+            // that never arrived: the purple marker rides only on the synthetic,
+            // so a steady purple square means either "only synthetics are shown"
+            // or "both are shown and 45 Hz reads as steady". Green, offset to the
+            // right of the purple one, separates those two readings in one look.
+            if (debug_marker) {
+                constexpr float green[4]{0.0F, 0.9F, 0.2F, 1.0F};
+                const auto marker_to_rt = transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET);
+                slot.current_copy_command_list->ResourceBarrier(1, &marker_to_rt);
+                const D3D12_CPU_DESCRIPTOR_HANDLE marker_rtv_start =
+                    rtv_heap->GetCPUDescriptorHandleForHeapStart();
+                const UINT marker_first_rtv = current_rtv_base +
+                    current_destination_index * image_description.DepthOrArraySize;
+                for (UINT marker_view = 0;
+                     marker_view < static_cast<UINT>(target_views.size());
+                     ++marker_view) {
+                    const UINT marker_slice = resolved_array_slice(
+                        target_views[marker_view],
+                        marker_view,
+                        target_views.size(),
+                        image_description.DepthOrArraySize);
+                    clear_synthetic_marker(
+                        slot.current_copy_command_list.Get(),
+                        offset_cpu_handle(
+                            marker_rtv_start,
+                            marker_first_rtv + marker_slice,
+                            rtv_increment),
+                        target_views[marker_view],
+                        static_cast<UINT>(image_description.Width),
+                        image_description.Height,
+                        debug_marker,
+                        green,
+                        1.6F);
+                }
+                const auto marker_from_rt = transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST);
+                slot.current_copy_command_list->ResourceBarrier(1, &marker_from_rt);
             }
-            const auto marker_from_rt = transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_DEST);
-            slot.current_copy_command_list->ResourceBarrier(1, &marker_from_rt);
+            const std::array<D3D12_RESOURCE_BARRIER, 2> after_current_copy{
+                transition_barrier(
+                    current_resource,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state),
+            };
+            slot.current_copy_command_list->ResourceBarrier(
+                static_cast<UINT>(after_current_copy.size()),
+                after_current_copy.data());
+        } else {
+            const auto to_common = transition_barrier(
+                current_resource, kShaderReadState, D3D12_RESOURCE_STATE_COMMON);
+            slot.current_copy_command_list->ResourceBarrier(1, &to_common);
         }
-        const std::array<D3D12_RESOURCE_BARRIER, 2> after_current_copy{
-            transition_barrier(
-                current_resource,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state),
-        };
-        slot.current_copy_command_list->ResourceBarrier(
-            static_cast<UINT>(after_current_copy.size()),
-            after_current_copy.data());
         return S_OK;
     }
 
@@ -8447,36 +8499,43 @@ struct D3D12FrameSynthesizer::Impl {
         const std::optional<OverlayPlacement>& debug_marker) noexcept {
         ID3D12Resource* const source = retained_source.resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         create_source_views(slot, source, source);
 
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_current_copy{
-            transition_barrier(
-                source,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(
-                current_destination,
-                release_state,
-                D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(before_current_copy.size()),
-            before_current_copy.data());
-        if(!slot.omit_current_write)slot.command_list->CopyResource(current_destination, source);
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_synthesis{
-            transition_barrier(
-                source,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                kShaderReadState),
-            transition_barrier(
-                current_destination,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(before_synthesis.size()),
-            before_synthesis.data());
+        if (current_destination != nullptr) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_current_copy{
+                transition_barrier(
+                    source,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(
+                    current_destination,
+                    release_state,
+                    D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(before_current_copy.size()),
+                before_current_copy.data());
+            if(!slot.omit_current_write)slot.command_list->CopyResource(current_destination, source);
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_synthesis{
+                transition_barrier(
+                    source,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    kShaderReadState),
+                transition_barrier(
+                    current_destination,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(before_synthesis.size()),
+                before_synthesis.data());
+        } else {
+            const auto source_to_read = transition_barrier(
+                source, D3D12_RESOURCE_STATE_COMMON, kShaderReadState);
+            slot.command_list->ResourceBarrier(1, &source_to_read);
+        }
 
         ID3D12DescriptorHeap* heaps[] = {slot.descriptor_heap.Get()};
         slot.command_list->SetDescriptorHeaps(1, heaps);
@@ -9175,7 +9234,8 @@ struct D3D12FrameSynthesizer::Impl {
                 static_cast<UINT>(image_description.Width),
                 image_description.Height,
                 image_description.DepthOrArraySize) ||
-            current_destination_index >= current_destinations.size()) {
+            (!current_destinations.empty() &&
+             current_destination_index >= current_destinations.size())) {
             return E_INVALIDARG;
         }
         const bool independent_rife_copy = rife && nvidia_options.rife_async;
@@ -9190,9 +9250,11 @@ struct D3D12FrameSynthesizer::Impl {
                 return result;
             }
         }
-        result = destination_available(current_destinations[current_destination_index]);
-        if (FAILED(result)) {
-            return result;
+        if (!current_destinations.empty()) {
+            result = destination_available(current_destinations[current_destination_index]);
+            if (FAILED(result)) {
+                return result;
+            }
         }
         std::uint32_t work_slot_index = 0;
         result = acquire_work_slot(&work_slot_index);
@@ -9210,8 +9272,9 @@ struct D3D12FrameSynthesizer::Impl {
             next.clear();
         };
         ID3D12Resource* const destination =
-            current_destinations[current_destination_index].resource.Get();
-        if (next.resource.Get() == destination) {
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
+        if (destination != nullptr && next.resource.Get() == destination) {
             cancel_next();
             return E_INVALIDARG;
         }
@@ -9233,23 +9296,25 @@ struct D3D12FrameSynthesizer::Impl {
             cancel_next();
             return result;
         }
-        const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
-            transition_barrier(next.resource.Get(),
-                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition_barrier(destination, release_state,
-                D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(before_copy.size()), before_copy.data());
-        slot.command_list->CopyResource(destination, next.resource.Get());
-        const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
-            transition_barrier(next.resource.Get(),
-                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-            transition_barrier(destination, D3D12_RESOURCE_STATE_COPY_DEST,
-                release_state),
-        };
-        slot.command_list->ResourceBarrier(
-            static_cast<UINT>(after_copy.size()), after_copy.data());
+        if (destination != nullptr) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> before_copy{
+                transition_barrier(next.resource.Get(),
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition_barrier(destination, release_state,
+                    D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(before_copy.size()), before_copy.data());
+            slot.command_list->CopyResource(destination, next.resource.Get());
+            const std::array<D3D12_RESOURCE_BARRIER, 2> after_copy{
+                transition_barrier(next.resource.Get(),
+                    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                transition_barrier(destination, D3D12_RESOURCE_STATE_COPY_DEST,
+                    release_state),
+            };
+            slot.command_list->ResourceBarrier(
+                static_cast<UINT>(after_copy.size()), after_copy.data());
+        }
         result = slot.command_list->Close();
         if (FAILED(result)) {
             synthesis_enabled = false;
@@ -9292,7 +9357,9 @@ struct D3D12FrameSynthesizer::Impl {
         last_submitted_fence_value = fence_value;
         last_synthetic_fence_value = fence_value;
         }
-        current_destinations[current_destination_index].fence_value = fence_value;
+        if (!current_destinations.empty()) {
+            current_destinations[current_destination_index].fence_value = fence_value;
+        }
         next_work_slot = (work_slot_index + 1U) %
             static_cast<std::uint32_t>(work_slots.size());
         result = history->retire_consumer(next.lease, fence.Get(), fence_value);
@@ -9336,7 +9403,8 @@ struct D3D12FrameSynthesizer::Impl {
                 static_cast<UINT>(image_description.Width),
                 image_description.Height,
                 image_description.DepthOrArraySize) ||
-            current_destination_index >= current_destinations.size()) {
+            (!current_destinations.empty() &&
+             current_destination_index >= current_destinations.size())) {
             return E_INVALIDARG;
         }
         // Before anything is asked about outstanding work. A copy still
@@ -9357,10 +9425,12 @@ struct D3D12FrameSynthesizer::Impl {
                 return result;
             }
         }
-        result =
-            destination_available(current_destinations[current_destination_index]);
-        if (FAILED(result)) {
-            return result;
+        if (!current_destinations.empty()) {
+            result =
+                destination_available(current_destinations[current_destination_index]);
+            if (FAILED(result)) {
+                return result;
+            }
         }
         std::uint32_t work_slot_index = 0;
         result = acquire_work_slot(&work_slot_index);
@@ -9400,8 +9470,10 @@ struct D3D12FrameSynthesizer::Impl {
             cancel_next();
             return DXGI_ERROR_WAS_STILL_DRAWING;
         }
-        if (next.resource.Get() ==
-            current_destinations[current_destination_index].resource.Get()) {
+        ID3D12Resource* const prime_destination =
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
+        if (prime_destination != nullptr && next.resource.Get() == prime_destination) {
             cancel_next();
             return E_INVALIDARG;
         }
@@ -9415,7 +9487,7 @@ struct D3D12FrameSynthesizer::Impl {
         result = record_prime(
             slot,
             next,
-            current_destinations[current_destination_index].resource.Get());
+            prime_destination);
         if (FAILED(result)) {
             synthesis_enabled = false;
             cancel_next();
@@ -9443,7 +9515,9 @@ struct D3D12FrameSynthesizer::Impl {
         output_ticket->inputs=submission_inputs(next);
         previous = std::move(next);
         fsr_stale_guide_gap = false;
-        current_destinations[current_destination_index].fence_value = fence_value;
+        if (!current_destinations.empty()) {
+            current_destinations[current_destination_index].fence_value = fence_value;
+        }
         next_work_slot = (work_slot_index + 1U) %
             static_cast<std::uint32_t>(work_slots.size());
 
@@ -9595,7 +9669,8 @@ struct D3D12FrameSynthesizer::Impl {
                 image_description.Height,
                 image_description.DepthOrArraySize) ||
             synthetic_destination_index >= synthetic_destinations.size() ||
-            current_destination_index >= current_destinations.size()) {
+            (!current_destinations.empty() &&
+             current_destination_index >= current_destinations.size())) {
             return E_INVALIDARG;
         }
         const std::span<const D3D12ReprojectionView> previous_views(
@@ -9707,10 +9782,12 @@ struct D3D12FrameSynthesizer::Impl {
                 return previous_result;
             }
         }
-        HRESULT result =
-            destination_available(current_destinations[current_destination_index]);
-        if (FAILED(result)) {
-            return result;
+        HRESULT result = S_OK;
+        if (!current_destinations.empty()) {
+            result = destination_available(current_destinations[current_destination_index]);
+            if (FAILED(result)) {
+                return result;
+            }
         }
         result = destination_available(
             synthetic_destinations[synthetic_destination_index]);
@@ -9739,9 +9816,10 @@ struct D3D12FrameSynthesizer::Impl {
             ID3D12Resource* const synthetic_destination =
                 synthetic_destinations[synthetic_destination_index].resource.Get();
             ID3D12Resource* const current_destination =
-                current_destinations[current_destination_index].resource.Get();
+                current_destinations.empty() ? nullptr
+                    : current_destinations[current_destination_index].resource.Get();
             if (repeated_resource == synthetic_destination ||
-                repeated_resource == current_destination) {
+                (current_destination != nullptr && repeated_resource == current_destination)) {
                 return E_INVALIDARG;
             }
             for (UINT out = 1U; out < synthetic_output_count(); ++out) {
@@ -9791,7 +9869,9 @@ struct D3D12FrameSynthesizer::Impl {
                 current_source_views.end(),
                 previous.views.begin());
             previous.last_use_fence_value = fence_value;
-            current_destinations[current_destination_index].fence_value = fence_value;
+            if (!current_destinations.empty()) {
+                current_destinations[current_destination_index].fence_value = fence_value;
+            }
             synthetic_destinations[synthetic_destination_index].fence_value = fence_value;
             for(UINT out=1;out<synthetic_output_count();++out)synthetic_destinations[synthetic_output_destination(out,synthetic_destination_index)].fence_value=fence_value;
             next_work_slot = (work_slot_index + 1U) %
@@ -9834,7 +9914,8 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12Resource* const synthetic_destination =
             synthetic_destinations[synthetic_destination_index].resource.Get();
         ID3D12Resource* const current_destination =
-            current_destinations[current_destination_index].resource.Get();
+            current_destinations.empty() ? nullptr
+                : current_destinations[current_destination_index].resource.Get();
         bool extra_aliases_source = false;
         for (UINT out = 1U; out < synthetic_output_count(); ++out) {
             ID3D12Resource* const out_res =
@@ -9846,9 +9927,9 @@ struct D3D12FrameSynthesizer::Impl {
         }
         if (previous.resource.Get() == next.resource.Get() ||
             previous.resource.Get() == synthetic_destination ||
-            previous.resource.Get() == current_destination ||
+            (current_destination != nullptr && previous.resource.Get() == current_destination) ||
             next.resource.Get() == synthetic_destination ||
-            next.resource.Get() == current_destination ||
+            (current_destination != nullptr && next.resource.Get() == current_destination) ||
             extra_aliases_source) {
             cancel_next();
             return E_INVALIDARG;
@@ -10120,7 +10201,9 @@ struct D3D12FrameSynthesizer::Impl {
         const std::uint64_t previous_serial = previous.ticket.serial;
         previous = std::move(next);
         fsr_stale_guide_gap = false;
-        current_destinations[current_destination_index].fence_value = fence_value;
+        if (!current_destinations.empty()) {
+            current_destinations[current_destination_index].fence_value = fence_value;
+        }
         synthetic_destinations[synthetic_destination_index].fence_value =
             per_output_reuse?last_synthetic_fence_value:fence_value;
             for(UINT out=1;out<synthetic_output_count();++out)synthetic_destinations[synthetic_output_destination(out,synthetic_destination_index)].fence_value=fence_value;

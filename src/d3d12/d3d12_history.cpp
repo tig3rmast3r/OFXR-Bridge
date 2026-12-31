@@ -277,10 +277,18 @@ struct D3D12SwapchainHistory::Impl {
         }
         // History slots are copy destinations and SRV shader inputs only; strip
         // RT/UAV/DENY_SRV flags to avoid unneeded metadata/compression tables.
+        // Allow simultaneous read access on single-sample non-depth textures so
+        // PrivateOpenXrRuntime's copy queue can publish real frames directly
+        // from history while synthesis reads the same slot as Frame A.
         history_description.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             history_description.Flags & ~(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE |
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        const bool is_depth_desc =
+            (history_description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        if (history_description.SampleDesc.Count == 1 && !is_depth_desc) {
+            history_description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        }
         // Enumeration validates the source contract; it is not permission to
         // reserve three full-resolution generation snapshots while FG is off.
         // Each slot gets backing and commands only on its first real capture.
@@ -319,6 +327,13 @@ struct D3D12SwapchainHistory::Impl {
         auto result = device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,
             &history_description,D3D12_RESOURCE_STATE_COMMON,nullptr,
             IID_PPV_ARGS(created.resource.GetAddressOf()));
+        if (FAILED(result) &&
+            (history_description.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0) {
+            history_description.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+            result = device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,
+                &history_description,D3D12_RESOURCE_STATE_COMMON,nullptr,
+                IID_PPV_ARGS(created.resource.GetAddressOf()));
+        }
         if (SUCCEEDED(result)) result = create_closed_command_list(node_mask,created,nullptr);
         if (FAILED(result)) return result;
         slot = std::move(created);
@@ -868,6 +883,29 @@ void D3D12SwapchainHistory::unpin_capture(const D3D12HistoryCaptureTicket& ticke
     if(!impl_ || ticket.slot>=impl_->slots.size())return;
     auto& slot=impl_->slots[ticket.slot];
     if(slot.source_pins && impl_->matching_ticket(slot.ticket,ticket))--slot.source_pins;
+}
+
+HRESULT D3D12SwapchainHistory::resolve_pinned_resource(
+    const D3D12HistoryCaptureTicket& ticket,
+    ID3D12Resource** resource,
+    ID3D12Fence** producer_fence) noexcept {
+    if (resource == nullptr) return E_INVALIDARG;
+    *resource = nullptr;
+    if (producer_fence != nullptr) *producer_fence = nullptr;
+    std::scoped_lock lock(mutex_);
+    if (!impl_ || ticket.slot >= impl_->slots.size()) return E_INVALIDARG;
+    auto& slot = impl_->slots[ticket.slot];
+    if (!slot.valid || !slot.resource || slot.source_pins == 0 ||
+        !impl_->matching_ticket(slot.ticket, ticket)) {
+        return HRESULT_FROM_WIN32(ERROR_BUSY);
+    }
+    *resource = slot.resource.Get();
+    (*resource)->AddRef();
+    if (producer_fence != nullptr && impl_->producer_fence) {
+        *producer_fence = impl_->producer_fence.Get();
+        (*producer_fence)->AddRef();
+    }
+    return S_OK;
 }
 
 HRESULT D3D12SwapchainHistory::initialize(

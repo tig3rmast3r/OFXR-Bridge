@@ -3611,8 +3611,11 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                     check(found!=mapping->end() && (!sink || sink==found->native),"one source must use one native output sink");sink=found->native;
                     XrSwapchainImageD3D12KHR image{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};unsigned count{};
                     xr_ok(f.transport->enumerate_images(handle,1,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(&image)),"independent panel work image");
-                    check(count==1,"panel work-image count changed");const auto desc=image.texture->GetDesc();
-                    work_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                    check(count==1,"panel work-image count changed");
+                    if (image.texture) {
+                        const auto desc=image.texture->GetDesc();
+                        work_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                    }
                 }
                 const auto& native=f.chains.at(sink);check(native.d12.size()==3,"measured panel runtime has three native images");
                 UINT64 native_bytes{};for(const auto& image:native.d12){const auto desc=image->GetDesc();native_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;}

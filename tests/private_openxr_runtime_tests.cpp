@@ -4415,7 +4415,7 @@ void vram_opt_runtime_tests() {
         XrSwapchain depth_handle = XR_NULL_HANDLE;
         xr_ok(f.transport->create_swapchain(
             &depth_ci, &depth_handle, D3D12_RESOURCE_STATE_DEPTH_WRITE, 3,
-            XR_NULL_HANDLE, nullptr, 0, false, true),
+            XR_NULL_HANDLE, nullptr, 0, false, true, false),
             "create native_1x1_sink depth swapchain");
         // Verify app-visible private depth images have full 64x64 size.
         std::array<XrSwapchainImageD3D12KHR, 3> app_depth{};
@@ -4467,7 +4467,84 @@ void vram_opt_runtime_tests() {
         independent_fixture_mode = false;
     }
 
-    std::puts("VRAM opt runtime tests (native_1x1_sink depth) PASS");
+    // 2) Item #3: external_backing pooled D3D12 virtual swapchain allocates 0
+    // private textures, copies directly from an external ALLOW_SIMULTANEOUS_ACCESS
+    // texture via release_external_image12, and drops keepalive after copy completion.
+    {
+        independent_fixture_mode = true;
+        Fixture f(true, true, {}, true, true, false, 8, false);
+        f.unblock();
+        auto source = f.make_chain();
+        XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        ci.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ci.sampleCount = 1; ci.width = 1; ci.height = 1;
+        ci.faceCount = 1; ci.arraySize = 1; ci.mipCount = 1;
+        XrSwapchain ext_chain = XR_NULL_HANDLE;
+        xr_ok(f.transport->create_swapchain(
+            &ci, &ext_chain, D3D12_RESOURCE_STATE_COMMON, 1,
+            source, nullptr, 0, false, false, true),
+            "create external_backing virtual chain");
+        XrSwapchainImageD3D12KHR img{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+        unsigned count = 0;
+        xr_ok(f.transport->enumerate_images(ext_chain, 1, &count,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(&img)), "enumerate external_backing");
+        check(count == 1 && img.texture == nullptr, "external_backing must allocate 0 private textures");
+
+        // Create external COMMON-state ALLOW_SIMULTANEOUS_ACCESS texture painted to 0x5A (90).
+        D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = 1; desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        ComPtr<ID3D12Resource> external_tex;
+        ok(f.device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&external_tex)), "create external tex");
+        ComPtr<ID3D12DescriptorHeap> rtv_heap;
+        D3D12_DESCRIPTOR_HEAP_DESC rhd{}; rhd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rhd.NumDescriptors = 1;
+        ok(f.device12->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtv_heap)), "external rtv heap");
+        f.device12->CreateRenderTargetView(external_tex.Get(), nullptr, rtv_heap->GetCPUDescriptorHandleForHeapStart());
+        f.commands([&](ID3D12GraphicsCommandList* list) {
+            const float color[] = {90.0f / 255.0f, 0.0f, 0.0f, 1.0f};
+            list->ClearRenderTargetView(rtv_heap->GetCPUDescriptorHandleForHeapStart(), color, 0, nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {external_tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON};
+            list->ResourceBarrier(1, &b);
+        });
+        f.gpu_wait();
+        ComPtr<ID3D12Fence> ready_fence;
+        ok(f.device12->CreateFence(1, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_fence)), "external ready fence");
+
+        auto alive = std::make_shared<std::atomic_bool>(true);
+        std::shared_ptr<void> keepalive(alive.get(), [alive](void*) { alive->store(false); });
+        unsigned idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xr_ok(f.transport->acquire_image(ext_chain, &ai, &idx), "acquire external");
+        xr_ok(f.transport->wait_image(ext_chain, &wi), "wait external");
+        xr_ok(f.transport->release_external_image12(ext_chain, &ri, idx, external_tex.Get(),
+            ready_fence.Get(), 1, std::move(keepalive)), "release_external_image12");
+        check(alive->load(), "keepalive must remain alive while external image is published");
+        f.begin_virtual();
+        xr_ok(f.submit(ext_chain, 7.0f), "submit external_backing frame");
+        xr_ok(f.transport->drain(), "drain external_backing frame");
+        check(f.pixels == std::vector<unsigned>{90} && f.positions == std::vector<float>{7.0f},
+            "external_backing must copy exact pixels from pinned external texture");
+        // Re-acquiring drops the previous published keepalive immediately.
+        xr_ok(f.transport->acquire_image(ext_chain, &ai, &idx), "re-acquire external");
+        check(!alive->load(), "re-acquire after completed copy must drop previous external keepalive");
+        xr_ok(f.transport->wait_image(ext_chain, &wi), "re-wait external");
+        xr_ok(f.transport->release_image(ext_chain, &ri), "re-release external");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(ext_chain), "destroy external");
+        xr_ok(f.transport->destroy_swapchain(source), "destroy source");
+        independent_fixture_mode = false;
+    }
+    std::puts("VRAM opt runtime tests (native_1x1_sink depth + external_backing 0-alloc direct history) PASS");
 }
 
 int main(int argc,char** argv){
