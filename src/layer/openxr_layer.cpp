@@ -1083,6 +1083,8 @@ struct SessionState {
     Microsoft::WRL::ComPtr<IDXGIAdapter3> video_memory_adapter;
     bool video_memory_unavailable{};
     std::atomic<std::uint64_t> dedicated_vram_bytes{};
+    std::atomic<std::uint64_t> vram_budget_bytes{};
+    std::atomic<std::uint64_t> vram_usage_bytes{};
     xrfg::GpuUsageSampler gpu_usage;
     std::chrono::steady_clock::time_point video_memory_poll_at{};
     std::chrono::steady_clock::time_point video_memory_first_poll{};
@@ -2296,20 +2298,39 @@ unsigned rife_frames(const SessionState& state) noexcept {
         return 4;
     }
 }
+[[nodiscard]] unsigned independent_optical_rolling_rings(const SessionState& state) noexcept {
+    const auto frames = rife_frames(state);
+    if (frames <= 2U) return native_synthetic_rings(state);
+    const auto batch = frames - 1U;
+    // Rolling ring protects up to 2 trailing synthetic frames from Batch N
+    // while Batch N+1 writes its full batch with zero wait:
+    //   3X: 4 rings (2+2), 4X: 5 rings (3+2), 5X: 6 rings (4+2), 6X: 7 rings (5+2).
+    return std::min(2U * batch, batch + 2U);
+}
 [[nodiscard]] bool independent_optical_second_bank_fits(
     const SessionState& state,const XrSwapchainCreateInfo* info) noexcept {
     const auto vram=state.dedicated_vram_bytes.load(std::memory_order_acquire);
-    if(vram==0 || info==nullptr || info->width==0 || info->height==0)return true;
-    const auto extra_rings=rife_frames(state)>2 ? static_cast<std::uint64_t>(rife_frames(state)-1) : 0ULL;
+    const auto budget=state.vram_budget_bytes.load(std::memory_order_acquire);
+    const auto usage=state.vram_usage_bytes.load(std::memory_order_acquire);
+    if((vram==0 && budget==0) || info==nullptr || info->width==0 || info->height==0)return true;
+    const auto frames=rife_frames(state);
+    const auto batch=frames>2U ? static_cast<std::uint64_t>(frames-1U) : 0ULL;
+    const auto rolling=frames>2U ? static_cast<std::uint64_t>(independent_optical_rolling_rings(state)) : 0ULL;
+    const auto extra_rings=rolling>batch ? rolling-batch : 0ULL;
     if(extra_rings==0)return true;
     const auto slices=std::max<std::uint64_t>(1,info->arraySize);
     const std::uint64_t eyes=(slices==1 && static_cast<std::uint64_t>(info->width)*2 < static_cast<std::uint64_t>(info->height)*3) ? 2ULL : 1ULL;
-    const std::uint64_t bank2_bytes=extra_rings*info->width*info->height*slices*
+    const std::uint64_t extra_bytes=extra_rings*info->width*info->height*slices*
         swapchain_bytes_per_pixel(info->format)*eyes;
-    // Keep the second synthetic bank within 6.25% (1/16) of static hardware VRAM
-    // so normal VR resolutions double-bank everywhere while oversized 3X/4X
-    // allocations stay on a single bank on smaller-VRAM GPUs without runtime churn.
-    return bank2_bytes<=vram/16;
+    // Live DXGI headroom guard: avoid pushing local VRAM past 90% of budget
+    // into shared system memory when the game is already near the ceiling.
+    if(budget>0 && (usage>=budget || usage+extra_bytes > (budget*90ULL)/100ULL)) {
+        return false;
+    }
+    // Keep extra rolling rings within 6.25% (1/16) of static hardware VRAM
+    // so normal VR resolutions stay overlap-capable while oversized 3X/4X+
+    // allocations stay on a single bank on smaller-VRAM GPUs without churn.
+    return vram==0 || extra_bytes<=vram/16;
 }
 [[nodiscard]] bool independent_aer_direct_4x(const SessionState& state) noexcept {
     return state.independent_pacing &&
@@ -2339,8 +2360,15 @@ unsigned rife_frames(const SessionState& state) noexcept {
         !state.vulkan_bridge && !state.nvidia_options.ofr &&
         state.nvidia_options.rife_model<0 && !reduced_native_outputs(state) &&
         independent_optical_second_bank_fits(state,info);
-    return (panel || native_rife_bank || independent_optical_bank || native_optical_batch_overlap(state)) && ordered_multiframe(state) && rife_frames(state)>2
-        ? 2U*(rife_frames(state)-1) : native_synthetic_rings(state);
+    if (ordered_multiframe(state) && rife_frames(state) > 2) {
+        if (panel || native_rife_bank || native_optical_batch_overlap(state)) {
+            return 2U * (rife_frames(state) - 1);
+        }
+        if (independent_optical_bank) {
+            return independent_optical_rolling_rings(state);
+        }
+    }
+    return native_synthetic_rings(state);
 }
 [[nodiscard]] unsigned native_current_rings(const SessionState& state) noexcept {
     // The framework may retain A while B is prepared. 3X must keep both even
@@ -3114,15 +3142,18 @@ enum class VideoMemoryStage : std::int64_t {
     aer_double_ready = 13,
 };
 
-void ensure_dedicated_vram_bytes(SessionState& session) noexcept {
-    if (session.dedicated_vram_bytes.load(std::memory_order_acquire) != 0 || !session.d3d12_device) {
+void ensure_dedicated_vram_bytes(SessionState& session, bool refresh_live_budget = false) noexcept {
+    if (!refresh_live_budget && session.dedicated_vram_bytes.load(std::memory_order_acquire) != 0) {
+        return;
+    }
+    if (!session.d3d12_device) {
         return;
     }
     try {
         Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
         {
             std::scoped_lock lock(session.video_memory_mutex);
-            if (session.dedicated_vram_bytes.load(std::memory_order_acquire) != 0) {
+            if (!refresh_live_budget && session.dedicated_vram_bytes.load(std::memory_order_acquire) != 0) {
                 return;
             }
             if (!session.video_memory_adapter && !session.video_memory_unavailable) {
@@ -3136,11 +3167,19 @@ void ensure_dedicated_vram_bytes(SessionState& session) noexcept {
             adapter = session.video_memory_adapter;
         }
         if (!adapter) return;
-        DXGI_ADAPTER_DESC description{};
-        if (SUCCEEDED(adapter->GetDesc(&description)) && description.DedicatedVideoMemory > 0) {
-            session.dedicated_vram_bytes.store(
-                static_cast<std::uint64_t>(description.DedicatedVideoMemory),
-                std::memory_order_release);
+        if (session.dedicated_vram_bytes.load(std::memory_order_acquire) == 0) {
+            DXGI_ADAPTER_DESC description{};
+            if (SUCCEEDED(adapter->GetDesc(&description)) && description.DedicatedVideoMemory > 0) {
+                session.dedicated_vram_bytes.store(
+                    static_cast<std::uint64_t>(description.DedicatedVideoMemory),
+                    std::memory_order_release);
+            }
+        }
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+            local.Budget > 0) {
+            session.vram_budget_bytes.store(local.Budget, std::memory_order_release);
+            session.vram_usage_bytes.store(local.CurrentUsage, std::memory_order_release);
         }
     } catch (...) {}
 }
@@ -5168,10 +5207,12 @@ create_d3d12_frame_generation_swapchains(
         generation->separate_native_publications = separate_native_publications(*state->session);
         generation->staged_outputs = staged_native_outputs(*state->session);
         generation->pooled_native_outputs = native_optical_batch_overlap(*state->session);
+        generation->direct_history_current = direct_history_current_enabled(
+            *state->session, *state, generation->staged_outputs, generation->pooled_native_outputs);
         const auto output_slots = native_current_rings(*state->session);
         // Banked sources alternate complete output sets; each bank retains
         // its existing per-descriptor and per-image reuse waits.
-        ensure_dedicated_vram_bytes(*state->session);
+        ensure_dedicated_vram_bytes(*state->session, true);
         generation->current_runtime_rings = output_slots;
         generation->synthetic_runtime_rings = source_synthetic_rings(*state->session,state->panel_source,&state->create_info);
         const bool aer_direct = !state->panel_source && independent_aer_direct_4x(*state->session);

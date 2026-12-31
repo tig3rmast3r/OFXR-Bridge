@@ -741,6 +741,7 @@ int main(int argc,char** argv) {
     if(argc>1 && std::string_view(argv[1])=="uevr-turn-stop")return uevr_turn_stop_test();
     if(argc>1 && std::string_view(argv[1])=="independent-overlap-recovery")return independent_overlap_recovery_test();
 if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return independent_optical_first_test();
+    if(argc>1 && std::string_view(argv[1])=="vram-opt-rolling-rings")return vram_opt_rolling_rings_test();
     if(argc>1 && std::string_view(argv[1])=="independent-pipelined-admission")return independent_pipelined_admission_test();
     if(argc>1 && std::string_view(argv[1])=="independent-credit-lifecycle")return independent_source_credit_lifecycle_test();
     if(argc>1 && std::string_view(argv[1])=="independent-native-binding-handoff"){for(unsigned runtime=0;runtime<4;++runtime)independent_native_binding_handoff(runtime);independent_native_binding_handoff(1,false);return 0;}

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1374.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1375.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -1128,6 +1128,8 @@ if(WIN32 AND XRFG_BUILD_LAYER)
         set_tests_properties(xrfg_vram_opt_runtime_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_vram_opt_direct_history_gpu COMMAND xrfg_d3d12_history_tests direct-history-no-current)
         set_tests_properties(xrfg_vram_opt_direct_history_gpu PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+        add_test(NAME xrfg_vram_opt_rolling_rings COMMAND xrfg_private_runtime_layer_tests vram-opt-rolling-rings)
+        set_tests_properties(xrfg_vram_opt_rolling_rings PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE ENVIRONMENT "XRFG_TEST_WARP=1")
         add_test(NAME xrfg_independent_async_generation COMMAND xrfg_private_runtime_layer_tests independent-async-generation)
         add_test(NAME xrfg_independent_panel_priority COMMAND xrfg_private_runtime_layer_tests independent-panel-priority)
         add_test(NAME xrfg_independent_required_ui_budget COMMAND xrfg_private_runtime_layer_tests independent-required-ui-budget)
