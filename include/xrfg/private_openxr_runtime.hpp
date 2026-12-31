@@ -262,7 +262,11 @@ public:
         ID3D12Device* d11_output_owner=nullptr,
         // Independent only: keep generated and real native publications
         // separate so either can be prepared while its peer awaits delivery.
-        unsigned publication_lane=0);
+        unsigned publication_lane=0,
+        // Bridged direct-path color only: allocate private D3D12 images with
+        // HEAP_FLAG_SHARED + ALLOW_SIMULTANEOUS_ACCESS in COMMON state so the
+        // D3D11/Vulkan bridge can adopt them directly with zero extra textures.
+        bool shared_simultaneous=false);
     // Optional UI construction owns a new, unpublished chain. Native creation
     // and texture allocation must not hold the delivery/Wait-result mutex.
     XrResult create_optional_swapchain(const XrSwapchainCreateInfo*,XrSwapchain*);
@@ -303,7 +307,8 @@ public:
     [[nodiscard]] FailureDiagnostic last_failure() const noexcept;
 private:
     XrResult create_swapchain_impl(const XrSwapchainCreateInfo*,XrSwapchain*,
-        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false);
+        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false,
+        bool shared_simultaneous=false);
     XrResult destroy_swapchain_impl(XrSwapchain,bool blocking);
     XrResult acquire_image_impl(XrSwapchain,const XrSwapchainImageAcquireInfo*,std::uint32_t*,bool blocking);
     struct Impl;

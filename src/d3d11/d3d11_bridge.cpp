@@ -86,6 +86,7 @@ struct D3D11BridgeSwapchain::Impl {
     DXGI_FORMAT shared_format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT resolve_format{DXGI_FORMAT_UNKNOWN};
     bool runtime_depth{};
+    bool adopted_runtime_images{};
     std::vector<ComPtr<ID3D12Resource>> runtime_images;
     std::vector<ComPtr<ID3D12Resource>> shared_images;
     std::vector<ComPtr<ID3D11Texture2D>> d3d11_shared;
@@ -237,6 +238,46 @@ struct D3D11BridgeSwapchain::Impl {
         return result;
     }
 
+    [[nodiscard]] HRESULT try_adopt_runtime_images(
+        std::span<ID3D12Resource* const> input_runtime_images,
+        const D3D11BridgeSwapchainDescription& requested) noexcept {
+        if (path != D3D11BridgePath::direct || requested.depth_stencil) {
+            return E_NOINTERFACE;
+        }
+        ComPtr<ID3D11Device1> device1;
+        HRESULT result = d3d11_device.As(&device1);
+        if (FAILED(result)) return result;
+        std::vector<ComPtr<ID3D12Resource>> adopted12;
+        std::vector<ComPtr<ID3D11Texture2D>> adopted11;
+        adopted12.reserve(input_runtime_images.size());
+        adopted11.reserve(input_runtime_images.size());
+        for (ID3D12Resource* image : input_runtime_images) {
+            const D3D12_RESOURCE_DESC desc = image->GetDesc();
+            if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 ||
+                (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) == 0 ||
+                (requested.unordered_access &&
+                 (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
+                return E_NOINTERFACE;
+            }
+            UniqueHandle handle;
+            result = d3d12_device->CreateSharedHandle(
+                image, nullptr, GENERIC_ALL, nullptr, &handle.value);
+            if (FAILED(result)) return result;
+            ComPtr<ID3D11Texture2D> opened;
+            result = device1->OpenSharedResource1(
+                handle.value, IID_PPV_ARGS(opened.GetAddressOf()));
+            if (FAILED(result)) return result;
+            adopted12.emplace_back(image);
+            adopted11.push_back(std::move(opened));
+        }
+        shared_images = std::move(adopted12);
+        d3d11_shared = std::move(adopted11);
+        d3d11_own.clear();
+        shared_format = shared_images.front()->GetDesc().Format;
+        adopted_runtime_images = true;
+        return S_OK;
+    }
+
     [[nodiscard]] HRESULT create_images(
         std::span<ID3D12Resource* const> input_runtime_images,
         const D3D11BridgeSwapchainDescription& requested,
@@ -357,7 +398,10 @@ struct D3D11BridgeSwapchain::Impl {
             }
         } else {
             path = D3D11BridgePath::direct;
-            result = create_images(input_runtime_images, requested, failure_stage);
+            result = try_adopt_runtime_images(input_runtime_images, requested);
+            if (FAILED(result)) {
+                result = create_images(input_runtime_images, requested, failure_stage);
+            }
         }
         if (FAILED(result)) {
             return result;
@@ -524,6 +568,9 @@ struct D3D11BridgeSwapchain::Impl {
         if (path == D3D11BridgePath::depth_private) {
             return S_OK;
         }
+        if (adopted_runtime_images) {
+            return signal_read(index, nullptr);
+        }
         CopyList* copy = nullptr;
         HRESULT result = take_copy_list(&copy);
         if (FAILED(result)) {
@@ -685,6 +732,10 @@ D3D11BridgePath D3D11BridgeSwapchain::path() const noexcept {
 
 DXGI_FORMAT D3D11BridgeSwapchain::shared_format() const noexcept {
     return impl_->shared_format;
+}
+
+bool D3D11BridgeSwapchain::adopted_runtime_images() const noexcept {
+    return impl_->adopted_runtime_images;
 }
 
 std::span<ID3D11Texture2D* const> D3D11BridgeSwapchain::d3d11_images() const noexcept {

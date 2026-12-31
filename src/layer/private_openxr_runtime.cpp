@@ -3510,8 +3510,8 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     reservation->accepted();
     s.trace(1,packet->sequence);return XR_SUCCESS;
 }
-XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane) {
-    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false);
+XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous) {
+    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous);
 }
 XrResult PrivateOpenXrRuntime::create_optional_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output) {
     return create_swapchain_impl(info,output,D3D12_RESOURCE_STATE_RENDER_TARGET,3,XR_NULL_HANDLE,nullptr,0,true);
@@ -3520,7 +3520,7 @@ XrResult PrivateOpenXrRuntime::create_background_swapchain(const XrSwapchainCrea
     D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane) {
     return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true);
 }
-XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background) {
+XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous) {
     if(!info || !output || info->type!=XR_TYPE_SWAPCHAIN_CREATE_INFO || image_count<1 || image_count>3)return XR_ERROR_VALIDATION_FAILURE;
     const bool pooled=publication_source!=XR_NULL_HANDLE;
     // A packed stereo image or texture array is still one source domain: its
@@ -3616,9 +3616,34 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
         if(s.options.share_source_native_sink && pooled && !created &&
            info->mipCount && info->mipCount<desc.MipLevels)
             desc.MipLevels=static_cast<UINT16>(info->mipCount);
-        for(auto& image:chain->images) {
-            made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
-            image.d12->SetName(L"OFXR private distributor image");
+        bool allocated_shared=false;
+        if(shared_simultaneous && !pooled &&
+           desc.SampleDesc.Count==1 && desc.MipLevels==1 &&
+           !(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+            auto shared_desc=desc;
+            shared_desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            shared_desc.Flags|=D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if(info->usageFlags&XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT)
+                shared_desc.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            HRESULT shared_hr=S_OK;
+            for(auto& image:chain->images) {
+                shared_hr=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_SHARED,&shared_desc,
+                    D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&image.d12));
+                if(FAILED(shared_hr))break;
+                image.d12->SetName(L"OFXR shared private distributor image");
+            }
+            if(SUCCEEDED(shared_hr)) {
+                allocated_shared=true;
+                chain->image_state=D3D12_RESOURCE_STATE_COMMON;
+            } else {
+                for(auto& image:chain->images)image.d12.Reset();
+            }
+        }
+        if(!allocated_shared) {
+            for(auto& image:chain->images) {
+                made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
+                image.d12->SetName(L"OFXR private distributor image");
+            }
         }
     } else {
         D3D11_TEXTURE2D_DESC desc{};endpoint.real11.front()->GetDesc(&desc);

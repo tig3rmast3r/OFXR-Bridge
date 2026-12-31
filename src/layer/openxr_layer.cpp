@@ -9711,12 +9711,27 @@ XrResult layer_create_swapchain_impl(
         }
         runtime_create_info = &bridged_create_info;
     }
+    const bool is_depth_swapchain =
+        (create_info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool want_shared_private_color =
+        state->private_runtime != nullptr &&
+        (state->d3d11_bridge || state->vulkan_bridge) &&
+        !is_depth_swapchain &&
+        create_info->sampleCount == 1 &&
+        create_info->mipCount == 1 &&
+        create_info->faceCount == 1 &&
+        (create_info->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) == 0;
+    auto create_downstream_swapchain = [&](const XrSwapchainCreateInfo* info, XrSwapchain* out) -> XrResult {
+        if (want_shared_private_color) {
+            return state->private_runtime->create_swapchain(
+                info, out, D3D12_RESOURCE_STATE_COMMON, 3, XR_NULL_HANDLE, nullptr, 0,
+                /*shared_simultaneous=*/true);
+        }
+        return state->dispatch->create_swapchain(session, info, out);
+    };
     auto swapchain_state = std::make_shared<SwapchainState>(state, *runtime_create_info);
     XrSwapchain created_swapchain = XR_NULL_HANDLE;
-    XrResult result = state->dispatch->create_swapchain(
-        session,
-        runtime_create_info,
-        &created_swapchain);
+    XrResult result = create_downstream_swapchain(runtime_create_info, &created_swapchain);
     if((result==XR_ERROR_LIMIT_REACHED||result==XR_ERROR_OUT_OF_MEMORY)&&
         state->luke_outlaws_preframe&&!state->luke_outlaws_frame_started&&state->luke_outlaws_eager_budget) {
         // Initial application creations have priority over our eager private
@@ -9725,7 +9740,7 @@ XrResult layer_create_swapchain_impl(
         release_session_generation_budget(state);
         state->luke_outlaws_eager_budget=false;
         created_swapchain=XR_NULL_HANDLE;
-        result=state->dispatch->create_swapchain(session,runtime_create_info,&created_swapchain);
+        result=create_downstream_swapchain(runtime_create_info,&created_swapchain);
     }
     if (XR_FAILED(result)) {
         // The application losing a swapchain of its own is the shape a layer

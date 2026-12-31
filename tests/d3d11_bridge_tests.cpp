@@ -548,6 +548,68 @@ void test_resolve(const Devices& devices) {
         "resolve: the runtime's single-sample image holds the resolved colour");
 }
 
+void test_direct_adopted(const Devices& devices) {
+    // Shared ALLOW_SIMULTANEOUS_ACCESS runtime images in COMMON state should be
+    // adopted directly by D3D11BridgeSwapchain with zero extra textures or copies.
+    std::array<ComPtr<ID3D12Resource>, 2> runtime;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 8;
+    desc.Height = 8;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    for (auto& image : runtime) {
+        if (FAILED(devices.d3d12->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_SHARED, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(image.GetAddressOf())))) {
+            std::cerr << "adopted: driver declined shared simultaneous resource; skipping\n";
+            return;
+        }
+    }
+    std::vector<ID3D12Resource*> images{runtime[0].Get(), runtime[1].Get()};
+    xrfg::D3D11BridgeSwapchain bridge;
+    xrfg::D3D11BridgeSwapchainDescription requested{};
+    requested.requested_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.requested_sample_count = 1;
+    std::uint32_t stage = 0;
+    const HRESULT init = bridge.initialize(
+        devices.d3d11.Get(), devices.context.Get(), devices.d3d12.Get(),
+        devices.queue.Get(), images, requested, &stage);
+    expect(SUCCEEDED(init), "adopted: bridge initialised");
+    if (FAILED(init)) return;
+    expect(bridge.path() == xrfg::D3D11BridgePath::direct, "adopted: path is direct");
+    expect(bridge.adopted_runtime_images(), "adopted: bridge adopted shared simultaneous runtime images directly");
+    expect(bridge.shared_images().size() == 2 &&
+        bridge.shared_images()[0] == runtime[0].Get() &&
+        bridge.shared_images()[1] == runtime[1].Get(),
+        "adopted: shared_images aliases runtime images with zero duplicate textures");
+
+    std::vector<std::uint8_t> pixels(8 * 8 * 4, 0);
+    for (std::size_t index = 0; index < pixels.size(); index += 4) {
+        pixels[index] = 123;
+        pixels[index + 1] = 45;
+        pixels[index + 3] = 255;
+    }
+    expect(SUCCEEDED(bridge.before_write(0)), "adopted: before_write");
+    devices.context->UpdateSubresource(bridge.d3d11_images()[0], 0, nullptr, pixels.data(), 8 * 4, 0);
+    expect(SUCCEEDED(bridge.release(0)), "adopted: release");
+    expect(SUCCEEDED(bridge.mark_read(0)), "adopted: mark_read");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "adopted: idle");
+    std::vector<std::uint8_t> bytes;
+    UINT pitch = 0;
+    expect(read_back(devices, runtime[0].Get(), false, &bytes, &pitch), "adopted: readback");
+    expect(bytes.size() >= 4 && bytes[0] == 123 && bytes[1] == 45 && bytes[3] == 255,
+        "adopted: runtime image holds exact D3D11 pixels with zero bridge copy");
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +621,7 @@ int main() {
     test_copy_fence(devices);
     test_direct(devices);
     test_direct_skip_runtime_copy(devices);
+    test_direct_adopted(devices);
     test_mipmapped(devices);
     test_depth(devices);
     test_packed_depth(devices);

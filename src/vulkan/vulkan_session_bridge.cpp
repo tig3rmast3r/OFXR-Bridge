@@ -471,6 +471,7 @@ struct VulkanBridgeSwapchain::Impl {
     // and release; the initial layout waits for the first acquire.
     bool calls_only{};
     bool initial_layout_pending{};
+    bool adopted_runtime_images{};
     std::uint64_t next_value{1};
     std::uint64_t last_signalled{};
     bool enabled{};
@@ -530,38 +531,14 @@ struct VulkanBridgeSwapchain::Impl {
         }
     }
 
-    // A shared texture in the runtime image's shape, imported into the
-    // application's device as the image it will render into.
-    [[nodiscard]] HRESULT create_shared(
-        const D3D12_RESOURCE_DESC& runtime_description,
+    [[nodiscard]] HRESULT import_d3d12_into_vulkan(
+        ID3D12Resource* d3d12_resource,
+        const D3D12_RESOURCE_DESC& resource_description,
         SharedImage* output,
         std::uint32_t* failure_stage) noexcept {
-        D3D12_HEAP_PROPERTIES heap_properties{};
-        heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        heap_properties.CreationNodeMask = 1;
-        heap_properties.VisibleNodeMask = 1;
-        D3D12_RESOURCE_DESC resource_description = runtime_description;
-        resource_description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        resource_description.SampleDesc.Count = 1;
-        resource_description.SampleDesc.Quality = 0;
-        // Simultaneous access keeps the texture uncompressed, which is what
-        // lets both APIs read it as plain memory.
-        resource_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-        if (description.unordered_access) {
-            resource_description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        }
-        HRESULT result = d3d12_device->CreateCommittedResource(
-            &heap_properties, D3D12_HEAP_FLAG_SHARED, &resource_description,
-            D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(output->d3d12.GetAddressOf()));
-        if (FAILED(result)) {
-            *failure_stage = 10;
-            return result;
-        }
         UniqueHandle handle;
-        result = d3d12_device->CreateSharedHandle(
-            output->d3d12.Get(), nullptr, GENERIC_ALL, nullptr, &handle.value);
+        HRESULT result = d3d12_device->CreateSharedHandle(
+            d3d12_resource, nullptr, GENERIC_ALL, nullptr, &handle.value);
         if (FAILED(result)) {
             *failure_stage = 11;
             return result;
@@ -628,6 +605,83 @@ struct VulkanBridgeSwapchain::Impl {
             *failure_stage = 15;
             return hresult_from_vulkan(vk_result);
         }
+        output->d3d12 = d3d12_resource;
+        return S_OK;
+    }
+
+    // A shared texture in the runtime image's shape, imported into the
+    // application's device as the image it will render into.
+    [[nodiscard]] HRESULT create_shared(
+        const D3D12_RESOURCE_DESC& runtime_description,
+        SharedImage* output,
+        std::uint32_t* failure_stage) noexcept {
+        D3D12_HEAP_PROPERTIES heap_properties{};
+        heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap_properties.CreationNodeMask = 1;
+        heap_properties.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC resource_description = runtime_description;
+        resource_description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resource_description.SampleDesc.Count = 1;
+        resource_description.SampleDesc.Quality = 0;
+        // Simultaneous access keeps the texture uncompressed, which is what
+        // lets both APIs read it as plain memory.
+        resource_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        if (description.unordered_access) {
+            resource_description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
+        ComPtr<ID3D12Resource> owned;
+        HRESULT result = d3d12_device->CreateCommittedResource(
+            &heap_properties, D3D12_HEAP_FLAG_SHARED, &resource_description,
+            D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(owned.GetAddressOf()));
+        if (FAILED(result)) {
+            *failure_stage = 10;
+            return result;
+        }
+        return import_d3d12_into_vulkan(owned.Get(), resource_description, output, failure_stage);
+    }
+
+    [[nodiscard]] HRESULT try_adopt_runtime_images() noexcept {
+        if (path != VulkanBridgePath::direct || runtime_images.empty()) {
+            return E_NOINTERFACE;
+        }
+        std::vector<SharedImage> adopted(runtime_images.size());
+        auto cleanup = [&]() {
+            for (SharedImage& image : adopted) {
+                if (image.image != VK_NULL_HANDLE && vk.destroy_image) {
+                    vk.destroy_image(binding.device, image.image, nullptr);
+                }
+                if (image.memory != VK_NULL_HANDLE && vk.free_memory) {
+                    vk.free_memory(binding.device, image.memory, nullptr);
+                }
+            }
+        };
+        for (std::size_t i = 0; i < runtime_images.size(); ++i) {
+            const D3D12_RESOURCE_DESC desc = runtime_images[i]->GetDesc();
+            if (desc.SampleDesc.Count != 1 || desc.MipLevels != 1 ||
+                (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) == 0 ||
+                (description.unordered_access &&
+                 (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
+                cleanup();
+                return E_NOINTERFACE;
+            }
+            std::uint32_t stage = 0;
+            const HRESULT hr = import_d3d12_into_vulkan(
+                runtime_images[i].Get(), desc, &adopted[i], &stage);
+            if (FAILED(hr)) {
+                cleanup();
+                return hr;
+            }
+        }
+        shared = std::move(adopted);
+        shared_views.clear();
+        application_images.clear();
+        for (const SharedImage& image : shared) {
+            shared_views.push_back(image.d3d12.Get());
+            application_images.push_back(image.image);
+        }
+        adopted_runtime_images = true;
         return S_OK;
     }
 
@@ -896,14 +950,16 @@ struct VulkanBridgeSwapchain::Impl {
         path = requested.depth_stencil ? VulkanBridgePath::depth_private
                                        : VulkanBridgePath::direct;
         if (path == VulkanBridgePath::direct) {
-            shared.resize(runtime_images.size());
-            for (SharedImage& image : shared) {
-                result = create_shared(runtime_description, &image, failure_stage);
-                if (FAILED(result)) {
-                    return result;
+            if (FAILED(try_adopt_runtime_images())) {
+                shared.resize(runtime_images.size());
+                for (SharedImage& image : shared) {
+                    result = create_shared(runtime_description, &image, failure_stage);
+                    if (FAILED(result)) {
+                        return result;
+                    }
+                    shared_views.push_back(image.d3d12.Get());
+                    application_images.push_back(image.image);
                 }
-                shared_views.push_back(image.d3d12.Get());
-                application_images.push_back(image.image);
             }
         } else {
             for (std::size_t index = 0; index < runtime_images.size(); ++index) {
@@ -1105,6 +1161,17 @@ struct VulkanBridgeSwapchain::Impl {
             enabled = false;
             return result;
         }
+        if (adopted_runtime_images) {
+            const std::uint64_t done = allocate();
+            result = d3d12_queue->Signal(d3d12_fence.Get(), done);
+            if (FAILED(result)) {
+                enabled = false;
+                return result;
+            }
+            last_signalled = done;
+            last_read[index] = done;
+            return S_OK;
+        }
         CopyList* copy = nullptr;
         result = take_copy_list(&copy);
         if (FAILED(result)) {
@@ -1226,6 +1293,11 @@ VulkanBridgePath VulkanBridgeSwapchain::path() const noexcept {
 DXGI_FORMAT VulkanBridgeSwapchain::shared_format() const noexcept {
     std::scoped_lock lock(mutex_);
     return impl_ ? impl_->shared_format : DXGI_FORMAT_UNKNOWN;
+}
+
+bool VulkanBridgeSwapchain::adopted_runtime_images() const noexcept {
+    std::scoped_lock lock(mutex_);
+    return impl_ && impl_->adopted_runtime_images;
 }
 
 std::span<const VkImage> VulkanBridgeSwapchain::vulkan_images() const noexcept {
