@@ -4511,31 +4511,109 @@ struct D3D12FrameSynthesizer::Impl {
         slot.has_splat_descriptors = false;
     }
 
-    [[nodiscard]] std::array<UINT, kMaxReprojectionViews> record_depth_splat(
+    struct DepthSplatEyePlan {
+        SynthesisParameters parameters{};
+        UINT columns{}, rows{}, first_slice{}, slices{};
+        UINT graze_first_slice{}, graze_slices{};
+        bool has_inset{};
+        bool inset_only{};
+        UINT inset_columns{}, inset_rows{};
+    };
+    struct DepthSplatPlan {
+        std::array<UINT, kMaxReprojectionViews> flags{};
+        std::array<DepthSplatEyePlan, kMaxReprojectionViews> eyes{};
+        std::array<bool, kMaxReprojectionViews> built{};
+        bool active{};
+    };
+
+    void record_depth_splat_output(
+        WorkSlot& slot,
+        ID3D12GraphicsCommandList* list,
+        const DepthSplatPlan& plan,
+        UINT output_index) noexcept {
+        if (!plan.active || !depth_splat || !depth_splat_clear_pipeline || !depth_splat_build_pipeline) {
+            return;
+        }
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpu_start =
+            slot.descriptor_heap->GetGPUDescriptorHandleForHeapStart();
+        if (depth_splat_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            const auto to_uav = transition_barrier(
+                depth_splat.Get(), depth_splat_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &to_uav);
+            depth_splat_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        ID3D12DescriptorHeap* heaps[] = {slot.descriptor_heap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        list->SetComputeRootSignature(root_signature.Get());
+        const UINT packed_frac = packed_synthesis_fraction(synthetic_output_fraction(output_index));
+        const auto bind = [&](UINT eye, bool inset_pass) {
+            SynthesisParameters parameters = plan.eyes[eye].parameters;
+            // outputs=1, output=1 signals sequential slice-0 refresh while preserving slice 1 (Frame A).
+            parameters.synthesis_flags =
+                (parameters.synthesis_flags & 0xFF0000FFU &
+                 ~(kDepthSplatOutputsMask | kDepthSplatOutputMask | kDepthSplatInsetPassFlag)) |
+                packed_frac |
+                (1U << kDepthSplatOutputsShift) |
+                (1U << kDepthSplatOutputShift) |
+                (inset_pass ? kDepthSplatInsetPassFlag : 0U);
+            list->SetComputeRootDescriptorTable(0,
+                offset_gpu_handle(gpu_start, eye * kDescriptorBlockSize, descriptor_increment));
+            list->SetComputeRootDescriptorTable(1,
+                offset_gpu_handle(gpu_start, kSplatDescriptorBase + eye * kUavDescriptorCount,
+                    descriptor_increment));
+            list->SetComputeRoot32BitConstants(2, kSynthesisConstantCount, &parameters, 0);
+        };
+        list->SetPipelineState(depth_splat_clear_pipeline.Get());
+        for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
+            if (!plan.built[eye]) continue;
+            if (!plan.eyes[eye].inset_only) {
+                bind(eye, false);
+                list->Dispatch((plan.eyes[eye].columns + 7U) / 8U, (plan.eyes[eye].rows + 7U) / 8U, 1);
+            }
+            if (plan.eyes[eye].has_inset) {
+                bind(eye, true);
+                list->Dispatch((plan.eyes[eye].inset_columns + 7U) / 8U, (plan.eyes[eye].inset_rows + 7U) / 8U, 1);
+            }
+        }
+        D3D12_RESOURCE_BARRIER cleared{};
+        cleared.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        cleared.UAV.pResource = depth_splat.Get();
+        list->ResourceBarrier(1, &cleared);
+        list->SetPipelineState(depth_splat_build_pipeline.Get());
+        for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
+            if (!plan.built[eye]) continue;
+            if (!plan.eyes[eye].inset_only) {
+                bind(eye, false);
+                list->Dispatch((plan.eyes[eye].columns + 6U) / 8U, (plan.eyes[eye].rows + 6U) / 8U, 1);
+            }
+            if (plan.eyes[eye].has_inset) {
+                bind(eye, true);
+                list->Dispatch((plan.eyes[eye].inset_columns + 6U) / 8U, (plan.eyes[eye].inset_rows + 6U) / 8U, 1);
+            }
+        }
+        const auto to_srv = transition_barrier(
+            depth_splat.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderReadState);
+        list->ResourceBarrier(1, &to_srv);
+        depth_splat_state = kShaderReadState;
+    }
+
+    [[nodiscard]] DepthSplatPlan record_depth_splat(
         WorkSlot& slot, ID3D12GraphicsCommandList* list, const DlssMotionVectorSet& guides,
         const SynthesisParameters& draw_parameters,
         std::span<const D3D12ReprojectionView> target_views) noexcept {
         drain_retired_splat_resources();
-        std::array<UINT, kMaxReprojectionViews> flags{};
+        DepthSplatPlan plan{};
         if (!depth_splat_clear_pipeline || !depth_splat_build_pipeline) {
             clear_depth_splat_descriptors(slot);
-            return flags;
+            return plan;
         }
-        struct EyeSplat {
-            SynthesisParameters parameters{};
-            UINT columns{}, rows{}, first_slice{}, slices{};
-            UINT graze_first_slice{}, graze_slices{};
-            bool has_inset{};
-            bool inset_only{};
-            UINT inset_columns{}, inset_rows{};
-        };
-        std::array<EyeSplat, kMaxReprojectionViews> eyes{};
-        std::array<bool, kMaxReprojectionViews> built{};
+        auto& eyes = plan.eyes;
+        auto& built = plan.built;
         const UINT outputs = synthetic_output_count();
-        // One slice per synthetic output plus one extra slice at t = 0 (Frame A)
-        // so Hybrid can tell geometrically when a background pixel's A-endpoint
-        // was occluded by a nearer surface in Frame A (trailing disocclusion).
-        const UINT slices_per_eye = outputs + 1U;
+        // Always allocate 2 slices per eye: slice 0 holds the active output's
+        // splat (reused sequentially across outputs 1..N-1 in 3X..6X) and
+        // slice 1 holds Frame A (t = 0) built once per source pair.
+        constexpr UINT slices_per_eye = 2U;
         UINT slice_count = 0;
         UINT graze_slice_count = 0;
         UINT width = 0, height = 0;
@@ -4548,7 +4626,7 @@ struct D3D12FrameSynthesizer::Impl {
             const auto& guide = *guides.eyes[eye];
             if (!guide.motion_vectors || guide.output_width == 0 || guide.output_height == 0) continue;
             if (!usable_guide_depth(guide) || !compatible_game_motion_resource(guide, guide.depth.Get())) continue;
-            EyeSplat& splat = eyes[eye];
+            DepthSplatEyePlan& splat = eyes[eye];
             splat.parameters = draw_parameters;
             apply_hybrid_guide_constants(splat.parameters, guide);
             splat.parameters.slice = eye;
@@ -4707,29 +4785,17 @@ struct D3D12FrameSynthesizer::Impl {
         ID3D12DescriptorHeap* heaps[] = {slot.descriptor_heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(root_signature.Get());
-        bool uniform_multi = true;
-        if (outputs > 1U) {
-            for (UINT s = 0; s < outputs; ++s) {
-                const float expected = static_cast<float>(s + 1U) / static_cast<float>(outputs + 1U);
-                if (std::fabs(synthetic_output_fraction(s) - expected) > 1.0e-4F) {
-                    uniform_multi = false;
-                    break;
-                }
-            }
-        }
-        const bool fused_build = (outputs == 1U) || uniform_multi;
-        // Bind constants for fused (all slices in one dispatch) or per-slice build.
-        const auto bind = [&](UINT eye, UINT output, bool inset_pass, bool fused) {
+        // Initial fused pass builds slice 0 (output 0 at fraction 0), slice 1
+        // (Frame A at t = 0), and graze_mask in a single dispatch. Subsequent
+        // outputs in 3X..6X refresh slice 0 sequentially via record_depth_splat_output.
+        const auto bind = [&](UINT eye, bool inset_pass) {
             SynthesisParameters parameters = eyes[eye].parameters;
-            const UINT packed_frac = fused
-                ? (outputs == 1U ? packed_synthesis_fraction(synthetic_output_fraction(0)) : 0U)
-                : packed_synthesis_fraction(output < outputs ? synthetic_output_fraction(output) : 0.0F);
+            const UINT packed_frac = packed_synthesis_fraction(synthetic_output_fraction(0));
             parameters.synthesis_flags =
                 (parameters.synthesis_flags & 0xFF0000FFU &
                  ~(kDepthSplatOutputsMask | kDepthSplatOutputMask | kDepthSplatInsetPassFlag)) |
                 packed_frac |
-                (outputs << kDepthSplatOutputsShift) |
-                (output << kDepthSplatOutputShift) |
+                (1U << kDepthSplatOutputsShift) |
                 (inset_pass ? kDepthSplatInsetPassFlag : 0U);
             list->SetComputeRootDescriptorTable(0,
                 offset_gpu_handle(gpu_start, eye * kDescriptorBlockSize, descriptor_increment));
@@ -4742,11 +4808,11 @@ struct D3D12FrameSynthesizer::Impl {
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
             if (!eyes[eye].inset_only) {
-                bind(eye, 0U, false, true);
+                bind(eye, false);
                 list->Dispatch((eyes[eye].columns + 7U) / 8U, (eyes[eye].rows + 7U) / 8U, 1);
             }
             if (eyes[eye].has_inset) {
-                bind(eye, 0U, true, true);
+                bind(eye, true);
                 list->Dispatch((eyes[eye].inset_columns + 7U) / 8U, (eyes[eye].inset_rows + 7U) / 8U, 1);
             }
         }
@@ -4757,32 +4823,18 @@ struct D3D12FrameSynthesizer::Impl {
         list->SetPipelineState(depth_splat_build_pipeline.Get());
         for (UINT eye = 0; eye < kMaxReprojectionViews; ++eye) {
             if (!built[eye]) continue;
-            if (fused_build) {
-                if (!eyes[eye].inset_only) {
-                    bind(eye, 0U, false, true);
-                    list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
-                }
-                if (eyes[eye].has_inset) {
-                    bind(eye, 0U, true, true);
-                    list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
-                }
-            } else {
-                if (!eyes[eye].inset_only) {
-                    for (UINT output = 0; output < slices_per_eye; ++output) {
-                        bind(eye, output, false, false);
-                        list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
-                    }
-                }
-                if (eyes[eye].has_inset) {
-                    for (UINT output = 0; output < slices_per_eye; ++output) {
-                        bind(eye, output, true, false);
-                        list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
-                    }
-                }
+            if (!eyes[eye].inset_only) {
+                bind(eye, false);
+                list->Dispatch((eyes[eye].columns + 6U) / 8U, (eyes[eye].rows + 6U) / 8U, 1);
             }
-            flags[eye] = kDepthSplatFlag |
-                (outputs << kDepthSplatOutputsShift) |
+            if (eyes[eye].has_inset) {
+                bind(eye, true);
+                list->Dispatch((eyes[eye].inset_columns + 6U) / 8U, (eyes[eye].inset_rows + 6U) / 8U, 1);
+            }
+            plan.flags[eye] = kDepthSplatFlag |
+                (1U << kDepthSplatOutputsShift) |
                 (eyes[eye].has_inset ? kDepthSplatInsetFlag : 0U);
+            plan.active = true;
         }
         const std::array<D3D12_RESOURCE_BARRIER, 2> readable{
             transition_barrier(depth_splat.Get(),
@@ -7492,9 +7544,10 @@ struct D3D12FrameSynthesizer::Impl {
         const bool depth_search = guides && depth_search_on;
         if (guides) guide_depth_barriers(synthesis, *guides, true);
         if (!depth_search) clear_depth_splat_descriptors(slot);
-        const auto depth_splat = depth_search
+        const DepthSplatPlan depth_splat_plan = depth_search
             ? record_depth_splat(slot, synthesis, *guides, parameters, target_views)
-            : std::array<UINT, kMaxReprojectionViews>{};
+            : DepthSplatPlan{};
+        const auto& depth_splat_flags = depth_splat_plan.flags;
         // Hybrid's HUD fix: the still mask, every pair's. Its flags survive
         // each output's reset of the upper bits.
         const UINT hud_fix = guides
@@ -7508,8 +7561,7 @@ struct D3D12FrameSynthesizer::Impl {
         const bool eye_order = guides && record_eye_order(slot, synthesis, *guides, parameters,
             previous_resource, current_resource);
         static_cast<void>(eye_order);
-        const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
-            [](UINT f) { return f != 0U; });
+        const bool any_depth_splat = depth_splat_plan.active;
         ID3D12PipelineState* const nvidia_optical_only_pipeline = nvidia_options.bidirectional
             ? nvidia_bidirectional_graphics_pipeline.Get()
             : nvidia_graphics_pipeline.Get();
@@ -7554,6 +7606,12 @@ struct D3D12FrameSynthesizer::Impl {
                 draw_commands->SetPipelineState(active_pipeline);
                 draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             }
+            if (output >= 1U && depth_splat_plan.active) {
+                record_depth_splat_output(slot, draw_commands, depth_splat_plan, output);
+                draw_commands->SetGraphicsRootSignature(root_signature.Get());
+                active_pipeline = nullptr;
+                draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
             parameters.synthesis_flags = (parameters.synthesis_flags & 0xFFU) |
                 packed_synthesis_fraction(synthetic_output_fraction(output));
@@ -7585,11 +7643,10 @@ struct D3D12FrameSynthesizer::Impl {
                     // As the FidelityFX hybrid.
                     view_guide = guides->eyes[descriptor_block].get();
                     apply_hybrid_guide_constants(parameters, *view_guide);
-                    const UINT eye_splat = descriptor_block < kMaxReprojectionViews ? depth_splat[descriptor_block] : 0U;
+                    const UINT eye_splat = descriptor_block < kMaxReprojectionViews ? depth_splat_flags[descriptor_block] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
-                        eye_splat |
-                        (output << kDepthSplatOutputShift);
+                        eye_splat;
                     const auto& eye_rect = target_views[view_index].image_rect;
                     const bool has_inset = usable_foveated_inset(*view_guide);
                     // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),
@@ -8214,9 +8271,10 @@ struct D3D12FrameSynthesizer::Impl {
         const bool depth_search = guides && depth_search_on;
         if (guides) guide_depth_barriers(slot.command_list.Get(), *guides, true);
         if (!depth_search) clear_depth_splat_descriptors(slot);
-        const auto depth_splat = depth_search
+        const DepthSplatPlan depth_splat_plan = depth_search
             ? record_depth_splat(slot, slot.command_list.Get(), *guides, parameters, target_views)
-            : std::array<UINT, kMaxReprojectionViews>{};
+            : DepthSplatPlan{};
+        const auto& depth_splat_flags = depth_splat_plan.flags;
         // Hybrid's HUD fix: the still mask, every pair's. Its flags survive
         // each output's reset of the upper bits.
         const UINT hud_fix = guides
@@ -8230,8 +8288,7 @@ struct D3D12FrameSynthesizer::Impl {
         const bool eye_order = guides && record_eye_order(slot, slot.command_list.Get(), *guides, parameters,
             previous_resource, current_resource);
         static_cast<void>(eye_order);
-        const bool any_depth_splat = std::any_of(depth_splat.begin(), depth_splat.end(),
-            [](UINT f) { return f != 0U; });
+        const bool any_depth_splat = depth_splat_plan.active;
         ID3D12PipelineState* const ffx_optical_only_pipeline = graphics_pipeline.Get();
         ID3D12PipelineState* const ffx_periph_nods_pipeline = guides
             ? hybrid_graphics_pipeline.Get()
@@ -8272,6 +8329,15 @@ struct D3D12FrameSynthesizer::Impl {
                 draw_commands->SetPipelineState(active_pipeline);
                 draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             }
+            if (output >= 1U && depth_splat_plan.active) {
+                record_depth_splat_output(slot, draw_commands, depth_splat_plan, output);
+                draw_commands->SetGraphicsRootSignature(root_signature.Get());
+                draw_commands->SetGraphicsRootDescriptorTable(0, gpu_start);
+                draw_commands->SetGraphicsRootDescriptorTable(1,
+                    offset_gpu_handle(gpu_start, kSrvDescriptorCount, descriptor_increment));
+                active_pipeline = nullptr;
+                draw_commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
             const UINT output_destination = synthetic_output_destination(output, synthetic_destination_index);
             parameters.synthesis_flags = (parameters.synthesis_flags & 0xFFU) |
                 packed_synthesis_fraction(synthetic_output_fraction(output));
@@ -8307,11 +8373,10 @@ struct D3D12FrameSynthesizer::Impl {
                     draw_commands->SetGraphicsRootDescriptorTable(0,
                         offset_gpu_handle(gpu_start, descriptor_base, descriptor_increment));
                     apply_hybrid_guide_constants(parameters, *guide);
-                    const UINT eye_splat = eye < kMaxReprojectionViews ? depth_splat[eye] : 0U;
+                    const UINT eye_splat = eye < kMaxReprojectionViews ? depth_splat_flags[eye] : 0U;
                     parameters.synthesis_flags = (parameters.synthesis_flags &
                         ~(kDepthSplatFlag | kDepthSplatOutputsMask | kDepthSplatInsetFlag | kDepthSplatOutputMask)) |
-                        eye_splat |
-                        (output << kDepthSplatOutputShift);
+                        eye_splat;
                     const auto& eye_rect = target_views[view_index].image_rect;
                     const bool has_inset = usable_foveated_inset(*guide);
                     // On high-resolution foveated eyes (>=16 MP/eye, e.g. MSFS 5K-7K),

@@ -536,11 +536,15 @@ HRESULT select_snapshot_slot_locked(
     if (adaptive_publication) {
         // Reuse matching backing before warming further slots. Pending copies,
         // resolved colors, and submitted readers still own their exact images.
+        // Ordinary DLSS/Hybrid producers keep 3 steady slots (retaining slot 3
+        // as an automatic burst overflow that retires after 120 calm frames);
+        // Luke/RDR2 retention keeps its 4-slot steady baseline.
+        const std::size_t steady_slots = adaptive_history != nullptr ? 4U : 3U;
         for (std::size_t index = 0; index < capacity; ++index) {
             auto& slot = snapshots[index];
             if (!reusable(slot)) continue;
             const bool is_compatible = compatible(slot);
-            if ((index >= 4 || !is_compatible) && slot.resource && slot.last_adaptive_publication &&
+            if ((index >= steady_slots || !is_compatible) && slot.resource && slot.last_adaptive_publication &&
                 adaptive_publication - slot.last_adaptive_publication >= kGuideOverflowIdlePublications) {
                 deferred_release.push(std::move(slot.resource));
                 slot = {};
@@ -998,9 +1002,9 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
                 return {};
             }
             auto& stream = state.streams[publication.stream];
-            const std::uint64_t adaptive_publication = retain_snapshots ? state.next_publication : 0;
+            const std::uint64_t adaptive_publication = state.next_publication;
             auto* adaptive_history =
-                adaptive_publication && publication.protect_snapshot_lifetime ? &stream : nullptr;
+                retain_snapshots && publication.protect_snapshot_lifetime ? &stream : nullptr;
 
             const auto select_for_plan = [&](SnapshotPlan& plan) -> HRESULT {
                 if (!plan.enabled) return S_OK;
@@ -1157,7 +1161,7 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
             }
 
             const std::uint64_t committed_publication = state.next_publication++;
-            const std::uint64_t adaptive_publication = retain_snapshots ? committed_publication : 0;
+            const std::uint64_t adaptive_publication = committed_publication;
             for (std::size_t i = 0; i < plans.size(); ++i) {
                 auto& plan = plans[i];
                 if (!plan.enabled) continue;

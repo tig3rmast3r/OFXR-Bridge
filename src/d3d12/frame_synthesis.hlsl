@@ -3392,6 +3392,12 @@ void ClearDepthSplat(uint3 id : SV_DispatchThreadID) {
     uint outputs = max(depth_splat_outputs(), 1u);
     uint slices_per_eye = outputs + 1u;
     uint slice_base = inset_pass ? slices_per_eye : 0u;
+    if (outputs == 1u && depth_splat_output() == 1u) {
+        // Sequential multi-output reuse: clear only slice 0 (current output),
+        // preserving slice 1 (Frame A t = 0) built on the initial pass.
+        DepthSplatOut[uint3(id.xy, slice_base)] = 0u;
+        return;
+    }
     [loop] for (uint s = 0u; s < slices_per_eye; ++s) {
         DepthSplatOut[uint3(id.xy, slice_base + s)] = 0u;
     }
@@ -3409,8 +3415,9 @@ void BuildDepthSplat(
     float2 extent = inset_pass ? inset_depth_splat_extent() : depth_splat_extent();
     uint outputs = max(depth_splat_outputs(), 1u);
     uint packed_frac = (SynthesisFlags >> 8u) & 0xffffu;
-    bool fused = (outputs == 1u) || (packed_frac == 0u);
-    bool write_graze = fused || (depth_splat_output() == 0u);
+    bool sequential_slice0 = (outputs == 1u) && (depth_splat_output() == 1u);
+    bool fused = !sequential_slice0 && ((outputs == 1u) || (packed_frac == 0u));
+    bool write_graze = !sequential_slice0 && (fused || (depth_splat_output() == 0u));
     float4 dreg = inset_pass ? inset_depth_rect() : game_depth_region();
     int2 dmin = int2(dreg.xy);
     int2 dmax = int2(dreg.xy + dreg.zw - 1.0);
@@ -3582,6 +3589,19 @@ void BuildDepthSplat(
             float2 at = (midpoint - output_rect.xy + 0.5) * per_pixel;
             int2 base = int2(floor(at - 0.5));
             uint slice = slice_base + s;
+            [unroll] for (uint corner = 0; corner < 4; ++corner) {
+                int2 texel = base + int2(corner & 1u, corner >> 1);
+                if (all(texel >= 0) && all(texel <= limit)) {
+                    InterlockedMax(DepthSplatOut[uint3(uint2(texel), slice)], word);
+                }
+            }
+        }
+    } else if (sequential_slice0) {
+        if (moving) {
+            float2 midpoint = pixel + (1.0 - synthesis_fraction()) * displacement;
+            float2 at = (midpoint - output_rect.xy + 0.5) * per_pixel;
+            int2 base = int2(floor(at - 0.5));
+            uint slice = slice_base;
             [unroll] for (uint corner = 0; corner < 4; ++corner) {
                 int2 texel = base + int2(corner & 1u, corner >> 1);
                 if (all(texel >= 0) && all(texel <= limit)) {

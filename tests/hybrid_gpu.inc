@@ -442,7 +442,7 @@ void test_hybrid_depth_slices(D3D12WarpFixture& fixture) {
                 const auto eye_and_grid = (std::uint64_t(test.first_eye + i) << 48U) | grid;
                 expected.push_back("a=" + std::to_string(eye_and_grid) +
                     " b=" + std::to_string(test.outputs) +
-                    " c=" + std::to_string(test.eye_count * (test.outputs + 1U)));
+                    " c=" + std::to_string(test.eye_count * 2U));
             }
         }
     }
@@ -453,7 +453,7 @@ void test_hybrid_depth_slices(D3D12WarpFixture& fixture) {
         if (line.find("op=embedded_configuration result=867 ") != std::string::npos)
             actual.push_back(line.substr(line.find(" a=") + 1U));
     }
-    require(actual == expected, "depth splat did not allocate outputs+1 slices per usable eye");
+    require(actual == expected, "depth splat did not allocate 2 slices per usable eye via sequential reuse");
     // Composed AER guides mark disoccluded background wake pixels as NaN; depth
     // search must still rescue the moving nearer bar on all 3 outputs (4X).
     for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
@@ -461,6 +461,21 @@ void test_hybrid_depth_slices(D3D12WarpFixture& fixture) {
         require(test_hybrid_bars(fixture, true, backend, 256, false, 3, 3, false,
             HybridBarsLayout::single_eye, true) >= 0.95,
             "depth splat failed to rescue near bars over NaN disoccluded wake");
+    }
+    // Regression: sequential depth splat reuse on outputs >= 1 must not pass a
+    // null active_pipeline to SetPipelineState after output 0's cursor_fix
+    // apply cleared active_pipeline. Test both FidelityFX and NVIDIA at 4X.
+    {
+        const bool saved_cursor_fix = xrfg::hybrid_mouse_cursor_fix_enabled();
+        xrfg::set_hybrid_mouse_cursor_fix(true);
+        for (const auto backend : {xrfg::D3D12OpticalFlowBackend::fidelity_fx,
+                                   xrfg::D3D12OpticalFlowBackend::nvidia}) {
+            xrfg::autonomous::note_mouse_motion(16.0F, 0.0F, true);
+            require(test_hybrid_bars(fixture, true, backend, 256, false, 3, 3, false,
+                HybridBarsLayout::stereo) >= 0.95,
+                "4X sequential depth splat with active cursor_fix failed");
+        }
+        xrfg::set_hybrid_mouse_cursor_fix(saved_cursor_fix);
     }
     // Orbiting foreground over low-contrast moving background at 4X:
     // trailing disoccluded wake must not blend the occluder from Frame A even

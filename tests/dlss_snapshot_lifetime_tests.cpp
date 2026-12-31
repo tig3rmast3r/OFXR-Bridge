@@ -1021,6 +1021,56 @@ void fast_path_submission_preserves_retirement_and_real_fences(Fixture& fixture)
     require(!counts->live, "retired fast-path snapshots leaked after completion");
     std::puts("Snapshots: fast-path submission skips unrelated lists while preserving real DLSS fences and retirement PASS");
 }
+
+void ordinary_steady_three_slots_and_burst_retirement(Fixture& fixture) {
+    begin_tracking();
+    const auto counts = std::make_shared<Counts>();
+    // 30 steady publications where each frame finishes before reuse:
+    // ordinary producers must stay within 3 steady slots (<= 3 motion + 3 depth + <= 4 output),
+    // never warming burst slot 3 unnecessarily.
+    for (unsigned i = 0; i < 30; ++i) {
+        auto rec = fixture.publish(41250, counts, false);
+        fixture.submit(rec);
+        fixture.wait();
+        rec.frame.reset();
+    }
+    // Motion + depth should use at most 1-3 steady slots (output ring uses up to 4).
+    const auto steady_live = counts->live.load();
+    require(steady_live <= 6, "ordinary steady publications warmed burst slot 3 unnecessarily");
+
+    // Hold the writer queue behind a fence while submitting 4 frames so slots
+    // 0, 1, 2 are genuinely in-flight when frame 4 bursts into overflow slot 3
+    // with zero ERROR_BUSY drops.
+    auto gate = fixture.make_fence();
+    ok(fixture.queue->Wait(gate.Get(), 1), "hold burst writer queue");
+    ReleaseGate release{fixture, fixture.queue, gate};
+    std::vector<std::shared_ptr<const xrfg::DlssMotionVectorFrame>> held;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto rec = fixture.publish(41250, counts, false);
+        fixture.submit(rec);
+        held.push_back(std::move(rec.frame));
+    }
+    const auto burst_live = counts->live.load();
+    require(burst_live > steady_live, "burst of 4 simultaneous frames did not warm overflow slot 3");
+    ok(gate->Signal(1), "release burst writer queue");
+    fixture.wait();
+    held.clear();
+
+    // Publish 125 calm frames (exceeding kGuideOverflowIdlePublications = 120):
+    // overflow slot 3's motion + depth textures must retire automatically.
+    for (unsigned i = 0; i < 125; ++i) {
+        auto rec = fixture.publish(41250, counts, false);
+        fixture.submit(rec);
+        fixture.wait();
+        rec.frame.reset();
+    }
+    const auto post_retire_live = counts->live.load();
+    require(post_retire_live < burst_live, "idle overflow slot 3 did not retire after 120 calm publications");
+    disable();
+    require(!counts->live, "steady/burst retirement test leaked snapshot textures");
+    std::printf("Snapshots: ordinary steady=%zu burst=%zu retired=%zu (3 steady + burst slot 3 retirement) PASS\n",
+        steady_live, burst_live, post_retire_live);
+}
 } // namespace dlss_snapshot_lifetime_fixture
 int main(int argc,char** argv) {
     try {
@@ -1056,6 +1106,7 @@ int main(int argc,char** argv) {
         partial_copy_failure_quarantines_already_recorded_snapshots(fixture);
         concurrent_publishers_isolate_slots_and_preserve_order(fixture);
         fast_path_submission_preserves_retirement_and_real_fences(fixture);
+        ordinary_steady_three_slots_and_burst_retirement(fixture);
         fixture.check_debug();return 0;
     }catch(const std::exception& error){std::fprintf(stderr,"DLSS snapshot lifetime FAIL: %s\n",error.what());return 1;}
 }
