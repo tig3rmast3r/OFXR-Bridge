@@ -51,19 +51,51 @@ static int vram_opt_rolling_rings_test() {
             state->vram_budget_bytes.store(0);
             state->vram_usage_bytes.store(0);
             // Independent RIFE uses the same rolling synthetic rings (batch+2)
-            // and live DXGI VRAM headroom guard across runtimes, while legacy
-            // non-Independent SteamVR RIFE retains its 2*batch bank allocation.
+            // and live DXGI VRAM headroom guard across runtimes (including 5X/6X
+            // and bridged D3D11/Vulkan), while legacy non-Independent SteamVR
+            // RIFE retains its 2*batch bank allocation and legacy bridged 2X cap.
             state->nvidia_options.hybrid=false;
             state->nvidia_options.rife_model=3;
             state->dedicated_vram_bytes.store(0);
-            for(unsigned factor:{2U,3U,4U})for(bool fast:{false,true}) {
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
                 state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
                 const auto minimal=native_synthetic_rings(*state);
                 const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
                 check(source_synthetic_rings(*state,false)==expected,
-                    "Independent RIFE Normal must allocate rolling rings (batch+2); Fast keeps minimal rings");
+                    "Independent RIFE Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
             }
             state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=6;
+            // Verify Independent D3D11 and Vulkan bridges support RIFE multiframe,
+            // rolling rings, and async synthesis queue; non-Independent retains legacy 2X/inline.
+            D3D12_COMMAND_QUEUE_DESC synth_q_desc{};synth_q_desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> app_q,synth_q;
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&app_q)),"RIFE parity app queue");
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&synth_q)),"RIFE parity synthesis queue");
+            state->d3d12_queue=app_q;state->d3d12_synthesis_queue=synth_q;
+            for(int bridge:{0,1}) {
+                state->d3d11_bridge = (bridge == 0) ? std::make_unique<SessionState::D3D11Bridge>() : nullptr;
+                state->vulkan_bridge = (bridge == 1) ? std::make_unique<SessionState::VulkanBridge>() : nullptr;
+                check(rife_multiframe_capable(*state),"Independent bridged RIFE must allow multiframe");
+                check(async_rife_queue(*state),"Independent bridged RIFE must allow async synthesis queue");
+                check(rife_frames(*state)==6U,"Independent bridged RIFE must support up to 6X");
+                check(source_synthetic_rings(*state,false)==7U,"Independent bridged RIFE 6X must allocate 7 rolling rings");
+                state->independent_pacing=false;
+                check(!rife_multiframe_capable(*state),"Legacy non-Independent bridged RIFE keeps 2X cap");
+                check(!async_rife_queue(*state),"Legacy non-Independent bridged RIFE stays inline");
+                state->independent_pacing=true;
+            }
+            state->d3d11_bridge.reset();state->vulkan_bridge.reset();
+            state->d3d12_synthesis_queue.Reset();state->d3d12_queue.Reset();
+            // Verify Independent RIFE Auto mode eligibility and 6X ceiling.
+            state->menu_enabled=true;state->auto_multiplier_requested=true;
+            state->auto_allow_1x_requested=true;state->auto_max_multiplier_requested=6;
+            check(auto_multiplier_session_eligible(*state),"Independent RIFE must be eligible for Auto multiplier");
+            check(auto_multiplier_ceiling(*state)==6U,"Independent RIFE Auto ceiling must reach 6X");
+            state->nvidia_options.ofr=true;
+            check(!auto_multiplier_session_eligible(*state),"RIFE AER must remain excluded from Auto multiplier");
+            state->nvidia_options.ofr=false;
+            state->auto_multiplier_requested=false;state->menu_enabled=false;
             state->nvidia_options.rife_multiplier=4;
             state->dedicated_vram_bytes.store(24ULL*kGiB);
             state->vram_budget_bytes.store(16ULL*kGiB);
@@ -312,19 +344,51 @@ static int independent_optical_first_test() {
             state->vram_budget_bytes.store(0);
             state->vram_usage_bytes.store(0);
             // Independent RIFE uses the same rolling synthetic rings (batch+2)
-            // and live DXGI VRAM headroom guard across runtimes, while legacy
-            // non-Independent SteamVR RIFE retains its 2*batch bank allocation.
+            // and live DXGI VRAM headroom guard across runtimes (including 5X/6X
+            // and bridged D3D11/Vulkan), while legacy non-Independent SteamVR
+            // RIFE retains its 2*batch bank allocation and legacy bridged 2X cap.
             state->nvidia_options.hybrid=false;
             state->nvidia_options.rife_model=3;
             state->dedicated_vram_bytes.store(0);
-            for(unsigned factor:{2U,3U,4U})for(bool fast:{false,true}) {
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
                 state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
                 const auto minimal=native_synthetic_rings(*state);
                 const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
                 check(source_synthetic_rings(*state,false)==expected,
-                    "Independent RIFE Normal must allocate rolling rings (batch+2); Fast keeps minimal rings");
+                    "Independent RIFE Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
             }
             state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=6;
+            // Verify Independent D3D11 and Vulkan bridges support RIFE multiframe,
+            // rolling rings, and async synthesis queue; non-Independent retains legacy 2X/inline.
+            D3D12_COMMAND_QUEUE_DESC synth_q_desc{};synth_q_desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> app_q,synth_q;
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&app_q)),"RIFE parity app queue");
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&synth_q)),"RIFE parity synthesis queue");
+            state->d3d12_queue=app_q;state->d3d12_synthesis_queue=synth_q;
+            for(int bridge:{0,1}) {
+                state->d3d11_bridge = (bridge == 0) ? std::make_unique<SessionState::D3D11Bridge>() : nullptr;
+                state->vulkan_bridge = (bridge == 1) ? std::make_unique<SessionState::VulkanBridge>() : nullptr;
+                check(rife_multiframe_capable(*state),"Independent bridged RIFE must allow multiframe");
+                check(async_rife_queue(*state),"Independent bridged RIFE must allow async synthesis queue");
+                check(rife_frames(*state)==6U,"Independent bridged RIFE must support up to 6X");
+                check(source_synthetic_rings(*state,false)==7U,"Independent bridged RIFE 6X must allocate 7 rolling rings");
+                state->independent_pacing=false;
+                check(!rife_multiframe_capable(*state),"Legacy non-Independent bridged RIFE keeps 2X cap");
+                check(!async_rife_queue(*state),"Legacy non-Independent bridged RIFE stays inline");
+                state->independent_pacing=true;
+            }
+            state->d3d11_bridge.reset();state->vulkan_bridge.reset();
+            state->d3d12_synthesis_queue.Reset();state->d3d12_queue.Reset();
+            // Verify Independent RIFE Auto mode eligibility and 6X ceiling.
+            state->menu_enabled=true;state->auto_multiplier_requested=true;
+            state->auto_allow_1x_requested=true;state->auto_max_multiplier_requested=6;
+            check(auto_multiplier_session_eligible(*state),"Independent RIFE must be eligible for Auto multiplier");
+            check(auto_multiplier_ceiling(*state)==6U,"Independent RIFE Auto ceiling must reach 6X");
+            state->nvidia_options.ofr=true;
+            check(!auto_multiplier_session_eligible(*state),"RIFE AER must remain excluded from Auto multiplier");
+            state->nvidia_options.ofr=false;
+            state->auto_multiplier_requested=false;state->menu_enabled=false;
             state->nvidia_options.rife_multiplier=4;
             state->dedicated_vram_bytes.store(24ULL*kGiB);
             state->vram_budget_bytes.store(16ULL*kGiB);

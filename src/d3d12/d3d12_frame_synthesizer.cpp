@@ -1269,11 +1269,11 @@ struct D3D12FrameSynthesizer::Impl {
     std::unique_ptr<RifeDependencyTiming> rife_dependency_timing;
     struct RifePair {
         ComPtr<ID3D12Resource> a,b;
-        std::array<ComPtr<ID3D12Resource>,3> out;
+        std::array<ComPtr<ID3D12Resource>,5> out;
         std::array<D3D12ReprojectionView,2> av{},bv{};
-        std::array<std::array<D3D12ReprojectionView,2>,3> tv{};
-        std::array<std::array<std::array<float,4>,2>,3> ar{},br{};
-        std::array<float,3> fractions{};
+        std::array<std::array<D3D12ReprojectionView,2>,5> tv{};
+        std::array<std::array<std::array<float,4>,2>,5> ar{},br{};
+        std::array<float,5> fractions{};
         UINT count{},outputs{1};bool pending{};
     } rife_pair;
     struct RifeWork {
@@ -7930,14 +7930,18 @@ struct D3D12FrameSynthesizer::Impl {
             slot.timing_metadata={};slot.timing_metadata.previous_serial=previous_source.ticket.serial;
             slot.timing_metadata.current_serial=current_source.ticket.serial;slot.timing_metadata.eye_count=1;
             rife_pair={};rife_pair.a=previous_source.resource;rife_pair.b=current_source.resource;
-            rife_pair.count=current_source.view_count;rife_pair.outputs=synthetic_output_count();
+            rife_pair.count=current_source.view_count;rife_pair.outputs=std::min<UINT>(synthetic_output_count(),5U);
             for(UINT eye=0;eye<rife_pair.count;++eye){
                 rife_pair.av[eye]=previous_source.views[eye];rife_pair.bv[eye]=current_source.views[eye];
             }
             for(UINT output=0;output<rife_pair.outputs;++output){
                 rife_pair.out[output]=synthetic_destinations[synthetic_output_destination(output,synthetic_destination_index)].resource;
                 rife_pair.fractions[output]=synthetic_output_fraction(output);
-                const auto targets=output==0?target_views:output==1?extra_output->target_views:extra_output->third_views;
+                const auto targets=output==0 ? target_views
+                    : output==1 ? extra_output->target_views
+                    : output==2 ? extra_output->third_views
+                    : output==3 ? extra_output->fourth_views
+                    : extra_output->fifth_views;
                 for(UINT eye=0;eye<rife_pair.count;++eye){
                     const auto& view=targets.empty()?current_source.views[eye]:targets[eye];
                     rife_pair.tv[output][eye]=view;
@@ -8733,7 +8737,7 @@ struct D3D12FrameSynthesizer::Impl {
 
     HRESULT generate_rife_batch(RifePair& p,UINT base,RifeDependencyTiming* diagnostic=nullptr) noexcept {
         if(nvidia_options.rife_async && p.outputs>1){
-            std::array<D3D12Rife::Output,3> outputs;
+            std::array<D3D12Rife::Output,5> outputs;
             for(UINT i=0;i<p.outputs;++i)outputs[i]={p.out[i].Get(),{p.tv[i].data(),p.count},
                 {p.ar[i].data(),p.count},{p.br[i].data(),p.count},p.fractions[i],
                 {nvidia_gpu_timing_enabled?nvidia_timestamp_heap.Get():nullptr,nvidia_timestamp_readback.Get(),base,i==0,i+1==p.outputs,i==0&&diagnostic?diagnostic->queries():nullptr}};
@@ -9671,9 +9675,9 @@ struct D3D12FrameSynthesizer::Impl {
             const bool has_fourth = extra_synthetic->fourth_destination_index != UINT32_MAX;
             const bool has_fifth = extra_synthetic->fifth_destination_index != UINT32_MAX;
             if ((has_fourth && !has_third) || (has_fifth && !has_fourth)) return refuse(5);
-            // 5X/6X (4 or 5 synthetic outputs) are supported for OpticalFlow and Hybrid only
-            // (excluded for AER, RIFE, FSR, and native DLSS-G).
-            if ((has_fourth || has_fifth) && (rife || native_dlss || nvidia_options.ofr)) return refuse(11);
+            // 5X/6X (4 or 5 synthetic outputs) are supported for OpticalFlow, Hybrid, and RIFE
+            // (excluded for AER, FSR, and native DLSS-G).
+            if ((has_fourth || has_fifth) && (native_dlss || nvidia_options.ofr)) return refuse(11);
             const std::array<std::uint32_t, 3> upper_dests{
                 extra_synthetic->third_destination_index,
                 extra_synthetic->fourth_destination_index,

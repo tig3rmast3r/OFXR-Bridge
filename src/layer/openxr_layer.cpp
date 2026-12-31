@@ -1724,9 +1724,12 @@ private:
 }
 
 // Async RIFE owns GPU submissions only when no final consumer can enqueue
-// a wait ahead of its producer on the same queue. Legacy/interop stay inline.
+// a wait ahead of its producer on the same queue. Independent pacing uses the
+// isolated D3D12 synthesis queue on bridged D3D11/Vulkan sessions too; legacy
+// non-Independent interop stays inline.
 bool async_rife_queue(const SessionState& state) noexcept {
-    return state.private_runtime && !state.d3d11_bridge && !state.vulkan_bridge &&
+    return state.private_runtime &&
+        ((!state.d3d11_bridge && !state.vulkan_bridge) || state.independent_pacing) &&
         !state.luke_afw_enabled && state.d3d12_synthesis_queue &&
         state.d3d12_synthesis_queue.Get()!=runtime_queue(state) &&
         state.d3d12_synthesis_queue.Get()!=state.d3d12_queue.Get();
@@ -1991,15 +1994,17 @@ private:
             // shipping builds always use the NVIDIA reference generator above.
             if(!requested.hybrid && !GetEnvironmentVariableW(L"XRFG_TEST_NVIDIA_OPTICAL",nullptr,0))requested.backend=0;
 #endif
+        } else if (requested.rife_model >= 0) {
+            requested.rife_multiplier = std::clamp(requested.rife_multiplier, 2, (!requested.ofr && !osr_session) ? 6 : 4);
         }
-    } else if (requested.rife_model < 0 && requested.frame_generation == 0 && !requested.ofr && requested.backend != 3) {
+    } else if (requested.frame_generation == 0 && !requested.ofr && (requested.rife_model >= 0 || requested.backend != 3)) {
         requested.rife_multiplier = std::clamp(requested.rife_multiplier, 2, osr_session ? 4 : 6);
     } else {
         requested.rife_multiplier = std::clamp(requested.rife_multiplier, 2, 4);
     }
     if(requested.ofr) requested.rife_multiplier=2;
     if(!state.independent_pacing || state.afw_only || state.luke_afw_enabled ||
-        session_afr_osr_active(state) || requested.ofr || requested.rife_model>=0) {
+        session_afr_osr_active(state) || requested.ofr) {
         requested.auto_multiplier=false;
     } else if(requested.auto_multiplier) {
         const int max_auto = requested.frame_generation == 1 ? 2
@@ -2220,10 +2225,12 @@ bool rife_multiframe_capable(const SessionState& state) noexcept {
              state.graphics_binding==SessionGraphicsBinding::d3d12);
     }
     // A D3D11 or Vulkan bridge is D3D12 towards the runtime, and its images are
-    // copied at the release: OFXR, Hybrid and DLSS-G take 3X/4X over it, as in
-    // 0.2 (Ready or Not, Star Citizen). RIFE keeps its accepted interop contract.
+    // copied at the release: OFXR, Hybrid, DLSS-G, and Independent-pacing RIFE
+    // all take ordered multiframe over it; legacy non-Independent RIFE interop
+    // keeps its accepted 2X contract.
     return state.graphics_binding==SessionGraphicsBinding::d3d12 &&
-        ((!state.d3d11_bridge && !state.vulkan_bridge) || state.nvidia_options.rife_model<0);
+        ((!state.d3d11_bridge && !state.vulkan_bridge) || state.nvidia_options.rife_model<0 ||
+         (state.independent_pacing && state.private_runtime));
 }
 unsigned rife_benchmark_max_multiplier(const SessionState& state) noexcept {
     if(native_runtime_multiframe(state))return 4; // live control retires an inherited 2X owner
@@ -2237,7 +2244,6 @@ unsigned rife_benchmark_max_multiplier(const SessionState& state) noexcept {
 }
 [[nodiscard]] bool optical_high_multiplier_eligible(const SessionState& state) noexcept {
     return state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
-        state.nvidia_options.rife_model < 0 &&
         !state.djules_route &&
         !state.nvidia_options.ofr &&
         !state.afw_only &&
@@ -2359,7 +2365,7 @@ unsigned rife_frames(const SessionState& state) noexcept {
         !reduced_native_outputs(state);
     const bool independent_optical_bank=state.independent_pacing && state.private_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.luke_afw_enabled &&
-        !state.vulkan_bridge && !state.nvidia_options.ofr &&
+        !state.nvidia_options.ofr &&
         !reduced_native_outputs(state) &&
         independent_optical_second_bank_fits(state,info);
     if (ordered_multiframe(state) && rife_frames(state) > 2) {
@@ -2451,7 +2457,7 @@ unsigned native_frame_multiplier(const SessionState& state) noexcept {
     return state.independent_pacing && state.private_runtime && state.menu_enabled &&
         !state.afw_only && !state.luke_afw_enabled &&
         !session_afr_osr_active(state) &&
-        !state.nvidia_options.ofr && state.nvidia_options.rife_model < 0 &&
+        !state.nvidia_options.ofr &&
         !state.djules_route && state.auto_multiplier_requested;
 }
 [[nodiscard]] unsigned auto_multiplier_ceiling(const SessionState& state) noexcept {
@@ -21257,7 +21263,8 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     if(state->private_runtime && state->pipelined_presenter_mode && control.desired.enabled &&
         requested_ordered_multiframe(control.desired) && !state->luke_afw_enabled &&
         state->graphics_binding==SessionGraphicsBinding::d3d12 &&
-        ((!state->d3d11_bridge && !state->vulkan_bridge) || control.desired.rife_model<0)) {
+        ((!state->d3d11_bridge && !state->vulkan_bridge) || control.desired.rife_model<0 ||
+         state->independent_pacing)) {
         // An optical route may have promoted before RIFE was selected. Its
         // borrowed 2X owner is not a hardware restriction on ordered outputs.
         // Drain/join it before validating and bootstrapping the native worker.

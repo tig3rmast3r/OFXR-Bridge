@@ -419,7 +419,7 @@ struct D3D12Rife::Impl{
 #if defined(_M_X64) || defined(__x86_64__)
     std::shared_ptr<rife_inproc::Engine> inproc;
 #endif
-    std::array<std::unique_ptr<D3D12Rife>,2> fractional;
+    std::array<std::unique_ptr<D3D12Rife>,4> fractional;
     DXGI_FORMAT format{};int model{};bool legacy{};float scale{};UINT width{},height{},eyes{},proxy{};
     std::uint64_t id{identifiers.fetch_add(1)},luid{},value{},submitted{};
     bool configured{};
@@ -745,7 +745,7 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
 HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
     std::span<const D3D12ReprojectionView> av,std::span<const D3D12ReprojectionView> bv,
     std::span<const Output> outputs,D3D12_RESOURCE_STATES state,Completion completion) noexcept {
-    if(!impl_||outputs.empty()||outputs.size()>3)return E_INVALIDARG;
+    if(!impl_||outputs.empty()||outputs.size()>5)return E_INVALIDARG;
 #if defined(_M_X64) || defined(__x86_64__)
     const bool supports_batch=impl_->inproc || (impl_->worker && impl_->worker->fraction_batch());
 #else
@@ -756,7 +756,7 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
         return S_OK;
     }
     if(outputs.size()==1){const auto& o=outputs[0];return generate(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,completion);}
-    std::array<D3D12Rife*,3> generators{this};
+    std::array<D3D12Rife*,5> generators{this};
     auto poison=[&](HRESULT hr){if(hr!=E_PENDING)for(auto* g:generators)if(g&&g->impl_)g->impl_->failure=hr;return hr;};
     try{
         if(FAILED(impl_->failure))return impl_->failure;
@@ -782,7 +782,7 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
             const auto pack_signal=++last.interop_value;
             check(last.queue->Signal(last.interop_fence.Get(),pack_signal));
             const auto cuda_signal=++last.interop_value;
-            std::array<rife_inproc::BatchInferItem,3> items{};
+            std::array<rife_inproc::BatchInferItem,5> items{};
             for(size_t i=0;i<outputs.size();++i)items[i]={generators[i]->impl_->id,impl_->model,outputs[i].fraction};
             rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{
                 check(impl_->inproc->infer_batch(last.id,{items.data(),outputs.size()},pack_signal,cuda_signal,diagnostic?&flags:nullptr));

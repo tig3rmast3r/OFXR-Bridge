@@ -452,9 +452,20 @@ void route_profiles() {
         ex_dlss.frame_multiplier = 6; ex_dlss.auto_max_multiplier = 6; ex_dlss = sanitize(ex_dlss);
         require(ex_dlss.frame_multiplier == 4 && ex_dlss.auto_max_multiplier == 4,
             "DLSS-G clamps 5X/6X down to 4X");
-        Settings ex_rife; ex_rife.independent_pacing = true; select_generation(ex_rife, 4, 0);
-        ex_rife.rife_multiplier = 6; ex_rife = sanitize(ex_rife);
-        require(ex_rife.rife_multiplier == 4, "RIFE clamps multiplier to 4X");
+        Settings hi_rife; hi_rife.independent_pacing = true; select_generation(hi_rife, 4, 0);
+        hi_rife.rife_multiplier = 6; hi_rife.auto_max_multiplier = 6;
+        hi_rife = parse_settings(serialize_settings(hi_rife));
+        require(hi_rife.rife_multiplier == 6 && generation_multiplier(hi_rife) == 6 && runtime_multiplier(hi_rife) == 6,
+            "RIFE preserves 6X fixed multiplier");
+        require(hi_rife.auto_max_multiplier == 6, "RIFE preserves 6X Auto max multiplier");
+        hi_rife.auto_multiplier = true; hi_rife.auto_allow_1x = true;
+        hi_rife = parse_settings(serialize_settings(hi_rife));
+        require(hi_rife.auto_multiplier && hi_rife.auto_allow_1x &&
+            generation_multiplier(hi_rife) == 6 && runtime_multiplier(hi_rife) == 6,
+            "RIFE Auto with Allow 1X and max 6X persists and reaches layer as 6");
+        hi_rife.ofr_enabled = true; hi_rife = sanitize(hi_rife);
+        require(hi_rife.rife_multiplier == 4 && generation_multiplier(hi_rife) == 4 && runtime_multiplier(hi_rife) == 2,
+            "RIFE AER excludes 5X/6X");
         Settings ex_fsr; ex_fsr.independent_pacing = true; select_generation(ex_fsr, 1, 0);
         ex_fsr.frame_multiplier = 6; ex_fsr.auto_max_multiplier = 6; ex_fsr = sanitize(ex_fsr);
         require(ex_fsr.frame_multiplier == 2 && ex_fsr.auto_max_multiplier == 2,
@@ -596,7 +607,7 @@ void route_profiles() {
     auto multi=parse_settings("[ofxr]\nframe_generation=4\nrife_model=3\nrife_multiplier=4\nscale=5\n");
     auto multi_copy=parse_settings(serialize_settings(multi));
     require(multi_copy.rife_multiplier==4 && multi_copy.scale==5,"RIFE4X and exact1/6 persist");
-    multi.rife_multiplier=8;multi=sanitize(multi);require(multi.rife_multiplier==4,"RIFE multiplier bounded to4X");
+    multi.rife_multiplier=8;multi=sanitize(multi);require(multi.rife_multiplier==6,"RIFE multiplier bounded to6X");
     auto retired=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=1\n");
     require(retired.rife_model==2,"retired heavy Lite choice migrates to accepted 4.6");
     auto legacy = parse_settings("[ofxr]\nframe_generation=2\nbackend=3\nmotion_vectors=1\ntriple_frame_gen=1\nlower_vram=1\n");

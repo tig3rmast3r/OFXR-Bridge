@@ -810,11 +810,29 @@ bool generation(Panel& p) {
             reason(p,stages[std::min(state.runtime.independent_aer_double_state,3U)]);
         }
     } else if(draft.frame_generation==4) {
-        int multiplier=draft.ofr_enabled?0:draft.rife_multiplier-2;
-        if(segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpRifeMultiplier)) {
-            draft.rife_multiplier=multiplier+2;changed=true;
+        const bool allow_high=!osr_active;
+        const int route_max=allow_high ? 6 : 4;
+        const bool show_auto=auto_eligible;
+        int multiplier=show_auto && draft.auto_multiplier ? 0
+            : (draft.ofr_enabled?0:std::clamp(draft.rife_multiplier,2,route_max)-2) + (show_auto ? 1 : 0);
+        const bool picked=show_auto
+            ? segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"Auto"},{"2X"},{"3X"},{"4X"},{"5X"},{"6X"}},kHelpAutoMultiplier)
+            : allow_high
+            ? segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled},{"5X",draft.ofr_enabled},{"6X",draft.ofr_enabled}},kHelpRifeMultiplier)
+            : segmented(p,"Multiplier","RIFE multiplier",multiplier,{{"2X"},{"3X",draft.ofr_enabled},{"4X",draft.ofr_enabled}},kHelpRifeMultiplier);
+        if(picked) {
+            if(show_auto && multiplier==0) {
+                draft.auto_multiplier=true;
+            } else {
+                draft.auto_multiplier=false;
+                draft.rife_multiplier=(show_auto ? multiplier-1 : multiplier)+2;
+            }
+            changed=true;
         }
         reason(p,"Higher multipliers use more VRAM.");
+        if(show_auto && draft.auto_multiplier) {
+            render_auto_options(true,6U,6U);
+        }
     } else if(fsr && auto_eligible) {
         int multiplier=draft.auto_multiplier ? 0 : 1;
         if(segmented(p,"Multiplier","FSR multiplier",multiplier,{{"Auto (1X-2X)"},{"2X"}},kHelpAutoMultiplier)) {

@@ -86,7 +86,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 137801;
+constexpr std::uint32_t kAbi = 137901;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -561,23 +561,23 @@ bool optical_multiplier_route(const Settings& s) noexcept {
     return (s.frame_generation == 0 && (s.independent_pacing || s.backend != 3)) || s.frame_generation == 3;
 }
 bool auto_multiplier_route(const Settings& s) noexcept {
-    return s.independent_pacing && !s.ofr_enabled && s.frame_generation != 4;
+    return s.independent_pacing && !s.ofr_enabled;
 }
 int generation_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return s.independent_pacing && (s.frame_generation==4?s.rife_multiplier:s.frame_multiplier)==4?4:2;
-    if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s))
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, (optical_multiplier_route(s) || s.frame_generation == 4) ? 6 : 4);
+    if (s.frame_generation == 4) return std::clamp(s.rife_multiplier, 2, 6);
     if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     if (s.frame_generation == 2 && s.frame_multiplier == 4) return 4;
     return s.triple_frame_gen ? 3 : 2;
 }
 int runtime_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return 2;
-    if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s)) {
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, (optical_multiplier_route(s) || s.frame_generation == 4) ? 6 : 4);
     }
+    if (s.frame_generation == 4) return std::clamp(s.rife_multiplier, 2, 6);
     if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     // Serial DLSS-G 3X keeps its own triple_frame_gen route; Independent
     // pacing disables poll_djules_pipeline and carries 3X/4X via rife_multiplier.
@@ -643,8 +643,8 @@ Settings sanitize(Settings value) noexcept {
     value.hybrid_hud_strength = std::clamp(value.hybrid_hud_strength, 0, 100);
     value.hybrid_hud_margin = std::clamp(value.hybrid_hud_margin, 0, 3);
     value.auto_max_multiplier = value.frame_generation == 1 ? 2
-        : std::clamp(value.auto_max_multiplier, 2, optical_multiplier_route(value) ? 6 : 4);
-    if (!value.independent_pacing || value.frame_generation == 4) value.auto_multiplier = false;
+        : std::clamp(value.auto_max_multiplier, 2, (optical_multiplier_route(value) || value.frame_generation == 4) ? 6 : 4);
+    if (!value.independent_pacing) value.auto_multiplier = false;
     if (value.frame_generation == 1 && value.auto_multiplier) value.auto_allow_1x = true;
     // DLSS-G 4X holds 3X's switch on: a session that cannot run 4X runs 3X.
     if (value.frame_generation == 2 && value.frame_multiplier == 4) value.triple_frame_gen = true;
@@ -704,7 +704,7 @@ Settings sanitize(Settings value) noexcept {
     // FSR and DLSS-G require engine guides. No optical-flow substitution is
     // silently offered for a guide-only generation backend.
     if (value.frame_generation > 0 && value.frame_generation < 4) value.motion_vectors = 1;
-    value.rife_multiplier=std::clamp(value.rife_multiplier,2,4);
+    value.rife_multiplier=std::clamp(value.rife_multiplier,2,value.ofr_enabled?4:6);
     value.rife_resolution=xrfg::rife_resolution_preset(value.rife_resolution);
     value.rife_model=std::clamp(value.rife_model,2,4); // retired Lite choices migrate to 4.6
     if(!value.advanced_mode)value.rife_model=3; // Basic mode always uses RIFE 4.4, including saved profiles.
@@ -734,8 +734,8 @@ Settings sanitize(Settings value) noexcept {
             ? std::clamp(p.frame_multiplier, 2, 6)
             : i == 5 || (value.independent_pacing && value.ofr_enabled)
             ? std::clamp(p.frame_multiplier, 2, 4) : 2;
-        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, optical_profile ? 6 : 4);
-        if (!value.independent_pacing || i == 7) p.auto_multiplier = false;
+        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, (optical_profile || i == 7) ? 6 : 4);
+        if (!value.independent_pacing) p.auto_multiplier = false;
         if (i == 4 && p.auto_multiplier) p.auto_allow_1x = true;
         if(!value.advanced_mode) {
             const GenerationPreferences defaults;
