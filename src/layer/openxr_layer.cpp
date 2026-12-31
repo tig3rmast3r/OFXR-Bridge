@@ -17031,10 +17031,12 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
     const ProjectionSnapshot& current_snapshot, unsigned index=0, unsigned override_frames=0) noexcept {
     const unsigned frames=override_frames>=2U ? override_frames : (state?native_frame_multiplier(*state):2U);
     const float kFixedMidpoint=float(index+1)/float(frames);
-    // Ordinary Independent optical pairs occupy fixed physical output slots
-    // across runtimes. Prediction jitter must not move their content midpoint;
-    // the image and synthetic camera share this same interpolation fraction.
-    if(state && frames==2 && independent_stereo_recovery(*state))
+    // Ordinary Independent optical pairs and Independent RIFE 2X pairs occupy
+    // fixed physical output slots across runtimes. Prediction jitter must not
+    // move their content midpoint; the image and synthetic camera share this
+    // same interpolation fraction.
+    if(state && frames==2 && (independent_stereo_recovery(*state) ||
+            (state->independent_pacing && state->nvidia_options.rife_model>=0)))
         return kFixedMidpoint;
     // RIFE multi-output batches sample fixed model times. A short irregular
     // XR interval can place S1 below0.05; the provider sanitizes it to0.5,
@@ -19440,6 +19442,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
         }
         job->panels=freeze_panel_inputs(*state,job->snapshot,mappings);
         const bool claim_batch_deadlines=job->stereo_recovery ||
+            (state->independent_pacing && state->nvidia_options.rife_model>=0) ||
             ((state->nvidia_options.ofr || state->luke_afw_enabled) && state->nvidia_options.rife_model<0);
         {std::scoped_lock lock(state->presenter_mutex);
          if(state->presenter_stop_requested)return XR_ERROR_SESSION_NOT_RUNNING;
