@@ -25,19 +25,40 @@ float3 decode(float3 c) {
     else if (proxy==2) v=lerp(pow(max((c+.055)/1.055,1e-8),2.4),c/12.92,c<=.04045);
     return v;
 }
-float2 sourceUV(float2 uv, float4 rot, float4 fov) {
-    float3 ray=float3(lerp(targetFov.x,targetFov.y,uv.x),lerp(targetFov.z,targetFov.w,uv.y),-1);
-    ray += 2*cross(rot.xyz,cross(rot.xyz,ray)+rot.w*ray);
-    float2 p=ray.xy/max(-ray.z,1e-6);
-    float2 v=(p-float2(fov.x,fov.z))/float2(fov.y-fov.x,fov.w-fov.z);
-    float2 pixel=sourceRect.xy+clamp(v,0,1)*sourceRect.zw;
-    pixel=clamp(pixel,sourceRect.xy+.5,sourceRect.xy+sourceRect.zw-.5);
-    return pixel/float2(textureWidth,textureHeight);
+float2 clampSourcePixel(float2 v, bool insetBorder) {
+    float margin = (insetBorder && sourceRect.z >= 4.0 && sourceRect.w >= 4.0) ? 1.5 : 0.5;
+    float2 pixel = sourceRect.xy + clamp(v, 0.0, 1.0) * sourceRect.zw;
+    pixel = clamp(pixel, sourceRect.xy + margin, sourceRect.xy + sourceRect.zw - margin);
+    return pixel / float2(textureWidth, textureHeight);
+}
+float2 sourceUV(float2 uv, float4 rot, float4 fov, out float valid) {
+    float3 ray = float3(lerp(targetFov.x, targetFov.y, uv.x), lerp(targetFov.z, targetFov.w, uv.y), -1.0);
+    ray += 2.0 * cross(rot.xyz, cross(rot.xyz, ray) + rot.w * ray);
+    bool inFront = (-ray.z) > 1e-6;
+    float2 p = ray.xy / max(-ray.z, 1e-6);
+    float2 v = (p - float2(fov.x, fov.z)) / float2(fov.y - fov.x, fov.w - fov.z);
+    float edgeDist = min(min(v.x, 1.0 - v.x), min(v.y, 1.0 - v.y));
+    float2 texel = 1.0 / max(sourceRect.zw, float2(1.0, 1.0));
+    float borderInset = max(texel.x, texel.y) * 1.5;
+    float feather = max(0.005, max(texel.x, texel.y) * 4.0);
+    valid = inFront ? smoothstep(borderInset, borderInset + feather, edgeDist) : 0.0;
+    return clampSourcePixel(v, !inFront || edgeDist < borderInset);
 }
 [numthreads(8,8,1)] void pack(uint3 tid:SV_DispatchThreadID) {
     if(tid.x>=workWidth || tid.y>=workHeight) return;
     float2 uv=(float2(tid.xy)+.5)/float2(workWidth,workHeight);
-    float3 rgb=encode(source.SampleLevel(linearClamp,float3(sourceUV(uv,rotation,sourceFov),sourceSlice),0).rgb);
+    float validOwn = 1.0;
+    float2 uvOwn = sourceUV(uv, rotation, sourceFov, validOwn);
+    float3 rgb = encode(source.SampleLevel(linearClamp, float3(uvOwn, sourceSlice), 0).rgb);
+    if (validOwn < 1.0) {
+        float validPeer = 0.0;
+        float2 uvPeer = sourceUV(uv, rotationA, sourceFovA, validPeer);
+        if (validPeer > validOwn) {
+            float3 peerRgb = encode(peerSource.SampleLevel(linearClamp, float3(uvPeer, sourceSliceA), 0).rgb);
+            float fillWeight = saturate((validPeer - validOwn) / max(validPeer, 1e-4));
+            rgb = lerp(rgb, peerRgb, fillWeight);
+        }
+    }
     uint base=planeOffset+tid.y*workWidth+tid.x, plane=workWidth*workHeight;
     packed[base]=rgb.r; packed[base+plane]=rgb.g; packed[base+2*plane]=rgb.b;
 }
@@ -56,8 +77,21 @@ float4 unpack(Vertex v):SV_Target {
     float2 p=v.uv*float2(workWidth,workHeight)-.5,f=frac(p);int2 q=int2(floor(p));
     float4 flow=lerp(lerp(loadFlow(q),loadFlow(q+int2(1,0)),f.x),lerp(loadFlow(q+int2(0,1)),loadFlow(q+1),f.x),f.y);
     float mask=saturate(lerp(lerp(loadMask(q),loadMask(q+int2(1,0)),f.x),lerp(loadMask(q+int2(0,1)),loadMask(q+1),f.x),f.y));
+    float validA0 = 1.0, validB0 = 1.0;
+    sourceUV(v.uv, rotationA, sourceFovA, validA0);
+    sourceUV(v.uv, rotation, sourceFov, validB0);
+    float bothValid = min(validA0, validB0);
+    float4 activeFlow = flow * bothValid;
     float2 inverseSize=1.0/float2(workWidth,workHeight);
-    float4 a=source.SampleLevel(linearClamp,float3(sourceUV(v.uv+flow.xy*inverseSize,rotationA,sourceFovA),sourceSliceA),0);
-    float4 b=peerSource.SampleLevel(linearClamp,float3(sourceUV(v.uv+flow.zw*inverseSize,rotation,sourceFov),sourceSlice),0);
-    return float4(decode(lerp(encode(b.rgb),encode(a.rgb),mask)),lerp(b.a,a.a,mask));
+    float validA = 1.0, validB = 1.0;
+    float2 uvA = sourceUV(v.uv + activeFlow.xy * inverseSize, rotationA, sourceFovA, validA);
+    float2 uvB = sourceUV(v.uv + activeFlow.zw * inverseSize, rotation, sourceFov, validB);
+    float4 a=source.SampleLevel(linearClamp,float3(uvA,sourceSliceA),0);
+    float4 b=peerSource.SampleLevel(linearClamp,float3(uvB,sourceSlice),0);
+    float effA = validA0 * validA;
+    float effB = validB0 * validB;
+    float wA = (mask + 1e-3) * effA;
+    float wB = (1.0 - mask + 1e-3) * effB;
+    float effMask = (wA + wB > 1e-5) ? (wA / (wA + wB)) : mask;
+    return float4(decode(lerp(encode(b.rgb),encode(a.rgb),effMask)),lerp(b.a,a.a,effMask));
 }

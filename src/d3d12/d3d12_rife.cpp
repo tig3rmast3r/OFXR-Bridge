@@ -652,23 +652,45 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
         }
         p.commands->SetPipelineState(p.pack.Get());p.commands->SetComputeRootSignature(p.root.Get());
         ID3D12DescriptorHeap* pack_heaps[]{p.heap.Get()};p.commands->SetDescriptorHeaps(1,pack_heaps);
+        auto before_a=barrier(a,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        p.commands->ResourceBarrier(1,&before_a);
+        if(b!=a){
+            auto before_b=barrier(b,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            p.commands->ResourceBarrier(1,&before_b);
+        }
         for(unsigned source_index=0;source_index<2;++source_index){
             const UINT base=source_index*6;
-            auto resource=source_index?b:a;const auto d=resource->GetDesc();auto views=source_index?bv:av;auto rotations=source_index?br:ar;
+            auto resource=source_index?b:a;auto peer=source_index?a:b;
+            const auto d=resource->GetDesc();const auto peer_d=peer->GetDesc();
+            auto views=source_index?bv:av;auto peer_views=source_index?av:bv;
+            auto rotations=source_index?br:ar;auto peer_rotations=source_index?ar:br;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=p.format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
             srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2DArray.MipLevels=1;srv.Texture2DArray.ArraySize=d.DepthOrArraySize;
             p.device->CreateShaderResourceView(resource,&srv,p.cpu(base));
-            p.device->CreateShaderResourceView(resource,&srv,p.cpu(base+1));
-            auto before=barrier(resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);p.commands->ResourceBarrier(1,&before);
+            D3D12_SHADER_RESOURCE_VIEW_DESC peer_srv=srv;peer_srv.Texture2DArray.ArraySize=peer_d.DepthOrArraySize;
+            p.device->CreateShaderResourceView(peer,&peer_srv,p.cpu(base+1));
             auto input=barrier(p.buffers[source_index].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);p.commands->ResourceBarrier(1,&input);
             // Each immutable table survives the whole combined A/B pack.
             D3D12_UNORDERED_ACCESS_VIEW_DESC selected{};selected.Format=DXGI_FORMAT_R16_FLOAT;
             selected.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;selected.Buffer.NumElements=w*h*p.eyes*3;
             p.device->CreateUnorderedAccessView(p.buffers[source_index].Get(),nullptr,&selected,p.cpu(base+3));
             p.commands->SetComputeRootDescriptorTable(1,p.gpu(base));
-            for(UINT eye=0;eye<p.eyes;++eye){auto constants=p.params(views[eye],tv[eye],d,rotations[eye],eye);p.commands->SetComputeRoot32BitConstants(0,32,&constants,0);p.commands->Dispatch((w+7)/8,(h+7)/8,1);}
-            before=barrier(resource,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);input=barrier(p.buffers[source_index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
-            p.commands->ResourceBarrier(1,&before);p.commands->ResourceBarrier(1,&input);
+            for(UINT eye=0;eye<p.eyes;++eye){
+                auto constants=p.params(views[eye],tv[eye],d,rotations[eye],eye);
+                constants.rotation_a=peer_rotations[eye];
+                constants.fov_a=tangents(peer_views[eye].fov);
+                constants.reserved=peer_views[eye].array_slice==UINT_MAX?eye:peer_views[eye].array_slice;
+                p.commands->SetComputeRoot32BitConstants(0,32,&constants,0);
+                p.commands->Dispatch((w+7)/8,(h+7)/8,1);
+            }
+            input=barrier(p.buffers[source_index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+            p.commands->ResourceBarrier(1,&input);
+        }
+        auto after_a=barrier(a,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+        p.commands->ResourceBarrier(1,&after_a);
+        if(b!=a){
+            auto after_b=barrier(b,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            p.commands->ResourceBarrier(1,&after_b);
         }
         if(timing.first)mark(1);
         if(timing.input_queries)p.commands->EndQuery(timing.input_queries,D3D12_QUERY_TYPE_TIMESTAMP,5);
