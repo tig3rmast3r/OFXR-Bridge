@@ -106,6 +106,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::uint64_t ui_publications{};
         bool optional_ui{};
         bool unshared_d11_depth{};
+        bool local_only_depth{};
         unsigned cursor{};
         unsigned consumers{}; // retain the real XR chain until every native End finishes
         unsigned replay_users{};
@@ -677,7 +678,8 @@ struct PrivateOpenXrRuntime::Impl {
                         auto* ext=static_cast<const XrCompositionLayerDepthInfoKHR*>(view.next);
                         if(ext->type!=XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR || ext->next)return XR_ERROR_LAYER_INVALID;
                         const auto depth_chain=chains.find(ext->subImage.swapchain);
-                        if((depth_chain!=chains.end() && depth_chain->second->unshared_d11_depth) ||
+                        if((depth_chain!=chains.end() &&
+                            (depth_chain->second->unshared_d11_depth || depth_chain->second->local_only_depth)) ||
                            !valid_sub_image(ext->subImage)) {
                             view.next=nullptr;
                         } else {
@@ -3510,8 +3512,8 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     reservation->accepted();
     s.trace(1,packet->sequence);return XR_SUCCESS;
 }
-XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous) {
-    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous);
+XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous,bool native_1x1_sink) {
+    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous,native_1x1_sink);
 }
 XrResult PrivateOpenXrRuntime::create_optional_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output) {
     return create_swapchain_impl(info,output,D3D12_RESOURCE_STATE_RENDER_TARGET,3,XR_NULL_HANDLE,nullptr,0,true);
@@ -3520,7 +3522,7 @@ XrResult PrivateOpenXrRuntime::create_background_swapchain(const XrSwapchainCrea
     D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane) {
     return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true);
 }
-XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous) {
+XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous,bool native_1x1_sink) {
     if(!info || !output || info->type!=XR_TYPE_SWAPCHAIN_CREATE_INFO || image_count<1 || image_count>3)return XR_ERROR_VALIDATION_FAILURE;
     const bool pooled=publication_source!=XR_NULL_HANDLE;
     // A packed stereo image or texture array is still one source domain: its
@@ -3582,8 +3584,24 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     try {
     if(background && off_map && s.tracing())
         s.options.trace(104,xr_handle_bits(publication_source),pooled?1:0,created?1:0);
+    const bool want_1x1_depth = native_1x1_sink && !pooled && s.d12() &&
+        (info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)!=0 &&
+        info->faceCount==1 && (info->width>1 || info->height>1 || info->arraySize>1 || info->mipCount>1);
+    bool created_1x1_depth=false;
     if(created) {
-        auto result=s.options.real.create(s.options.real.session,info,&endpoint.handle);
+        XrResult result=XR_ERROR_RUNTIME_FAILURE;
+        if(want_1x1_depth) {
+            XrSwapchainCreateInfo tiny=*info;
+            tiny.width=1;tiny.height=1;tiny.arraySize=1;tiny.mipCount=1;tiny.sampleCount=1;
+            result=s.options.real.create(s.options.real.session,&tiny,&endpoint.handle);
+            if(XR_SUCCEEDED(result)) {
+                created_1x1_depth=true;
+                chain->local_only_depth=true;
+            }
+        }
+        if(!created_1x1_depth) {
+            result=s.options.real.create(s.options.real.session,info,&endpoint.handle);
+        }
         if(XR_FAILED(result)) {
             // The extra lane is an overlap optimization, never a reason to
             // refuse a working runtime's swapchain budget. Existing source/
@@ -3613,11 +3631,19 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     chain->images.resize(private_count);HRESULT made=S_OK;
     if(s.d12()) {
         auto desc=endpoint.real12.front()->GetDesc();D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        if(created_1x1_depth) {
+            desc.Width=info->width;
+            desc.Height=info->height;
+            desc.DepthOrArraySize=static_cast<UINT16>(std::max<std::uint32_t>(1,info->arraySize));
+            desc.MipLevels=static_cast<UINT16>(std::max<std::uint32_t>(1,info->mipCount));
+            desc.SampleDesc.Count=std::max<std::uint32_t>(1,info->sampleCount);
+            desc.SampleDesc.Quality=0;
+        }
         if(s.options.share_source_native_sink && pooled && !created &&
            info->mipCount && info->mipCount<desc.MipLevels)
             desc.MipLevels=static_cast<UINT16>(info->mipCount);
         bool allocated_shared=false;
-        if(shared_simultaneous && !pooled &&
+        if(shared_simultaneous && !pooled && !created_1x1_depth &&
            desc.SampleDesc.Count==1 && desc.MipLevels==1 &&
            !(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
             auto shared_desc=desc;

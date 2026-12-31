@@ -266,7 +266,10 @@ public:
         // Bridged direct-path color only: allocate private D3D12 images with
         // HEAP_FLAG_SHARED + ALLOW_SIMULTANEOUS_ACCESS in COMMON state so the
         // D3D11/Vulkan bridge can adopt them directly with zero extra textures.
-        bool shared_simultaneous=false);
+        bool shared_simultaneous=false,
+        // Independent D3D12 depth only: shrink the unused real runtime sink to
+        // 1x1 while keeping app-visible private depth images at full size.
+        bool native_1x1_sink=false);
     // Optional UI construction owns a new, unpublished chain. Native creation
     // and texture allocation must not hold the delivery/Wait-result mutex.
     XrResult create_optional_swapchain(const XrSwapchainCreateInfo*,XrSwapchain*);
@@ -308,7 +311,7 @@ public:
 private:
     XrResult create_swapchain_impl(const XrSwapchainCreateInfo*,XrSwapchain*,
         D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false,
-        bool shared_simultaneous=false);
+        bool shared_simultaneous=false,bool native_1x1_sink=false);
     XrResult destroy_swapchain_impl(XrSwapchain,bool blocking);
     XrResult acquire_image_impl(XrSwapchain,const XrSwapchainImageAcquireInfo*,std::uint32_t*,bool blocking);
     struct Impl;

@@ -206,10 +206,18 @@ struct D3D11BridgeSwapchain::Impl {
         ComPtr<ID3D11Texture2D>* output,
         std::uint32_t* failure_stage) noexcept {
         D3D11_TEXTURE2D_DESC description{};
-        description.Width = static_cast<UINT>(runtime_description.Width);
-        description.Height = runtime_description.Height;
-        description.MipLevels = runtime_description.MipLevels;
-        description.ArraySize = runtime_description.DepthOrArraySize;
+        description.Width = requested.width > 0
+            ? requested.width
+            : static_cast<UINT>(runtime_description.Width);
+        description.Height = requested.height > 0
+            ? requested.height
+            : runtime_description.Height;
+        description.MipLevels = requested.mip_levels > 0
+            ? requested.mip_levels
+            : runtime_description.MipLevels;
+        description.ArraySize = requested.array_size > 0
+            ? requested.array_size
+            : runtime_description.DepthOrArraySize;
         description.Format = requested.depth_stencil
             ? depth_typeless_format(runtime_description.Format)
             : runtime_description.Format;
@@ -377,8 +385,13 @@ struct D3D11BridgeSwapchain::Impl {
         // The path. Multisampling can never be shared, so it resolves.
         // Depth is tried shared first; the driver decides, and the copy
         // path takes over if it refuses.
-        const bool mipmapped = runtime_images.front()->GetDesc().MipLevels > 1;
-        if (requested.requested_sample_count > 1) {
+        const bool mipmapped = (requested.mip_levels > 1) ||
+            runtime_images.front()->GetDesc().MipLevels > 1;
+        if (requested.depth_stencil && requested.force_private_depth) {
+            path = D3D11BridgePath::depth_private;
+            result = create_private_depth_images(
+                input_runtime_images, requested, failure_stage);
+        } else if (requested.requested_sample_count > 1) {
             path = D3D11BridgePath::resolve;
             result = create_images(input_runtime_images, requested, failure_stage);
         } else if (mipmapped && !requested.depth_stencil) {

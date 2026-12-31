@@ -610,6 +610,55 @@ void test_direct_adopted(const Devices& devices) {
         "adopted: runtime image holds exact D3D11 pixels with zero bridge copy");
 }
 
+void test_private_depth_1x1(const Devices& devices) {
+    // 1x1 dummy runtime depth image with full-size force_private_depth request.
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 1;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    ComPtr<ID3D12Resource> runtime;
+    expect(SUCCEEDED(devices.d3d12->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        nullptr, IID_PPV_ARGS(runtime.GetAddressOf()))), "private depth 1x1: runtime created");
+    if (!runtime) return;
+
+    std::vector<ID3D12Resource*> images{runtime.Get()};
+    xrfg::D3D11BridgeSwapchain bridge;
+    xrfg::D3D11BridgeSwapchainDescription requested{};
+    requested.requested_format = DXGI_FORMAT_D32_FLOAT;
+    requested.requested_sample_count = 1;
+    requested.depth_stencil = true;
+    requested.width = 16;
+    requested.height = 16;
+    requested.array_size = 2;
+    requested.mip_levels = 1;
+    requested.force_private_depth = true;
+    std::uint32_t stage = 0;
+    const HRESULT init = bridge.initialize(
+        devices.d3d11.Get(), devices.context.Get(), devices.d3d12.Get(),
+        devices.queue.Get(), images, requested, &stage);
+    expect(SUCCEEDED(init), "private depth 1x1: bridge initialised");
+    if (FAILED(init)) return;
+    expect(bridge.path() == xrfg::D3D11BridgePath::depth_private, "private depth 1x1: path is depth_private");
+    expect(bridge.shared_images().empty(), "private depth 1x1: zero shared D3D12 copies allocated");
+    D3D11_TEXTURE2D_DESC d11_desc{};
+    bridge.d3d11_images()[0]->GetDesc(&d11_desc);
+    expect(d11_desc.Width == 16 && d11_desc.Height == 16 && d11_desc.ArraySize == 2,
+        "private depth 1x1: application receives full requested depth geometry");
+    expect(SUCCEEDED(bridge.before_write(0)), "private depth 1x1: before_write");
+    expect(SUCCEEDED(bridge.release(0)), "private depth 1x1: release");
+    expect(SUCCEEDED(bridge.mark_read(0)), "private depth 1x1: mark_read");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "private depth 1x1: idle");
+}
+
 } // namespace
 
 int main() {
@@ -625,6 +674,7 @@ int main() {
     test_mipmapped(devices);
     test_depth(devices);
     test_packed_depth(devices);
+    test_private_depth_1x1(devices);
     test_resolve(devices);
     if (g_failures != 0) {
         std::cerr << g_failures << " D3D11 bridge check(s) failed\n";

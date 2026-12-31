@@ -9662,14 +9662,41 @@ XrResult layer_create_swapchain_impl(
     // release (D3D11BridgePath::resolve). Every path below sees the
     // single-sample create info, which is what the runtime's images are.
     XrSwapchainCreateInfo bridged_create_info{};
+    XrSwapchainCreateInfo logical_create_info = *create_info;
     const XrSwapchainCreateInfo* runtime_create_info = create_info;
+    const bool is_depth_swapchain =
+        (create_info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool nr_enabled = xrfg::neural_rendering::status().enabled;
+    bool d3d11_force_private_depth = false;
+    bool shrunk_bridged_depth_1x1 = false;
     if ((state->d3d11_bridge || state->vulkan_bridge) &&
         (create_info->createFlags & XR_SWAPCHAIN_CREATE_PROTECTED_CONTENT_BIT))
         return XR_ERROR_FEATURE_UNSUPPORTED;
-    if (state->d3d11_bridge && create_info->sampleCount > 1) {
-        bridged_create_info = *create_info;
-        bridged_create_info.sampleCount = 1;
-        runtime_create_info = &bridged_create_info;
+    if (state->d3d11_bridge) {
+        const auto fmt = static_cast<DXGI_FORMAT>(create_info->format);
+        const bool packed_depth_stencil =
+            fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+            fmt == DXGI_FORMAT_R24G8_TYPELESS ||
+            fmt == DXGI_FORMAT_R32G8X24_TYPELESS;
+        if (is_depth_swapchain && !nr_enabled &&
+            (state->independent_pacing || create_info->sampleCount > 1 || packed_depth_stencil)) {
+            d3d11_force_private_depth = true;
+            logical_create_info.sampleCount = 1;
+            bridged_create_info = *create_info;
+            bridged_create_info.width = 1;
+            bridged_create_info.height = 1;
+            bridged_create_info.arraySize = 1;
+            bridged_create_info.mipCount = 1;
+            bridged_create_info.sampleCount = 1;
+            runtime_create_info = &bridged_create_info;
+            shrunk_bridged_depth_1x1 = true;
+        } else if (create_info->sampleCount > 1) {
+            bridged_create_info = *create_info;
+            bridged_create_info.sampleCount = 1;
+            logical_create_info = bridged_create_info;
+            runtime_create_info = &bridged_create_info;
+        }
     }
     // Bridged Vulkan: the application's format is a VkFormat and the
     // runtime's session is D3D12, so the create info the runtime sees
@@ -9679,8 +9706,7 @@ XrResult layer_create_swapchain_impl(
     // colour, which the bridge does not resolve.
     if (state->vulkan_bridge) {
         const auto vulkan_format = static_cast<VkFormat>(create_info->format);
-        const bool depth =
-            (create_info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+        const bool depth = is_depth_swapchain;
         const DXGI_FORMAT dxgi_format = depth
             ? xrfg::dxgi_depth_format_for_vulkan(vulkan_format)
             : xrfg::dxgi_format_for_vulkan(vulkan_format);
@@ -9704,15 +9730,20 @@ XrResult layer_create_swapchain_impl(
         if (!depth) {
             bridged_create_info.usageFlags |= XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
         }
+        logical_create_info = bridged_create_info;
         // The runtime's depth images are never written (depth_private), so
-        // they are the cheapest shape that creates.
+        // shrink the unused runtime + private distributor sink to 1x1.
         if (depth) {
+            logical_create_info.sampleCount = 1;
+            bridged_create_info.width = 1;
+            bridged_create_info.height = 1;
+            bridged_create_info.arraySize = 1;
+            bridged_create_info.mipCount = 1;
             bridged_create_info.sampleCount = 1;
+            shrunk_bridged_depth_1x1 = true;
         }
         runtime_create_info = &bridged_create_info;
     }
-    const bool is_depth_swapchain =
-        (create_info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     const bool want_shared_private_color =
         state->private_runtime != nullptr &&
         (state->d3d11_bridge || state->vulkan_bridge) &&
@@ -9721,17 +9752,37 @@ XrResult layer_create_swapchain_impl(
         create_info->mipCount == 1 &&
         create_info->faceCount == 1 &&
         (create_info->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) == 0;
+    const bool want_native_1x1_depth =
+        state->private_runtime != nullptr &&
+        !state->d3d11_bridge && !state->vulkan_bridge &&
+        state->graphics_binding == SessionGraphicsBinding::d3d12 &&
+        state->independent_pacing &&
+        is_depth_swapchain &&
+        create_info->faceCount == 1;
     auto create_downstream_swapchain = [&](const XrSwapchainCreateInfo* info, XrSwapchain* out) -> XrResult {
         if (want_shared_private_color) {
             return state->private_runtime->create_swapchain(
                 info, out, D3D12_RESOURCE_STATE_COMMON, 3, XR_NULL_HANDLE, nullptr, 0,
-                /*shared_simultaneous=*/true);
+                /*shared_simultaneous=*/true, /*native_1x1_sink=*/false);
+        }
+        if (want_native_1x1_depth) {
+            return state->private_runtime->create_swapchain(
+                info, out, D3D12_RESOURCE_STATE_DEPTH_WRITE, 3, XR_NULL_HANDLE, nullptr, 0,
+                /*shared_simultaneous=*/false, /*native_1x1_sink=*/true);
         }
         return state->dispatch->create_swapchain(session, info, out);
     };
-    auto swapchain_state = std::make_shared<SwapchainState>(state, *runtime_create_info);
+    auto swapchain_state = std::make_shared<SwapchainState>(state, logical_create_info);
     XrSwapchain created_swapchain = XR_NULL_HANDLE;
     XrResult result = create_downstream_swapchain(runtime_create_info, &created_swapchain);
+    if (XR_FAILED(result) && shrunk_bridged_depth_1x1) {
+        // Fallback if an OpenXR runtime rejects 1x1 depth swapchains.
+        bridged_create_info = logical_create_info;
+        runtime_create_info = &bridged_create_info;
+        shrunk_bridged_depth_1x1 = false;
+        created_swapchain = XR_NULL_HANDLE;
+        result = create_downstream_swapchain(runtime_create_info, &created_swapchain);
+    }
     if((result==XR_ERROR_LIMIT_REACHED||result==XR_ERROR_OUT_OF_MEMORY)&&
         state->luke_outlaws_preframe&&!state->luke_outlaws_frame_started&&state->luke_outlaws_eager_budget) {
         // Initial application creations have priority over our eager private
@@ -9758,6 +9809,10 @@ XrResult layer_create_swapchain_impl(
         return result;
     }
     swapchain_state->handle = created_swapchain;
+    if (want_native_1x1_depth) {
+        state->has_private_depth_swapchain.store(true, std::memory_order_release);
+        swapchain_state->private_depth = true;
+    }
     log_video_memory(*state, VideoMemoryStage::application_swapchain, handle_value(created_swapchain));
 
     xrfg::bridge_flight_logger().event(
@@ -9828,6 +9883,11 @@ XrResult layer_create_swapchain_impl(
                 (create_info->usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) != 0;
             requested.depth_stencil =
                 (create_info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+            requested.width = create_info->width;
+            requested.height = create_info->height;
+            requested.array_size = create_info->arraySize;
+            requested.mip_levels = create_info->mipCount;
+            requested.force_private_depth = d3d11_force_private_depth;
             shared_result = bridge->initialize(
                 state->d3d11_bridge->device.Get(),
                 state->d3d11_bridge->context.Get(),

@@ -4394,7 +4394,84 @@ void independent_v1353_vdxr_blocking_grace_test() {
     }
 }
 
+void vram_opt_runtime_tests() {
+    // 1) Item #1: native_1x1_sink creates a 1x1 real runtime depth swapchain
+    // while giving full-size private depth textures to the app and stripping
+    // depth forwarding in end_frame.
+    {
+        independent_fixture_mode = true;
+        Fixture f(true, true, {}, true, true, false, 8, false);
+        f.unblock();
+        auto color = f.make_chain();
+        XrSwapchainCreateInfo depth_ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        depth_ci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        depth_ci.format = DXGI_FORMAT_D32_FLOAT;
+        depth_ci.sampleCount = 1;
+        depth_ci.width = 64;
+        depth_ci.height = 64;
+        depth_ci.faceCount = 1;
+        depth_ci.arraySize = 1;
+        depth_ci.mipCount = 1;
+        XrSwapchain depth_handle = XR_NULL_HANDLE;
+        xr_ok(f.transport->create_swapchain(
+            &depth_ci, &depth_handle, D3D12_RESOURCE_STATE_DEPTH_WRITE, 3,
+            XR_NULL_HANDLE, nullptr, 0, false, true),
+            "create native_1x1_sink depth swapchain");
+        // Verify app-visible private depth images have full 64x64 size.
+        std::array<XrSwapchainImageD3D12KHR, 3> app_depth{};
+        for (auto& img : app_depth) img = {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+        unsigned count = 0;
+        xr_ok(f.transport->enumerate_images(depth_handle, 3, &count,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(app_depth.data())), "enumerate private depth");
+        check(count == 3 && app_depth[0].texture != nullptr, "native_1x1_sink enumerated 3 private depth images");
+        const auto app_desc = app_depth[0].texture->GetDesc();
+        check(app_desc.Width == 64 && app_desc.Height == 64, "app-visible depth must keep full 64x64 dimensions");
+        // Verify real runtime depth swapchain was shrunk to 1x1.
+        auto mapping = f.transport->native_swapchain_mapping();
+        check(bool(mapping), "native swapchain mapping available");
+        const auto found = std::find_if(mapping->begin(), mapping->end(),
+            [&](const auto& m) { return m.handle == depth_handle; });
+        check(found != mapping->end() && f.chains.count(found->native) == 1, "native depth sink tracked");
+        const auto native_desc = f.chains.at(found->native).d12[0]->GetDesc();
+        check(native_desc.Width == 1 && native_desc.Height == 1, "real runtime depth sink must be shrunk to 1x1");
+        // Acquire/wait/release depth + submit projection referencing depth; end_frame must strip depth cleanly.
+        unsigned di = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xr_ok(f.transport->acquire_image(depth_handle, &ai, &di), "acquire depth");
+        xr_ok(f.transport->wait_image(depth_handle, &wi), "wait depth");
+        xr_ok(f.transport->release_image(depth_handle, &ri), "release depth");
+        f.write(color, 77);
+        f.begin_virtual();
+        XrCompositionLayerDepthInfoKHR depth_info{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+        depth_info.subImage = {depth_handle, {{0, 0}, {64, 64}}, 0};
+        depth_info.minDepth = 0.0f; depth_info.maxDepth = 1.0f;
+        depth_info.nearZ = 0.1f; depth_info.farZ = 100.0f;
+        XrCompositionLayerProjectionView view{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        view.next = &depth_info;
+        view.pose.orientation.w = 1; view.pose.position.x = 3.0f;
+        view.subImage.swapchain = color; view.subImage.imageRect.extent = {1, 1};
+        XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        proj.space = reinterpret_cast<XrSpace>(9); proj.viewCount = 1; proj.views = &view;
+        const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+        end.displayTime = epoch + ns(); end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        end.layerCount = 1; end.layers = &layer;
+        xr_ok(f.transport->end_frame(&end), "end_frame with local_only_depth");
+        xr_ok(f.transport->drain(), "drain after local_only_depth");
+        check(f.pixels == std::vector<unsigned>{77}, "color pixel preserved when local_only_depth stripped");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(depth_handle), "destroy depth");
+        xr_ok(f.transport->destroy_swapchain(color), "destroy color");
+        independent_fixture_mode = false;
+    }
+
+    std::puts("VRAM opt runtime tests (native_1x1_sink depth) PASS");
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="vram-opt") {vram_opt_runtime_tests();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamframe-end-paced") {independent_steamframe_end_paced_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-v1353-vdxr-blocking-grace") {independent_v1353_vdxr_blocking_grace_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-v1350-pimax-and-grace") {independent_v1350_pimax_and_grace_test();return 0;}

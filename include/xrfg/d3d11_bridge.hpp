@@ -51,6 +51,13 @@ struct D3D11BridgeSwapchainDescription {
     std::uint32_t requested_sample_count{1};
     bool unordered_access{};
     bool depth_stencil{};
+    // Optional explicit application dimensions (used when runtime depth images
+    // are shrunk to 1x1 for depth_private). Zero inherits from runtime_images.
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t array_size{};
+    std::uint32_t mip_levels{};
+    bool force_private_depth{};
 };
 
 // One application swapchain of a bridged D3D11 session: the runtime owns
