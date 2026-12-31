@@ -50,6 +50,34 @@ static int vram_opt_rolling_rings_test() {
             check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep 6.8K 4X rolling 5-ring");
             state->vram_budget_bytes.store(0);
             state->vram_usage_bytes.store(0);
+            // Independent RIFE uses the same rolling synthetic rings (batch+2)
+            // and live DXGI VRAM headroom guard across runtimes, while legacy
+            // non-Independent SteamVR RIFE retains its 2*batch bank allocation.
+            state->nvidia_options.hybrid=false;
+            state->nvidia_options.rife_model=3;
+            state->dedicated_vram_bytes.store(0);
+            for(unsigned factor:{2U,3U,4U})for(bool fast:{false,true}) {
+                state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
+                const auto minimal=native_synthetic_rings(*state);
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent RIFE Normal must allocate rolling rings (batch+2); Fast keeps minimal rings");
+            }
+            state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(24ULL*kGiB);
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop Independent RIFE 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep Independent RIFE 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            if(steamvr) {
+                state->independent_pacing=false;
+                check(source_synthetic_rings(*state,false)==6U,"Legacy non-Independent SteamVR RIFE 4X retains 2*batch banks");
+                state->independent_pacing=true;
+            }
             state->private_runtime.reset();
         }
     }
@@ -283,6 +311,34 @@ static int independent_optical_first_test() {
             check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep 6.8K 4X rolling 5-ring");
             state->vram_budget_bytes.store(0);
             state->vram_usage_bytes.store(0);
+            // Independent RIFE uses the same rolling synthetic rings (batch+2)
+            // and live DXGI VRAM headroom guard across runtimes, while legacy
+            // non-Independent SteamVR RIFE retains its 2*batch bank allocation.
+            state->nvidia_options.hybrid=false;
+            state->nvidia_options.rife_model=3;
+            state->dedicated_vram_bytes.store(0);
+            for(unsigned factor:{2U,3U,4U})for(bool fast:{false,true}) {
+                state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
+                const auto minimal=native_synthetic_rings(*state);
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent RIFE Normal must allocate rolling rings (batch+2); Fast keeps minimal rings");
+            }
+            state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(24ULL*kGiB);
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop Independent RIFE 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep Independent RIFE 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            if(steamvr) {
+                state->independent_pacing=false;
+                check(source_synthetic_rings(*state,false)==6U,"Legacy non-Independent SteamVR RIFE 4X retains 2*batch banks");
+                state->independent_pacing=true;
+            }
             state->private_runtime.reset();
         }
     }

@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1377,
+    [int]$Version=1378,
     [string]$SourceDir,
     [string]$CrtSource,
     [string]$AirFrameSource,

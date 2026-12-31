@@ -2347,18 +2347,20 @@ unsigned rife_frames(const SessionState& state) noexcept {
 [[nodiscard]] unsigned source_synthetic_rings(const SessionState& state,bool panel,
     const XrSwapchainCreateInfo* info=nullptr) noexcept {
     if (!panel && independent_aer_direct_4x(state)) return 6U;
-    // Private RIFE Normal and Independent D3D12 optical/Hybrid Normal keep the
-    // next complete batch independent of S1/S2/S3 still being copied by the
-    // endpoint. Fast retains the minimal allocation.
+    // Legacy SteamVR RIFE Normal keeps two complete banks; Independent D3D12
+    // optical/Hybrid/RIFE Normal use rolling rings (batch+2, guarded by static
+    // VRAM and live DXGI headroom) so batch N never stalls on batch N-1's
+    // trailing leases/copies without doubling 4X-6X VRAM. Fast retains minimal.
     // Distinct handles preserve the exact image behind each queued descriptor.
-    const bool native_rife_bank=state.private_runtime && state.dispatch->steamvr_runtime &&
+    const bool native_rife_bank=!state.independent_pacing && state.private_runtime &&
+        state.dispatch->steamvr_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.luke_afw_enabled &&
         !state.d3d11_bridge && !state.vulkan_bridge && state.nvidia_options.rife_model>=0 &&
         !reduced_native_outputs(state);
     const bool independent_optical_bank=state.independent_pacing && state.private_runtime &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.luke_afw_enabled &&
         !state.vulkan_bridge && !state.nvidia_options.ofr &&
-        state.nvidia_options.rife_model<0 && !reduced_native_outputs(state) &&
+        !reduced_native_outputs(state) &&
         independent_optical_second_bank_fits(state,info);
     if (ordered_multiframe(state) && rife_frames(state) > 2) {
         if (panel || native_rife_bank || native_optical_batch_overlap(state)) {
