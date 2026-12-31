@@ -115,7 +115,19 @@ void test_pe_authenticode_verification() {
     require(!verify_airframe_dll_bytes(bad_dir, raw_hex.c_str(), auth_hex.c_str()),
             "non-zero security VA with zero size must fail");
 
-    std::cout << "PE_AUTHENTICODE_UNIT PASS\n";
+    // Verify SM compute-capability dispatch table (2.0.7 FP8 vs 2.0.6 FP16).
+    require(select_airframe_precision(7, 5, true, false) == AirFramePrecision::unsupported, "sm_75 unsupported");
+    require(select_airframe_precision(8, 0, true, false) == AirFramePrecision::unsupported, "sm_80 unsupported");
+    require(select_airframe_precision(8, 6, true, false) == AirFramePrecision::fp16, "sm_86 RTX 30 -> 2.0.6 FP16");
+    require(select_airframe_precision(8, 9, true, false) == AirFramePrecision::fp8, "sm_89 RTX 40 -> 2.0.7 FP8");
+    require(select_airframe_precision(8, 9, false, false) == AirFramePrecision::fp16, "sm_89 no fp8 -> 2.0.6 FP16");
+    require(select_airframe_precision(8, 9, true, true) == AirFramePrecision::fp16, "sm_89 force_fp16 -> 2.0.6 FP16");
+    require(select_airframe_precision(12, 0, true, false) == AirFramePrecision::fp8, "sm_120 RTX 50 -> 2.0.7 FP8");
+    require(select_airframe_precision(12, 0, true, true) == AirFramePrecision::fp16, "sm_120 force_fp16 -> 2.0.6 FP16");
+    require(select_airframe_precision(9, 0, true, false) == AirFramePrecision::fp16, "sm_90 -> 2.0.6 FP16 PTX fallback");
+    require(select_airframe_precision(12, 1, true, false) == AirFramePrecision::fp16, "sm_121 -> 2.0.6 FP16 PTX fallback");
+
+    std::cout << "PE_AUTHENTICODE_AND_SM_DISPATCH_UNIT PASS\n";
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -153,26 +165,50 @@ private:
 
 void test_real_airframe_dll_signing_parity(const std::filesystem::path& airframe_dir) {
     using namespace xrfg::rife_inproc;
-    const auto dll_path = airframe_dir / L"airframexr_rife.dll";
-    require(verify_airframe_dll_file(dll_path), "real airframexr_rife.dll verification");
+    auto check_pair = [](const std::filesystem::path& dll_path,
+                         const std::filesystem::path& wgt_path,
+                         const char* raw_sha,
+                         const char* auth_sha,
+                         const char* wgt_sha,
+                         const char* label) {
+        require(verify_airframe_dll_file(dll_path, raw_sha, auth_sha), label);
+        require(verify_raw_asset_file(wgt_path, wgt_sha), label);
 
-    std::ifstream in(dll_path, std::ios::binary | std::ios::ate);
-    const auto sz = in.tellg();
-    require(sz > 0, "read real dll size");
-    std::vector<std::byte> bytes(static_cast<std::size_t>(sz));
-    in.seekg(0);
-    require(static_cast<bool>(in.read(reinterpret_cast<char*>(bytes.data()), sz)), "read real dll");
+        std::ifstream in(dll_path, std::ios::binary | std::ios::ate);
+        const auto sz = in.tellg();
+        require(sz > 0, "read real dll size");
+        std::vector<std::byte> bytes(static_cast<std::size_t>(sz));
+        in.seekg(0);
+        require(static_cast<bool>(in.read(reinterpret_cast<char*>(bytes.data()), sz)), "read real dll");
 
-    // Simulate signing the real upstream DLL and verify it still passes.
-    std::uint32_t pe{};
-    std::memcpy(&pe, bytes.data() + 0x3C, 4);
-    const std::uint32_t cert_va = static_cast<std::uint32_t>(bytes.size());
-    const std::uint32_t cert_sz = 256;
-    write_le<std::uint32_t>(bytes, pe + 24 + 64, 0xCAFEBABEU);
-    write_le<std::uint32_t>(bytes, pe + 24 + 112 + 32, cert_va);
-    write_le<std::uint32_t>(bytes, pe + 24 + 112 + 36, cert_sz);
-    bytes.resize(cert_va + cert_sz, std::byte{0x5A});
-    require(verify_airframe_dll_bytes(bytes), "simulated-signed real airframexr_rife.dll must pass");
+        // Simulate Authenticode signing and verify the PE digest still passes.
+        std::uint32_t pe{};
+        std::memcpy(&pe, bytes.data() + 0x3C, 4);
+        const std::uint32_t cert_va = static_cast<std::uint32_t>(bytes.size());
+        const std::uint32_t cert_sz = 256;
+        write_le<std::uint32_t>(bytes, pe + 24 + 64, 0xCAFEBABEU);
+        write_le<std::uint32_t>(bytes, pe + 24 + 112 + 32, cert_va);
+        write_le<std::uint32_t>(bytes, pe + 24 + 112 + 36, cert_sz);
+        bytes.resize(cert_va + cert_sz, std::byte{0x5A});
+        require(verify_airframe_dll_bytes(bytes, raw_sha, auth_sha),
+                "simulated-signed real airframexr_rife.dll must pass");
+    };
+
+    check_pair(airframe_dir / L"airframexr_rife.dll",
+               airframe_dir / L"rife44.afxw",
+               kAirFrameFp16DllRawSha256,
+               kAirFrameFp16DllAuthenticodeSha256,
+               kAirFrameFp16WeightsSha256,
+               "real 2.0.6 FP16 asset verification");
+
+    if (std::filesystem::is_regular_file(airframe_dir / L"fp8" / L"airframexr_rife.dll")) {
+        check_pair(airframe_dir / L"fp8" / L"airframexr_rife.dll",
+                   airframe_dir / L"fp8" / L"rife44.afxw",
+                   kAirFrameFp8DllRawSha256,
+                   kAirFrameFp8DllAuthenticodeSha256,
+                   kAirFrameFp8WeightsSha256,
+                   "real 2.0.7 FP8 asset verification");
+    }
 
     std::cout << "REAL_DLL_AUTHENTICODE_PARITY PASS\n";
 }

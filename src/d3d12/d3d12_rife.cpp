@@ -208,6 +208,10 @@ public:
         wchar_t local_appdata[32768]{};
         if(GetEnvironmentVariableW(L"LOCALAPPDATA",local_appdata,32768))
             vars.push_back(L"LOCALAPPDATA="+std::wstring(local_appdata));
+        wchar_t force_fp16[16]{};
+        const DWORD force_fp16_len=GetEnvironmentVariableW(L"OFXR_RIFE_FORCE_FP16",force_fp16,16);
+        if(force_fp16_len>0 && force_fp16_len<16)
+            vars.push_back(L"OFXR_RIFE_FORCE_FP16="+std::wstring(force_fp16,force_fp16_len));
         std::sort(vars.begin(),vars.end());std::wstring environment;for(auto& var:vars){environment+=var;environment+=L'\0';}environment+=L'\0';
         auto python=root/(native?L"ofxr_rife_cuda.exe":vulkan_?L"vulkan/ofxr_rife_vulkan.exe":L"python/python.exe");
         std::wstring command=(native||vulkan_)?L"\""+python.wstring()+L"\" --worker \""+root.wstring()+L"\"":

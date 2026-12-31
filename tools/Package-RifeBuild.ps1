@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1376,
+    [int]$Version=1377,
     [string]$SourceDir,
     [string]$CrtSource,
     [string]$AirFrameSource,
@@ -101,21 +101,26 @@ $actualOverlay=@(Get-ChildItem -LiteralPath $appRoot -Recurse -File|Where-Object
 if($actualOverlay.Count -ne $overlayFiles.Count){throw 'Unlisted files exist in the RIFE overlay source.'}
 if(-not $AirFrameSource){$AirFrameSource=Join-Path $SourceDir 'airframe'}
 $airframe=[ordered]@{
-    'airframexr_rife.dll'='bb187ba39d43615a1fc7e547534f3aa68928383c63bdf62f5037e3bb1d8f9eb9'
-    'LICENSE'='2713280e2d4eb8dc0a34d9e784d19b645fab70885f7d5cbc112275c6f257b406'
+    'airframexr_rife.dll'='c62beb8e4cfc02e6d337a49dcaf27910b1aadcb32fe57beaa0842bdd66bfe6f8'
     'rife44.afxw'='c844ab0f69a154abafa840bc7906c7084bb5299950a65aeb585b15742e78e18f'
-    'SOURCE.txt'='bbda306ae0414627045f3df7d122686d063a35ccb3de04ce56f7a9953961e13c'
+    'fp8/airframexr_rife.dll'='301049753844b56edd29168ab683ef771618e8f320609133c4e848e7d1b2c0e8'
+    'fp8/rife44.afxw'='b38fe9bcbc4620c77b8ae235d5c6877fad26fa6a5ff6de746780ac2ab38ec48f'
+    'LICENSE'='2713280e2d4eb8dc0a34d9e784d19b645fab70885f7d5cbc112275c6f257b406'
+    'SOURCE.txt'='018846790ec46a6ecb9233588bbd5a133b983d0d131990c9bdee93b62d942e3a'
     'third_party/licenses/CUTLASS-LICENSE.txt'='ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475'
     'third_party/licenses/Practical-RIFE-LICENSE.txt'='7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd'
     'third_party/licenses/vs-rife-LICENSE.txt'='aea942caf766b16e6ef0b26e033fa92c0dea3124f6f7ad4a18ca1fb43e010d40'
-    'THIRD_PARTY_NOTICES.md'='9d65fbe69774f65e0bf8ae4ae3850d68f05fcc723f401bded31c66f877b3788c'
+    'THIRD_PARTY_NOTICES.md'='9f73af48dc06914b44afed3f6b656b5c63eaaf2fa2542dcaaf0b9e9751b60077'
 }
-$airframeDllAuthHash='609f6dcf7ab17adefb7bf45c5d10b1fb4ddc6fa055c66ff16ea8e4e66ef364a4'
+$airframeDllAuthHashes=@{
+    'airframexr_rife.dll'='b3c323f923fa3a45c3dcbdfde8e4f54041e5562129e3b9cc7608b9374aea2840'
+    'fp8/airframexr_rife.dll'='e0c22eed7484a058c518e006b85d15d1b4cc5cff7aa8c0641207447d8b135492'
+}
 foreach($entry in $airframe.GetEnumerator()){
     $assetPath=Join-Path $AirFrameSource $entry.Key
-    if($entry.Key -eq 'airframexr_rife.dll'){
-        if((PeAuthenticodeHash $assetPath) -ne $airframeDllAuthHash){throw "AirFrameXR v2.0.0 PE digest mismatch: $($entry.Key)"}
-    }elseif((Hash $assetPath) -ne $entry.Value){throw "AirFrameXR v2.0.0 asset mismatch: $($entry.Key)"}
+    if($airframeDllAuthHashes.ContainsKey($entry.Key)){
+        if((PeAuthenticodeHash $assetPath) -ne $airframeDllAuthHashes[$entry.Key]){throw "AirFrameXR v2.0.6/2.0.7 PE digest mismatch: $($entry.Key)"}
+    }elseif((Hash $assetPath) -ne $entry.Value){throw "AirFrameXR v2.0.6/2.0.7 asset mismatch: $($entry.Key)"}
 }
 $binaries=[ordered]@{
     'airframe/ofxr_rife_cuda.exe'='ofxr_rife_cuda.exe'
@@ -213,7 +218,7 @@ if(Test-Path -LiteralPath (Join-Path $SourceDir '.git')){
     $sourceCommit=(& git -C $SourceDir rev-parse HEAD).Trim()
     if($LASTEXITCODE){throw 'Unable to identify the source commit.'}
 }
-$proof=[ordered]@{schema=1;version=$Version;source_commit=$sourceCommit;runtime_lock_sha256=(NormalizedHash $lockPath);overlay_sha256=(NormalizedHash $manifestPath);overlay_files=$overlayFiles.Count;crt_version=$lock.msvc_crt.version;crt_files=@($lock.msvc_crt.files).Count;crt_license_sha256=(Hash $crtLicense);crt_license_normalized_sha256=(NormalizedHash $crtLicense);providers=$providers;runtime_or_model_weights_bundled=$true;airframe_version="2.0.0";airframe_assets=$airframe;nvidia_installer=$false;authenticode_signing='Package only already-built/signed binaries; this helper never signs or modifies executable bytes.'}
+$proof=[ordered]@{schema=1;version=$Version;source_commit=$sourceCommit;runtime_lock_sha256=(NormalizedHash $lockPath);overlay_sha256=(NormalizedHash $manifestPath);overlay_files=$overlayFiles.Count;crt_version=$lock.msvc_crt.version;crt_files=@($lock.msvc_crt.files).Count;crt_license_sha256=(Hash $crtLicense);crt_license_normalized_sha256=(NormalizedHash $crtLicense);providers=$providers;runtime_or_model_weights_bundled=$true;airframe_version="2.0.6+2.0.7-fp8";airframe_assets=$airframe;nvidia_installer=$false;authenticode_signing='Package only already-built/signed binaries; this helper never signs or modifies executable bytes.'}
 $proof['integrated_vulkan_installer']=$true
 $proof['vulkan_source_verified']=$true
 $proof['vulkan_manifest_sha256']=Hash (Join-Path $vulkanPayload 'manifest.json')

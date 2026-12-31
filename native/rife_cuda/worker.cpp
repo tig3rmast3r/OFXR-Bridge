@@ -1,5 +1,6 @@
-// Persistent protocol 2 worker for AirFrameXR v2.0.0, ABI 1.
-// Keep CUDA and the engine out of the game process. stdout is protocol only.
+// Persistent protocol 2 worker for AirFrameXR v2.0.6 (revised FP16, sm_86+)
+// and v2.0.7 (FP8, sm_89/sm_120), ABI 1. Used by 32-bit x86 layers or when
+// OFXR_RIFE_OUT_OF_PROCESS=1 is set. stdout is protocol only.
 #include <windows.h>
 #include <bcrypt.h>
 #include <cuda.h>
@@ -95,6 +96,13 @@ static void verify_pe_dll(const fs::path& path, const string& expected_raw, cons
     }
 }
 
+static constexpr const char* kFp16DllRaw = "c62beb8e4cfc02e6d337a49dcaf27910b1aadcb32fe57beaa0842bdd66bfe6f8";
+static constexpr const char* kFp16DllAuth = "b3c323f923fa3a45c3dcbdfde8e4f54041e5562129e3b9cc7608b9374aea2840";
+static constexpr const char* kFp16Weights = "c844ab0f69a154abafa840bc7906c7084bb5299950a65aeb585b15742e78e18f";
+static constexpr const char* kFp8DllRaw = "301049753844b56edd29168ab683ef771618e8f320609133c4e848e7d1b2c0e8";
+static constexpr const char* kFp8DllAuth = "e0c22eed7484a058c518e006b85d15d1b4cc5cff7aa8c0641207447d8b135492";
+static constexpr const char* kFp8Weights = "b38fe9bcbc4620c77b8ae235d5c6877fad26fa6a5ff6de746780ac2ab38ec48f";
+
 struct Engine {
     HMODULE library{};
     void* (*create)(const wchar_t*, int, int, int, char*, int){};
@@ -106,27 +114,37 @@ struct Engine {
     CUdevice device{};
     CUstream stream{};
     uint64_t luid{};
+    fs::path root_dir;
     fs::path weights;
+    bool using_fp8{};
 
     template<class T> void symbol(T& target, const char* name) {
         target = reinterpret_cast<T>(GetProcAddress(library, name));
         require(target != nullptr, name);
     }
-    void open(const fs::path& root) {
-        const auto dll = root / "airframexr_rife.dll";
-        weights = root / "rife44.afxw";
-        verify_pe_dll(dll,
-            "bb187ba39d43615a1fc7e547534f3aa68928383c63bdf62f5037e3bb1d8f9eb9",
-            "609f6dcf7ab17adefb7bf45c5d10b1fb4ddc6fa055c66ff16ea8e4e66ef364a4");
-        verify(weights, "c844ab0f69a154abafa840bc7906c7084bb5299950a65aeb585b15742e78e18f");
-        library = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        require(library != nullptr, "Cannot load AirFrameXR");
+    void load_pair(bool fp8) {
+        const auto dll = fp8 ? (root_dir / "fp8" / "airframexr_rife.dll") : (root_dir / "airframexr_rife.dll");
+        const auto wgt = fp8 ? (root_dir / "fp8" / "rife44.afxw") : (root_dir / "rife44.afxw");
+        verify_pe_dll(dll, fp8 ? kFp8DllRaw : kFp16DllRaw, fp8 ? kFp8DllAuth : kFp16DllAuth);
+        verify(wgt, fp8 ? kFp8Weights : kFp16Weights);
+        HMODULE next = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        require(next != nullptr, "Cannot load AirFrameXR");
+        if (library) FreeLibrary(library);
+        library = next;
+        weights = wgt;
+        using_fp8 = fp8;
         int (*abi)();
         symbol(abi, "afx_rife_abi");
         require(abi() == 1, "Unsupported AirFrameXR ABI");
         symbol(create, "afx_rife_create");
         symbol(destroy, "afx_rife_destroy");
         symbol(run, "afx_rife_run");
+    }
+    void open(const fs::path& root) {
+        root_dir = root;
+        // Verify the baseline 2.0.6 FP16 pair up front so corrupt packages fail fast.
+        verify_pe_dll(root_dir / "airframexr_rife.dll", kFp16DllRaw, kFp16DllAuth);
+        verify(root_dir / "rife44.afxw", kFp16Weights);
         check(cuInit(0));
     }
     void select(uint64_t requested) {
@@ -143,6 +161,16 @@ struct Engine {
             check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
             check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
             require(major * 10 + minor >= 86, "AirFrameXR requires SM 8.6 or newer");
+            wchar_t force_env[16]{};
+            const bool force_fp16 = GetEnvironmentVariableW(L"OFXR_RIFE_FORCE_FP16", force_env, 16) > 0 && force_env[0] == L'1';
+            const bool fp8_gpu = (major == 8 && minor == 9) || (major == 12 && minor == 0);
+            const bool fp8_present = fs::is_regular_file(root_dir / "fp8" / "airframexr_rife.dll") &&
+                                     fs::is_regular_file(root_dir / "fp8" / "rife44.afxw");
+            if (fp8_gpu && fp8_present && !force_fp16) {
+                try { load_pair(true); } catch (...) { load_pair(false); }
+            } else {
+                load_pair(false);
+            }
             luid = requested;
             check(cuDevicePrimaryCtxRetain(&context, device));
             check(cuCtxSetCurrent(context));
@@ -203,6 +231,11 @@ struct Graph {
         check(cuMemAlloc(&mask, bytes));
         char error[512]{};
         handle = gpu.create(gpu.weights.c_str(), n, pw, ph, error, sizeof(error));
+        if (!handle && gpu.using_fp8) {
+            gpu.load_pair(false);
+            error[0] = '\0';
+            handle = gpu.create(gpu.weights.c_str(), n, pw, ph, error, sizeof(error));
+        }
         require(handle != nullptr, error);
     }
     void infer(Buffer* buffers, float fraction) {

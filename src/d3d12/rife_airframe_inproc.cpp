@@ -172,9 +172,13 @@ bool verify_airframe_dll_bytes(
     return sha256_hex(data, raw_hex) && raw_hex == expected_raw_sha256;
 }
 
-bool verify_airframe_dll_file(const std::filesystem::path& path) noexcept {
+bool verify_airframe_dll_file(
+    const std::filesystem::path& path,
+    const char* expected_raw_sha256,
+    const char* expected_auth_sha256) noexcept {
     std::vector<std::byte> bytes;
-    return read_file_bytes(path, bytes) && verify_airframe_dll_bytes(bytes);
+    return read_file_bytes(path, bytes) &&
+           verify_airframe_dll_bytes(bytes, expected_raw_sha256, expected_auth_sha256);
 }
 
 bool verify_raw_asset_file(
@@ -424,11 +428,56 @@ struct Engine::Impl {
     CUfunction expand_fn{};
     CUfunction combine_fn{};
     std::uint64_t luid{};
+    std::filesystem::path root_dir;
     std::filesystem::path weights_path;
+    AirFramePrecision active_precision{AirFramePrecision::unsupported};
 
     std::atomic<bool> live{false};
     std::atomic<std::uint64_t> execution_updated_ms{0};
     std::atomic<std::uint64_t> allocated_bytes{0};
+
+    bool load_airframe_pair(AirFramePrecision target) noexcept {
+        const bool want_fp8 = target == AirFramePrecision::fp8;
+        const auto dll_path = want_fp8
+            ? (root_dir / L"fp8" / L"airframexr_rife.dll")
+            : (root_dir / L"airframexr_rife.dll");
+        const auto wgt_path = want_fp8
+            ? (root_dir / L"fp8" / L"rife44.afxw")
+            : (root_dir / L"rife44.afxw");
+        const char* raw_sha = want_fp8 ? kAirFrameFp8DllRawSha256 : kAirFrameFp16DllRawSha256;
+        const char* auth_sha = want_fp8 ? kAirFrameFp8DllAuthenticodeSha256 : kAirFrameFp16DllAuthenticodeSha256;
+        const char* wgt_sha = want_fp8 ? kAirFrameFp8WeightsSha256 : kAirFrameFp16WeightsSha256;
+        if (!verify_airframe_dll_file(dll_path, raw_sha, auth_sha)) return false;
+        if (!verify_raw_asset_file(wgt_path, wgt_sha)) return false;
+
+        HMODULE lib = LoadLibraryExW(
+            dll_path.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!lib) return false;
+        auto load_afx = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(lib, name));
+            return fn != nullptr;
+        };
+        int (*abi)(){};
+        decltype(afx_create) create_fn{};
+        decltype(afx_destroy) destroy_fn{};
+        decltype(afx_run) run_fn{};
+        if (!load_afx(abi, "afx_rife_abi") || abi() != 1 ||
+            !load_afx(create_fn, "afx_rife_create") ||
+            !load_afx(destroy_fn, "afx_rife_destroy") ||
+            !load_afx(run_fn, "afx_rife_run")) {
+            FreeLibrary(lib);
+            return false;
+        }
+        if (afx_lib) FreeLibrary(afx_lib);
+        afx_lib = lib;
+        afx_create = create_fn;
+        afx_destroy = destroy_fn;
+        afx_run = run_fn;
+        weights_path = wgt_path;
+        active_precision = target;
+        return true;
+    }
 
     struct ExternalBuffer {
         const CudaApi* cu{};
@@ -512,6 +561,14 @@ struct Engine::Impl {
             owner.allocated_bytes.fetch_add(scratch_bytes, std::memory_order_relaxed);
             char error[512]{};
             handle = owner.afx_create(owner.weights_path.c_str(), n, pw, ph, error, sizeof(error));
+            if (!handle && owner.active_precision == AirFramePrecision::fp8 && owner.banks.size() <= 1) {
+                // Automatic safety fallback: if 2.0.7 FP8 fails graph creation on
+                // an RTX 40/50 card/driver, switch cleanly to revised 2.0.6 FP16.
+                if (owner.load_airframe_pair(AirFramePrecision::fp16)) {
+                    error[0] = '\0';
+                    handle = owner.afx_create(owner.weights_path.c_str(), n, pw, ph, error, sizeof(error));
+                }
+            }
             if (!handle) {
                 throw std::runtime_error(error[0] ? error : "afx_rife_create failed");
             }
@@ -602,43 +659,20 @@ Engine::~Engine() = default;
 HRESULT Engine::open(const std::filesystem::path& root, std::uint64_t requested_luid) noexcept {
     try {
         auto p = std::make_unique<Impl>();
-        const auto dll_path = root / L"airframexr_rife.dll";
-        const auto weights_path = root / L"rife44.afxw";
+        p->root_dir = root;
+
         const auto ptx_path = root / L"planes.ptx";
-
-        if (!verify_airframe_dll_file(dll_path)) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-        if (!verify_raw_asset_file(weights_path, kAirFrameWeightsSha256)) {
-            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-        }
-
         std::vector<std::byte> ptx_bytes;
         if (!read_file_bytes(ptx_path, ptx_bytes)) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
         ptx_bytes.push_back(std::byte{0});
 
         if (!p->cu.load()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
 
-        p->afx_lib = LoadLibraryExW(
-            dll_path.c_str(), nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!p->afx_lib) return HRESULT_FROM_WIN32(GetLastError());
-
-        auto load_afx = [&](auto& target, const char* name) {
-            target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(
-                GetProcAddress(p->afx_lib, name));
-            return target != nullptr;
-        };
-        int (*afx_abi)(){};
-        if (!load_afx(afx_abi, "afx_rife_abi") || afx_abi() != 1 ||
-            !load_afx(p->afx_create, "afx_rife_create") ||
-            !load_afx(p->afx_destroy, "afx_rife_destroy") ||
-            !load_afx(p->afx_run, "afx_rife_run")) {
-            return E_NOINTERFACE;
-        }
-
         check_cu(p->cu.cuInit(0));
         int count{};
         check_cu(p->cu.cuDeviceGetCount(&count));
         bool matched = false;
+        int matched_major{}, matched_minor{};
         for (int i = 0; i < count; ++i) {
             CUdevice candidate{};
             check_cu(p->cu.cuDeviceGet(&candidate, i));
@@ -648,24 +682,41 @@ HRESULT Engine::open(const std::filesystem::path& root, std::uint64_t requested_
                 identity != requested_luid) {
                 continue;
             }
-            int major{}, minor{};
-            check_cu(p->cu.cuDeviceGetAttribute(&major, kCuDeviceAttrComputeMajor, candidate));
-            check_cu(p->cu.cuDeviceGetAttribute(&minor, kCuDeviceAttrComputeMinor, candidate));
-            if (major * 10 + minor < 86) return E_NOTIMPL;
+            check_cu(p->cu.cuDeviceGetAttribute(&matched_major, kCuDeviceAttrComputeMajor, candidate));
+            check_cu(p->cu.cuDeviceGetAttribute(&matched_minor, kCuDeviceAttrComputeMinor, candidate));
+            if (matched_major * 10 + matched_minor < 86) return E_NOTIMPL;
 
             p->device = candidate;
             p->luid = requested_luid;
-            p->weights_path = weights_path;
-            check_cu(p->cu.cuDevicePrimaryCtxRetain(&p->context, candidate));
+            matched = true;
+            break;
+        }
+        if (!matched) return DXGI_ERROR_NOT_FOUND;
+
+        wchar_t force_env[16]{};
+        const DWORD force_len = GetEnvironmentVariableW(L"OFXR_RIFE_FORCE_FP16", force_env, 16);
+        const bool force_fp16 = force_len > 0 && force_env[0] == L'1';
+        const bool fp8_present =
+            std::filesystem::is_regular_file(root / L"fp8" / L"airframexr_rife.dll") &&
+            std::filesystem::is_regular_file(root / L"fp8" / L"rife44.afxw");
+        const AirFramePrecision target =
+            select_airframe_precision(matched_major, matched_minor, fp8_present, force_fp16);
+        if (target == AirFramePrecision::unsupported) return E_NOTIMPL;
+
+        if (!p->load_airframe_pair(target)) {
+            if (target != AirFramePrecision::fp8 || !p->load_airframe_pair(AirFramePrecision::fp16)) {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+
+        check_cu(p->cu.cuDevicePrimaryCtxRetain(&p->context, p->device));
+        {
             ScopedCudaContext guard(p->cu, p->context);
             check_cu(p->cu.cuStreamCreate(&p->stream, kCuStreamNonBlocking));
             check_cu(p->cu.cuModuleLoadData(&p->planes_module, ptx_bytes.data()));
             check_cu(p->cu.cuModuleGetFunction(&p->expand_fn, p->planes_module, "expand"));
             check_cu(p->cu.cuModuleGetFunction(&p->combine_fn, p->planes_module, "combine"));
-            matched = true;
-            break;
         }
-        if (!matched) return DXGI_ERROR_NOT_FOUND;
 
         p->live.store(true, std::memory_order_release);
         impl_ = std::move(p);
@@ -812,8 +863,9 @@ HRESULT Engine::infer_batch(
         p.execution_updated_ms.store(GetTickCount64(), std::memory_order_release);
         if (backend_flags) {
             // bit 2 = active protocol receipt, bit 5 (32) = AirFrameXR CUDA,
-            // bit 6 (64) = in-process GPU-synced execution.
-            *backend_flags = 4 | 32 | 64;
+            // bit 6 (64) = in-process GPU-synced execution,
+            // bit 7 (128) = AirFrameXR 2.0.7 FP8 precision active.
+            *backend_flags = 4 | 32 | 64 | (p.active_precision == AirFramePrecision::fp8 ? 128 : 0);
         }
         return S_OK;
     } catch (...) {
@@ -823,6 +875,10 @@ HRESULT Engine::infer_batch(
 
 bool Engine::alive() const noexcept {
     return impl_ && impl_->live.load(std::memory_order_acquire);
+}
+
+AirFramePrecision Engine::precision() const noexcept {
+    return impl_ ? impl_->active_precision : AirFramePrecision::unsupported;
 }
 
 RifeExecutionStatus Engine::execution() const noexcept {
