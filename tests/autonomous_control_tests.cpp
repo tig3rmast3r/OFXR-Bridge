@@ -573,7 +573,10 @@ void route_profiles() {
     auto basic=explicit_rife;basic.advanced_mode=false;
     require(sanitize(basic).rife_model==3,"leaving Advanced mode selects 4.4");
     require(minimal_rife.rife_resolution==18,"RIFE resolution defaults to Medium");
-    require(minimal_rife.rife_anti_shimmer==0,"RIFE anti-shimmer defaults off");
+    require(minimal_rife.rife_anti_shimmer==2,"RIFE anti-shimmer defaults to Guided [DLSS]");
+    auto off_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=0\n");
+    require(off_shimmer.rife_anti_shimmer==0 && parse_settings(serialize_settings(off_shimmer)).rife_anti_shimmer==0,
+        "RIFE anti-shimmer Off persists in Basic mode");
     auto anti_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=1\n");
     require(anti_shimmer.rife_anti_shimmer==1 && parse_settings(serialize_settings(anti_shimmer)).rife_anti_shimmer==1,
         "RIFE anti-shimmer Standard persists in Basic mode");

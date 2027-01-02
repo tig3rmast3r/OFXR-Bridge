@@ -529,9 +529,9 @@ constexpr Help kHelpHzSteam{"Display Hz","SteamVR physical display frequency."};
 constexpr Help kHelpHzOpenXr{"Display Hz","OpenXR shortest observed predicted display period; may reflect runtime throttling."};
 
 constexpr std::array<Card,5> kRoutes{{
-    {"Hybrid","Recommended",false,{"Hybrid","Likely the best default mode for most people: combines DLSS game motion vectors with optical flow. Falls back to Optical Flow automatically if DLSS is unavailable, with only a slightly higher cost."}},
+    {"Hybrid","Default",false,{"Hybrid","Likely the best default mode for most people: combines DLSS game motion vectors with optical flow. Falls back to Optical Flow automatically if DLSS is unavailable, with only a slightly higher cost."}},
     {"OpticalFlow","Fast",false,{"OpticalFlow","Optical flow only, no game vectors needed."}},
-    {"RIFE","",false,{"RIFE","NVIDIA uses bundled AirFrameXR CUDA (RTX 30 or newer). Radeon requires the Vulkan runtime from the tray. Radeon hardware validation is pending."}},
+    {"RIFE","Best for RTX40/50",false,{"RIFE","NVIDIA uses bundled AirFrameXR CUDA (RTX 30 or newer). Radeon requires the Vulkan runtime from the tray. Radeon hardware validation is pending."}},
     {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}},
     {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}}}};
 constexpr Card kEngineFidelity{"FidelityFX","Optical Flow",false,{"FidelityFX","Optical flow generation. Offers Flow resolution only."}};
@@ -958,6 +958,11 @@ bool generation(Panel& p) {
         int anti_shimmer=std::clamp(draft.rife_anti_shimmer,0,2);
         if(segmented(p,"Anti-shimmer","RIFE anti-shimmer",anti_shimmer,{{"Off"},{"Standard"},{"Guided [DLSS]"}},kHelpRifeAntiShimmer)) {
             draft.rife_anti_shimmer=anti_shimmer;changed=true;
+        }
+        changed|=toggle_row(p,"HUD fix","HUD fix",draft.hybrid_hud_fix,kHelpHud);
+        if(draft.hybrid_hud_fix) {
+            changed|=slider_int(p,"HUD strength","HUD strength",draft.hybrid_hud_strength,0,100,"%d%%",kHelpHudStrength);
+            changed|=segmented(p,"HUD edge margin","HUD edge margin",draft.hybrid_hud_margin,{{"Tight"},{"Balanced"},{"Wide"},{"Max"}},kHelpHudMargin);
         }
         int resolution=xrfg::rife_resolution_index(draft.rife_resolution);
         if(segmented(p,"Quality","Quality",resolution,{{"Potato"},{"Low"},{"Medium"},{"High"},{"Very high"},{"Ultra"},{"Godlike"}},kHelpRifeQuality)) {

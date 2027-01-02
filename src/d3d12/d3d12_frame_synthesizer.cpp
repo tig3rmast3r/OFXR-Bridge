@@ -7931,7 +7931,7 @@ struct D3D12FrameSynthesizer::Impl {
             slot.timing_metadata={};slot.timing_metadata.previous_serial=previous_source.ticket.serial;
             slot.timing_metadata.current_serial=current_source.ticket.serial;slot.timing_metadata.eye_count=1;
             rife_pair={};rife_pair.a=previous_source.resource;rife_pair.b=current_source.resource;
-            if(rife_anti_shimmer_mode()>=2 && current_source.motion_vectors)rife_pair.guides=current_source.motion_vectors;
+            if((rife_anti_shimmer_mode()>=2 || hybrid_hud_fix_enabled()) && current_source.motion_vectors)rife_pair.guides=current_source.motion_vectors;
             rife_pair.count=current_source.view_count;rife_pair.outputs=std::min<UINT>(synthetic_output_count(),5U);
             for(UINT eye=0;eye<rife_pair.count;++eye){
                 rife_pair.av[eye]=previous_source.views[eye];rife_pair.bv[eye]=current_source.views[eye];
@@ -8741,7 +8741,7 @@ struct D3D12FrameSynthesizer::Impl {
         std::array<D3D12Rife::MotionGuide,2> mv_guides{};
         std::span<const D3D12Rife::MotionGuide> guide_span{};
         std::shared_ptr<const void> guide_owner;
-        if(rife_anti_shimmer_mode()>=2 && p.guides && p.guides->eye_count!=0){
+        if((rife_anti_shimmer_mode()>=2 || hybrid_hud_fix_enabled()) && p.guides && p.guides->eye_count!=0){
             bool all_ok=true;
             std::array<std::pair<ID3D12Fence*,std::uint64_t>,2> waits{};
             UINT wait_count=0;

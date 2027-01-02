@@ -67,7 +67,7 @@ struct Control {
         settings.ofr=GetPrivateProfileIntW(L"experimental",L"ofr_enabled",0,ini().c_str())!=0;
         settings.rife_legacy=GetPrivateProfileIntW(L"ofxr",L"AdvancedMode",0,ini().c_str()) &&
             GetPrivateProfileIntW(L"ofxr",L"rife_legacy",0,ini().c_str());
-        settings.rife_anti_shimmer=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_anti_shimmer",0,ini().c_str())),0,2);
+        settings.rife_anti_shimmer=std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_anti_shimmer",2,ini().c_str())),0,2);
         const int max_optical_mult = (settings.frame_generation == 0 && !settings.ofr &&
             (settings.independent_pacing || settings.rife_model >= 0 || settings.backend != 3)) ? 6 : 4;
         settings.rife_resolution=xrfg::rife_resolution_preset(static_cast<int>(GetPrivateProfileIntW(L"ofxr",L"rife_resolution",18,ini().c_str())));

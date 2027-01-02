@@ -76,7 +76,7 @@ inline void apply_runtime_settings() {
         s.advanced_mode ? s.hybrid_mouse_cursor_max_size : 3,
         s.advanced_mode ? s.hybrid_mouse_cursor_tolerance : 50,
         s.advanced_mode && s.hybrid_mouse_cursor_debug);
-    set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
+    set_hybrid_hud_fix((s.frame_generation==3 || s.frame_generation==4) && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
     e.rife_anti_shimmer=s.frame_generation==4 ? std::clamp(s.rife_anti_shimmer,0,2) : 0;
     set_rife_anti_shimmer(e.rife_anti_shimmer);
