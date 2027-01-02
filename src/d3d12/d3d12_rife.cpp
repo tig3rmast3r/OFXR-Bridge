@@ -348,6 +348,7 @@ std::shared_ptr<Worker> worker_for(std::uint64_t luid,bool native){
     if(!worker || !worker->alive()){worker=std::make_shared<Worker>(native);workers[{luid,native}]=worker;}return worker;
 }
 std::atomic_uint64_t identifiers{1};
+std::atomic<bool> g_rife_anti_shimmer{false};
 D3D12_RESOURCE_BARRIER barrier(ID3D12Resource* resource,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
     D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};return b;
 }
@@ -421,6 +422,7 @@ struct D3D12Rife::Impl{
 #endif
     std::array<std::unique_ptr<D3D12Rife>,4> fractional;
     DXGI_FORMAT format{};int model{};bool legacy{};float scale{};UINT width{},height{},eyes{},proxy{};
+    bool active_anti_shimmer{};
     std::uint64_t id{identifiers.fetch_add(1)},luid{},value{},submitted{};
     bool configured{};
     HRESULT failure{S_OK};
@@ -543,12 +545,21 @@ struct D3D12Rife::Impl{
         srv.Format=DXGI_FORMAT_R16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Buffer.NumElements=w*h*count*5;
         for(UINT base:{0U,6U,12U})device->CreateShaderResourceView(buffers[2].Get(),&srv,cpu(base+2));
     }
-    Params params(const D3D12ReprojectionView& view,const D3D12ReprojectionView& target,const D3D12_RESOURCE_DESC& desc,const std::array<float,4>& rotation,UINT eye){
-        auto rect=rect_of(view,desc);return {rotation,tangents(view.fov),tangents(target.fov),
+    Params params(const D3D12ReprojectionView& view,const D3D12ReprojectionView& target,const D3D12_RESOURCE_DESC& desc,const std::array<float,4>& rotation,UINT eye,bool anti_shimmer,float fraction){
+        auto rect=rect_of(view,desc);
+        const UINT frac16=static_cast<UINT>(std::lround(std::clamp(fraction,0.0F,1.0F)*65535.0F));
+        const UINT flags=(proxy&3U)|(anti_shimmer?4U:0U)|(frac16<<16U);
+        return {rotation,tangents(view.fov),tangents(target.fov),
             {float(rect.offset_x),float(rect.offset_y),float(rect.width),float(rect.height)},width,height,
-            view.array_slice==UINT_MAX?eye:view.array_slice,eye*width*height*3,static_cast<UINT>(desc.Width),desc.Height,proxy,0};
+            view.array_slice==UINT_MAX?eye:view.array_slice,eye*width*height*3,static_cast<UINT>(desc.Width),desc.Height,flags,0};
     }
 };
+void set_rife_anti_shimmer(bool enabled) noexcept {
+    g_rife_anti_shimmer.store(enabled,std::memory_order_relaxed);
+}
+bool rife_anti_shimmer_enabled() noexcept {
+    return g_rife_anti_shimmer.load(std::memory_order_relaxed);
+}
 D3D12Rife::D3D12Rife()=default;D3D12Rife::~D3D12Rife()=default;
 HRESULT D3D12Rife::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,DXGI_FORMAT format,int model,float scale,bool legacy)noexcept{
     try{
@@ -637,6 +648,7 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
         if(diagnostic){std::uint32_t bits{};std::memcpy(&bits,&fraction,sizeof(bits));fraction_eyes=(static_cast<std::uint64_t>(p.eyes)<<32)|bits;}
         const auto mark=[&](UINT query){if(timing.queries)p.commands->EndQuery(timing.queries,D3D12_QUERY_TYPE_TIMESTAMP,timing.base+query);};
         if(stage!=2){
+        p.active_anti_shimmer=rife_anti_shimmer_enabled();
         p.begin();if(timing.first){mark(0);mark(5);}
         if(timing.input_queries)p.commands->EndQuery(timing.input_queries,D3D12_QUERY_TYPE_TIMESTAMP,4);
         // The validated target layout is disjoint. A complete union needs no
@@ -676,7 +688,7 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
             p.device->CreateUnorderedAccessView(p.buffers[source_index].Get(),nullptr,&selected,p.cpu(base+3));
             p.commands->SetComputeRootDescriptorTable(1,p.gpu(base));
             for(UINT eye=0;eye<p.eyes;++eye){
-                auto constants=p.params(views[eye],tv[eye],d,rotations[eye],eye);
+                auto constants=p.params(views[eye],tv[eye],d,rotations[eye],eye,p.active_anti_shimmer,fraction);
                 constants.rotation_a=peer_rotations[eye];
                 constants.fov_a=tangents(peer_views[eye].fov);
                 constants.reserved=peer_views[eye].array_slice==UINT_MAX?eye:peer_views[eye].array_slice;
@@ -747,7 +759,7 @@ HRESULT D3D12Rife::generate_impl(ID3D12Resource* a,ID3D12Resource* b,ID3D12Resou
             p.device->CreateRenderTargetView(out,&rtv,handle);p.commands->OMSetRenderTargets(1,&handle,FALSE,nullptr);
             D3D12_VIEWPORT viewport{float(r.offset_x),float(r.offset_y),float(r.width),float(r.height),0,1};D3D12_RECT scissor{LONG(r.offset_x),LONG(r.offset_y),LONG(r.offset_x+r.width),LONG(r.offset_y+r.height)};
             p.commands->RSSetViewports(1,&viewport);p.commands->RSSetScissorRects(1,&scissor);
-            auto constants=p.params(bv[eye],tv[eye],desc,br[eye],eye);
+            auto constants=p.params(bv[eye],tv[eye],desc,br[eye],eye,p.active_anti_shimmer,fraction);
             constants.offset=eye*w*h*5;constants.rotation_a=ar[eye];constants.fov_a=tangents(av[eye].fov);constants.reserved=av[eye].array_slice==UINT_MAX?eye:av[eye].array_slice;
             p.commands->SetGraphicsRoot32BitConstants(0,32,&constants,0);p.commands->DrawInstanced(3,1,0,0);
         }

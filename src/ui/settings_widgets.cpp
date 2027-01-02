@@ -475,6 +475,7 @@ constexpr Help kHelpFast{"Fast mode","Lower VRAM and latency, may reduce perform
 constexpr Help kHelpRifeQuality{"Quality","Motion inference uses this preset; output stays at full resolution."};
 constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
+constexpr Help kHelpRifeAntiShimmer{"Anti-shimmer","Anti-aliases RIFE's reduced-resolution input to reduce Moire boiling on fine grids and fences, and stabilizes static head-turn wobble and flow outliers. Minimal GPU cost, no extra VRAM. Live."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
 constexpr Help kHelpMouseCursor{"Mouse cursor fix","Tracks and interpolates the in-game VR mouse cursor across generated frames so it moves smoothly at full refresh rate instead of stepping at game FPS. Designed for the MSFS 2024 cursor, and may be useful in other games with similar behavior. Active only while moving the mouse; uses a small amount of GPU time. Live."};
 constexpr Help kHelpMouseCursorSensitivity{"Cursor sensitivity","Controls how easily cursor pixels are separated from the background (50% default). Increase if a small or dim cursor is missed; decrease if cockpit noise creates false boxes. Live."};
@@ -961,6 +962,7 @@ bool generation(Panel& p) {
         if(segmented(p,"Quality","Quality",resolution,{{"Potato"},{"Low"},{"Medium"},{"High"},{"Very high"},{"Ultra"},{"Godlike"}},kHelpRifeQuality)) {
             draft.rife_resolution=xrfg::kRifeResolutions[resolution];changed=true;
         }
+        changed|=toggle_row(p,"Anti-shimmer","RIFE anti-shimmer",draft.rife_anti_shimmer,kHelpRifeAntiShimmer);
     } else if(draft.frame_generation==3) {
         // Hybrid's engine is its own (hybrid_backend), never the OFXR one.
         // 0.2.13 is left out: it is a pacing route as well as a flow.

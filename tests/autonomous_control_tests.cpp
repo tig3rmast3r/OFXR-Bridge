@@ -573,6 +573,10 @@ void route_profiles() {
     auto basic=explicit_rife;basic.advanced_mode=false;
     require(sanitize(basic).rife_model==3,"leaving Advanced mode selects 4.4");
     require(minimal_rife.rife_resolution==18,"RIFE resolution defaults to Medium");
+    require(!minimal_rife.rife_anti_shimmer,"RIFE anti-shimmer defaults off");
+    auto anti_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=1\n");
+    require(anti_shimmer.rife_anti_shimmer && parse_settings(serialize_settings(anti_shimmer)).rife_anti_shimmer,
+        "RIFE anti-shimmer persists in Basic mode");
     auto afx=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=3\nrife_legacy=1\n");
     require(!minimal_rife.rife_legacy && afx.rife_legacy && parse_settings(serialize_settings(afx,true)).rife_legacy,
         "Legacy fallback is opt-in and persists for Advanced RIFE 4.4");

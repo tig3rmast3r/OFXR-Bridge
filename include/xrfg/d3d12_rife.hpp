@@ -21,6 +21,8 @@ struct RifeExecutionStatus {
 };
 // CPU-only cached worker receipts, independent of logging and memory sampling.
 RifeExecutionStatus rife_execution_status() noexcept;
+void set_rife_anti_shimmer(bool enabled) noexcept;
+[[nodiscard]] bool rife_anti_shimmer_enabled() noexcept;
 // Experimental portable-Python generator. Owns no XR objects or pacing policy.
 // The caller queues both producer receipts before generate(). The only CPU
 // synchronization is with this worker's exact GPU transactions, never a game tail.
