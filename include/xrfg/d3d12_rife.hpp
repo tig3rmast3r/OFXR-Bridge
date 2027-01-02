@@ -62,8 +62,8 @@ public:
         float fraction{.5F};
         Timing timing{};
     };
-    // Preserve every fractional camera, but pack all inputs, execute one CUDA
-    // transaction, then compose all outputs. One exact pack/completion receipt.
+    // Pack once in the midpoint reference camera, execute one RIFE inference at
+    // t=0.5, then compose all outputs in one list by re-timing flow and mask.
     HRESULT generate_batch(ID3D12Resource* a,ID3D12Resource* b,
         std::span<const D3D12ReprojectionView> av,std::span<const D3D12ReprojectionView> bv,
         std::span<const Output> outputs,D3D12_RESOURCE_STATES output_state,

@@ -12,6 +12,7 @@ cbuffer Params : register(b0) {
     float2 mvScale;
     float2 mvJitterDelta;
     uint splatWidth, splatHeight, splatEye, splatMvOrigin;
+    float4 refRotation;
 };
 Texture2DArray<float4> source : register(t0);
 Texture2DArray<float4> peerSource : register(t1);
@@ -24,6 +25,7 @@ SamplerState linearClamp : register(s0);
 uint proxyMode() { return proxy & 3u; }
 bool antiShimmerEnabled() { return (proxy & 4u) != 0u; }
 bool guidedMvEnabled() { return (proxy & 8u) != 0u; }
+bool retimeFlowEnabled() { return (proxy & 16u) != 0u; }
 float outputFraction() {
     uint f16 = proxy >> 16;
     return f16 == 0u ? 0.5 : float(f16) / 65535.0;
@@ -235,10 +237,64 @@ float loadMask(int2 p) {
     p=clamp(p,int2(0,0),int2(workWidth-1,workHeight-1));
     return result[planeOffset+4*workWidth*workHeight+p.y*workWidth+p.x];
 }
+float4 sampleFlowBilinear(float2 p) {
+    float2 f = frac(p);
+    int2 q = int2(floor(p));
+    return lerp(lerp(loadFlow(q), loadFlow(q + int2(1, 0)), f.x),
+                lerp(loadFlow(q + int2(0, 1)), loadFlow(q + int2(1, 1)), f.x), f.y);
+}
+float sampleMaskBilinear(float2 p) {
+    float2 f = frac(p);
+    int2 q = int2(floor(p));
+    return saturate(lerp(lerp(loadMask(q), loadMask(q + int2(1, 0)), f.x),
+                         lerp(loadMask(q + int2(0, 1)), loadMask(q + int2(1, 1)), f.x), f.y));
+}
+float2 targetUvToRefUv(float2 uv) {
+    float3 ray = float3(lerp(targetFov.x, targetFov.y, uv.x), lerp(targetFov.z, targetFov.w, uv.y), -1.0);
+    ray += 2.0 * cross(refRotation.xyz, cross(refRotation.xyz, ray) + refRotation.w * ray);
+    float2 p = ray.xy / max(-ray.z, 1e-6);
+    return (p - float2(targetFov.x, targetFov.z)) / float2(targetFov.y - targetFov.x, targetFov.w - targetFov.z);
+}
 float4 unpack(Vertex v):SV_Target {
-    float2 p=v.uv*float2(workWidth,workHeight)-.5,f=frac(p);int2 q=int2(floor(p));
-    float4 flow=lerp(lerp(loadFlow(q),loadFlow(q+int2(1,0)),f.x),lerp(loadFlow(q+int2(0,1)),loadFlow(q+1),f.x),f.y);
-    float mask=saturate(lerp(lerp(loadMask(q),loadMask(q+int2(1,0)),f.x),lerp(loadMask(q+int2(0,1)),loadMask(q+1),f.x),f.y));
+    float2 p = v.uv * float2(workWidth, workHeight) - 0.5;
+    float fracT = outputFraction();
+    float4 flow = float4(0.0, 0.0, 0.0, 0.0);
+    float mask = 0.5;
+    float2 flowCenter = p;
+    bool retimeConverged = false;
+    float2 retimeShift = float2(0.0, 0.0);
+    [branch] if (retimeFlowEnabled()) {
+        float2 refUv = targetUvToRefUv(v.uv);
+        float2 pRef = refUv * float2(workWidth, workHeight) - 0.5;
+        float dt = fracT - 0.5;
+        float2 qPos = pRef;
+        [unroll] for (uint it = 0u; it < 2u; ++it) {
+            float4 fq = sampleFlowBilinear(qPos);
+            qPos = pRef - dt * (fq.zw - fq.xy);
+        }
+        qPos = clamp(qPos, float2(0.0, 0.0), float2(workWidth - 1u, workHeight - 1u));
+        float4 flowMid = sampleFlowBilinear(qPos);
+        float res = length(pRef - (qPos + dt * (flowMid.zw - flowMid.xy)));
+        float maskMid = 0.5;
+        if (res < 1.5) {
+            retimeConverged = true;
+            retimeShift = qPos - pRef;
+            flowCenter = qPos;
+            flow = float4(retimeShift + flowMid.xy, retimeShift + flowMid.zw);
+            maskMid = sampleMaskBilinear(qPos);
+        } else {
+            flowCenter = pRef;
+            float4 flow0 = sampleFlowBilinear(pRef);
+            flow = float4(flow0.xy * (2.0 * fracT), flow0.zw * (2.0 * (1.0 - fracT)));
+            maskMid = sampleMaskBilinear(pRef);
+        }
+        float wAt = maskMid * (1.0 - fracT);
+        float wBt = (1.0 - maskMid) * fracT;
+        mask = (wAt + wBt > 1e-5) ? (wAt / (wAt + wBt)) : (1.0 - fracT);
+    } else {
+        flow = sampleFlowBilinear(p);
+        mask = sampleMaskBilinear(p);
+    }
     float validA0 = 1.0, validB0 = 1.0;
     float2 uvA0 = sourceUV(v.uv, rotationA, sourceFovA, validA0);
     float2 uvB0 = sourceUV(v.uv, rotation, sourceFov, validB0);
@@ -260,7 +316,6 @@ float4 unpack(Vertex v):SV_Target {
     float3 outE = lerp(bE, aE, effMask);
     float outA = lerp(b.a, a.a, effMask);
     [branch] if (antiShimmerEnabled() && bothValid > 0.5) {
-        float fracT = outputFraction();
         float flowErr = max3(abs(aE - bE));
         float4 a0 = source.SampleLevel(linearClamp, float3(uvA0, sourceSliceA), 0);
         float4 b0 = peerSource.SampleLevel(linearClamp, float3(uvB0, sourceSlice), 0);
@@ -275,11 +330,18 @@ float4 unpack(Vertex v):SV_Target {
                         * smoothstep(0.055, 0.120, flowErr - stableErr);
         float stableW = max(smallJitterW, mismatchW) * bothValid;
         [branch] if (stableW < 0.5 && flowErr > 0.08 && effMask > 0.15 && effMask < 0.85) {
-            int2 c = int2(round(p));
-            float4 medFlow = median5(
+            int2 c = int2(round(flowCenter));
+            float4 medRaw = median5(
                 loadFlow(c),
                 loadFlow(c + int2(-1, 0)), loadFlow(c + int2(1, 0)),
-                loadFlow(c + int2(0, -1)), loadFlow(c + int2(0, 1))) * bothValid;
+                loadFlow(c + int2(0, -1)), loadFlow(c + int2(0, 1)));
+            float4 medFlow = medRaw;
+            if (retimeFlowEnabled()) {
+                medFlow = retimeConverged
+                    ? float4(retimeShift + medRaw.xy, retimeShift + medRaw.zw)
+                    : float4(medRaw.xy * (2.0 * fracT), medRaw.zw * (2.0 * (1.0 - fracT)));
+            }
+            medFlow *= bothValid;
             float medValidA = 1.0, medValidB = 1.0;
             float2 medUvA = sourceUV(v.uv + medFlow.xy * inverseSize, rotationA, sourceFovA, medValidA);
             float2 medUvB = sourceUV(v.uv + medFlow.zw * inverseSize, rotation, sourceFov, medValidB);

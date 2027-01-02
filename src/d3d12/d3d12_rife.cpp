@@ -352,7 +352,18 @@ std::shared_ptr<Worker> worker_for(std::uint64_t luid,bool native){
 std::atomic_uint64_t identifiers{1};
 std::atomic<int> g_rife_anti_shimmer{0};
 constexpr UINT kRifeDescriptorStride = 9U;
-constexpr UINT kRifeRootConstantCount = 48U;
+constexpr UINT kRifeRootConstantCount = 52U;
+std::array<float,4> quat_conj(const std::array<float,4>& q) noexcept {
+    return {-q[0],-q[1],-q[2],q[3]};
+}
+std::array<float,4> quat_mul(const std::array<float,4>& a,const std::array<float,4>& b) noexcept {
+    return {
+        a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+        a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+        a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+        a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]
+    };
+}
 D3D12_SHADER_RESOURCE_VIEW_DESC null_motion_srv() noexcept {
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format=DXGI_FORMAT_R16G16_FLOAT;
@@ -388,6 +399,7 @@ struct Params{
     std::array<float,4> mv_output_rect,mv_sample_rect;
     std::array<float,2> mv_scale,mv_jitter_delta;
     UINT splat_width,splat_height,splat_eye,splat_mv_origin;
+    std::array<float,4> ref_rotation;
 };
 static_assert(sizeof(Params)==kRifeRootConstantCount*4);
 std::array<float,4> tangents(const D3D12FieldOfView& f){return {std::tan(f.angle_left),std::tan(f.angle_right),std::tan(f.angle_up),std::tan(f.angle_down)};}
@@ -455,7 +467,6 @@ struct D3D12Rife::Impl{
 #if defined(_M_X64) || defined(__x86_64__)
     std::shared_ptr<rife_inproc::Engine> inproc;
 #endif
-    std::array<std::unique_ptr<D3D12Rife>,4> fractional;
     DXGI_FORMAT format{};int model{};bool legacy{};float scale{};UINT width{},height{},eyes{},proxy{};
     int active_anti_shimmer{};
     std::uint64_t id{identifiers.fetch_add(1)},luid{},value{},submitted{};
@@ -614,15 +625,15 @@ struct D3D12Rife::Impl{
             device->CreateUnorderedAccessView(mv_splat.Get(),nullptr,&uav,cpu(base+8U));
         }
     }
-    Params params(const D3D12ReprojectionView& view,const D3D12ReprojectionView& target,const D3D12_RESOURCE_DESC& desc,const std::array<float,4>& rotation,UINT eye,int anti_shimmer,float fraction,const D3D12Rife::MotionGuide* guide=nullptr,UINT sw=0,UINT sh=0,UINT seye=0,UINT smvorg=0){
+    Params params(const D3D12ReprojectionView& view,const D3D12ReprojectionView& target,const D3D12_RESOURCE_DESC& desc,const std::array<float,4>& rotation,UINT eye,int anti_shimmer,float fraction,const D3D12Rife::MotionGuide* guide=nullptr,UINT sw=0,UINT sh=0,UINT seye=0,UINT smvorg=0,bool retime=false,const std::array<float,4>& ref_rot={0.0F,0.0F,0.0F,1.0F}){
         auto rect=rect_of(view,desc);
         const bool guided=anti_shimmer>=2 && guide && guide->resource;
         const UINT frac16=static_cast<UINT>(std::lround(std::clamp(fraction,0.0F,1.0F)*65535.0F));
-        const UINT flags=(proxy&3U)|(anti_shimmer>0?4U:0U)|(guided?8U:0U)|(frac16<<16U);
+        const UINT flags=(proxy&3U)|(anti_shimmer>0?4U:0U)|(guided?8U:0U)|(retime?16U:0U)|(frac16<<16U);
         Params out{rotation,tangents(view.fov),tangents(target.fov),
             {float(rect.offset_x),float(rect.offset_y),float(rect.width),float(rect.height)},width,height,
             view.array_slice==UINT_MAX?eye:view.array_slice,eye*width*height*3,static_cast<UINT>(desc.Width),desc.Height,flags,0,
-            {},{},{},{},{},{},sw,sh,seye,smvorg};
+            {},{},{},{},{},{},sw,sh,seye,smvorg,ref_rot};
         if(guided){
             out.mv_output_rect=guide->output_rect;
             out.mv_sample_rect=guide->sample_rect;
@@ -691,7 +702,7 @@ HRESULT D3D12Rife::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,DXG
             device->CreateShaderResourceView(nullptr,&null_ssrv,p->cpu(base+4U));
             device->CreateUnorderedAccessView(nullptr,nullptr,&null_suav,p->cpu(base+8U));
         }
-        heap.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;heap.NumDescriptors=2;heap.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        heap.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;heap.NumDescriptors=10;heap.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         check(device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&p->rtvs)));
         for(UINT i=0;i<2;++i){
             check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&p->allocators[i])));
@@ -980,66 +991,310 @@ HRESULT D3D12Rife::generate_batch(ID3D12Resource* a,ID3D12Resource* b,
     std::span<const Output> outputs,D3D12_RESOURCE_STATES state,Completion completion,
     std::span<const MotionGuide> guides,std::shared_ptr<const void> guide_owner) noexcept {
     if(!impl_||outputs.empty()||outputs.size()>5)return E_INVALIDARG;
-#if defined(_M_X64) || defined(__x86_64__)
-    const bool supports_batch=impl_->inproc || (impl_->worker && impl_->worker->fraction_batch());
-#else
-    const bool supports_batch=impl_->worker && impl_->worker->fraction_batch();
-#endif
-    if(!supports_batch){
-        for(const auto& o:outputs){const auto hr=generate(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,completion,guides,guide_owner);if(FAILED(hr))return hr;}
-        return S_OK;
-    }
     if(outputs.size()==1){const auto& o=outputs[0];return generate(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,completion,guides,std::move(guide_owner));}
-    std::array<D3D12Rife*,5> generators{this};
-    auto poison=[&](HRESULT hr){if(hr!=E_PENDING)for(auto* g:generators)if(g&&g->impl_)g->impl_->failure=hr;return hr;};
+    auto& p=*impl_;
+    auto poison_single=[&](HRESULT hr){if(hr!=E_PENDING)p.failure=hr;return hr;};
     try{
-        if(FAILED(impl_->failure))return impl_->failure;
-        // Validate the entire request before queuing any part of a batch.
+        if(FAILED(p.failure))return p.failure;
         for(const auto& o:outputs)if(!a||!b||!o.image||av.empty()||av.size()>2||bv.size()!=av.size()||o.views.size()!=av.size()||o.a_rotations.size()!=av.size()||o.b_rotations.size()!=av.size()||!(o.fraction>=.05F&&o.fraction<=.95F))return E_INVALIDARG;
-        const int batch_anti_shimmer=rife_anti_shimmer_mode();
-        for(size_t i=1;i<outputs.size();++i){
-            auto& g=impl_->fractional[i-1];
-            if(!g){auto candidate=std::make_unique<D3D12Rife>();check(candidate->initialize(impl_->device.Get(),impl_->queue.Get(),impl_->format,impl_->model,impl_->scale,impl_->legacy));g=std::move(candidate);}
-            generators[i]=g.get();
-        }
-        for(size_t i=0;i<outputs.size();++i){const auto& o=outputs[i];
-            generators[i]->impl_->active_anti_shimmer=batch_anti_shimmer;
-            check(generators[i]->generate_impl(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,Completion::queue_ordered,1,guides,guide_owner));
-        }
-        auto& flight=bridge_flight_logger();auto* diagnostic=flight.enabled()?&flight:nullptr;
-        auto& last=*generators[outputs.size()-1]->impl_;
-        const auto dimensions=(std::uint64_t(last.width)<<32)|last.height;
-        // Low word 2/3 denotes a fractional batch rather than float fraction
-        // bits; high word keeps the existing number-of-views contract.
-        const auto batch_identity=(std::uint64_t(last.eyes)<<32)|outputs.size();
-        std::int32_t flags{};
+            const auto desc=b->GetDesc();
+            const auto roi=rect_of(bv[0],desc);
+            const UINT raw_w=std::max(32U,static_cast<UINT>(std::ceil(roi.width*p.scale)));
+            const UINT raw_h=std::max(32U,static_cast<UINT>(std::ceil(roi.height*p.scale)));
+            const bool is_vulkan=p.worker && p.worker->vulkan();
+            const UINT w=is_vulkan?(raw_w+31)/32*32:raw_w,h=is_vulkan?(raw_h+31)/32*32:raw_h;
+            p.size(w,h,static_cast<UINT>(av.size()));
+            const int batch_anti_shimmer=rife_anti_shimmer_mode();
+            p.active_anti_shimmer=batch_anti_shimmer;
 #if defined(_M_X64) || defined(__x86_64__)
-        if(impl_->inproc){
-            const auto pack_signal=++last.interop_value;
-            check(last.queue->Signal(last.interop_fence.Get(),pack_signal));
-            const auto cuda_signal=++last.interop_value;
-            std::array<rife_inproc::BatchInferItem,5> items{};
-            for(size_t i=0;i<outputs.size();++i)items[i]={generators[i]->impl_->id,impl_->model,outputs[i].fraction};
-            rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{
-                check(impl_->inproc->infer_batch(last.id,{items.data(),outputs.size()},pack_signal,cuda_signal,diagnostic?&flags:nullptr));
-            });
-            if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,flags,impl_->id,dimensions,batch_identity);
-            check(last.queue->Wait(last.interop_fence.Get(),cuda_signal));
-        }else
+            const bool is_inproc=p.inproc!=nullptr;
+#else
+            constexpr bool is_inproc=false;
 #endif
-        {
-            rife_phase(diagnostic,BridgeFlightOperation::rife_pack_wait,impl_->id,dimensions,batch_identity,[&]{last.wait_submitted();});
-            std::ostringstream request;request<<"{\"op\":\"infer_batch\",\"requests\":[";
-            for(size_t i=0;i<outputs.size();++i){if(i)request<<',';request<<"{\"id\":"<<generators[i]->impl_->id<<",\"model\":"<<impl_->model<<",\"fraction\":"<<outputs[i].fraction<<'}';}
-            request<<"]}";
-            rife_phase(diagnostic,BridgeFlightOperation::rife_infer,impl_->id,dimensions,batch_identity,[&]{check(impl_->worker->request(request.str(),diagnostic?&flags:nullptr));});
-            if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,flags,impl_->id,dimensions,batch_identity);
-        }
-        for(size_t i=0;i<outputs.size();++i){const auto& o=outputs[i];
-            check(generators[i]->generate_impl(a,b,o.image,av,bv,o.views,o.a_rotations,o.b_rotations,state,o.fraction,o.timing,Completion::queue_ordered,2,guides,guide_owner));
-        }
-        if(completion==Completion::wait){last.wait_submitted();for(size_t i=0;i<outputs.size();++i){generators[i]->impl_->inflight_images.clear();generators[i]->impl_->inflight_owners.clear();}}
-        return S_OK;
-    }catch(HRESULT hr){return poison(hr);}catch(...){return poison(E_FAIL);}
+            // Ensure prior deferred compose retired before reusing allocators,
+            // descriptors, or shared buffers.
+            p.wait_submitted();
+            p.inflight_images.clear();
+            p.inflight_owners.clear();
+            if(batch_anti_shimmer<2)p.release_mv_splat();
+            p.inflight_images.reserve(2+outputs.size()+3);
+            p.inflight_images.emplace_back(a);
+            p.inflight_images.emplace_back(b);
+            for(const auto& o:outputs)p.inflight_images.emplace_back(o.image);
+
+            const size_t ref_idx=outputs.size()/2;
+            const auto& ref=outputs[ref_idx];
+            auto& flight=bridge_flight_logger();
+            auto* diagnostic=flight.enabled()?&flight:nullptr;
+            const auto dimensions=(static_cast<std::uint64_t>(w)<<32)|h;
+            const auto batch_identity=(static_cast<std::uint64_t>(p.eyes)<<32)|outputs.size();
+            const auto mark=[&](const Timing& t,UINT query){if(t.queries)p.commands->EndQuery(t.queries,D3D12_QUERY_TYPE_TIMESTAMP,t.base+query);};
+            const auto& t0=outputs.front().timing;
+            const auto& tlast=outputs.back().timing;
+
+            // 1. Pack A and B ONCE in the midpoint reference camera.
+            p.begin(false);
+            if(t0.first){mark(t0,0);mark(t0,5);}
+            if(t0.input_queries)p.commands->EndQuery(t0.input_queries,D3D12_QUERY_TYPE_TIMESTAMP,4);
+            for(const auto& o:outputs){
+                std::uint64_t covered=0;
+                for(const auto& view:o.views){const auto rect=rect_of(view,desc);covered+=static_cast<std::uint64_t>(rect.width)*rect.height;}
+                if(covered!=desc.Width*desc.Height*desc.DepthOrArraySize){
+                    auto bs=barrier(b,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    auto os=barrier(o.image,state,D3D12_RESOURCE_STATE_COPY_DEST);
+                    p.commands->ResourceBarrier(1,&bs);p.commands->ResourceBarrier(1,&os);p.commands->CopyResource(o.image,b);
+                    bs=barrier(b,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+                    os=barrier(o.image,D3D12_RESOURCE_STATE_COPY_DEST,state);
+                    p.commands->ResourceBarrier(1,&bs);p.commands->ResourceBarrier(1,&os);
+                }
+            }
+            p.commands->SetPipelineState(p.pack.Get());
+            p.commands->SetComputeRootSignature(p.root.Get());
+            ID3D12DescriptorHeap* pack_heaps[]{p.heap.Get()};
+            p.commands->SetDescriptorHeaps(1,pack_heaps);
+            auto before_a=barrier(a,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            p.commands->ResourceBarrier(1,&before_a);
+            if(b!=a){
+                auto before_b=barrier(b,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                p.commands->ResourceBarrier(1,&before_b);
+            }
+            for(unsigned source_index=0;source_index<2;++source_index){
+                const UINT base=source_index*kRifeDescriptorStride;
+                auto* resource=source_index?b:a;auto* peer=source_index?a:b;
+                const auto d=resource->GetDesc();const auto peer_d=peer->GetDesc();
+                auto views=source_index?bv:av;auto peer_views=source_index?av:bv;
+                auto rotations=source_index?ref.b_rotations:ref.a_rotations;
+                auto peer_rotations=source_index?ref.a_rotations:ref.b_rotations;
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=p.format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2DArray.MipLevels=1;srv.Texture2DArray.ArraySize=d.DepthOrArraySize;
+                p.device->CreateShaderResourceView(resource,&srv,p.cpu(base));
+                D3D12_SHADER_RESOURCE_VIEW_DESC peer_srv=srv;peer_srv.Texture2DArray.ArraySize=peer_d.DepthOrArraySize;
+                p.device->CreateShaderResourceView(peer,&peer_srv,p.cpu(base+1));
+                auto input=barrier(p.buffers[source_index].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                p.commands->ResourceBarrier(1,&input);
+                D3D12_UNORDERED_ACCESS_VIEW_DESC selected{};selected.Format=DXGI_FORMAT_R16_FLOAT;
+                selected.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;selected.Buffer.NumElements=w*h*p.eyes*3;
+                p.device->CreateUnorderedAccessView(p.buffers[source_index].Get(),nullptr,&selected,p.cpu(base+5U));
+                p.commands->SetComputeRootDescriptorTable(1,p.gpu(base));
+                for(UINT eye=0;eye<p.eyes;++eye){
+                    auto constants=p.params(views[eye],ref.views[eye],d,rotations[eye],eye,p.active_anti_shimmer,0.5F);
+                    constants.rotation_a=peer_rotations[eye];
+                    constants.fov_a=tangents(peer_views[eye].fov);
+                    constants.reserved=peer_views[eye].array_slice==UINT_MAX?eye:peer_views[eye].array_slice;
+                    p.commands->SetComputeRoot32BitConstants(0,kRifeRootConstantCount,&constants,0);
+                    p.commands->Dispatch((w+7)/8,(h+7)/8,1);
+                }
+                input=barrier(p.buffers[source_index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+                p.commands->ResourceBarrier(1,&input);
+            }
+            auto after_a=barrier(a,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            p.commands->ResourceBarrier(1,&after_a);
+            if(b!=a){
+                auto after_b=barrier(b,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+                p.commands->ResourceBarrier(1,&after_b);
+            }
+            if(t0.first)mark(t0,1);
+            if(t0.input_queries)p.commands->EndQuery(t0.input_queries,D3D12_QUERY_TYPE_TIMESTAMP,5);
+            p.execute(diagnostic,batch_identity,false,!is_inproc);
+
+            // 2. Run RIFE neural inference ONCE at t = 0.5.
+            std::int32_t backend_flags{};
+#if defined(_M_X64) || defined(__x86_64__)
+            if(p.inproc){
+                const auto pack_signal=++p.interop_value;
+                check(p.queue->Signal(p.interop_fence.Get(),pack_signal));
+                const auto cuda_signal=++p.interop_value;
+                rife_phase(diagnostic,BridgeFlightOperation::rife_infer,p.id,dimensions,batch_identity,[&]{
+                    check(p.inproc->infer(p.id,p.model,0.5F,pack_signal,cuda_signal,diagnostic?&backend_flags:nullptr));
+                });
+                if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,backend_flags,p.id,dimensions,batch_identity);
+                check(p.queue->Wait(p.interop_fence.Get(),cuda_signal));
+            }else
+#endif
+            {
+                rife_phase(diagnostic,BridgeFlightOperation::rife_infer,p.id,dimensions,batch_identity,[&]{
+                    check(p.worker->request("{\"op\":\"infer\",\"id\":"+std::to_string(p.id)+",\"model\":"+std::to_string(p.model)+",\"fraction\":0.5}",diagnostic?&backend_flags:nullptr));
+                });
+                if(diagnostic)flight.event(BridgeFlightOperation::rife_backend,backend_flags,p.id,dimensions,batch_identity);
+            }
+
+            // 3. Compose ALL synthetic outputs in a single command list,
+            //    re-timing the midpoint flow and occlusion mask to each fraction.
+            bool use_guides=p.active_anti_shimmer>=2 && guides.size()>=p.eyes;
+            UINT splat_w=0,splat_h=0;
+            if(use_guides){
+                splat_w=std::clamp((roi.width+2U)/3U,64U,1664U);
+                splat_h=std::clamp((roi.height+2U)/3U,64U,1664U);
+                try{
+                    p.ensure_mv_splat(splat_w,splat_h,p.eyes);
+                }catch(...){
+                    use_guides=false;splat_w=splat_h=0;
+                }
+            }
+            if(use_guides){
+                if(guide_owner)p.inflight_owners.push_back(std::move(guide_owner));
+                for(UINT eye=0;eye<p.eyes;++eye)if(guides[eye].resource)p.inflight_images.emplace_back(guides[eye].resource);
+                if(p.mv_splat)p.inflight_images.emplace_back(p.mv_splat);
+            }
+            const auto null_mv=null_motion_srv();
+            for(UINT eye=0;eye<p.eyes;++eye){
+                const UINT base=(2U+eye)*kRifeDescriptorStride;
+                for(UINT source_index=0;source_index<2;++source_index){
+                    auto* resource=source_index?b:a;const auto description=resource->GetDesc();
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=p.format;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2DArray.MipLevels=1;srv.Texture2DArray.ArraySize=description.DepthOrArraySize;
+                    p.device->CreateShaderResourceView(resource,&srv,p.cpu(base+source_index));
+                }
+                if(use_guides && guides[eye].resource && guides[eye].format!=DXGI_FORMAT_UNKNOWN){
+                    D3D12_SHADER_RESOURCE_VIEW_DESC mv_srv{};
+                    mv_srv.Format=guides[eye].format;
+                    mv_srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    mv_srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    mv_srv.Texture2DArray.MostDetailedMip=0;
+                    mv_srv.Texture2DArray.MipLevels=1;
+                    mv_srv.Texture2DArray.FirstArraySlice=guides[eye].array_slice;
+                    mv_srv.Texture2DArray.ArraySize=1;
+                    p.device->CreateShaderResourceView(guides[eye].resource,&mv_srv,p.cpu(base+3));
+                }else{
+                    p.device->CreateShaderResourceView(nullptr,&null_mv,p.cpu(base+3));
+                }
+            }
+
+            p.begin(true);
+            if(tlast.last){mark(tlast,2);mark(tlast,3);}
+            auto result_in=barrier(p.buffers[2].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            auto b_in=barrier(b,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            p.commands->ResourceBarrier(1,&b_in);
+            if(b!=a){
+                auto a_in=barrier(a,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                p.commands->ResourceBarrier(1,&a_in);
+            }
+            p.commands->ResourceBarrier(1,&result_in);
+            std::array<std::pair<ID3D12Resource*,D3D12_RESOURCE_STATES>,2> mv_barriers{};
+            UINT mv_barrier_count=0;
+            constexpr D3D12_RESOURCE_STATES kMvReadState=
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            ID3D12DescriptorHeap* heaps[]{p.heap.Get()};
+            p.commands->SetDescriptorHeaps(1,heaps);
+            if(use_guides){
+                for(UINT eye=0;eye<p.eyes;++eye){
+                    auto* res=guides[eye].resource;
+                    const auto st=guides[eye].resource_state;
+                    if(!res || st==kMvReadState)continue;
+                    bool dup=false;
+                    for(UINT j=0;j<mv_barrier_count;++j)if(mv_barriers[j].first==res){dup=true;break;}
+                    if(!dup)mv_barriers[mv_barrier_count++]={res,st};
+                }
+                for(UINT j=0;j<mv_barrier_count;++j){
+                    auto mb=barrier(mv_barriers[j].first,mv_barriers[j].second,kMvReadState);
+                    p.commands->ResourceBarrier(1,&mb);
+                }
+            }
+            const UINT rtv_stride=p.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            for(size_t out_i=0;out_i<outputs.size();++out_i){
+                const auto& o=outputs[out_i];
+                if(use_guides){
+                    auto sb=barrier(p.mv_splat.Get(),
+                        out_i==0?D3D12_RESOURCE_STATE_COMMON:D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    p.commands->ResourceBarrier(1,&sb);
+                    p.commands->SetComputeRootSignature(p.root.Get());
+                    p.commands->SetPipelineState(p.clear_splat.Get());
+                    for(UINT eye=0;eye<p.eyes;++eye){
+                        p.commands->SetComputeRootDescriptorTable(1,p.gpu((2U+eye)*kRifeDescriptorStride));
+                        auto constants=p.params(bv[eye],o.views[eye],desc,o.b_rotations[eye],eye,p.active_anti_shimmer,o.fraction,&guides[eye],splat_w,splat_h,eye,0U);
+                        p.commands->SetComputeRoot32BitConstants(0,kRifeRootConstantCount,&constants,0);
+                        p.commands->Dispatch((splat_w+7U)/8U,(splat_h+7U)/8U,1U);
+                    }
+                    D3D12_RESOURCE_BARRIER uav_b{};uav_b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;uav_b.UAV.pResource=p.mv_splat.Get();
+                    p.commands->ResourceBarrier(1,&uav_b);
+                    p.commands->SetPipelineState(p.splat_mv.Get());
+                    for(UINT eye=0;eye<p.eyes;++eye){
+                        if(!guides[eye].resource)continue;
+                        const auto src_r=rect_of(bv[eye],desc);
+                        const auto& out_r=guides[eye].output_rect;
+                        const auto& smp_r=guides[eye].sample_rect;
+                        const float ow=std::max(out_r[2],1.0F),oh=std::max(out_r[3],1.0F);
+                        const float u0=std::clamp((float(src_r.offset_x)-out_r[0])/ow,0.0F,1.0F);
+                        const float u1=std::clamp((float(src_r.offset_x+src_r.width)-out_r[0])/ow,0.0F,1.0F);
+                        const float v0=std::clamp((float(src_r.offset_y)-out_r[1])/oh,0.0F,1.0F);
+                        const float v1=std::clamp((float(src_r.offset_y+src_r.height)-out_r[1])/oh,0.0F,1.0F);
+                        const int min_x=std::max(int(std::floor(smp_r[0])),int(std::floor(smp_r[0]+u0*smp_r[2])));
+                        const int min_y=std::max(int(std::floor(smp_r[1])),int(std::floor(smp_r[1]+v0*smp_r[3])));
+                        const int max_x=std::min(int(std::ceil(smp_r[0]+smp_r[2])),int(std::ceil(smp_r[0]+u1*smp_r[2])));
+                        const int max_y=std::min(int(std::ceil(smp_r[1]+smp_r[3])),int(std::ceil(smp_r[1]+v1*smp_r[3])));
+                        if(max_x<=min_x || max_y<=min_y)continue;
+                        const UINT box_w=static_cast<UINT>(max_x-min_x);
+                        const UINT box_h=static_cast<UINT>(max_y-min_y);
+                        const UINT origin=(static_cast<UINT>(std::max(min_y,0))<<16U)|(static_cast<UINT>(std::max(min_x,0))&0xFFFFU);
+                        p.commands->SetComputeRootDescriptorTable(1,p.gpu((2U+eye)*kRifeDescriptorStride));
+                        auto constants=p.params(bv[eye],o.views[eye],desc,o.b_rotations[eye],eye,p.active_anti_shimmer,o.fraction,&guides[eye],splat_w,splat_h,eye,origin);
+                        constants.rotation_a=o.a_rotations[eye];constants.fov_a=tangents(av[eye].fov);
+                        constants.reserved=av[eye].array_slice==UINT_MAX?eye:av[eye].array_slice;
+                        p.commands->SetComputeRoot32BitConstants(0,kRifeRootConstantCount,&constants,0);
+                        p.commands->Dispatch(((box_w+1U)/2U+7U)/8U,((box_h+1U)/2U+7U)/8U,1U);
+                    }
+                    sb=barrier(p.mv_splat.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    p.commands->ResourceBarrier(1,&sb);
+                }
+                if(state!=D3D12_RESOURCE_STATE_RENDER_TARGET){
+                    auto out_in=barrier(o.image,state,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    p.commands->ResourceBarrier(1,&out_in);
+                }
+                p.commands->SetPipelineState(p.unpack.Get());
+                p.commands->SetGraphicsRootSignature(p.root.Get());
+                p.commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                const bool need_retime=!(out_i==ref_idx && std::fabs(o.fraction-0.5F)<1e-4F);
+                for(UINT eye=0;eye<p.eyes;++eye){
+                    const auto r=rect_of(o.views[eye],desc);
+                    const auto slice=o.views[eye].array_slice==UINT_MAX?eye:o.views[eye].array_slice;
+                    D3D12_RENDER_TARGET_VIEW_DESC rtv{};rtv.Format=p.format;rtv.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                    rtv.Texture2DArray.FirstArraySlice=slice;rtv.Texture2DArray.ArraySize=1;
+                    auto handle=p.rtvs->GetCPUDescriptorHandleForHeapStart();
+                    handle.ptr+=(out_i*2U+eye)*rtv_stride;
+                    p.device->CreateRenderTargetView(o.image,&rtv,handle);
+                    p.commands->OMSetRenderTargets(1,&handle,FALSE,nullptr);
+                    D3D12_VIEWPORT viewport{float(r.offset_x),float(r.offset_y),float(r.width),float(r.height),0,1};
+                    D3D12_RECT scissor{LONG(r.offset_x),LONG(r.offset_y),LONG(r.offset_x+r.width),LONG(r.offset_y+r.height)};
+                    p.commands->RSSetViewports(1,&viewport);p.commands->RSSetScissorRects(1,&scissor);
+                    p.commands->SetGraphicsRootDescriptorTable(1,p.gpu((2U+eye)*kRifeDescriptorStride));
+                    const MotionGuide* eye_guide=(use_guides && guides[eye].resource)?&guides[eye]:nullptr;
+                    const std::array<float,4> ref_rot=(out_i==ref_idx)
+                        ? std::array<float,4>{0.0F,0.0F,0.0F,1.0F}
+                        : quat_mul(quat_conj(ref.b_rotations[eye]),o.b_rotations[eye]);
+                    auto constants=p.params(bv[eye],o.views[eye],desc,o.b_rotations[eye],eye,p.active_anti_shimmer,o.fraction,eye_guide,splat_w,splat_h,eye,0U,need_retime,ref_rot);
+                    constants.offset=eye*w*h*5;constants.rotation_a=o.a_rotations[eye];constants.fov_a=tangents(av[eye].fov);
+                    constants.reserved=av[eye].array_slice==UINT_MAX?eye:av[eye].array_slice;
+                    p.commands->SetGraphicsRoot32BitConstants(0,kRifeRootConstantCount,&constants,0);
+                    p.commands->DrawInstanced(3,1,0,0);
+                }
+                if(state!=D3D12_RESOURCE_STATE_RENDER_TARGET){
+                    auto out_out=barrier(o.image,D3D12_RESOURCE_STATE_RENDER_TARGET,state);
+                    p.commands->ResourceBarrier(1,&out_out);
+                }
+            }
+            if(use_guides){
+                auto sb=barrier(p.mv_splat.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+                p.commands->ResourceBarrier(1,&sb);
+            }
+            for(UINT j=0;j<mv_barrier_count;++j){
+                auto mb=barrier(mv_barriers[j].first,kMvReadState,mv_barriers[j].second);
+                p.commands->ResourceBarrier(1,&mb);
+            }
+            auto result_out=barrier(p.buffers[2].Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            auto b_out=barrier(b,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            p.commands->ResourceBarrier(1,&b_out);
+            if(b!=a){
+                auto a_out=barrier(a,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+                p.commands->ResourceBarrier(1,&a_out);
+            }
+            p.commands->ResourceBarrier(1,&result_out);
+            if(tlast.last){mark(tlast,4);mark(tlast,6);}
+            if(tlast.last&&tlast.queries&&tlast.readback)p.commands->ResolveQueryData(tlast.queries,D3D12_QUERY_TYPE_TIMESTAMP,tlast.base,7,tlast.readback,tlast.base*sizeof(std::uint64_t));
+            const bool wait=completion==Completion::wait;
+            p.execute(diagnostic,batch_identity,true,wait);
+            if(wait){p.inflight_images.clear();p.inflight_owners.clear();}
+            return S_OK;
+    }catch(HRESULT hr){return poison_single(hr);}catch(...){return poison_single(E_FAIL);}
 }
 }
