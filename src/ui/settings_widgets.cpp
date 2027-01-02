@@ -1248,9 +1248,8 @@ bool framewarp(Panel& p) {
     return changed;
 }
 
-void open_nr_models_folder() {
-    auto dir = xrfg::neural_hosted::default_appdata_models_root();
-    if (dir.empty()) dir = global_configuration_path().parent_path() / L"nvfp4";
+void open_folder_in_explorer(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (HMODULE shell = LoadLibraryW(L"shell32.dll")) {
@@ -1260,6 +1259,33 @@ void open_nr_models_folder() {
         }
         FreeLibrary(shell);
     }
+}
+
+void open_nr_appdata_folder() {
+    auto dir = xrfg::neural_hosted::local_appdata_ofxr_dir();
+    if (dir.empty()) dir = global_configuration_path().parent_path();
+    open_folder_in_explorer(dir);
+}
+
+void open_nr_models_folder() {
+    auto dir = xrfg::neural_hosted::default_appdata_models_root();
+    if (dir.empty()) dir = global_configuration_path().parent_path() / L"nvfp4";
+    open_folder_in_explorer(dir);
+}
+
+bool has_local_ngx_dll() {
+    std::error_code ec;
+    const auto appdata = xrfg::neural_hosted::local_appdata_ofxr_dir();
+    if (!appdata.empty() && std::filesystem::is_regular_file(appdata / L"nvngx_dlssnr.dll", ec))
+        return true;
+    wchar_t exe_buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        const auto exe_dir = std::filesystem::path(exe_buf).parent_path();
+        if (std::filesystem::is_regular_file(exe_dir / L"ofxr" / L"nvngx_dlssnr.dll", ec))
+            return true;
+    }
+    return false;
 }
 
 bool nr_model_combo(Panel& p, const char* label, const char* combo_id, int& preset, Help help) {
@@ -1319,7 +1345,12 @@ bool neural(Panel& p) {
             }
         } else {
             notice(p,Tone::danger,"nvngx_dlssnr.dll is missing. OFXR cannot include this NVIDIA file. "
-                "Put it in OFXR's ofxr folder or next to the game, then restart the tray and the game.");
+                "Put it in %LOCALAPPDATA%\\ofxr-bridge (or OFXR's ofxr folder / next to the game), then toggle NR off/on.");
+            if (!p.compact) {
+                if (ImGui::Button("Open folder##nr_open_appdata", ImVec2(std::round(140.F * p.scale), p.m.control)))
+                    open_nr_appdata_folder();
+                ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+            }
         }
     }
     else if(draft.nr_enabled && !state.runtime.nr_running)
@@ -1347,6 +1378,13 @@ bool neural(Panel& p) {
             notice(p, Tone::warn, "Drop OptiScaler NR's nvfp4 folder into %LOCALAPPDATA%\\ofxr-bridge\\nvfp4 (or OFXR's ofxr\\nvfp4) to use this model.");
             if (ImGui::Button("Open models folder##nr_open_nvfp4_idle", ImVec2(std::round(176.F * p.scale), p.m.control)))
                 open_nr_models_folder();
+            ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
+        }
+    } else if (!pass1_hosted && draft.nr_enabled && !p.compact && !state.runtime.nr_running && !(state.connected && state.runtime.nr_model_missing)) {
+        if (!has_local_ngx_dll()) {
+            notice(p, Tone::warn, "Drop nvngx_dlssnr.dll into %LOCALAPPDATA%\\ofxr-bridge (or OFXR's ofxr folder / game folder) to use this model.");
+            if (ImGui::Button("Open folder##nr_open_appdata_idle", ImVec2(std::round(140.F * p.scale), p.m.control)))
+                open_nr_appdata_folder();
             ImGui::Dummy(ImVec2(0.F, p.m.gap * .5F));
         }
     }

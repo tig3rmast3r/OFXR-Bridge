@@ -99,6 +99,23 @@ const char* NgxResultName(unsigned int r)
     }
 }
 
+std::optional<std::filesystem::path> FindNgxModelDll(
+    const std::filesystem::path& dllDir,
+    const std::filesystem::path& exeDir)
+{
+    const auto appDataDir = xrfg::neural_hosted::local_appdata_ofxr_dir();
+    if (!appDataDir.empty())
+        if (auto p = Util::FindFilePath(appDataDir, "nvngx_dlssnr.dll"))
+            return p;
+    if (!dllDir.empty())
+        if (auto p = Util::FindFilePath(dllDir, "nvngx_dlssnr.dll"))
+            return p;
+    if (!exeDir.empty())
+        if (auto p = Util::FindFilePath(exeDir, "nvngx_dlssnr.dll"))
+            return p;
+    return std::nullopt;
+}
+
 // Everything the model is reached through. The snippet refuses callers whose module path does not
 // contain "nvngx.dll", so the calls are made from a small library named for exactly that reason and
 // shipped beside OFXR; see nvngx.dll_dlssnr.dll.
@@ -1754,10 +1771,9 @@ SecondPassPreparation PrepareSecondPass(NrPerHandle& nr, unsigned int sourceHand
         FailSecondPass(nr, g_runtime.reason);
         return SecondPassPreparation::failed;
     }
-    auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-    if (!snippet) snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+    auto snippet = FindNgxModelDll(g_dllDir, Util::ExePath().remove_filename());
     if (!snippet) {
-        FailSecondPass(nr, "nvngx_dlssnr.dll was not found");
+        FailSecondPass(nr, "nvngx_dlssnr.dll was not found in %LOCALAPPDATA%\\ofxr-bridge, OFXR\\ofxr, or the game folder");
         return SecondPassPreparation::failed;
     }
     g_runtime.setContract(second.params, workWidth, workHeight, workWidth, workHeight,
@@ -2534,15 +2550,12 @@ void EvaluateBeforeUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandLis
         }
         else
         {
-            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-
-            if (!snippet.has_value())
-                snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+            auto snippet = FindNgxModelDll(g_dllDir, Util::ExePath().remove_filename());
 
             if (!snippet.has_value())
             {
                 g_runtime.failed = true;
-                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                g_runtime.reason = "nvngx_dlssnr.dll was not found in %LOCALAPPDATA%\\ofxr-bridge, OFXR\\ofxr, or the game folder";
                 LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
                 device->Release();
                 return;
@@ -3351,15 +3364,12 @@ void EvaluateAfterUpscale(unsigned int sourceHandleId, ID3D12GraphicsCommandList
         }
         else
         {
-            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-
-            if (!snippet.has_value())
-                snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+            auto snippet = FindNgxModelDll(g_dllDir, Util::ExePath().remove_filename());
 
             if (!snippet.has_value())
             {
                 g_runtime.failed = true;
-                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                g_runtime.reason = "nvngx_dlssnr.dll was not found in %LOCALAPPDATA%\\ofxr-bridge, OFXR\\ofxr, or the game folder";
                 LOG_ERROR("DLSS-NR unavailable: {}", g_runtime.reason);
                 device->Release();
                 return;
@@ -4125,11 +4135,10 @@ bool EvaluatePostTonemap(const xrfg::neural_rendering::PostTonemapRequest& req)
                      nr.builtPreset, width, height, workWidth, workHeight, (int)targetDesc.Format,
                      isHdrBuffer ? "on" : "off");
         } else {
-            auto snippet = Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll");
-            if (!snippet) snippet = Util::FindFilePath(Util::ExePath().remove_filename(), "nvngx_dlssnr.dll");
+            auto snippet = FindNgxModelDll(g_dllDir, Util::ExePath().remove_filename());
             if (!snippet) {
                 g_runtime.failed = true;
-                g_runtime.reason = "nvngx_dlssnr.dll was not found beside OFXR or the game";
+                g_runtime.reason = "nvngx_dlssnr.dll was not found in %LOCALAPPDATA%\\ofxr-bridge, OFXR\\ofxr, or the game folder";
                 LOG_ERROR("DLSS-NR post-tonemap unavailable: {}", g_runtime.reason);
                 cmdList->Close();
                 return false;
@@ -4575,8 +4584,7 @@ bool ModelMissing() {
         auto presetMissing = [&](uint32_t p) -> bool {
             if (xrfg::neural_hosted::is_hosted_preset(p))
                 return !xrfg::neural_hosted::find_assets_root_for_preset(p, g_dllDir, exeDir).has_value();
-            return !Util::FindFilePath(g_dllDir, "nvngx_dlssnr.dll").has_value() &&
-                   !Util::FindFilePath(exeDir, "nvngx_dlssnr.dll").has_value();
+            return !FindNgxModelDll(g_dllDir, exeDir).has_value();
         };
         missing = presetMissing(preset) || (second && presetMissing(pass2Preset));
     }

@@ -34,13 +34,17 @@ Settings.
 
 ### Option A: NVIDIA NGX (`nvngx_dlssnr.dll`)
 
-1. Place your own **`nvngx_dlssnr.dll`** in either:
-   - **`<OFXR folder>\ofxr\`** *(before opening OFXR)*, **or**
-   - **`<game folder>\`** *(next to the game's `.exe`)*.
+1. Place your own **`nvngx_dlssnr.dll`** in one of these locations:
+   - **`%LOCALAPPDATA%\ofxr-bridge\`** *(recommended — shared across OFXR
+     updates; desktop Settings also offers an **Open folder** button)*
+   - **`<OFXR folder>\ofxr\`** *(before opening OFXR)*
+   - **`<game folder>\`** *(next to the game's `.exe`)*
    - Keep the included **`nvngx.dll_dlssnr.dll`** forwarder in `ofxr`.
 2. Open Settings (**F10** in the headset or **Settings...** in the tray), go to
    **Neural Rendering**, pick an **NVIDIA** option under **Model**, and turn
    Neural Rendering on.
+   - If you copied `nvngx_dlssnr.dll` into `%LOCALAPPDATA%\ofxr-bridge\` while
+     the game was already running, toggle Neural Rendering **off and back on**.
 
 ### Option B: Hosted FP8 / INT8 Pass-in-one models
 

@@ -166,8 +166,8 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 1. Extract the complete archive to a writable folder. For an Easy Anti-Cheat
    game, choose the **signed** ZIP from the release assets.
 2. If you want DLSS 5 Neural Rendering on NVIDIA, add `nvngx_dlssnr.dll` (in
-   `ofxr` or the game folder) or the hosted `nvfp4` model pack as described
-   below.
+   `%LOCALAPPDATA%\ofxr-bridge`, `ofxr`, or the game folder) or the hosted
+   `nvfp4` model pack as described below.
 3. Run `OFXRBridgeTray.exe` and select **Enable**. For Radeon RIFE, complete
    [RIFE installation](#rife-installation) before starting the game.
 4. Optional: select **Configure keybinds...** in the tray to change the shortcuts.
@@ -218,9 +218,11 @@ You can use either NVIDIA's standard model DLL or the hosted FP8 / INT8
 Pass-in-one alternative (neither is included in the ZIP):
 
 - **NVIDIA NGX (`nvngx_dlssnr.dll`):** Place your own **`nvngx_dlssnr.dll`** in
-  the extracted package's **`ofxr`** folder **before opening OFXR**, **or** in
-  the **game folder** (next to the game's `.exe`). It is different from the
-  included **`nvngx.dll_dlssnr.dll`** forwarder; keep that file in place.
+  **`%LOCALAPPDATA%\ofxr-bridge`** *(recommended — shared across OFXR
+  updates)*, in the extracted package's **`ofxr`** folder **before opening
+  OFXR**, **or** in the **game folder** (next to the game's `.exe`). It is
+  different from the included **`nvngx.dll_dlssnr.dll`** forwarder; keep that
+  file in place.
 - **Hosted FP8 / INT8 Pass-in-one models (RTX 30/40/50, no `nvngx_dlssnr.dll`
   required):** Download the **`nvfp4`** model pack from
   [wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases)
