@@ -854,8 +854,10 @@ bool uevr_afr_observe_end_frame(SessionState& session, const XrFrameEndInfo* inf
     const bool uevr_alt=settings.valid && settings.rendering_method==xrfg::kUevrRenderingMethodAlternating;
     const bool osr_requested=uevr_afr_osr_wanted(session) && layout && uevr_alt;
     const bool guided_aer_requested=!osr_requested && layout && native && uevr_alt &&
-        session.menu_enabled && session.nvidia_options.ofr && session.nvidia_options.rife_model<0 &&
-        (session.hybrid_requested || session.frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr);
+        session.menu_enabled && session.nvidia_options.ofr &&
+        ((session.nvidia_options.rife_model<0 &&
+          (session.hybrid_requested || session.frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr)) ||
+         session.rife_guided_mv);
     const bool stock_installed=stock.installed.load(std::memory_order_acquire);
     if(stock_installed) {
         const bool requested=wanted || guided_aer_requested;

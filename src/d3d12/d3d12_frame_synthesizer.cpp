@@ -1180,6 +1180,8 @@ struct D3D12FrameSynthesizer::Impl {
         bool ram_pair{};
         // Original snapshots read by R22 remain pinned until this slot's fence.
         std::shared_ptr<const DlssMotionVectorSet> guide_composer_inputs;
+        std::vector<std::pair<ComPtr<ID3D12Fence>, std::uint64_t>> rife_guide_waits;
+        bool rife_commands_before_generate{};
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> command_list;
         ComPtr<ID3D12CommandAllocator> rife_fallback_allocator;
@@ -1280,12 +1282,15 @@ struct D3D12FrameSynthesizer::Impl {
     struct RifeWork {
         RifePair pair;
         D3D12SynthesisInputs inputs;
+        std::shared_ptr<const DlssMotionVectorSet> guide_composer_inputs;
+        std::vector<std::pair<ComPtr<ID3D12Fence>, std::uint64_t>> guide_waits;
         std::array<ComPtr<ID3D12Resource>,2> sources;
         ComPtr<ID3D12GraphicsCommandList> commands,copy,fallback;
         std::shared_ptr<D3D12NativeFrameResult> result;
         std::uint64_t value{},serial{};
         UINT timing_base{};
         float fraction{.5F};
+        bool commands_before_rife{};
     };
     std::mutex rife_work_mutex;
     std::condition_variable rife_work_changed;
@@ -5915,9 +5920,11 @@ struct D3D12FrameSynthesizer::Impl {
 
     [[nodiscard]] HRESULT wait_aer_guide_dependencies(
         const RollingSource& first,const RollingSource& second,
-        const DlssMotionVectorSet* composer=nullptr,bool validate_only=false) noexcept {
+        const DlssMotionVectorSet* composer=nullptr,bool validate_only=false,
+        std::vector<std::pair<ComPtr<ID3D12Fence>,std::uint64_t>>* deferred_waits=nullptr) noexcept {
+        const bool rife_guided = rife && (rife_anti_shimmer_mode()>=2 || hybrid_hud_fix_enabled());
         if(!nvidia_options.ofr ||
-            (generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid))return S_OK;
+            (generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid && !rife_guided))return S_OK;
         // Resolving a token may enqueue guide readiness on the ingress queue
         // AFTER its colour capture was signalled. The isolated synthesis lane
         // must consume the guide receipts directly; the earlier colour fence
@@ -5941,6 +5948,14 @@ struct D3D12FrameSynthesizer::Impl {
             }
         }
         if(validate_only)return S_OK;
+        if(deferred_waits!=nullptr) {
+            try {
+                deferred_waits->clear();
+                deferred_waits->reserve(count);
+                for(UINT i=0;i<count;++i)deferred_waits->emplace_back(waits[i].first,waits[i].second);
+            } catch(...) {return E_OUTOFMEMORY;}
+            return S_OK;
+        }
         for(UINT i=0;i<count;++i) {
             const HRESULT result=queue->Wait(waits[i].first,waits[i].second);
             if(FAILED(result))return result;
@@ -5949,8 +5964,9 @@ struct D3D12FrameSynthesizer::Impl {
     }
 
     [[nodiscard]] HRESULT place_aer_source_guides(RollingSource& source) noexcept {
+        const bool rife_guided = rife && (rife_anti_shimmer_mode()>=2 || hybrid_hud_fix_enabled());
         if(!nvidia_options.ofr ||
-            (generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid) ||
+            (generation_mode==D3D12FrameGenerationMode::ofxr && !nvidia_options.hybrid && !rife_guided) ||
             !source.motion_vectors)return S_OK;
         const auto extent=source.motion_vectors->uevr_aer_image_extent;
         if(extent[0] || extent[1]) {
@@ -7001,6 +7017,8 @@ struct D3D12FrameSynthesizer::Impl {
         // acquire_work_slot already established completion before reuse.
         report_eye_order_verdict(slot);
         slot.guide_composer_inputs.reset();
+        slot.rife_guide_waits.clear();
+        slot.rife_commands_before_generate=false;
         slot.ram_gpu.harvest();
         slot.ram_pair=false;
         recording_uses_fsr_context = false;
@@ -8845,7 +8863,14 @@ struct D3D12FrameSynthesizer::Impl {
                 ++dependency_index;
                 if(diagnostic && dependency_index<=2)diagnostic->marker(queue.Get(),dependency_index);
             }
+            for(const auto& wait:job.guide_waits){
+                if(wait.first && wait.second && SUCCEEDED(result))result=queue->Wait(wait.first.Get(),wait.second);
+            }
             if(diagnostic)diagnostic->marker(queue.Get(),3); // both acquire/reuse proofs
+            if(SUCCEEDED(result) && job.commands_before_rife && job.commands){
+                ID3D12CommandList* pre[]{job.commands.Get()};queue->ExecuteCommandLists(1,pre);
+                two_frame_capture_submission(queue.Get(),1,pre);
+            }
             if(SUCCEEDED(result) && job.pair.pending){
                 result=rife_error.load(std::memory_order_acquire);
                 if(SUCCEEDED(result)){
@@ -8862,9 +8887,13 @@ struct D3D12FrameSynthesizer::Impl {
             // image. Its pre-recorded fallback reprojects B into S's camera;
             // it is explicitly not counted as new synthetic content.
             if(SUCCEEDED(device->GetDeviceRemovedReason())){
-                auto* selected=FAILED(result)&&job.fallback?job.fallback.Get():job.commands.Get();
-                ID3D12CommandList* lists[]{selected};queue->ExecuteCommandLists(1,lists);
-                two_frame_capture_submission(queue.Get(),1,lists);
+                if(FAILED(result) && job.fallback){
+                    ID3D12CommandList* lists[]{job.fallback.Get()};queue->ExecuteCommandLists(1,lists);
+                    two_frame_capture_submission(queue.Get(),1,lists);
+                } else if(!job.commands_before_rife && job.commands){
+                    ID3D12CommandList* lists[]{job.commands.Get()};queue->ExecuteCommandLists(1,lists);
+                    two_frame_capture_submission(queue.Get(),1,lists);
+                }
                 if(job.copy && !(nvidia_options.ofr&&FAILED(generated))){ID3D12CommandList* copies[]{job.copy.Get()};queue->ExecuteCommandLists(1,copies);}
                 job.result->mask.store(SUCCEEDED(generated)?((1U<<job.result->outputs)-1U):0U,std::memory_order_release);
                 result=queue->Signal(fence.Get(),job.value);
@@ -8885,6 +8914,9 @@ struct D3D12FrameSynthesizer::Impl {
             RifeWork job;job.pair=std::move(rife_pair);rife_pair={};
             const auto& first=previous.active()?previous:*next;
             job.inputs=submission_inputs(first,previous.active()&&next->active()?next:nullptr);
+            job.guide_composer_inputs=slot.guide_composer_inputs;
+            job.guide_waits=std::move(slot.rife_guide_waits);
+            job.commands_before_rife=slot.rife_commands_before_generate;
             job.sources={previous.resource,next->resource};
             job.commands=slot.command_list;
             if(copy)job.copy=slot.current_copy_command_list;
@@ -8930,7 +8962,17 @@ struct D3D12FrameSynthesizer::Impl {
 
         bool rife_generated=rife_pair.pending;
         bool rife_preparing=false;
+        bool pre_executed_commands=false;
         if(rife && !nvidia_options.rife_async && rife_pair.pending){
+            if(slot.rife_commands_before_generate){
+                const HRESULT pre_close=slot.command_list->Close();
+                if(FAILED(pre_close)){synthesis_enabled=false;return pre_close;}
+                ID3D12CommandList* pre[]{slot.command_list.Get()};
+                queue->ExecuteCommandLists(1,pre);
+                two_frame_capture_submission(queue.Get(),1,pre);
+                completion_unknown=true;
+                pre_executed_commands=true;
+            }
             rife_pair.pending=false;
             auto& p=rife_pair;const auto generated=generate_rife_batch(p,slot.timing_query_base);
             p={};
@@ -8945,7 +8987,7 @@ struct D3D12FrameSynthesizer::Impl {
                 synthesis_enabled=false;untracked_source=std::move(*newly_acquired);return generated;
             }
         }
-        HRESULT result = slot.command_list->Close();
+        HRESULT result = pre_executed_commands ? S_OK : slot.command_list->Close();
         if (FAILED(result)) {
             if (generation_mode == D3D12FrameGenerationMode::fsr3) {
                 bridge_flight_logger().event(
@@ -8994,10 +9036,17 @@ struct D3D12FrameSynthesizer::Impl {
             return result;
         }
         if(rife && nvidia_options.rife_async)return queue_rife_work(slot,newly_acquired,true,output_fence_value);
-        ID3D12CommandList* lists[] = {rife_preparing?slot.rife_fallback_list.Get():slot.command_list.Get()};
-        queue->ExecuteCommandLists(1, lists);
-        two_frame_capture_submission(queue.Get(), 1, lists);
-        completion_unknown = true;
+        if(rife_preparing){
+            ID3D12CommandList* lists[] = {slot.rife_fallback_list.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            two_frame_capture_submission(queue.Get(), 1, lists);
+            completion_unknown = true;
+        } else if(!pre_executed_commands){
+            ID3D12CommandList* lists[] = {slot.command_list.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            two_frame_capture_submission(queue.Get(), 1, lists);
+            completion_unknown = true;
+        }
 
         std::uint64_t value = 0;
         if (defer_current_copy) {
@@ -10090,7 +10139,10 @@ struct D3D12FrameSynthesizer::Impl {
         // A later complete frame may prime again; missing guides do not burn
         // the persistent provider or leave its command list recording open.
         result=wait_aer_guide_dependencies(previous,next,nullptr,true);
-        if(FAILED(result)) {cancel_next();return result;}
+        if(FAILED(result)) {
+            if(rife) { next.motion_vectors.reset(); result=S_OK; }
+            else { cancel_next(); return result; }
+        }
         WorkSlot& slot = work_slots[work_slot_index];
         result = reset_work_slot(slot);
         if (FAILED(result)) {
@@ -10110,9 +10162,11 @@ struct D3D12FrameSynthesizer::Impl {
             !rife && !native_dlss && !nvidia_options.hybrid && !next.motion_vectors && !extra_output &&
             image_description.DepthOrArraySize==1 && current_source_views.size()==1;
         slot.aer_early_copy=slot.aer_streamed && current_source_views[0].logical_eye==(nvidia_options.ofr_swap?0U:1U);
-        // R22 applies to OFXR vectors, Hybrid and native DLSS-G only.
+        // R22 applies to OFXR vectors, Hybrid, RIFE Guided [DLSS] and native DLSS-G only.
         // FSR consumes its unchanged release-bound guides; no extra pass there.
-        if ((generation_mode != D3D12FrameGenerationMode::fsr3 || nvidia_options.ofr) && next.motion_vectors) {
+        const bool allow_compose = (generation_mode != D3D12FrameGenerationMode::fsr3 || nvidia_options.ofr) &&
+            (!rife || rife_anti_shimmer_mode()>=2 || hybrid_hud_fix_enabled());
+        if (allow_compose && next.motion_vectors) {
             bool bridged = false;
             for (const auto& eye : next.motion_vectors->eyes)
                 bridged |= eye && eye->bridge != nullptr;
@@ -10125,13 +10179,20 @@ struct D3D12FrameSynthesizer::Impl {
                     slot.guide_composer_inputs = next.motion_vectors;
                     next.motion_vectors = guide_composer.compose(slot.command_list.Get(),
                         static_cast<UINT>(work_slot_index), next.motion_vectors,
-                        {next.views.data(), next.view_count},nvidia_options.ofr && nvidia_options.hybrid);
+                        {next.views.data(), next.view_count},nvidia_options.ofr && (nvidia_options.hybrid || rife));
+                    if (rife && next.motion_vectors.get() != slot.guide_composer_inputs.get())
+                        slot.rife_commands_before_generate = true;
                 }
                 // AER N1 is admitted only for composition. Allocation/shader
                 // failure must not silently fall through with opposite-eye MV.
                 if(nvidia_options.ofr)for(const auto& eye:next.motion_vectors->eyes)
                     if(eye && eye->bridge && eye->raw_motion_native_span_confirmed &&
                         eye->raw_motion_native_span==1) {
+                        if(rife) {
+                            next.motion_vectors.reset();
+                            slot.rife_commands_before_generate=false;
+                            break;
+                        }
                         slot.command_list->Close();slot.current_copy_command_list->Close();
                         if(slot.synthesis_command_list)slot.synthesis_command_list->Close();
                         cancel_next();return kD3D12FrameSynthesisStaleGuides;
@@ -10142,9 +10203,14 @@ struct D3D12FrameSynthesizer::Impl {
         // consumer's metadata afterwards, and retain that same mapping in A.
         result=place_aer_source_guides(next);
         if(FAILED(result)) {
-            slot.command_list->Close();slot.current_copy_command_list->Close();
-            if(slot.synthesis_command_list)slot.synthesis_command_list->Close();
-            cancel_next();return result;
+            if(rife) {
+                next.motion_vectors.reset();
+                result=S_OK;
+            } else {
+                slot.command_list->Close();slot.current_copy_command_list->Close();
+                if(slot.synthesis_command_list)slot.synthesis_command_list->Close();
+                cancel_next();return result;
+            }
         }
         bool used_game_motion = false;
         result = record_pair(
@@ -10276,7 +10342,8 @@ struct D3D12FrameSynthesizer::Impl {
             slot.aer_first_fence=value;slot.fence_value=value;
             last_submitted_fence_value=value;
         }
-        result = wait_aer_guide_dependencies(previous,next,slot.guide_composer_inputs.get());
+        result = wait_aer_guide_dependencies(previous,next,slot.guide_composer_inputs.get(),false,
+            (rife && nvidia_options.rife_async) ? &slot.rife_guide_waits : nullptr);
         if(FAILED(result)) {
             synthesis_enabled=false;
             cancel_next();

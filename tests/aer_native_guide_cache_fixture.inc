@@ -13,8 +13,11 @@ int aer_native_guide_cache_test() {
     }
     reconstruction.mode=3;generation.frame_generation=0;generation.hybrid=false;
     check(!xrfg::luke_origin_capture_required(generation,reconstruction),"raw OFXR AER does not mark because of bypassed AFW preference");
-    generation.rife_model=3;
-    check(!xrfg::luke_origin_capture_required(generation,reconstruction),"RIFE AER does not mark because of bypassed AFW preference");
+    generation.rife_model=3;generation.rife_anti_shimmer=0;
+    check(!xrfg::luke_origin_capture_required(generation,reconstruction),"RIFE AER without Guided [DLSS] does not mark because of bypassed AFW preference");
+    generation.rife_anti_shimmer=2;
+    check(xrfg::luke_origin_capture_required(generation,reconstruction),"RIFE AER with Guided [DLSS] requests protected colour origins");
+    generation.rife_anti_shimmer=0;
     generation.enabled=false;
     check(xrfg::luke_origin_capture_required(generation,reconstruction),"turning AER generation off restores requested reconstruction origins");
     reconstruction.mode=0;

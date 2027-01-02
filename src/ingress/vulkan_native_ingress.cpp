@@ -1793,7 +1793,8 @@ template<unsigned Index>NVSDK_NGX_Result evaluate(VkCommandBuffer original,const
         const auto generation=embedded::snapshot().desired;
         const auto reconstruction=embedded::afw_snapshot().desired;
         const bool origin_requested=luke_origin_marker_requested(generation.enabled,reconstruction.ofr,
-            reconstruction.mode,generation.frame_generation,generation.hybrid,generation.rife_model);
+            reconstruction.mode,generation.frame_generation,generation.hybrid,generation.rife_model,
+            generation.rife_anti_shimmer);
         const bool native_candidate=original_capture&&!nr_enabled&&(!depth_probe||marker_probe)&&!native_color_probe;
         const bool patch_known=(native_candidate||marker_probe)&&
             g.protect_snapshot_lifetime&&origin_requested&&luke_origin_pixel_bytes(output_format)&&

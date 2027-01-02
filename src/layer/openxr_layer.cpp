@@ -3876,7 +3876,7 @@ void configure_session_guide_capture(const SessionState& state) {
     // turning AFW back on, but do not record native snapshots/markers here.
     const bool raw_luke_ofxr = state.luke_afw_enabled &&
         state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
-        !state.hybrid_requested && selected_afw_mode() == 0;
+        !state.hybrid_requested && !state.rife_guided_mv && selected_afw_mode() == 0;
     const bool outputs_needed=(!state.pressure_resources_active.load(std::memory_order_acquire) && temporal_generation_requested()) ||
         (state.luke_afw_enabled && selected_afw_mode()!=0);
     const bool enabled=session_has_independent_guide_consumer(state) ||
@@ -3885,6 +3885,7 @@ void configure_session_guide_capture(const SessionState& state) {
             (!state.afw_only && temporal_generation_requested()) || selected_afw_mode()!=0));
     const bool depth_needed = session_has_independent_guide_consumer(state) ||
         !state.rife_guided_mv || state.hybrid_requested || state.luke_afw_enabled ||
+        state.nvidia_options.ofr ||
         state.frame_generation_mode != xrfg::D3D12FrameGenerationMode::ofxr;
     xrfg::configure_dlss_depth_capture(depth_needed);
     if(!enabled)
@@ -8170,7 +8171,7 @@ XrResult layer_create_session_impl(
         state->nvidia_options.hybrid=true;
     }
     state->rife_guided_mv = state->nvidia_options.rife_model >= 0 &&
-        initial_control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+        initial_control.desired.rife_anti_shimmer >= 2;
     xrfg::set_rife_anti_shimmer(state->nvidia_options.rife_model >= 0 ? initial_control.desired.rife_anti_shimmer : 0);
     state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
         state->nvidia_options.ofr,state->frame_generation_mode,state->hybrid_requested,
@@ -12007,6 +12008,7 @@ struct PostAfwFrameInput {
     xrfg::D3D12HistoryCaptureTicket capture{};
     std::vector<xrfg::D3D12ReprojectionView> views;
     xrfg::ColorIdentityTag color_identity;
+    std::shared_ptr<const xrfg::DlssMotionVectorSet> motion_vectors;
 };
 
 [[nodiscard]] xrfg::ColorIdentityTag make_color_identity(
@@ -16261,7 +16263,7 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 return output;
             }
             capture = post_afw_input->capture;
-            motion_vectors.reset(); // post-AFW OFA consumes owned final color, not AER guides
+            motion_vectors = post_afw_input->motion_vectors; // post-OSR per-eye guides when emitted (RIFE Guided [DLSS] / HUD fix), else null
         }
         if(worker_submission && state->session->independent_pacing)call_lock.unlock();
         const bool asynchronous_luke_rife=generation && generation->asynchronous_luke_rife && !afw_source;
@@ -20222,6 +20224,10 @@ struct LukeOriginHistoryProbe {
         HRESULT afw_result = E_UNEXPECTED;
         bool afw_evaluated = false;
         std::optional<xrfg::Vec3> reconstructed_position;
+        std::array<std::shared_ptr<const xrfg::DlssMotionVectorSet>, 2> post_osr_guides{};
+        const bool want_post_osr_guides = capture_temporal_input &&
+            session->nvidia_options.rife_model >= 0 &&
+            (xrfg::rife_anti_shimmer_mode() >= 2 || xrfg::hybrid_hud_fix_enabled());
         const auto& afw_settings = afw_status.desired;
         {
             std::scoped_lock gpu_lock(session->gpu_mutex);
@@ -20233,7 +20239,8 @@ struct LukeOriginHistoryProbe {
                 destination_images[destination.prepared.current_destination_index],
                 *source.guide, source.views.front(), destination.views.front(),
                 source.logical_eye, *xr_eye_baseline, afw_settings,native_peer_camera,&reconstructed_position,
-                rdr2?&verified_peer:nullptr,rdr2 && !session->menu_enabled);
+                rdr2?&verified_peer:nullptr,rdr2 && !session->menu_enabled,
+                want_post_osr_guides ? &post_osr_guides : nullptr);
             afw_evaluated = SUCCEEDED(afw_result);
         }
         if(afw_evaluated && reconstructed_position) {
@@ -20332,7 +20339,8 @@ struct LukeOriginHistoryProbe {
                     make_color_identity(frame_serial,entry.afw_final_capture.serial,
                         entry.generation->current[kAfwScratchSlot].handle,
                         entry.publication.current_destination_index,entry.logical_eye,0,entry.views.front(),
-                        entry.generation->current[kAfwScratchSlot].acquired_index)});
+                        entry.generation->current[kAfwScratchSlot].acquired_index),
+                    entry.logical_eye < 2U ? post_osr_guides[entry.logical_eye] : nullptr});
             }
             afw_evaluated = SUCCEEDED(afw_result);
             if (!afw_evaluated) completed_inputs.clear();
@@ -21238,7 +21246,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
             // Apply RIFE Anti-shimmer (Off / Standard / Guided [DLSS]) live
             // without draining or restarting the RIFE CUDA engine.
             const bool next_guided = state->nvidia_options.rife_model >= 0 &&
-                control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+                control.desired.rife_anti_shimmer >= 2;
             xrfg::set_rife_anti_shimmer(state->nvidia_options.rife_model >= 0 ? control.desired.rife_anti_shimmer : 0);
             state->rife_guided_mv = next_guided;
             state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
@@ -21437,7 +21445,7 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     state->separate_synthesis = effective_separation;
     state->lower_vram = effective_reduction;
     state->rife_guided_mv = options.rife_model >= 0 &&
-        control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+        control.desired.rife_anti_shimmer >= 2;
     xrfg::set_rife_anti_shimmer(options.rife_model >= 0 ? control.desired.rife_anti_shimmer : 0);
     state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
         options.ofr,generation_mode,state->hybrid_requested,control.desired.motion_vectors==1) ||
@@ -22194,9 +22202,10 @@ bool uevr_reports_aer() noexcept;
 bool uevr_aer_crop_requested(const SessionState& state) noexcept {
     return state.uevr_afr && !state.luke_afw_enabled && state.menu_enabled && state.nvidia_options.ofr &&
         state.graphics_binding==SessionGraphicsBinding::d3d12 && !state.d3d11_bridge && !state.vulkan_bridge &&
-        state.nvidia_options.rife_model<0 && (state.hybrid_requested ||
+        ((state.nvidia_options.rife_model<0 && (state.hybrid_requested ||
         state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::fsr3 ||
-        state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::native_dlss);
+        state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::native_dlss)) ||
+        state.rife_guided_mv);
 }
 
 // Reuse each XR release's existing native guides. Unlike Luke's origin-token
@@ -23190,7 +23199,7 @@ XrResult layer_end_frame_impl(
     if(uevr_aer_crop_requested(*state) && uevr_reports_aer() && resource_mappings.ready() &&
         !projection_frame_generation_pending(state,projection_mappings)) {
         const bool hybrid_flow_fallback=state->frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
-            state->hybrid_requested;
+            (state->hybrid_requested || state->rife_guided_mv);
         if(!uevr_stock_bootstrap_ready()) {
             if(!hybrid_flow_fallback) {
                 state->generation_status=xrfg::autonomous::GenerationState::missing_motion;
@@ -23212,7 +23221,8 @@ XrResult layer_end_frame_impl(
     }
     if(state->nvidia_options.ofr && state->luke_afw_enabled && state->dlss_motion_vectors &&
         resource_mappings.ready() && !projection_frame_generation_pending(state,projection_mappings) &&
-        (state->frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr || state->hybrid_requested)) {
+        (state->frame_generation_mode!=xrfg::D3D12FrameGenerationMode::ofxr ||
+         state->hybrid_requested || state->rife_guided_mv)) {
         record_projection_capture_order(current_snapshot,projection_mappings);
         const auto guides=refresh_aer_native_guides(state,current_snapshot,projection_mappings);
         if(FAILED(guides))return XR_ERROR_RUNTIME_FAILURE;
@@ -23221,7 +23231,7 @@ XrResult layer_end_frame_impl(
         // Bypassing here instead tears down that anchor and leaks staggered
         // raw AER eyes between otherwise coherent generated stereo frames.
         const bool hybrid_flow_fallback=state->frame_generation_mode==xrfg::D3D12FrameGenerationMode::ofxr &&
-            state->hybrid_requested;
+            (state->hybrid_requested || state->rife_guided_mv);
         if(guides!=S_OK && !hybrid_flow_fallback) {
             state->generation_status=xrfg::autonomous::GenerationState::missing_motion;
             const bool fsr=state->frame_generation_mode==xrfg::D3D12FrameGenerationMode::fsr3;
