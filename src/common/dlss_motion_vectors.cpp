@@ -142,6 +142,7 @@ Registry& registry() {
 }
 
 std::atomic_bool g_tracking_enabled{false};
+std::atomic_bool g_depth_capture_enabled{true};
 std::atomic_bool g_retirement_pending{false};
 std::atomic_uint64_t g_cancelable_snapshots{};
 std::atomic_uint64_t g_pending_submission_receipts{};
@@ -912,7 +913,9 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
                 publication.verified_producer_device, kSnapshotReadState,
                 retain_snapshots, retained_capacity, publication.dlss_float_motion);
         }
-        if (SUCCEEDED(prep_hr) && publication.depth != nullptr) {
+        const bool capture_depth = publication.depth != nullptr &&
+            g_depth_capture_enabled.load(std::memory_order_acquire);
+        if (SUCCEEDED(prep_hr) && capture_depth) {
             prep_reason = 6;
             prep_hr = prepare_snapshot_plan(
                 plans[2], 2, 6, publication.depth, publication.depth_resource_state,
@@ -949,7 +952,7 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
                 publication.output_x, publication.motion_width, publication.output_width, motion.Width);
             motion_dy = dlss_input_offset_within_region(publication.motion_y,
                 publication.output_y, publication.motion_height, publication.output_height, motion.Height);
-            if (publication.depth != nullptr) {
+            if (capture_depth) {
                 const auto& depth = plans[2].source_description;
                 depth_dx = dlss_input_offset_within_region(publication.depth_x,
                     publication.output_x, publication.depth_width, publication.output_width, depth.Width);
@@ -1381,6 +1384,10 @@ std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
         report_dlss_motion_vector_status(DlssMotionVectorStatus::invalid_input);
         return {};
     }
+}
+
+void configure_dlss_depth_capture(bool enabled) noexcept {
+    g_depth_capture_enabled.store(enabled, std::memory_order_release);
 }
 
 void configure_dlss_motion_vector_tracking(bool enabled) noexcept {

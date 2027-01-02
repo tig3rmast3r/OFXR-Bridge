@@ -398,9 +398,9 @@ void route_profiles() {
     using namespace xrfg::autonomous;
     require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && Settings{}.backend==0 && Settings{}.hybrid_backend==0 && Settings{}.scale==3 && parse_settings("").frame_generation==3 && parse_settings("").backend==0 && parse_settings("").scale==3,
         "Hybrid with FidelityFX and 25% optical flow resolution is the default");
-    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(2)==2 && generation_ui_index(1)==3 && generation_ui_index(4)==4,
+    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(4)==2 && generation_ui_index(2)==3 && generation_ui_index(1)==4,
         "Hybrid-first UI order preserves existing persisted generator IDs");
-    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==2 && generation_from_ui(3)==1 && generation_from_ui(4)==4,"UI selection maps to stable route IDs");
+    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==4 && generation_from_ui(3)==2 && generation_from_ui(4)==1,"UI selection maps to stable route IDs");
     Settings hybrid;hybrid.advanced_mode=true;select_generation(hybrid,0,2);hybrid.scale=0;hybrid.motion_vectors=0;hybrid=sanitize(hybrid);
     select_generation(hybrid,3,2);hybrid.scale=1;hybrid.lower_vram=1;hybrid.hybrid_backend=1;hybrid=sanitize(hybrid);
     select_generation(hybrid,1,2);hybrid.native_scale=42;hybrid=sanitize(hybrid);
@@ -573,10 +573,15 @@ void route_profiles() {
     auto basic=explicit_rife;basic.advanced_mode=false;
     require(sanitize(basic).rife_model==3,"leaving Advanced mode selects 4.4");
     require(minimal_rife.rife_resolution==18,"RIFE resolution defaults to Medium");
-    require(!minimal_rife.rife_anti_shimmer,"RIFE anti-shimmer defaults off");
+    require(minimal_rife.rife_anti_shimmer==0,"RIFE anti-shimmer defaults off");
     auto anti_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=1\n");
-    require(anti_shimmer.rife_anti_shimmer && parse_settings(serialize_settings(anti_shimmer)).rife_anti_shimmer,
-        "RIFE anti-shimmer persists in Basic mode");
+    require(anti_shimmer.rife_anti_shimmer==1 && parse_settings(serialize_settings(anti_shimmer)).rife_anti_shimmer==1,
+        "RIFE anti-shimmer Standard persists in Basic mode");
+    auto guided_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=2\n");
+    require(guided_shimmer.rife_anti_shimmer==2 && parse_settings(serialize_settings(guided_shimmer)).rife_anti_shimmer==2,
+        "RIFE anti-shimmer Guided [DLSS] persists in Basic mode");
+    auto clamped_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=9\n");
+    require(clamped_shimmer.rife_anti_shimmer==2,"RIFE anti-shimmer clamps upper bound");
     auto afx=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=3\nrife_legacy=1\n");
     require(!minimal_rife.rife_legacy && afx.rife_legacy && parse_settings(serialize_settings(afx,true)).rife_legacy,
         "Legacy fallback is opt-in and persists for Advanced RIFE 4.4");

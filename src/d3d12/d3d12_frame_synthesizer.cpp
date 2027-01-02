@@ -1274,6 +1274,7 @@ struct D3D12FrameSynthesizer::Impl {
         std::array<std::array<D3D12ReprojectionView,2>,5> tv{};
         std::array<std::array<std::array<float,4>,2>,5> ar{},br{};
         std::array<float,5> fractions{};
+        std::shared_ptr<const DlssMotionVectorSet> guides;
         UINT count{},outputs{1};bool pending{};
     } rife_pair;
     struct RifeWork {
@@ -7930,6 +7931,7 @@ struct D3D12FrameSynthesizer::Impl {
             slot.timing_metadata={};slot.timing_metadata.previous_serial=previous_source.ticket.serial;
             slot.timing_metadata.current_serial=current_source.ticket.serial;slot.timing_metadata.eye_count=1;
             rife_pair={};rife_pair.a=previous_source.resource;rife_pair.b=current_source.resource;
+            if(rife_anti_shimmer_mode()>=2 && current_source.motion_vectors)rife_pair.guides=current_source.motion_vectors;
             rife_pair.count=current_source.view_count;rife_pair.outputs=std::min<UINT>(synthetic_output_count(),5U);
             for(UINT eye=0;eye<rife_pair.count;++eye){
                 rife_pair.av[eye]=previous_source.views[eye];rife_pair.bv[eye]=current_source.views[eye];
@@ -8736,20 +8738,74 @@ struct D3D12FrameSynthesizer::Impl {
     }
 
     HRESULT generate_rife_batch(RifePair& p,UINT base,RifeDependencyTiming* diagnostic=nullptr) noexcept {
+        std::array<D3D12Rife::MotionGuide,2> mv_guides{};
+        std::span<const D3D12Rife::MotionGuide> guide_span{};
+        std::shared_ptr<const void> guide_owner;
+        if(rife_anti_shimmer_mode()>=2 && p.guides && p.guides->eye_count!=0){
+            bool all_ok=true;
+            std::array<std::pair<ID3D12Fence*,std::uint64_t>,2> waits{};
+            UINT wait_count=0;
+            for(UINT eye=0;eye<p.count;++eye){
+                const UINT slice=p.bv[eye].array_slice==UINT_MAX?eye:p.bv[eye].array_slice;
+                const UINT guide_eye=hybrid_guide_eye(*p.guides,eye,slice,p.count);
+                if(guide_eye>=p.guides->eye_count || !p.guides->eyes[guide_eye] ||
+                    !p.guides->eyes[guide_eye]->motion_vectors){all_ok=false;break;}
+                const auto& g=*p.guides->eyes[guide_eye];
+                if(g.foveated_inset_only || !compatible_game_motion_resource(g,g.motion_vectors.Get())){all_ok=false;break;}
+                const D3D12_RESOURCE_DESC gdesc=g.motion_vectors->GetDesc();
+                const DXGI_FORMAT fmt=motion_vector_view_format(gdesc.Format);
+                if(fmt==DXGI_FORMAT_UNKNOWN || gdesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    gdesc.MipLevels==0 || g.motion_slice>=gdesc.DepthOrArraySize ||
+                    g.motion_width==0 || g.motion_height==0 || g.output_width==0 || g.output_height==0 ||
+                    static_cast<std::uint64_t>(g.motion_x)+g.motion_width>gdesc.Width ||
+                    static_cast<std::uint64_t>(g.motion_y)+g.motion_height>gdesc.Height){all_ok=false;break;}
+                if(g.producer_queue.Get()!=queue.Get()){
+                    if(!g.producer_fence || !g.producer_fence_value){all_ok=false;break;}
+                    auto found=std::find_if(waits.begin(),waits.begin()+wait_count,[&](const auto& w){
+                        return w.first==g.producer_fence.Get();
+                    });
+                    if(found!=waits.begin()+wait_count)found->second=std::max(found->second,g.producer_fence_value);
+                    else waits[wait_count++]={g.producer_fence.Get(),g.producer_fence_value};
+                }
+                const auto sample_rect=guide_motion_sample_rect(g);
+                if(!(sample_rect[2]>0.0F) || !(sample_rect[3]>0.0F)){all_ok=false;break;}
+                mv_guides[eye]={
+                    g.motion_vectors.Get(),fmt,g.motion_slice,g.resource_state,
+                    {static_cast<float>(g.output_x),static_cast<float>(g.output_y),
+                     static_cast<float>(g.output_width),static_cast<float>(g.output_height)},
+                    sample_rect,
+                    {g.scale_x*static_cast<float>(g.output_width)/sample_rect[2],
+                     g.scale_y*static_cast<float>(g.output_height)/sample_rect[3]},
+                    g.jittered?std::array<float,2>{g.jitter_x-g.previous_jitter_x,g.jitter_y-g.previous_jitter_y}
+                              :std::array<float,2>{}
+                };
+            }
+            if(all_ok){
+                for(UINT i=0;i<wait_count;++i){
+                    if(FAILED(queue->Wait(waits[i].first,waits[i].second))){all_ok=false;break;}
+                }
+            }
+            if(all_ok){
+                guide_span={mv_guides.data(),p.count};
+                guide_owner=p.guides;
+                report_dlss_motion_vector_use();
+            }
+        }
         if(nvidia_options.rife_async && p.outputs>1){
             std::array<D3D12Rife::Output,5> outputs;
             for(UINT i=0;i<p.outputs;++i)outputs[i]={p.out[i].Get(),{p.tv[i].data(),p.count},
                 {p.ar[i].data(),p.count},{p.br[i].data(),p.count},p.fractions[i],
                 {nvidia_gpu_timing_enabled?nvidia_timestamp_heap.Get():nullptr,nvidia_timestamp_readback.Get(),base,i==0,i+1==p.outputs,i==0&&diagnostic?diagnostic->queries():nullptr}};
             return rife->generate_batch(p.a.Get(),p.b.Get(),{p.av.data(),p.count},{p.bv.data(),p.count},
-                {outputs.data(),p.outputs},release_state,D3D12Rife::Completion::queue_ordered);
+                {outputs.data(),p.outputs},release_state,D3D12Rife::Completion::queue_ordered,guide_span,std::move(guide_owner));
         }
         for(UINT output=0;output<p.outputs;++output){
             const auto result=rife->generate(p.a.Get(),p.b.Get(),p.out[output].Get(),
                 {p.av.data(),p.count},{p.bv.data(),p.count},{p.tv[output].data(),p.count},
                 {p.ar[output].data(),p.count},{p.br[output].data(),p.count},release_state,p.fractions[output],
                 {nvidia_gpu_timing_enabled?nvidia_timestamp_heap.Get():nullptr,nvidia_timestamp_readback.Get(),base,output==0,output+1==p.outputs,output==0 && diagnostic?diagnostic->queries():nullptr},
-                nvidia_options.rife_async?D3D12Rife::Completion::queue_ordered:D3D12Rife::Completion::wait);
+                nvidia_options.rife_async?D3D12Rife::Completion::queue_ordered:D3D12Rife::Completion::wait,
+                guide_span,guide_owner);
             if(FAILED(result))return result;
         }
         return S_OK;

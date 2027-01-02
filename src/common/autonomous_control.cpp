@@ -86,7 +86,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 138301;
+constexpr std::uint32_t kAbi = 138401;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -706,6 +706,7 @@ Settings sanitize(Settings value) noexcept {
     if (value.frame_generation > 0 && value.frame_generation < 4) value.motion_vectors = 1;
     value.rife_multiplier=std::clamp(value.rife_multiplier,2,value.ofr_enabled?4:6);
     value.rife_resolution=xrfg::rife_resolution_preset(value.rife_resolution);
+    value.rife_anti_shimmer=std::clamp(value.rife_anti_shimmer,0,2);
     value.rife_model=std::clamp(value.rife_model,2,4); // retired Lite choices migrate to 4.6
     if(!value.advanced_mode)value.rife_model=3; // Basic mode always uses RIFE 4.4, including saved profiles.
     if(!value.advanced_mode || xrfg::radeon_gpu(xrfg::rendering_gpu_vendor()))value.rife_legacy=false;

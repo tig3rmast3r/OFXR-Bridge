@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(XRFrameGenerationBridge VERSION 0.1383.0 LANGUAGES CXX)
+project(XRFrameGenerationBridge VERSION 0.1384.0 LANGUAGES CXX)
 
 if(MSVC)
     # The standalone layer is injected into hosts that
@@ -860,17 +860,26 @@ if(WIN32 AND XRFG_BUILD_LAYER)
        NOT EXISTS "${XRFG_DLSSG_RUNTIME}")
         message(FATAL_ERROR "XRFG_NATIVE_DLSSG requires a complete NVIDIA DLSS SDK at XRFG_DLSS_SDK_ROOT")
     endif()
-    foreach(stage pack vertex unpack)
+    foreach(stage pack clear_splat splat_mv vertex unpack)
         set(header "${XRFG_GENERATED_SHADER_DIR}/rife_${stage}_shader.hpp")
         if(stage STREQUAL "pack")
             set(profile cs_5_1)
+            set(entry pack)
+        elseif(stage STREQUAL "clear_splat")
+            set(profile cs_5_1)
+            set(entry clearSplat)
+        elseif(stage STREQUAL "splat_mv")
+            set(profile cs_5_1)
+            set(entry splatMv)
         elseif(stage STREQUAL "vertex")
             set(profile vs_5_1)
+            set(entry vertex)
         else()
             set(profile ps_5_1)
+            set(entry unpack)
         endif()
         add_custom_command(OUTPUT "${header}"
-            COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ${profile} /E ${stage}
+            COMMAND "${XRFG_FXC_EXECUTABLE}" /nologo /T ${profile} /E ${entry}
                 /O3 /WX /Ges /Qstrip_debug /Qstrip_reflect /Fh "${header}"
                 /Vn g_xrfg_rife_${stage}_shader "${CMAKE_CURRENT_SOURCE_DIR}/src/d3d12/rife.hlsl"
             DEPENDS src/d3d12/rife.hlsl VERBATIM)

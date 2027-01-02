@@ -475,7 +475,7 @@ constexpr Help kHelpFast{"Fast mode","Lower VRAM and latency, may reduce perform
 constexpr Help kHelpRifeQuality{"Quality","Motion inference uses this preset; output stays at full resolution."};
 constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
-constexpr Help kHelpRifeAntiShimmer{"Anti-shimmer","Anti-aliases RIFE's reduced-resolution input to reduce Moire boiling on fine grids and fences, and stabilizes static head-turn wobble and flow outliers. Minimal GPU cost, no extra VRAM. Live."};
+constexpr Help kHelpRifeAntiShimmer{"Anti-shimmer","Reduces shimmer and instability on repeating patterns like grids and fences. Each option costs GPU time, with Guided [DLSS] being the costliest.\n- Off: standard RIFE output.\n- Standard: anti-aliased input prefilter plus head-turn stability and flow outlier guard (low GPU cost, no extra VRAM, works in all games).\n- Guided [DLSS]: adds DLSS motion-vector disambiguation for fast lateral moves and translating fences (higher GPU cost + small VRAM ring; falls back to Standard if DLSS motion vectors are unavailable). Live."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
 constexpr Help kHelpMouseCursor{"Mouse cursor fix","Tracks and interpolates the in-game VR mouse cursor across generated frames so it moves smoothly at full refresh rate instead of stepping at game FPS. Designed for the MSFS 2024 cursor, and may be useful in other games with similar behavior. Active only while moving the mouse; uses a small amount of GPU time. Live."};
 constexpr Help kHelpMouseCursorSensitivity{"Cursor sensitivity","Controls how easily cursor pixels are separated from the background (50% default). Increase if a small or dim cursor is missed; decrease if cockpit noise creates false boxes. Live."};
@@ -531,9 +531,9 @@ constexpr Help kHelpHzOpenXr{"Display Hz","OpenXR shortest observed predicted di
 constexpr std::array<Card,5> kRoutes{{
     {"Hybrid","Recommended",false,{"Hybrid","Likely the best default mode for most people: combines DLSS game motion vectors with optical flow. Falls back to Optical Flow automatically if DLSS is unavailable, with only a slightly higher cost."}},
     {"OpticalFlow","Fast",false,{"OpticalFlow","Optical flow only, no game vectors needed."}},
+    {"RIFE","",false,{"RIFE","NVIDIA uses bundled AirFrameXR CUDA (RTX 30 or newer). Radeon requires the Vulkan runtime from the tray. Radeon hardware validation is pending."}},
     {"DLSS-G","Needs DLSS",false,{"DLSS-G","Uses game motion vectors and depth, and needs compatible NVIDIA hardware and runtime."}},
-    {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}},
-    {"RIFE","Slow",false,{"RIFE","NVIDIA uses bundled AirFrameXR CUDA (RTX 30 or newer). Radeon requires the Vulkan runtime from the tray. Radeon hardware validation is pending."}}}};
+    {"FSR 3.1","Needs DLSS",false,{"FSR 3.1","Uses game motion vectors and depth, so the game must run DLSS. Slow."}}}};
 constexpr Card kEngineFidelity{"FidelityFX","Optical Flow",false,{"FidelityFX","Optical flow generation. Offers Flow resolution only."}};
 constexpr Card kEngine021{"Nvidia 0.2.1","Low latency, low compat",false,{"Nvidia 0.2.1","Low latency, low compatibility."}};
 constexpr Card kEngine0213{"Nvidia 0.2.13","Medium latency, high compat",false,{"Nvidia 0.2.13","Medium latency, high compatibility. Stops at 3X."}};
@@ -751,7 +751,7 @@ bool generation(Panel& p) {
     const bool fsr=draft.frame_generation==1;
     const bool osr_active=state.connected && (reconstruction_source(state.runtime) || state.runtime.afw_only_session);
     const bool auto_eligible=auto_multiplier_route(draft) && !osr_active;
-    constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (Independent pacing only; disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
+    constexpr Help kHelpAutoMultiplier{"Auto multiplier","Automatically adjusts the frame generation multiplier (disabled for AER and OSR) to maintain headset FPS, stepping back down when CPU and GPU headroom return."};
     constexpr Help kHelpAutoAllow1x{"Allow 1X (passthrough)","Start at 1X and drop to warm native passthrough (no generated frames) when native FPS can hold headset Hz. When off, Auto starts at 2X and stays between 2X and Max."};
     constexpr Help kHelpAutoMax{"Max multiplier","Highest multiplier Auto is allowed to step up to when frame time exceeds the headset budget."};
     const auto render_auto_options=[&](bool allow_ceiling_picker,unsigned hw_cap,unsigned route_max=4U) {
@@ -830,7 +830,6 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
-        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
             render_auto_options(true,6U,6U);
         }
@@ -865,7 +864,6 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
-        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
             render_auto_options(true,state.connected ? state.runtime.dlssg_max_multiplier : 0U);
         } else if(dlssg && (show_auto ? multiplier==3 : multiplier==2))
@@ -892,7 +890,6 @@ bool generation(Panel& p) {
             }
             changed=true;
         }
-        reason(p,"Higher multipliers use more VRAM.");
         if(show_auto && draft.auto_multiplier) {
             render_auto_options(true,6U,6U);
         } else if(!draft.independent_pacing && !draft.ofr_enabled&&draft.frame_multiplier>2)
@@ -958,11 +955,14 @@ bool generation(Panel& p) {
             }
             hover_help(p,kHelpRifeModel);
         } else if(draft.rife_model!=3) {draft.rife_model=3;changed=true;}
+        int anti_shimmer=std::clamp(draft.rife_anti_shimmer,0,2);
+        if(segmented(p,"Anti-shimmer","RIFE anti-shimmer",anti_shimmer,{{"Off"},{"Standard"},{"Guided [DLSS]"}},kHelpRifeAntiShimmer)) {
+            draft.rife_anti_shimmer=anti_shimmer;changed=true;
+        }
         int resolution=xrfg::rife_resolution_index(draft.rife_resolution);
         if(segmented(p,"Quality","Quality",resolution,{{"Potato"},{"Low"},{"Medium"},{"High"},{"Very high"},{"Ultra"},{"Godlike"}},kHelpRifeQuality)) {
             draft.rife_resolution=xrfg::kRifeResolutions[resolution];changed=true;
         }
-        changed|=toggle_row(p,"Anti-shimmer","RIFE anti-shimmer",draft.rife_anti_shimmer,kHelpRifeAntiShimmer);
     } else if(draft.frame_generation==3) {
         // Hybrid's engine is its own (hybrid_backend), never the OFXR one.
         // 0.2.13 is left out: it is a pacing route as well as a flow.

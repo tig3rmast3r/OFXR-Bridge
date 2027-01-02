@@ -1111,6 +1111,7 @@ struct SessionState {
     std::optional<std::pair<bool, bool>> djules_pipeline_candidate;
 
     bool dlss_motion_vectors{};
+    bool rife_guided_mv{};
     std::array<std::atomic<std::uint64_t>, 2> eye_release_publication{};
     // Frames whose guides were placed by the evaluations' cameras, and those
     // that found none to place (refresh_release_bound_projection_guides).
@@ -1908,12 +1909,13 @@ private:
         state.dlss_motion_vectors && !state.luke_afw_enabled;
 }
 
-// Stable eye identity also protects Hybrid. FSR's whole-texel placement
-// restrictions below remain specific to the FSR provider.
+// Stable eye identity also protects Hybrid and RIFE Guided [DLSS]. FSR's
+// whole-texel placement restrictions below remain specific to the FSR provider.
 [[nodiscard]] bool strict_release_eye_identity(const SessionState& state) noexcept {
     return strict_fsr_release_guides(state) ||
         (state.frame_generation_mode == xrfg::D3D12FrameGenerationMode::ofxr &&
-         state.hybrid_requested && state.graphics_binding == SessionGraphicsBinding::d3d12 &&
+         (state.hybrid_requested || state.rife_guided_mv) &&
+         state.graphics_binding == SessionGraphicsBinding::d3d12 &&
          state.dlss_motion_vectors && !state.luke_afw_enabled);
 }
 [[nodiscard]] bool hybrid_foveated_inset_only_allowed(const SessionState& state) noexcept {
@@ -3881,6 +3883,10 @@ void configure_session_guide_capture(const SessionState& state) {
         (!state.manual_control.stop_requested() && outputs_needed && !raw_luke_ofxr &&
          state.dlss_motion_vectors && (!state.luke_fresh_only ||
             (!state.afw_only && temporal_generation_requested()) || selected_afw_mode()!=0));
+    const bool depth_needed = session_has_independent_guide_consumer(state) ||
+        !state.rife_guided_mv || state.hybrid_requested || state.luke_afw_enabled ||
+        state.frame_generation_mode != xrfg::D3D12FrameGenerationMode::ofxr;
+    xrfg::configure_dlss_depth_capture(depth_needed);
     if(!enabled)
         xrfg::configure_dlss_motion_vector_tracking(false);
     else if(xrfg::neural_rendering::post_tonemap_active())
@@ -8163,9 +8169,12 @@ XrResult layer_create_session_impl(
         // The flow runs at the Hybrid route's own resolution.
         state->nvidia_options.hybrid=true;
     }
+    state->rife_guided_mv = state->nvidia_options.rife_model >= 0 &&
+        initial_control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+    xrfg::set_rife_anti_shimmer(state->nvidia_options.rife_model >= 0 ? initial_control.desired.rife_anti_shimmer : 0);
     state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
         state->nvidia_options.ofr,state->frame_generation_mode,state->hybrid_requested,
-        initial_control.desired.motion_vectors==1);
+        initial_control.desired.motion_vectors==1) || state->rife_guided_mv;
     const auto experimental_ini = current_layer_directory() / L"ofxr_bridge.ini";
     state->luke_afw_enabled = xrfg::native_ingress::luke_detected();
     state->luke_fresh_only=state->luke_afw_enabled && !state->nvidia_options.ofr && xrfg::luke_hfw_producer_supported();
@@ -21223,6 +21232,25 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
                 state->application_thread_model.load(std::memory_order_acquire));
             return S_OK;
         }
+        const bool rife_anti_shimmer_changed = prior.rife_anti_shimmer != control.desired.rife_anti_shimmer;
+        prior.rife_anti_shimmer = control.desired.rife_anti_shimmer;
+        if (rife_anti_shimmer_changed && prior == control.desired) {
+            // Apply RIFE Anti-shimmer (Off / Standard / Guided [DLSS]) live
+            // without draining or restarting the RIFE CUDA engine.
+            const bool next_guided = state->nvidia_options.rife_model >= 0 &&
+                control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+            xrfg::set_rife_anti_shimmer(state->nvidia_options.rife_model >= 0 ? control.desired.rife_anti_shimmer : 0);
+            state->rife_guided_mv = next_guided;
+            state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
+                state->nvidia_options.ofr, state->frame_generation_mode, state->hybrid_requested,
+                control.desired.motion_vectors == 1) || next_guided;
+            configure_session_guide_capture(*state);
+            xrfg::retire_disabled_dlss_motion_vector_resources();
+            state->applied_generation_settings = control.desired;
+            state->control_revision = control.revision;
+            xrfg::embedded::applied(state->control_id, control.revision, state->menu_enabled, S_OK);
+            return S_OK;
+        }
         const bool pacing_changed=prior.pacing_mode!=control.desired.pacing_mode;
         const bool buffer_changed=prior.increase_buffer!=control.desired.increase_buffer;
         prior.pacing_mode=control.desired.pacing_mode;
@@ -21408,8 +21436,12 @@ HRESULT apply_embedded_control(const std::shared_ptr<SessionState>& state,
     if (!ordinary_djules_route(*state)) state->presenter_restore_after_bypass=false;
     state->separate_synthesis = effective_separation;
     state->lower_vram = effective_reduction;
+    state->rife_guided_mv = options.rife_model >= 0 &&
+        control.desired.rife_anti_shimmer >= 2 && !state->luke_afw_enabled;
+    xrfg::set_rife_anti_shimmer(options.rife_model >= 0 ? control.desired.rife_anti_shimmer : 0);
     state->dlss_motion_vectors = xrfg::luke_guide_capture_requested(state->luke_afw_enabled,
-        options.ofr,generation_mode,state->hybrid_requested,control.desired.motion_vectors==1);
+        options.ofr,generation_mode,state->hybrid_requested,control.desired.motion_vectors==1) ||
+        state->rife_guided_mv;
     if (changed) state->generation_initialization_result = S_OK;
     if(retire_rife_providers) {
         // Retire both eyes and all shared-history helpers before replacing any

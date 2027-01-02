@@ -749,6 +749,7 @@ std::string build_runtime_ini(
     result.insert(first_section,
         "\r\nAdvancedMode=" + std::to_string(desired.advanced_mode) +
         "\r\nrife_legacy=" + std::to_string(desired.advanced_mode && desired.frame_generation==4 && desired.rife_legacy) +
+        "\r\nrife_anti_shimmer=" + std::to_string(desired.frame_generation==4 ? std::clamp(desired.rife_anti_shimmer,0,2) : 0) +
         "\r\nindependent_pacing=" + std::to_string(desired.independent_pacing) +
         "\r\nenabled=" + std::string(desired.enabled ? "1" : "0") +
         "\r\nnvidia_route=" + route+"\r\nrife_multiplier="+std::to_string(multiplier)+"\r\nrife_model="+std::to_string(desired.frame_generation==4?desired.rife_model:-1)+"\r\nrife_resolution="+std::to_string(desired.rife_resolution));
