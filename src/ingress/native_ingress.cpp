@@ -36,7 +36,7 @@ struct Hooks {
     Execute submit{}, submit_game{};
     CreateQueue make_queue{};
     ResetList reset{};
-    std::vector<ComPtr<ID3D12CommandQueue>> queues;
+    std::uint32_t configured_queues{};
     std::vector<ComPtr<ID3D12GraphicsCommandList>> luke_lists;
     ComPtr<ID3D12Device> luke_device;
     ComPtr<ID3D12CommandQueue> luke_queue;
@@ -220,7 +220,11 @@ void configure_queue(ID3D12CommandQueue* input) noexcept {
         IUnknown* native{};ComPtr<ID3D12CommandQueue> queue;
         if(!d3d_native::get_borrowed(input,&native)||FAILED(native->QueryInterface(IID_PPV_ARGS(&queue))))return;
         auto& s=hooks();std::scoped_lock lock(s.mutex);
-        if(std::none_of(s.queues.begin(),s.queues.end(),[&](auto& q){return q.Get()==queue.Get();}))s.queues.push_back(queue);
+        // Never retain strong ComPtr<ID3D12CommandQueue> references here:
+        // create_queue() intercepts every direct queue in the process (including
+        // transient OFXR/RIFE/origin-reader queues), so pinning them exhausts
+        // the device command-queue limit across mode switches.
+        ++s.configured_queues;
         static_cast<void>(install_execute_hook(s,queue.Get()));
         ComPtr<ID3D12Device> device;if(SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device)))&&scene_camera_wanted())
             luke_scene_camera::install(device.Get());
@@ -567,7 +571,6 @@ bool query_luke_context(ID3D12Device** device,ID3D12CommandQueue** queue) noexce
 }
 void stop_queue(ID3D12CommandQueue* queue) noexcept {
     auto& s=hooks();std::scoped_lock lock(s.mutex);
-    std::erase_if(s.queues,[&](const auto& owner){return owner.Get()==queue;});
     if(s.luke_queue.Get()==queue){
         s.luke_queue.Reset();s.luke_device.Reset();s.luke_lists.clear();
         has_luke_context.store(false,std::memory_order_release);
@@ -609,7 +612,7 @@ void record_native_camera_rejected() noexcept {++camera_rejected;}
 LukeContextDiagnostics luke_context_diagnostics() noexcept {
     auto& s=hooks();std::scoped_lock lock(s.mutex);
     return {has_luke_context.load(std::memory_order_acquire),bool(s.execute),bool(s.create_queue),
-        static_cast<std::uint32_t>(s.luke_lists.size()),static_cast<std::uint32_t>(s.queues.size()),
+        static_cast<std::uint32_t>(s.luke_lists.size()),s.configured_queues,
         s.execute_entry,reinterpret_cast<std::uintptr_t>(s.luke_device.Get()),
         reinterpret_cast<std::uintptr_t>(s.luke_queue.Get()),submissions.load(),s.execute_game_entry};
 }

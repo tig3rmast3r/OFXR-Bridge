@@ -16665,14 +16665,44 @@ HRESULT submit_luke_worker_generation(const std::shared_ptr<SessionState>& sessi
                 // fence. Only these output slots need D11 reuse protection;
                 // the mutable publication cursor may already name disjoint
                 // AFW scratch from the NEXT frame, particularly for eye two.
-                submit_result = post_afw_input && worker_submission &&
-                        generation->isolated_luke_synthesis
-                    ? generation->d3d11_interop->prepare_synthesis_targets(
-                        current_destination_index, request_pair
-                            ? std::optional<std::uint32_t>{synthetic_destination_index}
-                            : std::nullopt)
-                    : generation->d3d11_interop->prepare_synthesis(
+                if (post_afw_input && worker_submission && generation->isolated_luke_synthesis) {
+                    std::uint32_t synthetic_targets[5]{};
+                    std::size_t synthetic_target_count = 0;
+                    if (request_pair) {
+                        synthetic_targets[synthetic_target_count++] = synthetic_destination_index;
+                        if (request_extra) {
+                            synthetic_targets[synthetic_target_count++] = generation->staged_outputs
+                                ? synthetic_destination_index + 1U
+                                : static_cast<std::uint32_t>((synthetic_runtime_slot + 1U) % generation->synthetic_runtime_rings) *
+                                      generation->synthetic_images_per_slot +
+                                  (generation->pooled_native_outputs ? 0U : extra_image.acquired_index);
+                            if (request_third) {
+                                synthetic_targets[synthetic_target_count++] =
+                                    static_cast<std::uint32_t>((synthetic_runtime_slot + 2U) % generation->synthetic_runtime_rings) *
+                                        generation->synthetic_images_per_slot +
+                                    (generation->pooled_native_outputs ? 0U : third_image.acquired_index);
+                            }
+                            if (request_fourth) {
+                                synthetic_targets[synthetic_target_count++] =
+                                    static_cast<std::uint32_t>((synthetic_runtime_slot + 3U) % generation->synthetic_runtime_rings) *
+                                        generation->synthetic_images_per_slot +
+                                    (generation->pooled_native_outputs ? 0U : fourth_image.acquired_index);
+                            }
+                            if (request_fifth) {
+                                synthetic_targets[synthetic_target_count++] =
+                                    static_cast<std::uint32_t>((synthetic_runtime_slot + 4U) % generation->synthetic_runtime_rings) *
+                                        generation->synthetic_images_per_slot +
+                                    (generation->pooled_native_outputs ? 0U : fifth_image.acquired_index);
+                            }
+                        }
+                    }
+                    submit_result = generation->d3d11_interop->prepare_synthesis_targets(
+                        current_destination_index,
+                        std::span<const std::uint32_t>(synthetic_targets, synthetic_target_count));
+                } else {
+                    submit_result = generation->d3d11_interop->prepare_synthesis(
                         generation->isolated_luke_synthesis && !afw_source);
+                }
             }
             if(SUCCEEDED(submit_result) && asynchronous_luke_rife) {
                 // prepare_synthesis[_targets] placed output reuse protection on
@@ -19442,7 +19472,7 @@ void retire_unused_composition_outputs(const std::shared_ptr<SessionState>& stat
                  const auto& inputs=job->post_afw_frame->inputs;
                  const auto found=std::find_if(inputs.begin(),inputs.end(),[&](const auto& item){return item.application_swapchain==mapping.application_swapchain;});
                  if(found==inputs.end() || !found->generation || !found->generation->afw_final_history)return XR_ERROR_RUNTIME_FAILURE;
-                 input->generation=found->generation;input->history=found->generation->afw_final_history;input->capture=found->capture;
+                 input->generation=found->generation;input->history=found->generation->afw_final_history;input->capture=found->capture;input->motion_vectors=found->motion_vectors;
              } else {
                  if(!chain->d3d12_history || !chain->last_released_capture || !chain->frame_generation)return XR_ERROR_RUNTIME_FAILURE;
                  input->generation=chain->frame_generation;input->history=chain->d3d12_history;
@@ -23577,8 +23607,20 @@ XrResult layer_end_frame_impl(
                 afw_produced.reason == GenerationPrepareReason::synthesis_stale_guides;
             if (!luke_color_only_ofxr(*state) || !missing_afw_input || generation_cooling_down)
                 return bypass_generation(afw_produced.reason);
-            // AFW released its scratch acquisitions before returning. Continue
-            // through the existing raw-XR OFXR path; never invent native guides.
+            // AFW released its scratch acquisitions before returning. Drain
+            // afw_source_synthesizer's brief copy so raw-XR synthesis (including
+            // async RIFE) never hits ERROR_BUSY on the exact same history slot.
+            for (const auto& mapping : projection_mappings) {
+                const auto chain = find_swapchain(mapping.application_swapchain);
+                if (!chain) continue;
+                std::shared_ptr<xrfg::D3D12FrameSynthesizer> source_synth;
+                {
+                    std::scoped_lock lock(chain->mutex);
+                    if (chain->frame_generation)
+                        source_synth = chain->frame_generation->afw_source_synthesizer;
+                }
+                if (source_synth) static_cast<void>(source_synth->wait_for_idle());
+            }
             afw_selected = false;
             xrfg::bridge_flight_logger().event(xrfg::BridgeFlightOperation::luke_afw_stage,
                 static_cast<std::int64_t>(afw_produced.reason), 1004, frame_serial, 0);

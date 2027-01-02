@@ -3827,11 +3827,19 @@ struct D3D12FrameSynthesizer::Impl {
         }
         ID3D12Resource* raw_resource = nullptr;
         ID3D12Fence* raw_fence = nullptr;
+        // Order after any in-flight prior GPU reader on the same history slot
+        // (e.g. afw_source_synthesizer on the capture queue falling back to
+        // raw-XR synthesis on luke_synthesis_queue) instead of failing with
+        // ERROR_BUSY. Async RIFE submits on its worker thread, so keep its
+        // caller-thread acquire non-mutating on queue.
+        ID3D12CommandQueue* const ordered_queue =
+            (rife && nvidia_options.rife_async) ? nullptr : queue.Get();
         HRESULT result = history->acquire_consumer(
             ticket,
             &output_source->lease,
             &raw_resource,
-            &raw_fence);
+            &raw_fence,
+            ordered_queue);
         if (FAILED(result)) {
             return result;
         }

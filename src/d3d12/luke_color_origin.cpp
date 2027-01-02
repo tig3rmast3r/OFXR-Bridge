@@ -208,6 +208,7 @@ struct Reader {
     UINT64 bytes{}, last_fence{}, next_fence{1};
     HANDLE event{};
     bool poisoned{};
+    bool retired{};
     std::array<LukeColorOriginDecode,2> dark_anchors{}; // absolute final-eye coordinates
     std::array<std::uint64_t,2> dark_geometry{};
     std::uint64_t last_dark_check{},last_dark_report{};
@@ -330,8 +331,13 @@ HRESULT get_uploads(ID3D12Device* device,DXGI_FORMAT format,UINT height,unsigned
 HRESULT get_reader(ID3D12CommandQueue* queue, std::shared_ptr<Reader>& output) {
     auto& c = cache(); std::scoped_lock lock(c.mutex);
     const auto now = GetTickCount64();
+    std::erase_if(c.readers, [&](const auto& reader) {
+        if (!reader->retired || reader->queue.Get() == queue || reader.use_count() != 1) return false;
+        const auto completed = reader->fence->GetCompletedValue();
+        return completed == UINT64_MAX || completed >= reader->last_fence;
+    });
     for (const auto& candidate : c.readers)
-        if (candidate->queue.Get() == queue) { candidate->last_used = now; output = candidate; return S_OK; }
+        if (candidate->queue.Get() == queue) { candidate->retired = false; candidate->last_used = now; output = candidate; return S_OK; }
     if (c.readers.size() >= 8) {
         // Each OpenXR session brings its own queue, and REAL VR recreates the
         // session on every resolution or DLSS mode change. Retire the least
@@ -969,8 +975,10 @@ HRESULT read_origins(ID3D12CommandQueue* queue, ID3D12Resource* const* colors,
 void retire_luke_color_origin_reader(ID3D12CommandQueue* queue) noexcept {
     try {
         auto& c=cache();std::scoped_lock lock(c.mutex);
+        for(const auto& reader:c.readers)
+            if(reader->queue.Get()==queue)reader->retired=true;
         std::erase_if(c.readers,[&](const auto& reader) {
-            if(reader->queue.Get()!=queue || reader.use_count()!=1)return false;
+            if((reader->queue.Get()!=queue && !reader->retired) || reader.use_count()!=1)return false;
             const auto completed=reader->fence->GetCompletedValue();
             return completed==UINT64_MAX || completed>=reader->last_fence;
         });

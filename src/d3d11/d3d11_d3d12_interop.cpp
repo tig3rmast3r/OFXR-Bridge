@@ -1109,14 +1109,27 @@ HRESULT D3D11D3D12SwapchainInterop::prepare_synthesis(bool isolated) noexcept {
 HRESULT D3D11D3D12SwapchainInterop::prepare_synthesis_targets(
     std::uint32_t current_index,
     std::optional<std::uint32_t> synthetic_index) noexcept {
+    if (synthetic_index) {
+        const std::uint32_t index = *synthetic_index;
+        return prepare_synthesis_targets(current_index, std::span<const std::uint32_t>(&index, 1));
+    }
+    return prepare_synthesis_targets(current_index, std::span<const std::uint32_t>{});
+}
+
+HRESULT D3D11D3D12SwapchainInterop::prepare_synthesis_targets(
+    std::uint32_t current_index,
+    std::span<const std::uint32_t> synthetic_indices) noexcept {
     try {
         std::scoped_lock lock(mutex_);
         if (!impl_ || !impl_->enabled || !impl_->synthesis_queue ||
-            current_index >= impl_->current_d3d11_access.size() ||
-            (synthetic_index && *synthetic_index >= impl_->synthetic_d3d11_access.size()))
+            current_index >= impl_->current_d3d11_access.size())
             return E_INVALIDARG;
-        const auto required = std::max(impl_->current_d3d11_access[current_index],
-            synthetic_index ? impl_->synthetic_d3d11_access[*synthetic_index] : 0);
+        std::uint64_t required = impl_->current_d3d11_access[current_index];
+        for (const std::uint32_t synthetic_index : synthetic_indices) {
+            if (synthetic_index >= impl_->synthetic_d3d11_access.size())
+                return E_INVALIDARG;
+            required = std::max(required, impl_->synthetic_d3d11_access[synthetic_index]);
+        }
         const auto result = required ? impl_->synthesis_queue->Wait(
             impl_->d3d12_fence.Get(), required) : S_OK;
         if (FAILED(result)) impl_->enabled = false;
