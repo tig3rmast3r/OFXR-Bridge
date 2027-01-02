@@ -38,9 +38,14 @@ bool native_director_only_fixture_mode{};
 bool independent_fixture_mode{};
 bool independent_fixture_d11_delivery{};
 bool independent_fixture_binding_queue_handoff{};
+bool independent_fixture_fg_copy_queue{};
 bool independent_fixture_late_readiness{};
 bool share_source_native_sink_fixture_mode{};
 bool hold_shared_sink_until_end_fixture_mode{};
+bool independent_fixture_vdxr{};
+bool independent_fixture_strandxr{};
+bool independent_fixture_steamvr{};
+bool independent_fixture_pimax{};
 std::atomic_uint independent_fixture_buffer{};
 std::atomic_bool independent_fixture_auto{};
 std::atomic<std::int64_t> independent_fixture_begin_work{};
@@ -106,6 +111,10 @@ struct Fixture {
     std::atomic_bool allow_expired_end{};
     std::atomic_bool native_should_render{true};
     std::atomic<std::int64_t> prediction_horizon_ns{};
+    std::atomic_bool advance_prediction_by_period{};
+    std::atomic<std::int64_t> display_step_override_ns{};
+    std::function<std::int64_t(unsigned)> period_override_fn;
+    std::function<bool(unsigned)> duplicate_prediction_wait;
     std::unordered_map<std::uint64_t,unsigned> window_renewals;
     std::unordered_map<std::uint64_t,std::int64_t> copy_ready_times,native_wait_entries;
     std::vector<std::int64_t> native_windows,native_wait_to_end;
@@ -116,6 +125,8 @@ struct Fixture {
     std::function<void()> create_callback;
     std::atomic_uint ignored_optional_lateness{};
     std::function<void(unsigned)> begin_callback;
+    std::function<void(unsigned)> wait_return_callback;
+    std::function<void(std::int64_t)> end_block_callback;
     std::function<void()> after_head_ready;
     std::function<void(std::uint64_t)> preparation_callback;
     std::function<void(std::uint64_t)> prepared_callback;
@@ -182,6 +193,7 @@ struct Fixture {
         options.physical_period=[]{return independent_fixture_mode?0:period;};options.capacity=capacity;
         options.independent_pacing=independent_fixture_mode;
         options.pipeline_d11_pair_copies=d11_pair_copies;
+        if(independent_fixture_fg_copy_queue)options.fg_copy_queue12=queue.Get();
         options.release_on_binding_queue_submit=d12 && independent_fixture_binding_queue_handoff;
         options.release_on_d11_binding_submit=source_device11 && independent_fixture_binding_queue_handoff;
         options.late_guided_readiness=[]{return independent_fixture_late_readiness;};
@@ -192,6 +204,10 @@ struct Fixture {
         options.native_director_only=native_director_only_fixture_mode;
         options.share_source_native_sink=share_source_native_sink_fixture_mode;
         options.hold_shared_sink_until_end=hold_shared_sink_until_end_fixture_mode;
+        options.virtual_desktop_runtime=independent_fixture_vdxr;
+        options.strandxr_runtime=independent_fixture_strandxr;
+        options.steamvr_runtime=independent_fixture_steamvr;
+        options.pimax_runtime=independent_fixture_pimax;
         if(physical_clock) {
             physical_origin=ns();
             options.physical_clock=[this]() -> std::optional<xrfg::PrivatePhysicalClock> {
@@ -274,9 +290,18 @@ struct Fixture {
         if(f.expired_until_end.load()) {
             const auto stale=epoch+ns()-500'000'000;
             f.raw_prediction=f.raw_prediction>0 && f.raw_prediction<epoch+ns()-100'000'000?f.raw_prediction+1:stale;
+        } else if(n>1 && f.duplicate_prediction_wait && f.duplicate_prediction_wait(n)) {
+            f.raw_prediction+=1;
         } else if(n>1 && (stalled || f.stale_next_clock.exchange(false)))f.raw_prediction+=period;
-        else f.raw_prediction=std::max(f.raw_prediction+1,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
-        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=(!f.throttled || n%2)?period:period*2;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();return XR_SUCCESS;
+        else {
+            const auto override_step=f.display_step_override_ns.load();
+            const auto floor_step=override_step>0?override_step:((n>1 && f.advance_prediction_by_period.load())?period:std::int64_t{1});
+            f.raw_prediction=std::max(f.raw_prediction+floor_step,epoch+ns()+(f.prediction_horizon_ns?f.prediction_horizon_ns.load():((!f.throttled || n%2)?period:period*3)));
+        }
+        const auto reported_period=f.period_override_fn?f.period_override_fn(n):((!f.throttled || n%2)?period:period*2);
+        output->predictedDisplayTime=f.raw_prediction;output->predictedDisplayPeriod=reported_period;output->shouldRender=f.native_should_render?XR_TRUE:XR_FALSE;f.wait_return=ns();
+        if(f.wait_return_callback)f.wait_return_callback(n);
+        return XR_SUCCESS;
     }
     static XrResult XRAPI_CALL begin(XrSession,const XrFrameBeginInfo*) {
         auto& f=*current;bool discarded{};unsigned ordinal{};
@@ -340,6 +365,7 @@ struct Fixture {
         }
         f.delivery_thread=GetCurrentThreadId();
         if(info->layerCount){std::unique_lock lock(f.mutex);f.end_entered=true;f.changed.notify_all();f.changed.wait(lock,[&]{return !f.block_end.load();});}
+        if(f.end_block_callback)f.end_block_callback(start);
         if(!f.osr_content_timestamps)
             check(info->displayTime>=prediction && (info->displayTime-prediction)%period==0,"End uses its own runtime prediction, advancing whole physical periods only if expired");
         if(info->displayTime>prediction)++f.advanced_predictions;
@@ -919,25 +945,30 @@ void independent_wait_overlap(bool d12,bool cancel) {
     Fixture f(d12,true,[&](unsigned n){if(n==2){entered.set_value();gate.wait();}return 0;});
     f.throttled=false;
     auto chain=f.make_chain();f.write(chain,70);
-    for(unsigned n=0;n<2;++n){f.begin_virtual();xr_ok(f.submit(chain,float(n)),"Independent overlapped Wait input");}
-    check(seen.wait_for(3s)==std::future_status::ready,"Independent next Wait must start while current End is still held");
-    f.wait_entered();f.unblock();f.wait_count(1);
-    check(f.wait_thread && f.wait_thread!=f.delivery_thread,"Independent Wait must use a distinct thread from Begin/End");
-    check(f.pixels==std::vector<unsigned>({70}),"blocked future Independent Wait cannot block the current handoff");
+    for(unsigned n=0;n<2;++n){f.begin_virtual();xr_ok(f.submit(chain,float(n)),"Independent serial Wait input");}
+    f.wait_entered();
+    // Phase 1 (U1): xrWaitFrame(N+1) must NOT overlap xrEndFrame(N).
+    check(seen.wait_for(30ms)==std::future_status::timeout,"Independent next Wait must not start while current End is still held");
+    f.unblock();f.wait_count(1);
+    check(seen.wait_for(3s)==std::future_status::ready,"Independent next Wait starts serially after current End returns");
+    check(f.wait_thread && f.wait_thread==f.delivery_thread,"Independent Wait must run on the exact same thread as Begin/End");
+    check(f.overlapped_wait_count.load()==0,"Independent serial pacing must have zero overlapped Wait calls");
+    check(f.discarded_clocks.load()==0,"Independent serial pacing must emit zero XR_FRAME_DISCARDED cycles");
+    check(f.pixels==std::vector<unsigned>({70}),"first handoff completes cleanly before serial next Wait");
     if(cancel) {
         auto stopped=std::async(std::launch::async,[&]{f.transport->stop();});
-        check(stopped.wait_for(30ms)==std::future_status::timeout,"Independent stop must join its in-flight Wait");
-        release.set_value();check(stopped.wait_for(3s)==std::future_status::ready,"Independent stop joins and closes prefetched Wait");stopped.get();
-        check(!f.cycle_waited && !f.cycle_begun && f.real_ends==1,"Independent cancellation balances the future clock without phantom content");
-        xr_ok(f.transport->start(),"Independent restart after joined Wait");f.begin_virtual();xr_ok(f.submit(chain,3),"Independent restart content");
+        check(stopped.wait_for(30ms)==std::future_status::timeout,"Independent stop must join its in-flight serial Wait");
+        release.set_value();check(stopped.wait_for(3s)==std::future_status::ready,"Independent stop joins and closes in-flight Wait");stopped.get();
+        check(!f.cycle_waited && !f.cycle_begun && f.real_ends==1,"Independent cancellation balances the Wait cleanly without phantom content");
+        xr_ok(f.transport->start(),"Independent restart after joined serial Wait");f.begin_virtual();xr_ok(f.submit(chain,3),"Independent restart content");
     } else release.set_value();
-    f.wait_count(2);xr_ok(f.transport->drain(),"Independent overlapped Wait drain");
-    check(f.pixels==std::vector<unsigned>({70,70}),"Independent Wait overlap preserves exact FIFO images");
+    f.wait_count(2);xr_ok(f.transport->drain(),"Independent serial Wait drain");
+    check(f.pixels==std::vector<unsigned>({70,70}),"Independent serial Wait preserves exact FIFO images");
     if(!cancel)for(unsigned n=1;n<f.handoffs.size();++n)
-        check(f.handoffs[n]-f.handoffs[n-1]>period/2,"Independent Wait overlap cannot create same-slot bursts");
+        check(f.handoffs[n]-f.handoffs[n-1]>period/2,"Independent serial Wait cannot create same-slot bursts");
     f.transport->stop();check(!f.cycle_waited && !f.cycle_begun,"Independent stop leaves no native Wait/Begin open");
     independent_fixture_mode=false;
-    std::printf("INDEPENDENT_NATIVE_WAIT d12=%d cancel=%d blocked next Wait overlaps current End; FIFO/join/restart PASS\n",d12,cancel);
+    std::printf("INDEPENDENT_NATIVE_WAIT d12=%d cancel=%d serial same-thread Wait after End; FIFO/join/restart PASS\n",d12,cancel);
 }
 void independent_wait_failure() {
     independent_fixture_mode=true;
@@ -2702,6 +2733,54 @@ void independent_copy_pipeline_test(bool cancel,bool diagnostics) {
     independent_fixture_mode=false;period=saved_period;
     std::printf("INDEPENDENT_COPY_PIPELINE cancel=%d diagnostics=%d two submissions before GPU gate; exact ownership/FIFO/pixels/restart PASS\n",cancel,diagnostics);
 }
+void native_image_acquire_ordering_test(bool clean) {
+    independent_fixture_mode=true;
+    independent_fixture_binding_queue_handoff=true;
+    independent_fixture_fg_copy_queue=!clean;
+    Fixture f(true);
+    f.throttled=false;
+    f.transport->set_clean_bypass(clean);
+    const auto chain=f.make_chain(false,1);
+    f.write(chain,173);
+
+    // Model a runtime that makes the native image writable by queuing work
+    // on the graphics binding queue inside xrWaitSwapchainImage.
+    f.image_wait_callback=[&](XrSwapchain,unsigned) {
+        ok(f.delivery_queue->Wait(f.gate.Get(),1),"defer native image availability");
+    };
+    std::promise<void> submitted;
+    auto queued=submitted.get_future();
+    f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+        if(stage==89 && seq==1)submitted.set_value();
+    };
+    f.begin_virtual();
+    xr_ok(f.submit(chain,1),"submit frame with pending native image availability");
+    check(queued.wait_for(2s)==std::future_status::ready,"copy submits without a CPU wait");
+
+    // In both cases the writer is the non-binding queue. A marker behind
+    // the copy must remain pending even if xrEndFrame is delayed separately.
+    ComPtr<ID3D12Fence> marker;
+    ok(f.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&marker)),"writer marker");
+    ok(f.queue->Signal(marker.Get(),1),"mark submitted copy");
+    HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    check(done!=nullptr,"writer event");
+    ok(marker->SetEventOnCompletion(1,done),"watch writer marker");
+    const auto before=WaitForSingleObject(done,50);
+    ok(f.gate->Signal(1),"make native image writable");
+    const auto after=before==WAIT_TIMEOUT?WaitForSingleObject(done,2000):before;
+    CloseHandle(done);
+    check(before==WAIT_TIMEOUT,clean?"producer copy overtook native image availability":
+                                     "FG copy overtook native image availability");
+    check(after==WAIT_OBJECT_0 && marker->GetCompletedValue()==1,"writer completes after acquire");
+    f.unblock();
+    f.wait_count(1);
+    xr_ok(f.transport->drain(),"drain native image copy");
+    check(f.pixels==std::vector<unsigned>{173} && f.native_releases==1,"native image copied and released once");
+    xr_ok(f.transport->destroy_swapchain(chain),"destroy native acquire chain");
+    independent_fixture_fg_copy_queue=false;
+    independent_fixture_binding_queue_handoff=false;
+    independent_fixture_mode=false;
+}
 void binding_queue_handoff_test(bool render) {
     independent_fixture_mode=true;
     independent_fixture_binding_queue_handoff=true;
@@ -2949,36 +3028,24 @@ void d11_early_begin_test() {
     xr_ok(f.transport->drain(),"drain the prepared OFA images");
     f.transport->stop();
 
-    auto early=0U, saved=0U;
-    std::int64_t previous_boundary{};
-    bool previous_early{};
     for(const auto& [sequence,sample]:samples) {
         check(sample.begin && sample.boundary && sample.entered && sample.wait,
               "each direct native packet has the full Begin/End timing witness");
-        const auto opened_early=sample.begin<sample.boundary;
-        if(opened_early) {
-            ++early;
-            check(sample.boundary-sample.begin<=4'000'000,"early Begin stays within the allowed lead");
-            check(sample.entered>=sample.boundary,"End cannot move before its original delivery appointment");
-            if(sample.entered-sample.boundary<2'000'000)++saved;
-        }
-        if(previous_early)check(sample.wait>=previous_boundary,
-              "next native Wait keeps the preceding slot floor");
-        previous_boundary=sample.boundary;
-        previous_early=opened_early;
+        // Phase 1 (U2) / Phase 2 (U5): zero speculative early Begin ahead of End.
+        check(sample.begin>=sample.boundary,"Begin must not open speculatively ahead of its delivery appointment");
+        check(sample.entered>=sample.begin,"End immediately follows Begin");
     }
-    check(samples.size()==count && early>=4 && saved>=3,
-          "ready packets open early and absorb a measured 3.25ms Begin cost");
+    check(samples.size()==count,"every direct native packet records Begin/End witnesses");
     check(binding_submissions==count && ordered_copies>=1,
           "waiting for the prior End releases every later binding copy");
     check(f.pixels==expected && f.positions==std::vector<float>({1,2,3,4,5,6,7}),
-          "early setup preserves all native images and their metadata");
+          "serial Begin preserves all native images and their metadata");
     for(std::size_t i=1;i<f.targets.size();++i) {
-        check(f.targets[i]>f.targets[i-1],"early setup keeps distinct native predictions");
-        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"early setup cannot bunch native End calls");
+        check(f.targets[i]>f.targets[i-1],"serial Begin keeps distinct native predictions");
+        check(f.handoffs[i]-f.handoffs[i-1]>=period/2,"serial Begin cannot bunch native End calls");
     }
-    std::printf("D3D11 native Begin lead: %u/%u early, %u absorb 3.25ms setup, exact native pixels and slots PASS\n",
-        early,count,saved);
+    std::printf("D3D11 native serial Begin: %zu/%u non-speculative, exact native pixels and slots PASS\n",
+        samples.size(),count);
     independent_fixture_begin_work=0;
     independent_fixture_binding_queue_handoff=false;
     independent_fixture_d11_delivery=false;
@@ -3052,6 +3119,7 @@ void independent_vdxr_window_extend_test(bool d12) {
         discards_ptr=&f.discarded_clocks;
         f.throttled=false;
         f.prediction_horizon_ns=5*period; // ~70 ms multi-refresh pose horizon (VDXR)
+        f.advance_prediction_by_period=true;
         const auto chain=f.make_chain();
         f.unblock();
 
@@ -3080,6 +3148,64 @@ void independent_vdxr_window_extend_test(bool d12) {
             "VDXR non-physical window extend preserves exact pixels and monotonic poses");
         std::printf("Independent %s VDXR non-physical window extend: discarded=%u empty_ends=%u PASS\n",
             d12?"D12":"D11",f.discarded_clocks.load(),active_empty_ends);
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
+void independent_duplicate_prediction_no_skip_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz non-physical multi-refresh runtime (e.g. Pimax OpenXR)
+    independent_fixture_mode=true;
+    independent_fixture_buffer=0;
+    {
+        // Model Pimax OpenXR's blocking -> fast duplicate (+1ns) -> blocking
+        // sequence: Wait #2 blocks ~9.5ms (early use_grid=false handoff), Wait #3
+        // returns fast (1ms) with a monotonic-clamped duplicate prev+1ns
+        // prediction while still ~3P ahead, and Wait #4+ block ~10ms again.
+        // Without guarding v1287 on distinct_prediction and avoiding stale
+        // fast_wait sleeps, Wait #3 extends the window and sleeps >11ms on the
+        // duplicate timestamp, then Wait #4 sleeps another full period before
+        // Begin despite having already blocked ~10ms.
+        auto pimax_wait=[](unsigned n) -> int {
+            if(n==1)return 10'500;
+            if(n==2)return 9'500;  // early blocking wait (< 11.1ms)
+            if(n==3)return 1'000;  // fast prefetched wait returning prev+1ns
+            return 10'500;         // subsequent waits block normally
+        };
+        Fixture f(d12,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        f.duplicate_prediction_wait=[](unsigned n){return n==3;};
+        const auto chain=f.make_chain();
+        f.unblock();
+
+        for(unsigned k=1;k<=6;++k) {
+            f.begin_virtual();f.write(chain,20*(k+1));
+            xr_ok(f.submit(chain,float(k)),"submit Pimax duplicate-prediction test frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"all Pimax duplicate-prediction frames drain");
+        const auto active_empty_ends=f.empty_ends.load();
+        f.transport->stop();
+
+        check(active_empty_ends==0,"duplicate +1ns recovery must not emit 0-layer frames");
+        check(f.discarded_clocks.load()<=1,"duplicate +1ns recovery must stay bounded without discard loop");
+        check(f.targets.size()==6,"all 6 fresh frames must be delivered");
+        for(std::size_t i=1;i<f.targets.size();++i) {
+            const auto dt=f.targets[i]-f.targets[i-1];
+            check(dt>=period/2,"must not deliver a fresh frame on a duplicate +1ns predictedDisplayTime");
+        }
+        for(std::size_t i=1;i<f.handoffs.size();++i) {
+            const auto wall_dt=f.handoffs[i]-f.handoffs[i-1];
+            check(wall_dt<period*18/10,"stale fast_wait must not add a full-period pre-Begin sleep after a duplicate wait");
+        }
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}) &&
+            f.positions==std::vector<float>({1,2,3,4,5,6}),
+            "duplicate-prediction recovery preserves exact pixels and monotonic poses");
+        std::printf("Independent %s duplicate-prediction no-skip: discarded=%u ends=%zu PASS\n",
+            d12?"D12":"D11",f.discarded_clocks.load(),f.targets.size());
     }
     independent_fixture_mode=false;
     period=saved_period;
@@ -3416,13 +3542,1027 @@ void independent_steamlink_serial_pacing_test() {
     std::puts("Independent Steam Link serial pacing PASS");
 }
 
+void independent_serial_pacing_test(bool d12) {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    independent_fixture_mode=true;
+    for(bool has_physical_clock:{false,true}) {
+        Fixture f(d12,true,[](unsigned n){return n>1?8'500:0;},has_physical_clock);
+        f.throttled=false;
+        std::atomic_bool saw_open_loop_slew{false};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && (seq==0 || seq==1))saw_open_loop_slew=true;
+        };
+        const auto color=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned i=1;i<=5;++i) {
+            const unsigned v=40+i*10;
+            expected.push_back(v);
+            f.write(color,v);
+            f.begin_virtual();
+            xr_ok(f.submit(color,float(i)),"submit serial pacing frame");
+        }
+        f.wait_count(5);
+        xr_ok(f.transport->drain(),"serial pacing drains");
+        // Verify immediate held replay when serial xrWaitFrame wakes with no new producer frame.
+        const auto replays_before=f.replayed_ends.load();
+        std::this_thread::sleep_for(45ms);
+        const auto replays_after=f.replayed_ends.load();
+        f.transport->stop();
+        check(f.wait_thread && f.wait_thread==f.delivery_thread,"U1: xrWaitFrame must run on the exact same thread as xrBeginFrame/xrEndFrame");
+        check(f.overlapped_wait_count.load()==0,"U1: zero overlapped xrWaitFrame calls across all runtimes");
+        check(f.discarded_clocks.load()==0,"U2: zero XR_FRAME_DISCARDED cycles");
+        check(replays_after>=replays_before+2,"U2: serial blocking wake immediately replays held frame without sleeping out the window");
+        check(!saw_open_loop_slew.load() && f.transport->consume_wait_boundary_slew_ns()==0,
+            "U4: serial blocking xrWaitFrame bypasses open-loop phase chasing");
+        check(f.pixels==expected,"serial pacing preserves exact ordered pixels");
+        xr_ok(f.transport->destroy_swapchain(color),"destroy serial pacing chain");
+        std::printf("Independent %s serial pacing (phys=%d): same_thread=1 overlap=0 discards=0 replays=%u PASS\n",
+            d12?"D12":"D11",has_physical_clock?1:0,replays_after-replays_before);
+    }
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
+void independent_phase2_gpu_handoff_test() {
+    // 1. v1350: D3D12 clean_bypass on producer_queue12 MUST await copy12 GPU
+    // completion before enqueueing for real.end() so runtimes never receive
+    // unfinished frames (which stalled SteamVR PostPresentHandoff, StrandXR's
+    // N-2 fence, and VDXR's priority-15 GetData() spin), while keeping source
+    // read-leases protected until copy12 completes.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_binding_queue_handoff=true;
+        Fixture f(true,true,{},false,true,false,8,false);
+        f.throttled=false;
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain(false,1);
+        f.write(chain,173);
+        // Gate producer_queue12 AFTER write so the clean_bypass copy on
+        // producer_queue12 cannot complete on the GPU until f.gate signals.
+        ok(f.queue->Wait(f.gate.Get(),1),"hold producer_queue12 behind GPU gate");
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"submit clean_bypass frame with gated producer queue");
+        // Consumer must NOT reach real.end() while producer_queue12 copy is still gated.
+        {
+            std::unique_lock lock(f.mutex);
+            check(!f.changed.wait_for(lock,35ms,[&]{return f.end_entered.load();}),
+                "v1350: clean_bypass producer copy must await GPU completion before calling real.end()");
+        }
+        // Source private image must remain read-leased while GPU copy is still gated.
+        auto writer=std::async(std::launch::async,[&]{f.write(chain,211);});
+        check(writer.wait_for(35ms)==std::future_status::timeout,
+            "v1350: source read-lease must stay protected while producer copy is still in flight");
+        // Release GPU gate: copy12 completes, packet enqueues, real.end() runs with exact pixel 173.
+        ok(f.gate->Signal(1),"release producer_queue12 GPU gate");
+        f.wait_entered();
+        f.unblock();
+        f.wait_count(1);
+        check(writer.wait_for(2s)==std::future_status::ready,"v1350: source read-lease releases once copy12 completes");
+        writer.get();
+        xr_ok(f.transport->drain(),"v1350 clean_bypass drain");
+        check(f.pixels==std::vector<unsigned>({173}),"v1350: GPU-completed clean_bypass read exact pixels");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"v1350 clean_bypass destroy");
+        independent_fixture_binding_queue_handoff=false;
+        independent_fixture_mode=false;
+        std::puts("Phase 2 v1350: clean_bypass awaits copy12 before xrEndFrame (safe source lease, zero runtime stall) PASS");
+    }
+    // 2. U5: D3D11 pipelined binding-context handoff works on non-SteamVR runtimes
+    // (VDXR/Oculus/Pimax) without requiring steamvr_runtime.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_d11_delivery=true;
+        independent_fixture_binding_queue_handoff=true;
+        Fixture f(false,true,{},false,true,false,8,false,true);
+        f.throttled=false;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned i=1;i<=4;++i) {
+            f.write(chain,40+i*25);
+            f.begin_virtual();
+            f.transport->set_next_independent_deadline(0,(i%2)==1,{},xrfg::IndependentD3D11Copy::binding_context);
+            xr_ok(f.submit(chain,float(i)),"U5 non-SteamVR D3D11 pipelined frame");
+        }
+        f.wait_count(4);
+        xr_ok(f.transport->drain(),"U5 non-SteamVR D3D11 drain");
+        check(f.pixels==std::vector<unsigned>({65,90,115,140}),"U5 non-SteamVR D3D11 pipelining exact pixels");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"U5 non-SteamVR D3D11 destroy");
+        independent_fixture_binding_queue_handoff=false;
+        independent_fixture_d11_delivery=false;
+        independent_fixture_mode=false;
+        std::puts("Phase 2 U5: non-SteamVR D3D11 pipelined delivery PASS");
+    }
+}
+
+void independent_phase3_runtime_polish_test() {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    // 1. VDXR fast-wait spin-suppression hold vs immediate submit on blocking wait,
+    //    advancing anchor by +P across consecutive fast waits with zero cumulative drift.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_vdxr=true;
+        // Wait #1=0ms (seed), #2=3ms (moderate blocking VDXR wake >=1ms, <P/2 -> seeds anchor + immediate submit),
+        // #3..#6=0ms (consecutive fast VDXR waits -> steady 1P cadence, no -3.5ms drift).
+        auto vdxr_wait=[](unsigned n) -> int {
+            if(n==2)return 3'000;
+            return 0;
+        };
+        Fixture f(true,true,vdxr_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=6;++k) {
+            f.write(chain,40+k*20);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"VDXR polish frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"VDXR polish drain");
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==6 && f.handoffs.size()==6,"VDXR delivered all 6 frames");
+        check(f.native_wait_to_end[1]<3'000'000,"VDXR blocking wait (>=P/2) submits xrEndFrame immediately");
+        for(std::size_t k=2;k<6;++k) {
+            check(f.native_wait_to_end[k]>=5'000'000,"VDXR fast wait (<1ms) holds xrEndFrame to suppress LibOVR spin loop");
+        }
+        for(std::size_t k=3;k<6;++k) {
+            const auto dt=f.handoffs[k]-f.handoffs[k-1];
+            check(dt>=9'000'000 && dt<=14'000'000,"VDXR consecutive fast waits must hold steady ~1P cadence without cumulative -3.5ms drift");
+        }
+        check(f.pixels==std::vector<unsigned>({60,80,100,120,140,160}),"VDXR polish exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"VDXR polish destroy");
+        independent_fixture_vdxr=false;
+        independent_fixture_mode=false;
+        std::printf("Phase 3 VDXR fast-wait hold: blocking_lead=%.2fms fast_hold=%.2fms dt3=%.2fms dt4=%.2fms PASS\n",
+            f.native_wait_to_end[1]/1e6,f.native_wait_to_end[2]/1e6,
+            (f.handoffs[3]-f.handoffs[2])/1e6,(f.handoffs[4]-f.handoffs[3])/1e6);
+    }
+    // 2. StrandXR sub-cap clean_bypass demand pacing: when all-off passthrough
+    //    is sub-cap, wait on demand instead of spamming full-rate replays that
+    //    double compositor/encoder GPU load, while delivering fresh frames immediately.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_strandxr=true;
+        Fixture f(true,true,[](unsigned n){return n>1?9'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,77);f.begin_virtual();
+        xr_ok(f.submit(chain,1),"StrandXR clean_bypass frame 1");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"StrandXR clean_bypass frame 1 drain");
+        // Allow one sub-cap idle observation to arm clean_subcap_active, then measure 65ms idle.
+        std::this_thread::sleep_for(25ms);
+        const auto replays_before=f.replayed_ends.load();
+        std::this_thread::sleep_for(65ms);
+        const auto replays_after=f.replayed_ends.load();
+        check(replays_after<=replays_before+1,
+            "StrandXR sub-cap clean_bypass must use demand pacing instead of spamming full-rate replays");
+        f.write(chain,188);f.begin_virtual();
+        xr_ok(f.submit(chain,2),"StrandXR clean_bypass fresh frame after idle");
+        f.wait_count(2);
+        xr_ok(f.transport->drain(),"StrandXR clean_bypass fresh frame drain");
+        f.transport->stop();
+        check(f.pixels==std::vector<unsigned>({77,188}),"StrandXR clean_bypass exact pixels after demand wait");
+        xr_ok(f.transport->destroy_swapchain(chain),"StrandXR clean_bypass destroy");
+        independent_fixture_strandxr=false;
+        independent_fixture_mode=false;
+        std::printf("Phase 3 StrandXR sub-cap demand pacing: replays_in_65ms=%u PASS\n",
+            replays_after-replays_before);
+    }
+    // 3. U6 Half-Rate Detection (both period-doubling and Meta ASW displayTime-doubling).
+    for(bool meta_asw_mode:{false,true}) {
+        independent_fixture_mode=true;
+        Fixture f(true,true,[](unsigned n){return n>1?5'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        std::atomic_bool inject_half_rate{false};
+        if(!meta_asw_mode) {
+            f.period_override_fn=[&](unsigned) -> std::int64_t {
+                return inject_half_rate.load()?period*2:period;
+            };
+        }
+        std::atomic_uint half_rate_enter{},half_rate_exit{};
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==113) {if(seq==1)++half_rate_enter; else ++half_rate_exit;}
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=3;++k) {
+            f.write(chain,20*k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 baseline frame");
+        }
+        f.wait_count(3);
+        check(!f.transport->independent_load().runtime_half_rate,"U6 baseline must not report half-rate");
+        if(meta_asw_mode)f.display_step_override_ns=period*2;
+        else inject_half_rate=true;
+        for(unsigned k=4;k<=8;++k) {
+            f.write(chain,20*k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 half-rate frame");
+        }
+        f.wait_count(8);
+        const auto load_hr=f.transport->independent_load();
+        check(load_hr.runtime_half_rate && half_rate_enter.load()>=1,
+            "U6 must detect runtime half-rate throttling and emit trace(113,1)");
+        check(load_hr.period==period,"U6 must protect OFXR native period estimate from half-rate inflation");
+        if(meta_asw_mode)f.display_step_override_ns=0;
+        else inject_half_rate=false;
+        for(unsigned k=9;k<=13;++k) {
+            f.write(chain,100+k);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"U6 recovery frame");
+        }
+        f.wait_count(13);
+        xr_ok(f.transport->drain(),"U6 recovery drain");
+        check(!f.transport->independent_load().runtime_half_rate && half_rate_exit.load()>=1,
+            "U6 must clear runtime_half_rate and emit trace(113,0) on full-rate recovery");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"U6 destroy");
+        independent_fixture_mode=false;
+        std::printf("Phase 3 U6 half-rate guard (%s): enter=%u exit=%u period_protected=%lld PASS\n",
+            meta_asw_mode?"Meta ASW delta-2P":"period-2P",half_rate_enter.load(),half_rate_exit.load(),
+            static_cast<long long>(load_hr.period));
+    }
+    period=saved_period;
+}
+
+void independent_fast_wait_no_latch_test() {
+    // Reproduces pid34604 TID 39876 on SteamVR D3D11: a real VSync-blocking
+    // runtime where one slow frame (> 3/4 P between prev_wait_leave and
+    // wait_enter) causes the next xrWaitFrame to return in ~0.3 ms. Without
+    // filtering out inter-wait work >= 3/4 P and requiring >= 2 genuinely
+    // non-blocking waits, nonblocking_wait sleeps 10+ ms before xrEndFrame and
+    // permanently self-latches SteamVR into 0.02 ms waits + open-loop sleeps.
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    independent_fixture_mode=true;
+    independent_fixture_steamvr=true;
+    {
+        // Model a real VSync pacemaker: WaitGetPoses returns at next tick on
+        // the 11.11 ms grid (0 ms if the previous cycle already took >= 11.11 ms,
+        // otherwise blocks for the remainder of the period).
+        std::atomic<std::int64_t> next_vsync_ns{0};
+        auto vsync_wait=[&](unsigned n) -> int {
+            const auto now=ns();
+            if(n==1) {
+                next_vsync_ns.store(now+period);
+                return 0;
+            }
+            auto target=next_vsync_ns.load();
+            if(now>=target) {
+                // Previous cycle consumed >= 1P -> WaitGetPoses is already ready!
+                while(target<=now)target+=period;
+                next_vsync_ns.store(target);
+                return 0;
+            }
+            const auto rem_us=static_cast<int>((target-now)/1000);
+            next_vsync_ns.store(target+period);
+            return rem_us;
+        };
+        Fixture f(false,true,vsync_wait,true,true,false,8,false,true);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        // Inject one 10.6 ms slow EndFrame on frame #3 (index 2) so Wait #4
+        // returns in < 0.5 ms. Frames 4..8 must NOT self-latch into 10 ms holds!
+        f.end_work_us=[](unsigned delivered) -> int {
+            return delivered==2?10'600:100;
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=8;++k) {
+            f.write(chain,20+k*20);f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"fast-wait no-latch frame");
+        }
+        f.wait_count(8);
+        xr_ok(f.transport->drain(),"fast-wait no-latch drain");
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==8,"all 8 frames delivered");
+        // Frames 4..8 (indices 3..7) must stay in immediate serial blocking mode
+        // with Wait->End < 3 ms (never latching into ~10.5 ms open-loop sleeps).
+        for(std::size_t i=3;i<8;++i) {
+            check(f.native_wait_to_end[i]<3'000'000,
+                "single slow frame must not self-latch SteamVR into open-loop cadence sleeps");
+        }
+        xr_ok(f.transport->destroy_swapchain(chain),"fast-wait no-latch destroy");
+        std::printf("Fast-wait no-latch (pid34604 repro): post-hitch Wait->End max=%.3fms PASS\n",
+            (*std::max_element(f.native_wait_to_end.begin()+3,f.native_wait_to_end.end()))/1e6);
+    }
+    independent_fixture_steamvr=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+}
+
+void independent_steamframe_end_paced_test() {
+    // 1. Steam Frame / streaming SteamVR phase inversion:
+    //    xrWaitFrame returns in <1 ms while xrEndFrame blocks >= P/2.
+    //    After 3 consecutive blocking-EndFrame fast waits, steamvr_end_paced_grid
+    //    latches, slews to the physical VSync anchor, and keeps short-EndFrame
+    //    bursts spaced >= 3/4 P apart. Once xrWaitFrame resumes blocking, it
+    //    disengages cleanly with no further open-loop slews.
+    {
+        const auto saved_period=period;
+        period=13'888'889; // 72 Hz
+        independent_fixture_mode=true;
+        independent_fixture_steamvr=true;
+        std::atomic<unsigned> physical_slews{0};
+        std::atomic<unsigned> slews_after_recovery{0};
+        std::atomic_bool wait_blocking_resumed{false};
+        auto steamframe_wait=[&](unsigned n) -> int {
+            if(n<=8)return 0;
+            wait_blocking_resumed.store(true,std::memory_order_release);
+            return 10'000;
+        };
+        Fixture f(true,true,steamframe_wait,true,true,false,8,false,true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        f.end_work_us=[](unsigned delivered) -> int {
+            if(delivered<=3)return 10'000;
+            if(delivered<=7)return 3'500;
+            return 200;
+        };
+        f.diagnostic_work=[&](int stage,std::uint64_t seq,std::int64_t) {
+            if(stage==107 && seq==0) {
+                ++physical_slews;
+                if(wait_blocking_resumed.load(std::memory_order_acquire))
+                    ++slews_after_recovery;
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        std::vector<unsigned> expected;
+        for(unsigned k=1;k<=11;++k) {
+            const unsigned v=20+k*15;
+            expected.push_back(v);
+            f.write(chain,v);
+            f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"steamframe end-paced frame");
+        }
+        f.wait_count(11);
+        xr_ok(f.transport->drain(),"steamframe end-paced drain");
+        f.transport->stop();
+        check(f.overlapped_wait_count.load()==0,"steamframe end-paced has zero overlapped waits");
+        check(f.discarded_clocks.load()==0,"steamframe end-paced emits zero XR_FRAME_DISCARDED cycles");
+        check(f.pixels==expected,"steamframe end-paced preserves exact FIFO pixel order");
+        check(physical_slews.load()>=1,"steamframe end-paced slews grid onto physical VSync anchor after 3 blocking-EndFrame fast waits");
+        check(slews_after_recovery.load()==0,"steamframe end-paced disengages immediately once xrWaitFrame resumes blocking");
+        check(f.handoffs.size()==11,"all 11 steamframe frames handed off");
+        // Frames 5..8 (indices 4..7) run with short 3.5 ms EndFrames while
+        // xrWaitFrame still returns in 0 ms; grid pacing must prevent bursts.
+        for(std::size_t i=4;i<=7;++i) {
+            check(f.handoffs[i]-f.handoffs[i-1]>=period*3/4,
+                "steamframe end-paced prevents <3/4P bursts when EndFrame shortens");
+        }
+        xr_ok(f.transport->destroy_swapchain(chain),"steamframe end-paced destroy");
+        independent_fixture_steamvr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        std::puts("Independent Steam Frame blocking-EndFrame grid pacing and recovery PASS");
+    }
+    // 2. Independent passthrough admission (!clean_bypass && passthrough_admission):
+    //    FG OFF + NR/effects ON must still apply pending<1 backpressure before
+    //    the next game render and wake immediately when FG turns back ON.
+    {
+        independent_fixture_mode=true;
+        Fixture f(true,true,{},true);
+        f.throttled=false;
+        auto chain=f.make_chain();
+        f.transport->set_clean_bypass(false);
+        f.transport->set_passthrough_admission(true);
+        check(!f.transport->clean_bypass_enabled() && f.transport->passthrough_admission_enabled(),
+            "passthrough admission enabled independently of clean_bypass");
+        f.write(chain,91);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"passthrough admission frame 1");
+        f.wait_entered();
+        auto wait2=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        check(wait2.wait_for(40ms)==std::future_status::timeout,
+            "passthrough admission blocks second WaitFrame while frame 1 is pending");
+        f.unblock();
+        check(wait2.wait_for(2s)==std::future_status::ready,"delivery of frame 1 releases blocked passthrough WaitFrame");
+        xr_ok(wait2.get(),"passthrough admission frame 2 Wait");
+        xr_ok(f.transport->begin_frame(nullptr),"passthrough admission frame 2 Begin");
+        f.write(chain,92);
+        xr_ok(f.submit(chain,2),"passthrough admission frame 2");
+        f.wait_count(2);
+        // Block frame 3 and toggle passthrough_admission OFF (FG turning ON live).
+        xr_ok(f.transport->drain(),"passthrough admission drain 1-2");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"passthrough admission destroy 1");
+        independent_fixture_mode=false;
+    }
+    {
+        independent_fixture_mode=true;
+        Fixture f(true,true,{},true);
+        f.throttled=false;
+        auto chain=f.make_chain();
+        f.transport->set_clean_bypass(false);
+        f.transport->set_passthrough_admission(true);
+        f.write(chain,93);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,3),"passthrough admission frame 3");
+        f.wait_entered();
+        auto wait4=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        check(wait4.wait_for(40ms)==std::future_status::timeout,
+            "passthrough admission blocks second WaitFrame while frame 3 is pending");
+        f.transport->set_passthrough_admission(false);
+        check(wait4.wait_for(1s)==std::future_status::ready,
+            "disabling passthrough admission wakes blocked WaitFrame immediately before frame 3 finishes");
+        xr_ok(wait4.get(),"passthrough admission frame 4 Wait after disable");
+        f.unblock();
+        xr_ok(f.transport->drain(),"passthrough admission drain 3");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"passthrough admission destroy 2");
+        independent_fixture_mode=false;
+        std::puts("Independent passthrough admission backpressure (FG off + NR on) PASS");
+    }
+    // 3. Steam Frame 72 Hz clean_bypass after transient sub-cap starve:
+    //    must never chain speculative discards into empty EndFrames, must keep
+    //    steamvr_end_paced_grid engaged to prevent bursts when EndFrame shortens,
+    //    and must exit sub-cap mode once superseding triggers.
+    {
+        const auto saved_period=period;
+        period=13'888'889; // 72 Hz
+        independent_fixture_mode=true;
+        independent_fixture_steamvr=true;
+        Fixture f(true,true,[](unsigned){return 0;},true,true,false,8,false,true);
+        f.throttled=false;
+        f.physical_clock_streaming=true;
+        f.prediction_horizon_ns=4*period;
+        f.advance_prediction_by_period=true;
+        f.end_work_us=[](unsigned delivered) -> int {
+            return delivered<=5 ? 10'000 : 3'500;
+        };
+        std::atomic<unsigned> superseded_count{0};
+        f.diagnostic_work=[&](int stage,std::uint64_t,std::int64_t) {
+            if(stage==112)++superseded_count;
+        };
+        f.transport->set_clean_bypass(true);
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,50);
+        f.begin_virtual();
+        xr_ok(f.submit(chain,1),"steamframe clean_bypass initial frame");
+        f.wait_count(1);
+        // Pause ~35 ms (> 72 Hz period) to trigger transient sub-cap starve.
+        std::this_thread::sleep_for(35ms);
+        // Submit 16 fast frames spaced ~5 ms apart (faster than 72 Hz).
+        for(unsigned k=2;k<=17;++k) {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass fast Wait");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass fast Begin");
+            f.write(chain,50+k);
+            xr_ok(f.submit(chain,float(k)),"steamframe clean_bypass fast submit");
+            std::this_thread::sleep_for(5ms);
+        }
+        // Snapshot burst handoffs after parking frame 97 inside real.end(),
+        // then overlap frames 98 and 99 while clean_subcap_active is latched so
+        // superseding fires and clears sub-cap mode immediately.
+        unsigned ends_before{};
+        {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+        {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass overlap Wait 97");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass overlap Begin 97");
+            f.write(chain,97);
+            xr_ok(f.submit(chain,97),"steamframe clean_bypass overlap submit 97");
+        }
+        f.wait_entered();
+        const auto empty_count=f.empty_ends.load();
+        const auto handoffs=f.handoffs;
+        {std::scoped_lock lock(f.mutex);ends_before=f.real_ends;}
+        for(unsigned k=98;k<=99;++k) {
+            auto w=std::async(std::launch::async,[&]{
+                XrFrameState prediction{XR_TYPE_FRAME_STATE};
+                return f.transport->wait_frame(nullptr,&prediction);
+            });
+            check(w.wait_for(200ms)==std::future_status::ready,"steamframe clean_bypass subcap overlaps frame");
+            xr_ok(w.get(),"steamframe clean_bypass overlap Wait");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass overlap Begin");
+            f.write(chain,k);
+            xr_ok(f.submit(chain,float(k)),"steamframe clean_bypass overlap submit");
+        }
+        std::this_thread::sleep_for(30ms);
+        f.unblock();
+        f.wait_count(ends_before+2);
+        // Immediately park frame 100 and confirm pending<1 backpressure is restored.
+        {std::scoped_lock lock(f.mutex);f.block_end=true;f.end_entered=false;}
+        {
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            xr_ok(f.transport->wait_frame(nullptr,&prediction),"steamframe clean_bypass bp Wait 1");
+            xr_ok(f.transport->begin_frame(nullptr),"steamframe clean_bypass bp Begin 1");
+            f.write(chain,100);
+            xr_ok(f.submit(chain,100),"steamframe clean_bypass bp submit 1");
+        }
+        f.wait_entered();
+        auto bp_wait=std::async(std::launch::async,[&]{
+            XrFrameState prediction{XR_TYPE_FRAME_STATE};
+            return f.transport->wait_frame(nullptr,&prediction);
+        });
+        const auto bp_status=bp_wait.wait_for(40ms);
+        f.unblock();
+        check(bp_wait.wait_for(2s)==std::future_status::ready,"steamframe clean_bypass bp Wait 2 completes");
+        xr_ok(bp_wait.get(),"steamframe clean_bypass bp Wait 2");
+        xr_ok(f.transport->drain(),"steamframe clean_bypass final drain");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(chain),"steamframe clean_bypass destroy");
+        independent_fixture_steamvr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        check(empty_count==0,"steamframe clean_bypass emits zero 0-layer empty EndFrames");
+        check(handoffs.size()>=8,"steamframe clean_bypass delivers >= 8 frames without collapsing");
+        // Deliveries after the 5th blocking 10ms EndFrame run at 3.5ms; grid
+        // pacing must prevent <3/4P bursts while xrWaitFrame returns in 0ms.
+        for(std::size_t i=6;i<handoffs.size();++i) {
+            check(handoffs[i]-handoffs[i-1]>=period*3/4,
+                "steamframe clean_bypass keeps steamvr_end_paced_grid engaged and prevents bursts");
+        }
+        check(superseded_count.load()>=1,"steamframe clean_bypass superseded overlapped frame");
+        check(bp_status==std::future_status::timeout,"steamframe clean_bypass restores pending<1 backpressure after superseding");
+        std::puts("Independent Steam Frame clean_bypass anti-collapse and backpressure recovery PASS");
+    }
+}
+
+void independent_v1350_pimax_and_grace_test() {
+    const auto saved_period=period;
+    period=11'111'111; // 90 Hz
+    // 1. Pimax wake-jitter-absorbing pre-Begin cushion:
+    //    normal blocking wakes hold ~2.0 ms before xrBeginFrame, while a +2.4 ms
+    //    late wake shrinks the hold toward 0 ms to absorb CreateWaitableTimerW jitter.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_pimax=true;
+        std::int64_t pimax_grid_origin{};
+        auto pimax_wait=[&](unsigned n) -> int {
+            if(n==1)return 0;
+            const auto now=ns();
+            if(!pimax_grid_origin)pimax_grid_origin=now+8'000'000;
+            const auto target=pimax_grid_origin+static_cast<std::int64_t>(n-2)*period+(n==5?2'400'000:0);
+            return static_cast<int>(std::max<std::int64_t>(2'000,(target-now)/1000));
+        };
+        Fixture f(true,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=6;++k) {
+            f.write(chain,20*(k+1));f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"Pimax cushion frame");
+        }
+        f.wait_count(6);
+        xr_ok(f.transport->drain(),"Pimax cushion drain");
+        const auto active_empty_ends=f.empty_ends.load();
+        f.transport->stop();
+        check(f.native_wait_to_end.size()==6,"Pimax delivered all 6 frames");
+        check(f.discarded_clocks.load()==0 && active_empty_ends==0,"Pimax cushion has zero discards and zero blank frames");
+        check(f.native_wait_to_end[2]>=1'200'000 && f.native_wait_to_end[2]<=3'500'000,
+            "Pimax normal blocking wake holds ~2ms pre-Begin cushion");
+        check(f.native_wait_to_end[3]>=1'200'000 && f.native_wait_to_end[3]<=3'500'000,
+            "Pimax steady blocking wake maintains ~2ms pre-Begin cushion");
+        check(f.native_wait_to_end[4]<1'000'000,
+            "Pimax +2.4ms late wake shrinks pre-Begin cushion to absorb wake jitter");
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120,140}),"Pimax cushion exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"Pimax cushion destroy");
+        independent_fixture_pimax=false;
+        independent_fixture_mode=false;
+        std::printf("v1350 Pimax cushion: normal=%.2fms/%.2fms late=%.2fms PASS\n",
+            f.native_wait_to_end[2]/1e6,f.native_wait_to_end[3]/1e6,f.native_wait_to_end[4]/1e6);
+    }
+    // 2. Bounded grace wait before held replay (both standard and guided_late
+    //    DLSS-G/FSR3/Hybrid): a fresh frame arriving ~0.4 ms after a blocking
+    //    xrWaitFrame wakes must deliver fresh with 0 replays, while sustained
+    //    idle still replays promptly instead of sleeping out the 10.8 ms window.
+    for(bool guided:{false,true}) {
+        independent_fixture_mode=true;
+        independent_fixture_late_readiness=guided;
+        std::mutex wake_mutex;
+        std::condition_variable wake_cv;
+        bool wait2_returned=false;
+        Fixture f(true,true,[](unsigned n){return n>1?9'000:0;},false,true,false,8,false);
+        f.throttled=false;
+        f.wait_return_callback=[&](unsigned n) {
+            if(n==2) {
+                {std::scoped_lock lock(wake_mutex);wait2_returned=true;}
+                wake_cv.notify_all();
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        f.write(chain,55);f.begin_virtual();
+        xr_ok(f.submit(chain,1),"grace seed frame");
+        f.wait_count(1);
+        xr_ok(f.transport->drain(),"grace seed drain");
+        // Pre-render frame 2 pixels before Wait #2 returns, then submit 0.4ms after Wait #2 wakes.
+        f.write(chain,99);f.begin_virtual();
+        {
+            std::unique_lock lock(wake_mutex);
+            check(wake_cv.wait_for(lock,2s,[&]{return wait2_returned;}),"Wait #2 returned");
+        }
+        const auto delay_until=ns()+400'000;
+        while(ns()<delay_until)YieldProcessor();
+        xr_ok(f.submit(chain,2),"sub-ms late fresh frame inside grace wait");
+        f.wait_count(2);
+        const auto replays_at_delivery=f.replayed_ends.load();
+        // Verify sustained idle still replays promptly (~10.5ms cadence, >=3 in 55ms)
+        // rather than sleeping ~10.8ms+9ms=20ms per cycle on guided_late.
+        std::this_thread::sleep_for(55ms);
+        const auto replays_after_idle=f.replayed_ends.load();
+        f.transport->stop();
+        check(replays_at_delivery==0,"sub-ms late fresh frame inside grace wait must deliver fresh with 0 replays");
+        check(replays_after_idle>=3,"sustained idle must replay promptly (~1P) on both standard and guided_late sessions");
+        check(f.pixels==std::vector<unsigned>({55,99}),"grace wait exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"grace wait destroy");
+        independent_fixture_late_readiness=false;
+        independent_fixture_mode=false;
+        std::printf("v1350 bounded replay grace (guided=%d): replays_on_late_fresh=%u idle_replays=%u PASS\n",
+            guided?1:0,replays_at_delivery,replays_after_idle);
+    }
+    // 3. Pimax late-wake replay grace: even when a blocking Pimax wake lands
+    //    +2.4 ms past pimax_wake_anchor (shrinking pre-Begin cushion to 0 ms),
+    //    a fresh frame arriving ~2.5 ms later must still deliver fresh with
+    //    0 replays rather than falling through to 0 ms grace.
+    {
+        independent_fixture_mode=true;
+        independent_fixture_pimax=true;
+        std::mutex wake_mutex;
+        std::condition_variable wake_cv;
+        bool wait5_returned=false;
+        std::int64_t pimax_grid_origin{};
+        auto pimax_wait=[&](unsigned n) -> int {
+            if(n==1)return 0;
+            const auto now=ns();
+            if(!pimax_grid_origin)pimax_grid_origin=now+8'000'000;
+            const auto target=pimax_grid_origin+static_cast<std::int64_t>(n-2)*period+(n==5?2'400'000:0);
+            return static_cast<int>(std::max<std::int64_t>(2'000,(target-now)/1000));
+        };
+        Fixture f(true,true,pimax_wait,false,true,false,8,false);
+        f.throttled=false;
+        f.prediction_horizon_ns=3*period;
+        f.advance_prediction_by_period=true;
+        f.wait_return_callback=[&](unsigned n) {
+            if(n==5) {
+                {std::scoped_lock lock(wake_mutex);wait5_returned=true;}
+                wake_cv.notify_all();
+            }
+        };
+        const auto chain=f.make_chain();
+        f.unblock();
+        for(unsigned k=1;k<=4;++k) {
+            f.write(chain,20*(k+1));f.begin_virtual();
+            xr_ok(f.submit(chain,float(k)),"Pimax late-grace seed frame");
+        }
+        f.wait_count(4);
+        xr_ok(f.transport->drain(),"Pimax late-grace seed drain");
+        f.write(chain,120);f.begin_virtual();
+        {
+            std::unique_lock lock(wake_mutex);
+            check(wake_cv.wait_for(lock,2s,[&]{return wait5_returned;}),"Pimax Wait #5 returned");
+        }
+        const auto delay_until=ns()+2'500'000;
+        while(ns()<delay_until)YieldProcessor();
+        xr_ok(f.submit(chain,5),"2.5ms late fresh frame after late Pimax wake");
+        f.wait_count(5);
+        const auto replays_at_delivery=f.replayed_ends.load();
+        std::this_thread::sleep_for(55ms);
+        const auto replays_after_idle=f.replayed_ends.load();
+        f.transport->stop();
+        check(replays_at_delivery==0,"Pimax late wake must still catch 2.5ms-late fresh frame with 0 replays");
+        check(replays_after_idle>=2,"Pimax sustained idle must still replay promptly");
+        check(f.pixels==std::vector<unsigned>({40,60,80,100,120}),"Pimax late-grace exact pixels");
+        xr_ok(f.transport->destroy_swapchain(chain),"Pimax late-grace destroy");
+        independent_fixture_pimax=false;
+        independent_fixture_mode=false;
+        std::printf("Pimax late-wake replay grace: replays_on_2.5ms_late=%u idle_replays=%u PASS\n",
+            replays_at_delivery,replays_after_idle);
+    }
+    period=saved_period;
+}
+
+void independent_v1353_vdxr_blocking_grace_test() {
+    const auto saved_period=period;
+    period=13'888'888; // 72 Hz VDXR
+    independent_fixture_mode=true;
+    independent_fixture_vdxr=true;
+    std::mutex wake_mutex;
+    std::condition_variable wake_cv;
+    bool wait4_returned=false;
+    std::atomic<std::int64_t> wait_returned_at{};
+    // Model AnderK's VDXR 72Hz behavior: xrWaitFrame returns after ~2ms
+    // (running-start escape), while xrEndFrame blocks until ~12.5ms after
+    // wait_return (~10.5ms block when submitted immediately).
+    Fixture f(true,true,[](unsigned n){return n>1?2'000:0;},false,true,false,8,false);
+    f.throttled=false;
+    f.wait_return_callback=[&](unsigned n) {
+        wait_returned_at.store(ns(),std::memory_order_release);
+        if(n==4) {
+            {std::scoped_lock lock(wake_mutex);wait4_returned=true;}
+            wake_cv.notify_all();
+        }
+    };
+    f.end_block_callback=[&](std::int64_t enter_ns) {
+        const auto w=wait_returned_at.load(std::memory_order_acquire);
+        const auto target_done=(w>0?w:enter_ns)+10'500'000;
+        const auto remain=target_done-ns();
+        if(remain>1'000'000)std::this_thread::sleep_for(std::chrono::nanoseconds(remain-500'000));
+        while(ns()<target_done)YieldProcessor();
+    };
+    const auto chain=f.make_chain();
+    f.unblock();
+    // Seed 3 blocking VDXR frames so vdxr_end_block_ns EMA learns the ~10.5ms block.
+    for(unsigned k=1;k<=3;++k) {
+        f.write(chain,40+k*10);f.begin_virtual();
+        xr_ok(f.submit(chain,float(k)),"VDXR grace seed frame");
+        f.wait_count(k);
+        xr_ok(f.transport->drain(),"VDXR grace seed drain");
+    }
+    // Pre-render frame 4, wait for Wait #4 to wake, then submit 3.5ms late
+    // (past v1350's 1.5ms fixed grace, well inside VDXR's ~10.5ms end block).
+    f.write(chain,99);f.begin_virtual();
+    {
+        std::unique_lock lock(wake_mutex);
+        check(wake_cv.wait_for(lock,2s,[&]{return wait4_returned;}),"VDXR Wait #4 returned");
+    }
+    const auto delay_until=ns()+3'500'000;
+    while(ns()<delay_until)YieldProcessor();
+    xr_ok(f.submit(chain,4),"3.5ms late fresh frame inside VDXR blocking-end grace");
+    f.wait_count(4);
+    const auto replays_at_delivery=f.replayed_ends.load();
+    // Sustained idle must still fall back to held replay at ~1P cadence.
+    std::this_thread::sleep_for(55ms);
+    const auto replays_after_idle=f.replayed_ends.load();
+    f.transport->stop();
+    check(replays_at_delivery==0,"VDXR adaptive grace must catch 3.5ms-late fresh frame with 0 replays");
+    check(replays_after_idle>=2,"VDXR sustained idle must still replay promptly inside refresh budget");
+    check(f.pixels==std::vector<unsigned>({50,60,70,99}),"VDXR adaptive grace exact pixels");
+    xr_ok(f.transport->destroy_swapchain(chain),"VDXR adaptive grace destroy");
+    independent_fixture_vdxr=false;
+    independent_fixture_mode=false;
+    period=saved_period;
+    std::printf("v1353 VDXR blocking-end adaptive grace: replays_on_3.5ms_late=%u idle_replays=%u PASS\n",
+        replays_at_delivery,replays_after_idle);
+    // 2. VDXR blocking-wait (eCost ~1.4ms < 2.5ms, wCost ~12ms): a transient
+    //    4.5ms-late fresh frame must still deliver fresh with 0 replays, while
+    //    sustained idle drops back to fast ~1P heartbeat cadence after 1 replay.
+    {
+        period=13'888'888;
+        independent_fixture_mode=true;
+        independent_fixture_vdxr=true;
+        std::mutex wake_mutex2;
+        std::condition_variable wake_cv2;
+        bool wait3_returned=false,wait4_returned2=false;
+        std::int64_t wait3_returned_at=0,wait4_returned_at2=0;
+        Fixture f2(true,true,[](unsigned n){return n>1?12'000:0;},false,true,false,8,false);
+        f2.throttled=false;
+        f2.wait_return_callback=[&](unsigned n) {
+            if(n==3) {
+                {std::scoped_lock lock(wake_mutex2);wait3_returned=true;wait3_returned_at=ns();}
+                wake_cv2.notify_all();
+            } else if(n==4) {
+                {std::scoped_lock lock(wake_mutex2);wait4_returned2=true;wait4_returned_at2=ns();}
+                wake_cv2.notify_all();
+            }
+        };
+        const auto chain2=f2.make_chain();
+        f2.unblock();
+        for(unsigned k=1;k<=2;++k) {
+            f2.write(chain2,40+k*10);f2.begin_virtual();
+            xr_ok(f2.submit(chain2,float(k)),"VDXR blocking-wait seed frame");
+            f2.wait_count(k);
+            xr_ok(f2.transport->drain(),"VDXR blocking-wait seed drain");
+        }
+        const auto load_seed=f2.transport->independent_load();
+        f2.write(chain2,99);f2.begin_virtual();
+        std::int64_t delay_until2=0;
+        {
+            std::unique_lock lock(wake_mutex2);
+            check(wake_cv2.wait_for(lock,2s,[&]{return wait3_returned;}),"VDXR blocking-wait Wait #3 returned");
+            delay_until2=wait3_returned_at+2'200'000;
+        }
+        while(ns()<delay_until2)YieldProcessor();
+        xr_ok(f2.submit(chain2,3),"2.2ms late fresh frame on VDXR blocking-wait");
+        f2.wait_count(3);
+        const auto load_mild=f2.transport->independent_load();
+        const auto replays_at_delivery2=f2.replayed_ends.load();
+        // Wait for Wait #4 and submit 5.0ms late (crowding VDXR's 8.33ms transient
+        // grace ceiling >= 5.0ms, leaving ~3.3ms for D3D12 copy + preparer):
+        // must still deliver fresh with 0 replays AND increment severe_starved
+        // so cushion can arm proactively before replay.
+        f2.write(chain2,111);f2.begin_virtual();
+        std::int64_t delay_until3=0;
+        {
+            std::unique_lock lock(wake_mutex2);
+            check(wake_cv2.wait_for(lock,2s,[&]{return wait4_returned2;}),"VDXR blocking-wait Wait #4 returned");
+            delay_until3=wait4_returned_at2+5'000'000;
+        }
+        while(ns()<delay_until3)YieldProcessor();
+        xr_ok(f2.submit(chain2,4),"5.0ms late fresh frame crowding VDXR grace ceiling");
+        f2.wait_count(4);
+        const auto load_severe=f2.transport->independent_load();
+        const auto replays_at_delivery3=f2.replayed_ends.load();
+        std::this_thread::sleep_for(65ms);
+        const auto replays_after_idle2=f2.replayed_ends.load();
+        f2.transport->stop();
+        check(replays_at_delivery2==0 && replays_at_delivery3==0,"VDXR blocking-wait must catch 2.2ms and 5.0ms late fresh frames with 0 replays");
+        check(load_mild.starved>load_seed.starved && load_mild.severe_starved==load_seed.severe_starved,"VDXR 2.2ms transient grace save must record starved without severe_starved");
+        check(load_severe.severe_starved>load_mild.severe_starved,"VDXR 5.0ms grace save crowding ceiling must record severe_starved");
+        check(replays_after_idle2>=2,"VDXR sustained idle must drop back to fast heartbeat cadence");
+        check(f2.pixels==std::vector<unsigned>({50,60,99,111}),"VDXR blocking-wait grace exact pixels");
+        xr_ok(f2.transport->destroy_swapchain(chain2),"VDXR blocking-wait grace destroy");
+        independent_fixture_vdxr=false;
+        independent_fixture_mode=false;
+        period=saved_period;
+        std::printf("VDXR blocking-wait transient grace: replays_on_2.2ms_and_5.0ms_late=%u/%u mild_starved=%llu/%llu severe=%llu idle_replays=%u PASS\n",
+            replays_at_delivery2,replays_at_delivery3,
+            static_cast<unsigned long long>(load_mild.starved),
+            static_cast<unsigned long long>(load_mild.severe_starved),
+            static_cast<unsigned long long>(load_severe.severe_starved),
+            replays_after_idle2);
+    }
+}
+
+void vram_opt_runtime_tests() {
+    // 1) Item #1: native_1x1_sink creates a 1x1 real runtime depth swapchain
+    // while giving full-size private depth textures to the app and stripping
+    // depth forwarding in end_frame.
+    {
+        independent_fixture_mode = true;
+        Fixture f(true, true, {}, true, true, false, 8, false);
+        f.unblock();
+        auto color = f.make_chain();
+        XrSwapchainCreateInfo depth_ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        depth_ci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        depth_ci.format = DXGI_FORMAT_D32_FLOAT;
+        depth_ci.sampleCount = 1;
+        depth_ci.width = 64;
+        depth_ci.height = 64;
+        depth_ci.faceCount = 1;
+        depth_ci.arraySize = 1;
+        depth_ci.mipCount = 1;
+        XrSwapchain depth_handle = XR_NULL_HANDLE;
+        xr_ok(f.transport->create_swapchain(
+            &depth_ci, &depth_handle, D3D12_RESOURCE_STATE_DEPTH_WRITE, 3,
+            XR_NULL_HANDLE, nullptr, 0, false, true, false),
+            "create native_1x1_sink depth swapchain");
+        // Verify app-visible private depth images have full 64x64 size.
+        std::array<XrSwapchainImageD3D12KHR, 3> app_depth{};
+        for (auto& img : app_depth) img = {XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+        unsigned count = 0;
+        xr_ok(f.transport->enumerate_images(depth_handle, 3, &count,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(app_depth.data())), "enumerate private depth");
+        check(count == 3 && app_depth[0].texture != nullptr, "native_1x1_sink enumerated 3 private depth images");
+        const auto app_desc = app_depth[0].texture->GetDesc();
+        check(app_desc.Width == 64 && app_desc.Height == 64, "app-visible depth must keep full 64x64 dimensions");
+        // Verify real runtime depth swapchain was shrunk to 1x1.
+        auto mapping = f.transport->native_swapchain_mapping();
+        check(bool(mapping), "native swapchain mapping available");
+        const auto found = std::find_if(mapping->begin(), mapping->end(),
+            [&](const auto& m) { return m.handle == depth_handle; });
+        check(found != mapping->end() && f.chains.count(found->native) == 1, "native depth sink tracked");
+        const auto native_desc = f.chains.at(found->native).d12[0]->GetDesc();
+        check(native_desc.Width == 1 && native_desc.Height == 1, "real runtime depth sink must be shrunk to 1x1");
+        // Acquire/wait/release depth + submit projection referencing depth; end_frame must strip depth cleanly.
+        unsigned di = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xr_ok(f.transport->acquire_image(depth_handle, &ai, &di), "acquire depth");
+        xr_ok(f.transport->wait_image(depth_handle, &wi), "wait depth");
+        xr_ok(f.transport->release_image(depth_handle, &ri), "release depth");
+        f.write(color, 77);
+        f.begin_virtual();
+        XrCompositionLayerDepthInfoKHR depth_info{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR};
+        depth_info.subImage = {depth_handle, {{0, 0}, {64, 64}}, 0};
+        depth_info.minDepth = 0.0f; depth_info.maxDepth = 1.0f;
+        depth_info.nearZ = 0.1f; depth_info.farZ = 100.0f;
+        XrCompositionLayerProjectionView view{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+        view.next = &depth_info;
+        view.pose.orientation.w = 1; view.pose.position.x = 3.0f;
+        view.subImage.swapchain = color; view.subImage.imageRect.extent = {1, 1};
+        XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        proj.space = reinterpret_cast<XrSpace>(9); proj.viewCount = 1; proj.views = &view;
+        const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
+        XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
+        end.displayTime = epoch + ns(); end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        end.layerCount = 1; end.layers = &layer;
+        xr_ok(f.transport->end_frame(&end), "end_frame with local_only_depth");
+        xr_ok(f.transport->drain(), "drain after local_only_depth");
+        check(f.pixels == std::vector<unsigned>{77}, "color pixel preserved when local_only_depth stripped");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(depth_handle), "destroy depth");
+        xr_ok(f.transport->destroy_swapchain(color), "destroy color");
+        independent_fixture_mode = false;
+    }
+
+    // 2) Item #3: external_backing pooled D3D12 virtual swapchain allocates 0
+    // private textures, copies directly from an external ALLOW_SIMULTANEOUS_ACCESS
+    // texture via release_external_image12, and drops keepalive after copy completion.
+    {
+        independent_fixture_mode = true;
+        Fixture f(true, true, {}, true, true, false, 8, false);
+        f.unblock();
+        auto source = f.make_chain();
+        XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+        ci.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ci.sampleCount = 1; ci.width = 1; ci.height = 1;
+        ci.faceCount = 1; ci.arraySize = 1; ci.mipCount = 1;
+        XrSwapchain ext_chain = XR_NULL_HANDLE;
+        xr_ok(f.transport->create_swapchain(
+            &ci, &ext_chain, D3D12_RESOURCE_STATE_COMMON, 1,
+            source, nullptr, 0, false, false, true),
+            "create external_backing virtual chain");
+        XrSwapchainImageD3D12KHR img{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};
+        unsigned count = 0;
+        xr_ok(f.transport->enumerate_images(ext_chain, 1, &count,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(&img)), "enumerate external_backing");
+        check(count == 1 && img.texture == nullptr, "external_backing must allocate 0 private textures");
+
+        // Create external COMMON-state ALLOW_SIMULTANEOUS_ACCESS texture painted to 0x5A (90).
+        D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = 1; desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        ComPtr<ID3D12Resource> external_tex;
+        ok(f.device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&external_tex)), "create external tex");
+        ComPtr<ID3D12DescriptorHeap> rtv_heap;
+        D3D12_DESCRIPTOR_HEAP_DESC rhd{}; rhd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; rhd.NumDescriptors = 1;
+        ok(f.device12->CreateDescriptorHeap(&rhd, IID_PPV_ARGS(&rtv_heap)), "external rtv heap");
+        f.device12->CreateRenderTargetView(external_tex.Get(), nullptr, rtv_heap->GetCPUDescriptorHandleForHeapStart());
+        f.commands([&](ID3D12GraphicsCommandList* list) {
+            const float color[] = {90.0f / 255.0f, 0.0f, 0.0f, 1.0f};
+            list->ClearRenderTargetView(rtv_heap->GetCPUDescriptorHandleForHeapStart(), color, 0, nullptr);
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {external_tex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON};
+            list->ResourceBarrier(1, &b);
+        });
+        f.gpu_wait();
+        ComPtr<ID3D12Fence> ready_fence;
+        ok(f.device12->CreateFence(1, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ready_fence)), "external ready fence");
+
+        auto alive = std::make_shared<std::atomic_bool>(true);
+        std::shared_ptr<void> keepalive(alive.get(), [alive](void*) { alive->store(false); });
+        unsigned idx = 0;
+        XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO}; wi.timeout = XR_INFINITE_DURATION;
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xr_ok(f.transport->acquire_image(ext_chain, &ai, &idx), "acquire external");
+        xr_ok(f.transport->wait_image(ext_chain, &wi), "wait external");
+        xr_ok(f.transport->release_external_image12(ext_chain, &ri, idx, external_tex.Get(),
+            ready_fence.Get(), 1, std::move(keepalive)), "release_external_image12");
+        check(alive->load(), "keepalive must remain alive while external image is published");
+        f.begin_virtual();
+        xr_ok(f.submit(ext_chain, 7.0f), "submit external_backing frame");
+        xr_ok(f.transport->drain(), "drain external_backing frame");
+        check(f.pixels == std::vector<unsigned>{90} && f.positions == std::vector<float>{7.0f},
+            "external_backing must copy exact pixels from pinned external texture");
+        // Re-acquiring drops the previous published keepalive immediately.
+        xr_ok(f.transport->acquire_image(ext_chain, &ai, &idx), "re-acquire external");
+        check(!alive->load(), "re-acquire after completed copy must drop previous external keepalive");
+        xr_ok(f.transport->wait_image(ext_chain, &wi), "re-wait external");
+        xr_ok(f.transport->release_image(ext_chain, &ri), "re-release external");
+        f.transport->stop();
+        xr_ok(f.transport->destroy_swapchain(ext_chain), "destroy external");
+        xr_ok(f.transport->destroy_swapchain(source), "destroy source");
+        independent_fixture_mode = false;
+    }
+    std::puts("VRAM opt runtime tests (native_1x1_sink depth + external_backing 0-alloc direct history) PASS");
+}
+
 int main(int argc,char** argv){
+    if(argc>1 && std::string_view(argv[1])=="vram-opt") {vram_opt_runtime_tests();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-steamframe-end-paced") {independent_steamframe_end_paced_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-v1353-vdxr-blocking-grace") {independent_v1353_vdxr_blocking_grace_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-v1350-pimax-and-grace") {independent_v1350_pimax_and_grace_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-fast-wait-no-latch") {independent_fast_wait_no_latch_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-phase3-runtime-polish") {independent_phase3_runtime_polish_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-phase2-gpu-handoff") {independent_phase2_gpu_handoff_test();return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-serial-pacing") {independent_serial_pacing_test(true);independent_serial_pacing_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamlink-serial") {independent_steamlink_serial_pacing_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-d11-depth-swapchain") {independent_d11_depth_swapchain_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-superseded-expiry") {independent_superseded_expiry_test(true);independent_superseded_expiry_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-steamvr-idle") {independent_steamvr_idle_recovery_test(true);independent_steamvr_idle_recovery_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-expired-renewal") {independent_expired_renewal_test(true);independent_expired_renewal_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-vdxr-window-extend") {independent_vdxr_window_extend_test(true);independent_vdxr_window_extend_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="independent-duplicate-prediction") {independent_duplicate_prediction_no_skip_test(true);independent_duplicate_prediction_no_skip_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-late-guided-window") {independent_late_guided_window_test();return 0;}
     if(argc>1 && std::string_view(argv[1])=="generation-create") {for(unsigned transition=0;transition<3;++transition)background_pool_creation(transition);return 0;}
     if(argc>1 && std::string_view(argv[1])=="ui-ready") {optional_ui_ready_image(true,true);optional_ui_ready_image(false,true);optional_ui_ready_image(true,false);return 0;}
@@ -3445,7 +4585,11 @@ int main(int argc,char** argv){
         std::puts("Independent D3D11 binding submission, native pixels/pose and exact GPU retirement PASS");
         return 0;
     }
-    if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){binding_queue_handoff_test(true);binding_queue_handoff_test(false);return 0;}
+    if(argc>1 && std::string_view(argv[1])=="binding-queue-handoff"){
+        binding_queue_handoff_test(true);binding_queue_handoff_test(false);
+        native_image_acquire_ordering_test(true);native_image_acquire_ordering_test(false);
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="legacy-optical-clock"){for(bool directed:{false,true})optical_tagged_clock_checks(directed);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-startup"){independent_startup_session_test(true);independent_startup_session_test(false);return 0;}
     if(argc>1 && std::string_view(argv[1])=="independent-copy-pipeline"){for(bool cancel:{false,true})for(bool diagnostics:{true,false})independent_copy_pipeline_test(cancel,diagnostics);return 0;}

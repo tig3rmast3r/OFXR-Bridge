@@ -289,7 +289,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
             return rename(path, target)
         with patch.object(installer, "health", return_value={"status": "ready"}) as health, \
              patch.object(Path, "rename", temporary_lock), patch.object(installer.time, "sleep") as sleep, \
-             patch.object(installer, "rename_diagnostics") as diagnostics, patch.object(installer, "log", messages.append):
+             patch.object(installer.common, "rename_diagnostics") as diagnostics, patch.object(installer.common, "log", messages.append):
             result = installer.install(self.root, self.cache, self.directory, package, True)
         self.assertEqual(result["status"], "ready")
         health.assert_called_once()
@@ -312,7 +312,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
             return rename(path, target)
         with patch.object(installer, "health", return_value={"status": "ready"}), \
              patch.object(Path, "rename", persistent_lock), patch.object(installer.time, "sleep") as sleep, \
-             patch.object(installer, "rename_diagnostics") as diagnostics:
+             patch.object(installer.common, "rename_diagnostics") as diagnostics:
             with self.assertRaises(PermissionError) as caught:
                 installer.install(self.root, self.cache, self.directory, package, True)
         self.assertIs(caught.exception, original)
@@ -326,7 +326,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
         for code in (5, 32, 33, 3, 112):
             original = self.denied(code)
             with patch.object(Path, "rename", side_effect=original) as rename, \
-                 patch.object(installer.time, "sleep") as sleep, patch.object(installer, "rename_diagnostics"):
+                 patch.object(installer.time, "sleep") as sleep, patch.object(installer.common, "rename_diagnostics"):
                 with self.assertRaises(PermissionError) as caught:
                     installer.rename_runtime(self.root, self.directory / "other", "fixture")
             self.assertIs(caught.exception, original)
@@ -348,7 +348,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
     def test_lock_diagnostic_timeout_is_bounded_and_nonfatal(self):
         messages = []
         with patch.object(installer.subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 3)) as run, \
-             patch.object(installer, "log", messages.append):
+             patch.object(installer.common, "log", messages.append):
             installer.rename_diagnostics(self.directory, self.root)
         self.assertEqual(run.call_args.kwargs["timeout"], 3)
         self.assertTrue(any("Owner remains unknown" in line for line in messages))
@@ -410,7 +410,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
             self.assertTrue(kernel.CloseHandle(handle))
             released = True
         try:
-            with patch.object(installer, "rename_diagnostics", side_effect=release_test_handle) as diagnostic, \
+            with patch.object(installer.common, "rename_diagnostics", side_effect=release_test_handle) as diagnostic, \
                  patch.object(installer.time, "sleep") as sleep:
                 installer.rename_runtime(stage, self.root, "real-directory-lock")
             diagnostic.assert_called_once()
@@ -431,7 +431,7 @@ if(-not (Test-Path -LiteralPath (Join-Path $external 'keep'))){throw 'Cleanup es
             return rename(path, target)
         with patch.object(installer, "health", return_value={"status": "ready"}), \
              patch.object(Path, "rename", refuse_activation_and_restore), patch.object(installer.time, "sleep"), \
-             patch.object(installer, "rename_diagnostics"):
+             patch.object(installer.common, "rename_diagnostics"):
             with self.assertRaises(PermissionError) as caught:
                 installer.install(self.root, self.cache, self.directory, package, True)
         self.assertIs(caught.exception, original)

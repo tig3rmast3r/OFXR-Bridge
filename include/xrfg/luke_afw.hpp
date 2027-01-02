@@ -55,7 +55,8 @@ public:
         bool native_peer_camera=false,
         std::optional<Vec3>* reconstructed_position=nullptr,
         const LukeAfwVerifiedPeer* verified_peer=nullptr,
-        bool camera_phase_allowed=false) noexcept;
+        bool camera_phase_allowed=false,
+        std::array<std::shared_ptr<const DlssMotionVectorSet>, 2>* post_osr_guides=nullptr) noexcept;
 
     [[nodiscard]] bool initialized() const noexcept;
     // Prepare a fresh isolated provider while published XR pixels stay intact.

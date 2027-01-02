@@ -1,7 +1,7 @@
 """Populate one portable RIFE runtime. Standard library only; no global pip.
 
 Usage: python prepare_rife_runtime.py --root D:/.../runtime/rife
-Windows users without Python can run Setup-RifeRuntime.ps1 first.
+Developer-only legacy utility. The distribution installer targets Radeon.
 """
 import argparse
 import hashlib
@@ -19,25 +19,9 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def extract(archive, destination, wheel=False):
-    destination = destination.resolve()
-    with zipfile.ZipFile(archive) as files:
-        for member in files.infolist():
-            if member.is_dir():
-                continue
-            if stat.S_ISLNK(member.external_attr >> 16):
-                raise RuntimeError("Archive contains an unsupported symbolic link")
-            parts = Path(member.filename).parts
-            if wheel and len(parts) > 2 and parts[0].endswith(".data"):
-                if parts[1] not in ("purelib", "platlib"):
-                    continue
-                parts = parts[2:]
-            path = (destination / Path(*parts)).resolve()
-            if not path.is_relative_to(destination):
-                raise RuntimeError("Archive member escapes portable runtime")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with files.open(member) as source, path.open("wb") as target:
-                shutil.copyfileobj(source, target)
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rife_archive import extract
 
 
 def extract_tensorrt_wrapper(archive, destination):

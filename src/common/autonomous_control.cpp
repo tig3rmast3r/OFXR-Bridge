@@ -86,7 +86,7 @@ std::string_view generation_status_text(int mode, int motion_source, GenerationS
 }
 namespace {
 constexpr std::uint32_t kMagic = 0x41465952;
-constexpr std::uint32_t kAbi = 134401;
+constexpr std::uint32_t kAbi = 138901;
 std::atomic_uint overlay_limits{};
 static_assert(offsetof(RuntimeStatus, provider_error)==80); // V611 IPC layout
 static_assert(offsetof(RuntimeStatus, afw_running)==77); // V611 AFW activity field
@@ -561,23 +561,23 @@ bool optical_multiplier_route(const Settings& s) noexcept {
     return (s.frame_generation == 0 && (s.independent_pacing || s.backend != 3)) || s.frame_generation == 3;
 }
 bool auto_multiplier_route(const Settings& s) noexcept {
-    return s.independent_pacing && !s.ofr_enabled && s.frame_generation != 4;
+    return s.independent_pacing && !s.ofr_enabled;
 }
 int generation_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return s.independent_pacing && (s.frame_generation==4?s.rife_multiplier:s.frame_multiplier)==4?4:2;
-    if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s))
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, (optical_multiplier_route(s) || s.frame_generation == 4) ? 6 : 4);
+    if (s.frame_generation == 4) return std::clamp(s.rife_multiplier, 2, 6);
     if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     if (s.frame_generation == 2 && s.frame_multiplier == 4) return 4;
     return s.triple_frame_gen ? 3 : 2;
 }
 int runtime_multiplier(const Settings& s) noexcept {
     if(s.ofr_enabled)return 2;
-    if (s.frame_generation == 4) return s.rife_multiplier;
     if (s.auto_multiplier && auto_multiplier_route(s)) {
-        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, optical_multiplier_route(s) ? 6 : 4);
+        return s.frame_generation == 1 ? 2 : std::clamp(s.auto_max_multiplier, 2, (optical_multiplier_route(s) || s.frame_generation == 4) ? 6 : 4);
     }
+    if (s.frame_generation == 4) return std::clamp(s.rife_multiplier, 2, 6);
     if (optical_multiplier_route(s)) return std::clamp(s.frame_multiplier, 2, 6);
     // Serial DLSS-G 3X keeps its own triple_frame_gen route; Independent
     // pacing disables poll_djules_pipeline and carries 3X/4X via rife_multiplier.
@@ -596,7 +596,7 @@ Settings sanitize(Settings value) noexcept {
         const Settings defaults;
         value.ofr_swap=defaults.ofr_swap;
         value.backward=defaults.backward;
-        value.rife_model=defaults.rife_model;value.r19_camera=defaults.r19_camera;value.synthetic_camera=defaults.synthetic_camera;
+        value.rife_model=defaults.rife_model;value.rife_legacy=false;value.r19_camera=defaults.r19_camera;value.synthetic_camera=defaults.synthetic_camera;
         // Off is a visible primary choice. Reset only the hidden sub-modes.
         if(value.afw_mode>0)value.afw_mode=defaults.afw_mode;
         value.afw_debug=defaults.afw_debug;
@@ -643,8 +643,8 @@ Settings sanitize(Settings value) noexcept {
     value.hybrid_hud_strength = std::clamp(value.hybrid_hud_strength, 0, 100);
     value.hybrid_hud_margin = std::clamp(value.hybrid_hud_margin, 0, 3);
     value.auto_max_multiplier = value.frame_generation == 1 ? 2
-        : std::clamp(value.auto_max_multiplier, 2, optical_multiplier_route(value) ? 6 : 4);
-    if (!value.independent_pacing || value.frame_generation == 4) value.auto_multiplier = false;
+        : std::clamp(value.auto_max_multiplier, 2, (optical_multiplier_route(value) || value.frame_generation == 4) ? 6 : 4);
+    if (!value.independent_pacing) value.auto_multiplier = false;
     if (value.frame_generation == 1 && value.auto_multiplier) value.auto_allow_1x = true;
     // DLSS-G 4X holds 3X's switch on: a session that cannot run 4X runs 3X.
     if (value.frame_generation == 2 && value.frame_multiplier == 4) value.triple_frame_gen = true;
@@ -704,10 +704,12 @@ Settings sanitize(Settings value) noexcept {
     // FSR and DLSS-G require engine guides. No optical-flow substitution is
     // silently offered for a guide-only generation backend.
     if (value.frame_generation > 0 && value.frame_generation < 4) value.motion_vectors = 1;
-    value.rife_multiplier=std::clamp(value.rife_multiplier,2,4);
+    value.rife_multiplier=std::clamp(value.rife_multiplier,2,value.ofr_enabled?4:6);
     value.rife_resolution=xrfg::rife_resolution_preset(value.rife_resolution);
+    value.rife_anti_shimmer=std::clamp(value.rife_anti_shimmer,0,2);
     value.rife_model=std::clamp(value.rife_model,2,4); // retired Lite choices migrate to 4.6
     if(!value.advanced_mode)value.rife_model=3; // Basic mode always uses RIFE 4.4, including saved profiles.
+    if(!value.advanced_mode || xrfg::radeon_gpu(xrfg::rendering_gpu_vendor()))value.rife_legacy=false;
     if(value.frame_generation==4){if(value.scale==1)value.scale=0;value.backend=2;value.motion_vectors=0;value.triple_frame_gen=false;value.backward=false;}
     // Legacy profiles only know the selected route. Keep its explicit values;
     // unseen routes start from their own defaults, never from another menu.
@@ -733,8 +735,8 @@ Settings sanitize(Settings value) noexcept {
             ? std::clamp(p.frame_multiplier, 2, 6)
             : i == 5 || (value.independent_pacing && value.ofr_enabled)
             ? std::clamp(p.frame_multiplier, 2, 4) : 2;
-        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, optical_profile ? 6 : 4);
-        if (!value.independent_pacing || i == 7) p.auto_multiplier = false;
+        p.auto_max_multiplier = i == 4 ? 2 : std::clamp(p.auto_max_multiplier, 2, (optical_profile || i == 7) ? 6 : 4);
+        if (!value.independent_pacing) p.auto_multiplier = false;
         if (i == 4 && p.auto_multiplier) p.auto_allow_1x = true;
         if(!value.advanced_mode) {
             const GenerationPreferences defaults;
@@ -816,7 +818,7 @@ Settings parse_settings(std::string_view text) {
 #define READ_FIELD(name) if (key == #name) value.name = static_cast<decltype(value.name)>(number);
         READ_FIELD(independent_pacing) READ_FIELD(independent_acquire_fix) READ_FIELD(pacing_buffer) READ_FIELD(pacing_priority) READ_FIELD(increase_buffer) READ_FIELD(enabled) READ_FIELD(afw_only) READ_FIELD(backend) READ_FIELD(motion_vectors)
         READ_FIELD(realvr_match_headset_aspect)
-        READ_FIELD(frame_generation) READ_FIELD(rife_resolution) READ_FIELD(rife_multiplier) READ_FIELD(rife_model) READ_FIELD(hybrid_backend) READ_FIELD(preset) READ_FIELD(scale)
+        READ_FIELD(frame_generation) READ_FIELD(rife_resolution) READ_FIELD(rife_multiplier) READ_FIELD(rife_model) READ_FIELD(rife_legacy) READ_FIELD(rife_anti_shimmer) READ_FIELD(hybrid_backend) READ_FIELD(preset) READ_FIELD(scale)
         READ_FIELD(pacing_mode) READ_FIELD(backward) READ_FIELD(separate_synthesis) READ_FIELD(lower_vram) READ_FIELD(prefer_fps)
         READ_FIELD(triple_frame_gen) READ_FIELD(native_scale) READ_FIELD(frame_multiplier) READ_FIELD(auto_multiplier) READ_FIELD(auto_allow_1x) READ_FIELD(auto_max_multiplier) READ_FIELD(hybrid_depth_search) READ_FIELD(hybrid_mouse_cursor_fix) READ_FIELD(hybrid_mouse_cursor_sensitivity) READ_FIELD(hybrid_mouse_cursor_max_size) READ_FIELD(hybrid_mouse_cursor_tolerance) READ_FIELD(hybrid_mouse_cursor_debug) READ_FIELD(hybrid_hud_fix) READ_FIELD(hybrid_hud_strength) READ_FIELD(hybrid_hud_margin) READ_FIELD(r19_camera) READ_FIELD(synthetic_camera)
         READ_FIELD(afw_mode) READ_FIELD(afw_debug) READ_FIELD(afw_clear_before_warping)
@@ -881,7 +883,7 @@ std::string serialize_settings(const Settings& settings,bool include_global_ui) 
 #define WRITE_FIELD(name) output << #name << '=' << value.name << '\n';
     WRITE_FIELD(independent_pacing) WRITE_FIELD(independent_acquire_fix) WRITE_FIELD(pacing_buffer) WRITE_FIELD(pacing_priority) WRITE_FIELD(increase_buffer) WRITE_FIELD(enabled) WRITE_FIELD(afw_only) WRITE_FIELD(backend) WRITE_FIELD(motion_vectors)
     WRITE_FIELD(realvr_match_headset_aspect)
-    WRITE_FIELD(frame_generation) WRITE_FIELD(rife_resolution) WRITE_FIELD(rife_multiplier) WRITE_FIELD(rife_model) WRITE_FIELD(hybrid_backend) WRITE_FIELD(preset) WRITE_FIELD(scale)
+    WRITE_FIELD(frame_generation) WRITE_FIELD(rife_resolution) WRITE_FIELD(rife_multiplier) WRITE_FIELD(rife_model) WRITE_FIELD(rife_legacy) WRITE_FIELD(rife_anti_shimmer) WRITE_FIELD(hybrid_backend) WRITE_FIELD(preset) WRITE_FIELD(scale)
     WRITE_FIELD(pacing_mode) WRITE_FIELD(backward) WRITE_FIELD(separate_synthesis) WRITE_FIELD(lower_vram) WRITE_FIELD(prefer_fps)
     WRITE_FIELD(triple_frame_gen) WRITE_FIELD(native_scale) WRITE_FIELD(frame_multiplier) WRITE_FIELD(auto_multiplier) WRITE_FIELD(auto_allow_1x) WRITE_FIELD(auto_max_multiplier) WRITE_FIELD(hybrid_depth_search) WRITE_FIELD(hybrid_mouse_cursor_fix) WRITE_FIELD(hybrid_mouse_cursor_sensitivity) WRITE_FIELD(hybrid_mouse_cursor_max_size) WRITE_FIELD(hybrid_mouse_cursor_tolerance) WRITE_FIELD(hybrid_mouse_cursor_debug) WRITE_FIELD(hybrid_hud_fix) WRITE_FIELD(hybrid_hud_strength) WRITE_FIELD(hybrid_hud_margin) WRITE_FIELD(r19_camera) WRITE_FIELD(synthetic_camera)
     WRITE_FIELD(afw_mode) WRITE_FIELD(afw_debug) WRITE_FIELD(afw_clear_before_warping)
@@ -1199,7 +1201,7 @@ Settings merge_changes(Settings current, const Settings& prior, const Settings& 
 #undef MERGE_PROFILE
     }
 #define MERGE_FIELD(name) if (base.name != desired.name) current.name = desired.name;
-    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(pacing_priority) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_mouse_cursor_fix) MERGE_FIELD(hybrid_mouse_cursor_sensitivity) MERGE_FIELD(hybrid_mouse_cursor_max_size) MERGE_FIELD(hybrid_mouse_cursor_tolerance) MERGE_FIELD(hybrid_mouse_cursor_debug) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(hybrid_hud_strength) MERGE_FIELD(hybrid_hud_margin) MERGE_FIELD(r19_camera) MERGE_FIELD(synthetic_camera)
+    MERGE_FIELD(independent_pacing) MERGE_FIELD(independent_acquire_fix) MERGE_FIELD(pacing_buffer) MERGE_FIELD(pacing_priority) MERGE_FIELD(increase_buffer) MERGE_FIELD(afw_only) MERGE_FIELD(pacing_mode) MERGE_FIELD(enabled) MERGE_FIELD(backend) MERGE_FIELD(frame_generation) MERGE_FIELD(rife_resolution) MERGE_FIELD(rife_multiplier) MERGE_FIELD(rife_model) MERGE_FIELD(rife_legacy) MERGE_FIELD(rife_anti_shimmer) MERGE_FIELD(hybrid_backend) MERGE_FIELD(hybrid_depth_search) MERGE_FIELD(hybrid_mouse_cursor_fix) MERGE_FIELD(hybrid_mouse_cursor_sensitivity) MERGE_FIELD(hybrid_mouse_cursor_max_size) MERGE_FIELD(hybrid_mouse_cursor_tolerance) MERGE_FIELD(hybrid_mouse_cursor_debug) MERGE_FIELD(hybrid_hud_fix) MERGE_FIELD(hybrid_hud_strength) MERGE_FIELD(hybrid_hud_margin) MERGE_FIELD(r19_camera) MERGE_FIELD(synthetic_camera)
     MERGE_FIELD(afw_mode) MERGE_FIELD(afw_debug) MERGE_FIELD(afw_clear_before_warping)
     MERGE_FIELD(afw_ignore_motion_threshold) MERGE_FIELD(afw_depth_dilate_mode) MERGE_FIELD(afw_shading_rate)
     MERGE_FIELD(ofr_enabled) MERGE_FIELD(ofr_backend) MERGE_FIELD(ofr_scale) MERGE_FIELD(ofr_swap)
@@ -1384,7 +1386,7 @@ bool same_trial(const Settings& a,const Settings& b) {
     return a.ofr_enabled==b.ofr_enabled && a.independent_pacing==b.independent_pacing &&
         a.enabled==b.enabled && a.frame_generation==b.frame_generation &&
         (a.frame_generation==3 ? a.hybrid_backend==b.hybrid_backend : a.backend==b.backend) &&
-        (a.frame_generation!=4 || (a.rife_resolution==b.rife_resolution && a.rife_model==b.rife_model && a.rife_multiplier==b.rife_multiplier)) &&
+        (a.frame_generation!=4 || (a.rife_resolution==b.rife_resolution && a.rife_model==b.rife_model && a.rife_legacy==b.rife_legacy && a.rife_anti_shimmer==b.rife_anti_shimmer && a.rife_multiplier==b.rife_multiplier)) &&
         a.triple_frame_gen==b.triple_frame_gen && a.frame_multiplier==b.frame_multiplier &&
         a.auto_multiplier==b.auto_multiplier && a.auto_allow_1x==b.auto_allow_1x && a.auto_max_multiplier==b.auto_max_multiplier &&
         a.afw_mode==b.afw_mode && (!a.afw_mode || (a.luke_osr==b.luke_osr && (a.luke_osr!=2 || a.luke_osr_lower_quality==b.luke_osr_lower_quality)));
@@ -1806,7 +1808,7 @@ void tick_benchmark(std::uint64_t now) noexcept {
                 }
                 const bool optimizing=rife && s.runtime.rife_optimizing;
                 if(optimizing){b.requested_ms=now;return;} // wait until completion, Stop/disconnect remain available
-                const bool rife_pending=rife && (!s.runtime.rife_execution_active || !(s.runtime.rife_tensorrt||s.runtime.rife_vulkan) ||
+                const bool rife_pending=rife && (!s.runtime.rife_execution_active || !(s.runtime.rife_tensorrt||s.runtime.rife_vulkan||s.runtime.rife_airframe_active) ||
                     s.runtime.generation_state!=GenerationState::ready);
                 if(s.runtime.applied_revision!=b.revision || s.runtime.pending || quality_pending || rife_pending) {
                     if(rife_pending)std::snprintf(b.message,sizeof(b.message),"Waiting for RIFE setup and optimized output.");
@@ -2298,6 +2300,7 @@ std::string interface_status_text(const Snapshot& s,bool include_reconstruction)
             }
         }
         else if(r.rife_vulkan)add("Vulkan RIFE (experimental)");
+        else if(r.rife_airframe_active)add("AirFrameXR CUDA");
         else if(r.rife_tensorrt)add("TensorRT FP16");
     }
     if (r.shared_queue) add("Shared queue");

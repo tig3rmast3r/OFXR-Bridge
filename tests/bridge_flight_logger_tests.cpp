@@ -252,6 +252,38 @@ void live_switch_records(const fs::path& directory) {
     logger.shutdown();
 }
 
+void benchmark_wrap_records(const fs::path& directory) {
+    fs::create_directories(directory);
+    write(directory / "ofxr_bridge.ini",
+        "[diagnostics]\r\nlogging_enabled=1\r\nmax_file_mb=8\r\nbenchmark_max_file_mb=1\r\nflush_each_event=0\r\n");
+    xrfg::BridgeFlightLogger logger;
+    logger.initialize(directory);
+    require(logger.enabled(), "benchmark wrap logger did not initialize");
+    const auto benchmark_path = xrfg::benchmark_log_path(logger.log_path());
+    logger.event(xrfg::BridgeFlightOperation::runtime_identity, 1356, 77, 88, 99);
+    logger.event(xrfg::BridgeFlightOperation::benchmark_configuration, 0, 5, 12345, 67890);
+    // Emit >1 MB of pacing receipts into benchmark_file to force rotation.
+    for (unsigned i = 0; i < 24000; ++i) {
+        logger.event(xrfg::BridgeFlightOperation::presenter_transition, 5770, i, 1000000 + i, 2000000 + i);
+    }
+    logger.event(xrfg::BridgeFlightOperation::benchmark_rates, 1, 9000, 4500, 9000);
+    logger.shutdown();
+
+    const std::string contents = read(benchmark_path);
+    require(!contents.empty(), "wrapped benchmark log is empty");
+    require(contents.size() <= 1u * 1024u * 1024u, "benchmark log exceeded configured size cap");
+    require(contents.find('\0') == std::string::npos, "holes in wrapped benchmark log");
+    require(contents.ends_with("\r\n"), "partial trailing record in wrapped benchmark log");
+    require(contents.find("phase=M op=runtime_identity result=1356") != std::string::npos,
+        "wrapped benchmark log did not replay runtime_identity metadata");
+    require(contents.find("phase=M op=benchmark_configuration result=0") != std::string::npos,
+        "wrapped benchmark log did not replay benchmark_configuration metadata");
+    require(contents.find("op=benchmark_rates result=1 dur_us=0 a=9000 b=4500 c=9000") != std::string::npos,
+        "wrapped benchmark log lost final benchmark_rates sentinel");
+    require(contents.find("op=presenter_transition result=5770 dur_us=0 a=0 ") == std::string::npos,
+        "benchmark log did not actually wrap past its initial records");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2) {
         xrfg::BridgeFlightLogger child;
@@ -438,6 +470,7 @@ int main(int argc, char** argv) {
         concurrent_records(temporary.path / "wrap", true, false);
         concurrent_records(temporary.path / "flush", false, true);
         live_switch_records(temporary.path / "live-switch");
+        benchmark_wrap_records(temporary.path / "benchmark-wrap");
 
         std::cout << "Bridge flight logger tests passed.\n";
         return 0;

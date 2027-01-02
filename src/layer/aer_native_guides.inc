@@ -38,10 +38,11 @@ struct AerNativeGuideCache {
 
 bool aer_native_guides_requested(const SessionState& state) noexcept {
     return state.menu_enabled && state.nvidia_options.ofr && state.luke_afw_enabled &&
-        state.nvidia_options.rife_model<0 &&
-        (state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::fsr3 ||
-         state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::native_dlss ||
-         state.hybrid_requested);
+        ((state.nvidia_options.rife_model<0 &&
+         (state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::fsr3 ||
+          state.frame_generation_mode==xrfg::D3D12FrameGenerationMode::native_dlss ||
+          state.hybrid_requested)) ||
+         state.rife_guided_mv);
 }
 
 bool aer_native_same_eye_history(const xrfg::DlssMotionVectorFrame& frame,

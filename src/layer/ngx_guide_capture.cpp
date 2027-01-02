@@ -1605,10 +1605,18 @@ struct FoveatedBaselineTimingScope {
     }
 };
 
+struct CreateCallScope {
+    inline static thread_local unsigned depth{};
+    inline static thread_local const NVSDK_NGX_Handle* handled{};
+    CreateCallScope() noexcept { if(depth++ == 0) handled = nullptr; }
+    ~CreateCallScope() noexcept { if(--depth == 0) handled = nullptr; }
+};
+
 template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSDK_NGX_Feature id,
     NVSDK_NGX_Parameter* p,NVSDK_NGX_Handle** out) {
     if(g_foveated_internal_ngx)return state().modules[slot].create(list,id,p,out);
     if(list)neural_rendering::observe_command_list(list);
+    CreateCallScope create_scope;
     // Preserve the caller's real creation contract before an injector or the
     // native implementation mutates its parameter map. No opaque handle reads.
     Feature f{0,id,get<int>(p,NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags),
@@ -1618,6 +1626,8 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
     f.creation_observed=true;
     const auto result=state().modules[slot].create(list,id,p,out);
     if(NVSDK_NGX_SUCCEED(result)&&out&&*out&&p) {
+        const bool same_nested_create = CreateCallScope::handled == *out;
+        CreateCallScope::handled = *out;
         f.identity=native_ingress::allocate_handle_key();
         f.creation_source_identity=f.identity;
         bool replaced{},retire_public{};std::uint64_t previous_stream{};
@@ -1640,10 +1650,15 @@ template<UINT slot> NVSDK_NGX_Result create(ID3D12GraphicsCommandList* list,NVSD
             state().native_production_sequences.erase(*out);state().guide_streams.erase(*out);}
         if(previous_outlaws)retire_dlss_motion_vector_stream(kKcdPublicStreamNamespace|previous_outlaws->identity);
         // A new feature may reuse an opaque handle address even if its old
-        // release was missed. It must never inherit that generation's history.
-        if(replaced&&(kingdom_come_process()||outlaws_public_process())) {
-            if(retire_public)retire_dlss_motion_vector_stream(previous_stream);
-            else invalidate_dlss_motion_vector_stream_history(previous_stream);
+        // release was missed. Never inherit that generation's first_publication,
+        // history, or eye_orders (ignore nested multi-slot hooks of this same create).
+        if(replaced && !same_nested_create) {
+            if(kingdom_come_process()||outlaws_public_process()) {
+                if(retire_public)retire_dlss_motion_vector_stream(previous_stream);
+                else invalidate_dlss_motion_vector_stream_history(previous_stream);
+            } else {
+                retire_dlss_motion_vector_stream(previous_stream);
+            }
         }
         log("feature",reinterpret_cast<UINT64>(*out),f.flags,(UINT64(f.width)<<32)|f.height,
             (UINT64(f.out_width)<<32)|f.out_height);

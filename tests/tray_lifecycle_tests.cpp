@@ -287,6 +287,162 @@ void pacing_menu_policy() {
     require(state.settings.pacing==xrfg::standalone::RuntimePacing::force_vdxr,"hiding menu preserves saved launcher preference");
     DestroyMenu(menu);
 }
+void persistent_openxr_registration_order() {
+    Fixture test;
+    test.state.settings_path = test.state.local_directory / L"ofxr-bridge.ini";
+    const auto enumerate_order = [&]() {
+        std::vector<std::wstring> names;
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, test.state.registry_subkey.c_str(), 0,
+                KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
+            std::vector<wchar_t> name(32768);
+            for (DWORD index = 0;; ++index) {
+                DWORD count = static_cast<DWORD>(name.size());
+                const auto status = RegEnumValueW(key, index, name.data(), &count,
+                    nullptr, nullptr, nullptr, nullptr);
+                if (status == ERROR_NO_MORE_ITEMS) break;
+                require(status == ERROR_SUCCESS, "enumerate test registry order");
+                names.emplace_back(name.data(), count);
+            }
+            RegCloseKey(key);
+        }
+        return names;
+    };
+
+    const auto persistent_main = xrfg::implicit_layer::persistent_manifest_path(test.state.local_directory);
+    const auto persistent_fov = xrfg::implicit_layer::persistent_foveated_manifest_path(test.state.local_directory);
+    const auto foreign_mirror = test.state.local_directory / L"Foreign\\XR_APILAYER_VectorXR.json";
+    std::filesystem::create_directories(persistent_main.parent_path());
+    std::filesystem::create_directories(foreign_mirror.parent_path());
+    std::ofstream(persistent_main) << "{}";
+    std::ofstream(persistent_fov) << "{}";
+    std::ofstream(foreign_mirror) << "{}";
+
+    require(xrfg::implicit_layer::foveated_manifest_for(persistent_main) == persistent_fov,
+        "persistent foveated path derives cleanly");
+    require(xrfg::implicit_layer::x86_manifest_for(persistent_main) ==
+            xrfg::implicit_layer::persistent_x86_manifest_path(test.state.local_directory),
+        "persistent x86 path derives cleanly");
+    require(xrfg::implicit_layer::persistent_registration_path(persistent_main, test.state.local_directory),
+        "persistent main registration recognized");
+    require(xrfg::implicit_layer::persistent_registration_path(
+            persistent_fov, test.state.local_directory, xrfg::implicit_layer::kFoveatedManifestPrefix),
+        "persistent foveated registration recognized");
+
+    // Register OFXR persistent layers ABOVE a downstream mirror layer, plus a
+    // legacy ephemeral entry to verify migration cleans ephemeral entries.
+    require(xrfg::implicit_layer::register_manifest(
+        persistent_main, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "register persistent main");
+    require(xrfg::implicit_layer::register_manifest(
+        persistent_fov, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "register persistent foveated");
+    require(xrfg::implicit_layer::register_manifest(
+        foreign_mirror, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "register foreign mirror below OFXR");
+    const auto legacy_ephemeral = test.seed(L"v1354", 77);
+
+    std::wstring error;
+    test.state.settings.keep_openxr_layer_registered = true;
+    require(disarm_bridge(test.state, &error), "disarm with keep_openxr_layer_registered enabled");
+
+    // Legacy ephemeral entry is removed; persistent entries stay disabled in-place.
+    require(!test.registered(legacy_ephemeral) && !std::filesystem::exists(legacy_ephemeral),
+        "ephemeral legacy entry deleted during persistent disarm");
+    require(!test.registered(persistent_main) &&
+            xrfg::implicit_layer::manifest_entry_present(
+                persistent_main, xrfg::implicit_layer::RegistryScope::current_user, test.state.registry_subkey) &&
+            std::filesystem::exists(persistent_main),
+        "persistent main disabled in-place");
+    require(!test.registered(persistent_fov) &&
+            xrfg::implicit_layer::manifest_entry_present(
+                persistent_fov, xrfg::implicit_layer::RegistryScope::current_user, test.state.registry_subkey) &&
+            std::filesystem::exists(persistent_fov),
+        "persistent foveated disabled in-place");
+
+    const auto order_while_disabled = enumerate_order();
+    require(order_while_disabled.size() == 3 &&
+            std::filesystem::path(order_while_disabled[0]) == std::filesystem::absolute(persistent_main).lexically_normal() &&
+            std::filesystem::path(order_while_disabled[1]) == std::filesystem::absolute(persistent_fov).lexically_normal() &&
+            std::filesystem::path(order_while_disabled[2]) == std::filesystem::absolute(foreign_mirror).lexically_normal(),
+        "disabled persistent entries keep exact registry order above foreign mirror");
+
+    // Re-enabling updates DWORD 1 -> 0 in-place without dropping below foreign_mirror.
+    require(xrfg::implicit_layer::register_manifest(
+        persistent_main, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "re-enable persistent main");
+    require(xrfg::implicit_layer::register_manifest(
+        persistent_fov, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "re-enable persistent foveated");
+    const auto order_after_reenable = enumerate_order();
+    require(order_after_reenable == order_while_disabled,
+        "re-enabling persistent entries preserves exact registry order");
+
+    // Watchdog on unexpected parent exit disables persistent entries in-place
+    // and signals the loaded layer without deleting registry slots or JSONs.
+    const auto lease1 = runtime_directory(test.state.local_directory) / L"XR_APILAYER_OFXRBridge_manual-10-1.json";
+    HANDLE event1 = xrfg::implicit_layer::create_arm_signal(lease1);
+    require(event1 != nullptr, "create persistent arm event 1");
+    require(write_runtime_configuration(test.state, nullptr, lease1), "write persistent control_event 1");
+    xrfg::implicit_layer::ManualArmControl reader1(runtime_directory(test.state.local_directory));
+    require(!reader1.stop_requested(), "persistent reader initially active");
+    const HANDLE crash_parent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool cleaned = false;
+    std::thread crash_watchdog([&] {
+        cleaned = watch_registered_arm(crash_parent, persistent_main,
+            test.state.local_directory, &error,
+            xrfg::implicit_layer::RegistryScope::current_user,
+            test.state.registry_subkey, {}, xrfg::implicit_layer::arm_signal_name(lease1));
+    });
+    SetEvent(crash_parent);
+    crash_watchdog.join();
+    CloseHandle(crash_parent);
+    require(cleaned && reader1.stop_requested(), "persistent watchdog signals stop on parent exit");
+    require(!test.registered(persistent_main) && !test.registered(persistent_fov) &&
+            xrfg::implicit_layer::manifest_entry_present(
+                persistent_main, xrfg::implicit_layer::RegistryScope::current_user, test.state.registry_subkey) &&
+            enumerate_order() == order_while_disabled,
+        "persistent watchdog disables in-place while preserving order");
+    CloseHandle(event1);
+
+    // Normal disarm / superseding arm: signaling arm event causes old watchdog
+    // to exit without touching a newer persistent arm.
+    require(xrfg::implicit_layer::register_manifest(
+        persistent_main, xrfg::implicit_layer::RegistryScope::current_user,
+        nullptr, test.state.registry_subkey), "re-arm persistent main for normal stop test");
+    const auto lease2 = runtime_directory(test.state.local_directory) / L"XR_APILAYER_OFXRBridge_manual-10-2.json";
+    HANDLE event2 = xrfg::implicit_layer::create_arm_signal(lease2);
+    require(event2 != nullptr, "create persistent arm event 2");
+    require(write_runtime_configuration(test.state, nullptr, lease2), "write persistent control_event 2");
+    const HANDLE live_parent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool normal_exit = false;
+    std::thread normal_watchdog([&] {
+        normal_exit = watch_registered_arm(live_parent, persistent_main,
+            test.state.local_directory, &error,
+            xrfg::implicit_layer::RegistryScope::current_user,
+            test.state.registry_subkey, {}, xrfg::implicit_layer::arm_signal_name(lease2));
+    });
+    SetEvent(event2);
+    normal_watchdog.join();
+    CloseHandle(live_parent);
+    CloseHandle(event2);
+    require(normal_exit && test.registered(persistent_main),
+        "signaled arm event lets persistent watchdog exit without disabling newer arm");
+
+    // Unchecking the option while disarmed removes persistent entries & JSONs.
+    require(disarm_bridge(test.state, &error), "disarm before unchecking option");
+    require(set_keep_openxr_layer_registered(test.state, false, &error),
+        "unchecking keep_openxr_layer_registered cleans up persistent entries");
+    require(!xrfg::implicit_layer::manifest_entry_present(
+                persistent_main, xrfg::implicit_layer::RegistryScope::current_user, test.state.registry_subkey) &&
+            !xrfg::implicit_layer::manifest_entry_present(
+                persistent_fov, xrfg::implicit_layer::RegistryScope::current_user, test.state.registry_subkey) &&
+            !std::filesystem::exists(persistent_main) &&
+            !std::filesystem::exists(persistent_fov) &&
+            test.registered(foreign_mirror),
+        "unchecking option removes persistent OFXR entries and preserves foreign mirror");
+}
+
 #include "tray_keybind_tests.inc"
 #include "tray_rife_setup_tests.inc"
 } // namespace
@@ -312,6 +468,7 @@ int main(int argc,char** argv) {
         queue_preference();
         pacing_menu_policy();
         experimental_preferences();
+        persistent_openxr_registration_order();
         std::cout << "V074 dual-hive registry recovery and production tray lifecycle checks passed\n";
         return 0;
     } catch (const std::exception& error) {

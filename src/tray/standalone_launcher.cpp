@@ -273,6 +273,8 @@ LauncherSettings parse_settings(std::string_view text) {
                         settings.desktop_font_scale = std::clamp(static_cast<int>(percent), 85, 150);
                 } else if (key == "crash_debug") {
                     settings.crash_debug = value == "1" || lower_ascii(value) == "true";
+                } else if (key == "keep_openxr_layer_registered") {
+                    settings.keep_openxr_layer_registered = value == "1" || lower_ascii(value) == "true";
                 } else if (key == "diagnostics") {
                     settings.diagnostics = value == "1" ||
                                            lower_ascii(value) == "true";
@@ -330,6 +332,7 @@ std::string serialize_settings(const LauncherSettings& settings) {
            "\r\nd3d11_bridge=" + (settings.d3d11_bridge ? "1" : "0") +
            "\r\ncapture_at_end_frame=" + (settings.capture_at_end_frame ? "1" : "0") +
            "\r\ncrash_debug=" + (settings.crash_debug ? "1" : "0") +
+           "\r\nkeep_openxr_layer_registered=" + (settings.keep_openxr_layer_registered ? "1" : "0") +
            "\r\ndiagnostics=" + (settings.diagnostics ? "1" : "0") +
            "\r\noverlay_position=" + overlay_position_name(settings.overlay_position) +
            "\r\noverlay_enabled=" + (settings.overlay_enabled ? "1" : "0") +
@@ -393,7 +396,7 @@ std::string build_status_json(const StatusInputs& inputs) {
     json += std::string("  \"rife_optimizing\": ") +
         json_bool(rife_active && running.rife_optimizing) + ",\n";
     json += "  \"rife_backend\": " + (rife_active
-        ? json_string(running.rife_vulkan ? "vulkan" : running.rife_tensorrt ? "tensorrt" : "torch") : "null") + ",\n";
+        ? json_string(running.rife_vulkan ? "vulkan" : running.rife_airframe_active ? "airframe" : running.rife_tensorrt ? "tensorrt" : "torch") : "null") + ",\n";
     json += "  \"app_fps\": " +
         (session && running.rates_valid ? json_rate(running.app_fps) : "null") + ",\n";
     json += "  \"output_fps\": " +
@@ -593,7 +596,7 @@ std::string build_vulkan_layer_manifest(
            "    \"api_version\": \"1.3.296\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.2 (v" +
            std::to_string(implementation_version) +
            "): serialises Vulkan queue submissions while the bridge is armed\",\n"
            "    \"functions\": {\n"
@@ -622,7 +625,7 @@ std::string build_implicit_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.2 (v" +
            std::to_string(implementation_version) +
            (is_32bit ? ") 32-bit implicit layer\",\n"
                      : ") 64-bit implicit layer\",\n") +
@@ -647,7 +650,7 @@ std::string build_foveated_layer_manifest(
            "    \"api_version\": \"1.0\",\n"
            "    \"implementation_version\": \"" +
            std::to_string(implementation_version) + "\",\n"
-           "    \"description\": \"OFXR-BRIDGE 0.5.1 (v" +
+           "    \"description\": \"OFXR-BRIDGE 0.5.2 (v" +
            std::to_string(implementation_version) +
            ") companion foveated DLSS layer\",\n"
            "    \"disable_environment\": \"OFXR_DISABLE_FOVEATED_LAYER\"\n"
@@ -686,6 +689,7 @@ std::string build_runtime_ini(
            "\r\n\r\n[diagnostics]\r\nlogging_enabled=" +
            (settings.diagnostics ? "1" : "0") +
            "\r\ncrash_debug=" + (settings.crash_debug ? "1" : "0") +
+           "\r\nkeep_openxr_layer_registered=" + (settings.keep_openxr_layer_registered ? "1" : "0") +
            "\r\nmax_file_mb=" + std::to_string(max_file_mb) +
            "\r\nflush_each_event=" + (flush_each_event ? "1" : "0") + "\r\n"
            "timing_capture=0\r\npose_cadence_capture=0\r\ngpu_instrumentation_enabled=0\r\n"
@@ -744,6 +748,8 @@ std::string build_runtime_ini(
     const auto first_section = result.find("\r\n\r\n[diagnostics]");
     result.insert(first_section,
         "\r\nAdvancedMode=" + std::to_string(desired.advanced_mode) +
+        "\r\nrife_legacy=" + std::to_string(desired.advanced_mode && desired.frame_generation==4 && desired.rife_legacy) +
+        "\r\nrife_anti_shimmer=" + std::to_string(desired.frame_generation==4 ? std::clamp(desired.rife_anti_shimmer,0,2) : 0) +
         "\r\nindependent_pacing=" + std::to_string(desired.independent_pacing) +
         "\r\nenabled=" + std::string(desired.enabled ? "1" : "0") +
         "\r\nnvidia_route=" + route+"\r\nrife_multiplier="+std::to_string(multiplier)+"\r\nrife_model="+std::to_string(desired.frame_generation==4?desired.rife_model:-1)+"\r\nrife_resolution="+std::to_string(desired.rife_resolution));

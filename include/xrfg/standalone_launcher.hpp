@@ -40,6 +40,10 @@ enum class NvidiaInputScale {
 
 struct LauncherSettings {
     bool crash_debug{}; // Opt-in crash recorder + per-game startup DRED.
+    // Opt-in: retain disabled OpenXR layer entries in-place on disarm/exit
+    // (DWORD 1) so user-configured OpenXR API layer order persists across
+    // restarts and upgrades. Off by default to preserve zero-trace exit.
+    bool keep_openxr_layer_registered{};
     FrameGeneration frame_generation{FrameGeneration::ofxr};
     // Native DLSS Frame Generation's resolution, in percent of each eye's:
     // the layer's dlssg_resolution. 100 by default; below it the generated
@@ -127,7 +131,7 @@ struct StatusSession {
     float latency_ms{};
     bool rates_valid{true}, output_valid{true}, latency_valid{};
     // Populated only for a fresh, applied RIFE route. False is not proof of Torch.
-    bool rife_execution_active{}, rife_optimizing{}, rife_tensorrt{}, rife_vulkan{};
+    bool rife_execution_active{}, rife_optimizing{}, rife_tensorrt{}, rife_vulkan{}, rife_airframe_active{};
 };
 struct StatusInputs {
     bool armed{};

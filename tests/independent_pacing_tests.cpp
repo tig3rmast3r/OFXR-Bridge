@@ -71,7 +71,7 @@ static void osr_pair_phase_tests() {
 }
 static void physical_clock_lock_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
-  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
+  const auto anchor_lead=std::min<std::int64_t>(4'500'000,p*2/5);
   const auto max_step=std::min<std::int64_t>(150'000,p/64);
   constexpr std::int64_t base=10'000'000'000LL;
   // 1. Bad post-VSync seeds (+0.54ms like pid48192, +1.1ms like pid34392, +5.2ms menu)
@@ -365,7 +365,7 @@ static void osr_binding_slot_phase_tests() {
 static void physical_replay_cutoff_tests() {
  for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
   constexpr std::int64_t base=2'000'000'000LL;
-  const auto anchor_lead=std::min<std::int64_t>(3'000'000,p/3);
+  const auto anchor_lead=std::min<std::int64_t>(4'500'000,p*2/5);
   xrfg::IndependentDeliveryClock grid;
   grid.claim(base-anchor_lead,p);grid.finish(base-anchor_lead);
   // Consecutive empty-queue heartbeat replays at the physical replay cutoff
@@ -532,7 +532,7 @@ static void dynamic_jitter_cushion_tests() {
    // Recurring disturbances while already at 1P (past 4s cooldown) escalate to 2P,
    // advance smoothly up to 2P, rebuild after a mid-flight freeze drains the
    // buffer (pid18808 t=53s regression), hold while spikes dip below base_target + 1P,
-   // and then shrink asymmetrically (2P -> 1P in 6s, 1P -> 0 in 10s).
+   // and then shrink asymmetrically (2P -> 1P in 3s, 1P -> 0 in 5s).
    inject_two_glitches(600'000'000LL);
    check(phase.cushion()==2*p);
    for(unsigned i=0;i<30;++i) {
@@ -595,18 +595,19 @@ static void dynamic_jitter_cushion_tests() {
     }
     check(lead>=base_target+2*p-p/4 && lead<=base_target+2*p);
    }
-   // Spikes dipping into the 2P tier (< base_target + p) hold 2P over 25s.
-   for(unsigned i=0;i<static_cast<unsigned>(25'000'000'000LL/(divisor*p));++i) {
+   // Spikes dipping into the 2P tier (< base_target + p) every ~2.5s hold 2P over 15s.
+   const auto spike_interval_2p=static_cast<unsigned>(2'500'000'000LL/(divisor*p));
+   for(unsigned i=0;i<static_cast<unsigned>(15'000'000'000LL/(divisor*p));++i) {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
-    const auto sample_age=(i%100==50)?(base_target+p-2'000'000):lead;
+    const auto sample_age=(i%spike_interval_2p==spike_interval_2p/2)?(base_target+p-2'000'000):lead;
     const auto copy_age=std::min(sample_age,p);
     const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-sample_age};
     check(phase.observe(now,p,divisor,1,sample_age,delivered,0,0,false,&head,true,starved,2)==0);
     check(phase.cushion()==2*p);
    }
    // Anchor clean_since_ with one final 2P dip, then verify asymmetric decay:
-   // 2P -> 1P after 6s, 1P -> 0 after another 10s, trimming lead back to base_target.
+   // 2P -> 1P after 3s, 1P -> 0 after another 5s, trimming lead back to base_target.
    {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
@@ -618,7 +619,7 @@ static void dynamic_jitter_cushion_tests() {
    }
    const auto clean_start=now;
    std::int64_t t_1p=0,t_0=0;
-   for(unsigned i=0;i<static_cast<unsigned>(20'000'000'000LL/(divisor*p));++i) {
+   for(unsigned i=0;i<static_cast<unsigned>(14'000'000'000LL/(divisor*p));++i) {
     now+=divisor*p;delivered+=divisor;
     const auto entered=now-p/4;
     const auto copy_age=std::min(lead,p);
@@ -628,9 +629,104 @@ static void dynamic_jitter_cushion_tests() {
     if(!t_0 && phase.cushion()==0)t_0=now-clean_start;
     if(step>0)lead-=step;
    }
-   check(t_1p>=6'000'000'000LL && t_1p<=6'500'000'000LL);
-   check(t_0-t_1p>=10'000'000'000LL && t_0-t_1p<=10'500'000'000LL);
+   check(t_1p>=3'000'000'000LL && t_1p<=3'500'000'000LL);
+   check(t_0-t_1p>=5'000'000'000LL && t_0-t_1p<=5'500'000'000LL);
    check(phase.cushion()==0 && lead<=base_target+p/4);
+  }
+  // 3b. Mild grace-rescued starvation (starved increments, severe_starved does
+  //     not) must NOT arm cushion from 0 -> 1P or escalate 1P -> 2P, while
+  //     still unlocking post-freeze rebuild when cushion > 0.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0,starved=0,severe=0;
+   for(unsigned i=0;i<static_cast<unsigned>(1'500'000'000LL/(divisor*p));++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+    phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe);
+   }
+   // Multiple mild grace saves >500ms apart stay at cushion=0.
+   for(unsigned g=0;g<4;++g) {
+    for(unsigned k=0;k<static_cast<unsigned>(700'000'000LL/(divisor*p));++k) {
+     now+=divisor*p;delivered+=divisor;
+     const auto entered=now-p/4;
+     const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+     check(phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe)==0);
+    }
+    now+=divisor*p;delivered+=divisor;++starved;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    check(phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1,severe)==0);
+    check(phase.cushion()==0);
+   }
+   // Two severe disturbances >=500ms apart arm 1P.
+   for(unsigned s=0;s<2;++s) {
+    if(s>0) {
+     for(unsigned k=0;k<static_cast<unsigned>(600'000'000LL/(divisor*p)+1);++k) {
+      now+=divisor*p;delivered+=divisor;
+      const auto entered=now-p/4;
+      const xrfg::IndependentPairHead head{entered,entered-base_target,entered,-1,entered-base_target,entered-base_target};
+      phase.observe(now,p,divisor,1,base_target,delivered,0,0,false,&head,true,starved,1,severe);
+     }
+    }
+    now+=divisor*p;delivered+=divisor;++starved;++severe;
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-500'000,entered,-1,entered-500'000,entered-500'000};
+    phase.observe(now,p,divisor,1,500'000,delivered,0,0,false,&head,true,starved,1,severe);
+   }
+   check(phase.cushion()==p);
+   std::int64_t lead=base_target;
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe);
+    if(step<0)lead+=-step;
+   }
+   check(lead>=base_target+p-p/4);
+   // A mild starved drain while cushion==1P still unlocks post-freeze rebuild
+   // without escalating cushion to 2P.
+   now+=divisor*p;delivered+=divisor;++starved;
+   lead=500'000;
+   {
+    const auto entered=now-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-lead,entered,-1,entered-lead,entered-lead};
+    check(phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe)==0);
+   }
+   std::int64_t mild_rebuilt=0;
+   for(unsigned i=0;i<30;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,starved,1,severe);
+    if(step<0){lead+=-step;mild_rebuilt+=-step;}
+   }
+   check(mild_rebuilt>=p/2 && phase.cushion()==p);
+  }
+  // 3c. v1364: Empty queue (pending == 0) MUST veto trimming even when a stale
+  //     previous-batch head had high age, and trimming resumes once pending >= 1.
+  {
+   xrfg::IndependentSourcePhase empty_q;
+   auto t3=base;
+   std::uint64_t d3=0;
+   const auto high_age=base_target+p;
+   for(unsigned i=0;i<10;++i) {
+    t3+=divisor*p;d3+=divisor;
+    const auto entered=t3-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-high_age,entered,-1,entered-high_age,entered-high_age};
+    check(empty_q.observe(t3,p,divisor,0,high_age,d3,0,0,false,&head,true,0,0)==0);
+   }
+   bool trimmed_when_nonempty=false;
+   for(unsigned i=0;i<10;++i) {
+    t3+=divisor*p;d3+=divisor;
+    const auto entered=t3-p/4;
+    const xrfg::IndependentPairHead head{entered,entered-high_age,entered,-1,entered-high_age,entered-high_age};
+    if(empty_q.observe(t3,p,divisor,1,high_age,d3,0,0,false,&head,true,0,1)>0)trimmed_when_nonempty=true;
+   }
+   check(trimmed_when_nonempty);
   }
   // 4. Hard cap: cushion never exceeds 2P, respects 4s escalation cooldown, and
   //    cumulative advance never loops even if observed age refuses to rise.
@@ -722,11 +818,148 @@ static void dynamic_jitter_cushion_tests() {
  std::puts("DYNAMIC_JITTER_CUSHION 72/90/120Hz: 500ms glitch debounce, startup/pause veto, 1P->2P escalation & 4s cooldown, post-freeze rebuild, stuck-age latch, +P/2 cushioned trim band, 2P->1P->0 decay PASS");
 }
 
+static void v1353_smooth_trim_and_copy_floor_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  const auto base_target=p/2+2'000'000;
+  const auto copy_floor=std::min(base_target,p*3/4);
+  const auto max_trim=std::min<std::int64_t>(2'000'000,p/6);
+  constexpr std::int64_t base=8'000'000'000LL;
+  constexpr unsigned divisor=3;
+  // 1. Excess lead after cushion decay must bleed smoothly (<= min(2ms, P/6)
+  //    per trim step) instead of injecting a single +1P (~13.9ms) hitch.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   std::int64_t lead=base_target+p;
+   unsigned trim_steps=0;
+   for(unsigned i=0;i<120;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto copy_age=std::min(lead,p);
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-lead};
+    const auto step=phase.observe(now,p,divisor,1,lead,delivered,0,0,false,&head,true,0,1);
+    check(step>=0 && step<=max_trim);
+    if(step>0){++trim_steps;lead-=step;}
+   }
+   check(trim_steps>=4 && lead<=base_target+p/4);
+  }
+  // 2. VDXR/Pimax blocking-EndFrame regression (AnderK pid14508): when
+  //    source_ready age exceeds base_target + P/4 (e.g. 13.5ms at 72Hz) but
+  //    actual copy_age (entered - prepared_at) is already <= copy_floor
+  //    (e.g. 4.5ms), trimming MUST be vetoed so the consumer is not starved.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   for(unsigned i=0;i<40;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto synth_age=base_target+p/2;
+    const auto low_copy_age=copy_floor-1'500'000;
+    const xrfg::IndependentPairHead head{entered,entered-low_copy_age,entered,-1,entered-low_copy_age,entered-synth_age};
+    check(phase.observe(now,p,divisor,1,low_copy_age,delivered,0,0,false,&head,true,0,1)==0);
+   }
+  }
+  // 3. When copy_age sits slightly above copy_floor (e.g. +800us) while
+  //    source_ready age is much larger, step must be capped to copy_slack
+  //    so trimming never pushes copy_age below copy_floor.
+  {
+   xrfg::IndependentSourcePhase phase;
+   auto now=base;
+   std::uint64_t delivered=0;
+   constexpr std::int64_t slack=800'000;
+   std::int64_t trimmed=0;
+   for(unsigned i=0;i<20;++i) {
+    now+=divisor*p;delivered+=divisor;
+    const auto entered=now-p/4;
+    const auto synth_age=base_target+p-trimmed;
+    const auto copy_age=copy_floor+slack-trimmed;
+    const xrfg::IndependentPairHead head{entered,entered-copy_age,entered,-1,entered-copy_age,entered-synth_age};
+    const auto step=phase.observe(now,p,divisor,1,copy_age,delivered,0,0,false,&head,true,0,1);
+    check(step>=0 && step<=slack);
+    trimmed+=step;
+   }
+   check(trimmed==slack);
+  }
+ }
+ std::puts("V1353_SMOOTH_TRIM_AND_COPY_FLOOR 72/90/120Hz: bounded <=2ms bleed, VDXR/Pimax low copy_age veto, and copy_slack cap PASS");
+}
+
+static void runtime_half_rate_detector_tests() {
+ for(const std::int64_t p:{8'333'333LL,11'111'111LL,13'888'889LL}) {
+  // 1. Period-doubling runtimes (StrandXR Auto-Gear, SteamVR Motion Smoothing,
+  //    VDXR SSW, Pimax Smart Smoothing): requires >= 2 consecutive doubled periods,
+  //    protects effective_period == P_base, and recovers cleanly.
+  {
+   xrfg::RuntimeHalfRateDetector d;
+   std::int64_t t=10'000'000'000LL;
+   for(int i=0;i<5;++i) {
+    t+=p;
+    const auto o=d.observe(p,t);
+    check(!o.active && !o.transitioned && o.effective_period==p);
+   }
+   // Single-frame alternating spike must NOT false-trigger.
+   t+=p;
+   const auto spike=d.observe(p*2,t);
+   check(!spike.active && !spike.transitioned);
+   t+=p;
+   const auto after_spike=d.observe(p,t);
+   check(!after_spike.active && !after_spike.transitioned);
+   // Sustained 2*P triggers on 2nd consecutive cycle and protects effective_period.
+   t+=p*2;
+   const auto h1=d.observe(p*2,t);
+   check(!h1.active);
+   t+=p*2;
+   const auto h2=d.observe(p*2,t);
+   check(h2.active && h2.transitioned && h2.effective_period==p);
+   // Recovery after 2 consecutive full-rate cycles.
+   t+=p;
+   const auto r1=d.observe(p,t);
+   check(r1.active && !r1.transitioned && r1.effective_period==p);
+   t+=p;
+   const auto r2=d.observe(p,t);
+   check(!r2.active && r2.transitioned && r2.effective_period==p);
+  }
+  // 2. Meta Horizon Link Auto-ASW: predictedDisplayPeriod stays P while
+  //    predictedDisplayTime advances by 2*P for >= 3 consecutive cycles.
+  {
+   xrfg::RuntimeHalfRateDetector d;
+   std::int64_t t=20'000'000'000LL;
+   for(int i=0;i<4;++i){t+=p;check(!d.observe(p,t).active);}
+   // Large pause/hitch (>= 4*P) must NOT trigger Auto-ASW.
+   t+=p*10;
+   check(!d.observe(p,t).active);
+   t+=p*2;check(!d.observe(p,t).active);
+   t+=p*2;check(!d.observe(p,t).active);
+   t+=p*2;
+   const auto asw=d.observe(p,t);
+   check(asw.active && asw.transitioned && asw.effective_period==p);
+   // Full-rate recovery clears after 3 consecutive 1*P steps.
+   t+=p;check(d.observe(p,t).active);
+   t+=p;check(d.observe(p,t).active);
+   t+=p;
+   const auto recovered=d.observe(p,t);
+   check(!recovered.active && recovered.transitioned && recovered.effective_period==p);
+  }
+ }
+ // 3. Refresh-rate step down (120 Hz -> 90 Hz = 1.33x < 1.75x) is NOT half-rate.
+ {
+  xrfg::RuntimeHalfRateDetector d;
+  std::int64_t t=30'000'000'000LL;
+  for(int i=0;i<4;++i){t+=8'333'333LL;check(!d.observe(8'333'333LL,t).active);}
+  for(int i=0;i<6;++i){t+=11'111'111LL;check(!d.observe(11'111'111LL,t).active);}
+ }
+ std::puts("RUNTIME_HALF_RATE_DETECTOR 72/90/120Hz: period-doubling, Meta ASW delta-doubling, hitch/refresh-change immunity PASS");
+}
+
 int main(){
  physical_clock_lock_tests();
  wait_boundary_phase_lock_tests();
  physical_replay_cutoff_tests();
+ runtime_half_rate_detector_tests();
  dynamic_jitter_cushion_tests();
+ v1353_smooth_trim_and_copy_floor_tests();
  spacing_replay_tests();
  osr_binding_reserve_tests();
  osr_binding_source_phase_tests();
@@ -1307,5 +1540,49 @@ void aer_copy_overlap_tests() {
    check(xrfg::independent_phase_ready_count(false,pending,prepared)==pending);
   std::printf("AER_BAND Hz=%.1f divisor=%u one-ready recovery %.3fms;settled band/zero-ready hold;later backlog re-arms;stereo unchanged\n",
       1e9/p,divisor,(settled-before)/1e6);
+ }
+ // IndependentLocateTimeGuard: prevent backwards locate_views/locate_space
+ // poses after EndFrame when pipelined apps (e.g. UEVR) slip -1P backwards.
+ {
+  xrfg::IndependentLocateTimeGuard guard;
+  constexpr std::int64_t period=9'993'750;
+  constexpr std::int64_t t0=6'849'106'463'303LL;
+  bool clamped=false;
+  // Monotonic progression is a strict no-op.
+  guard.observe_wait(t0,period);
+  check(guard.clamp_locate_views(t0,clamped)==t0 && !clamped);
+  check(guard.map_locate_space(t0)==t0);
+  guard.observe_end(t0);
+  // UEVR 4-frame sawtooth: W2+1P submitted, W3 waited, then W2 (-1P) requested.
+  const std::int64_t w2=t0+47'803'912;
+  const std::int64_t w2_plus_p=w2+period;
+  const std::int64_t w3=w2+26'385'886;
+  guard.observe_wait(w2,period);
+  check(guard.clamp_locate_views(w2_plus_p,clamped)==w2_plus_p && !clamped);
+  guard.observe_end(w2_plus_p);
+  guard.observe_wait(w3,period);
+  // Backwards request w2 (< w2_plus_p) lifts to max(end_floor, latest_wait) = w3.
+  check(guard.clamp_locate_views(w2,clamped)==w3 && clamped);
+  // Exact-matching locate_space stays locked to HMD; historical velocity query untouched.
+  check(guard.map_locate_space(w2)==w3);
+  check(guard.map_locate_space(w2-period)==w2-period);
+  // Repeated locate_views for the same frame stays frozen on w3 even after w4 arrives.
+  const std::int64_t w4=w3+26'629'906;
+  guard.observe_wait(w4,period);
+  check(guard.clamp_locate_views(w2,clamped)==w3 && clamped);
+  // Next monotonic frame clears the active remap.
+  check(guard.clamp_locate_views(w4,clamped)==w4 && !clamped);
+  check(guard.map_locate_space(w2)==w2);
+  guard.observe_end(w4);
+  // Distant stale query (> 4 * period behind) is never clamped.
+  check(guard.clamp_locate_views(w4-5*period,clamped)==w4-5*period && !clamped);
+  // Bogus far-future EndFrame time (> last_wait + 2 * period) does not latch floor.
+  guard.observe_end(w4+10*period);
+  check(guard.last_end_time()==w4);
+  // Reset clears floor and remap cleanly.
+  guard.reset();
+  check(guard.last_end_time()==0);
+  check(guard.clamp_locate_views(w2,clamped)==w2 && !clamped);
+  std::printf("LOCATE_TIME_GUARD monotonic=noop;backwards_slip=lifted;same_frame_frozen=1;space_exact_match=1;stale_bypass=1\n");
  }
 }

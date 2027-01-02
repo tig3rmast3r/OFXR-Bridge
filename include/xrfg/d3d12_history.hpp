@@ -109,6 +109,14 @@ public:
     [[nodiscard]] HRESULT pin_capture(const D3D12HistoryCaptureTicket&) noexcept;
     void unpin_capture(const D3D12HistoryCaptureTicket&) noexcept;
 
+    // Resolves the AddRef'd backing texture (and producer fence) of an already
+    // pinned committed history slot so an external publisher can copy from it
+    // directly without an intermediate current[2] copy.
+    [[nodiscard]] HRESULT resolve_pinned_resource(
+        const D3D12HistoryCaptureTicket& ticket,
+        ID3D12Resource** resource,
+        ID3D12Fence** producer_fence = nullptr) noexcept;
+
     [[nodiscard]] HRESULT wait_for_idle() noexcept;
 
     [[nodiscard]] HRESULT invalidate() noexcept;

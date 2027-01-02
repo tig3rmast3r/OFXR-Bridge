@@ -84,6 +84,7 @@ struct PrivateOpenXrRuntime::Impl {
         std::uint64_t ready12_value{};
         ComPtr<ID3D12Fence> publication_fence;
         std::uint64_t publication_value{};
+        std::shared_ptr<void> external_keepalive;
         bool acquired{},waited{};
     };
     struct Chain {
@@ -106,6 +107,8 @@ struct PrivateOpenXrRuntime::Impl {
         std::uint64_t ui_publications{};
         bool optional_ui{};
         bool unshared_d11_depth{};
+        bool local_only_depth{};
+        bool external_backing{};
         unsigned cursor{};
         unsigned consumers{}; // retain the real XR chain until every native End finishes
         unsigned replay_users{};
@@ -116,11 +119,13 @@ struct PrivateOpenXrRuntime::Impl {
         D3D12_RESOURCE_STATES image_state{D3D12_RESOURCE_STATE_RENDER_TARGET};
     };
     struct Lease {std::shared_ptr<Chain> chain;unsigned image{};std::uint64_t generation{};bool source_released{};
-        ComPtr<ID3D12Fence> publication_fence;std::uint64_t publication_value{};};
+        ComPtr<ID3D12Fence> publication_fence;std::uint64_t publication_value{};
+        ComPtr<ID3D12Resource> external_d12;std::shared_ptr<void> external_keepalive;};
     struct PreparedTarget {
         std::weak_ptr<Chain> chain;
         unsigned source{},index{},users{};
         std::uint64_t source_generation{};
+        ComPtr<ID3D12Resource> external_d12;
         bool acquired{},waited{},ready_for_release{},released{};
     };
     struct Packet {
@@ -137,7 +142,8 @@ struct PrivateOpenXrRuntime::Impl {
         std::vector<Lease> leases;
         std::vector<std::shared_ptr<PreparedTarget>> targets,copies_needed;
         std::uint64_t sequence{},ready{};
-        std::int64_t accepted_at{},source_ready_at{},prepared_at{};
+        std::int64_t accepted_at{},prepared_at{};
+        std::atomic<std::int64_t> source_ready_at{};
         std::int64_t work_ns{},independent_available_at{},independent_due{};
         std::uint64_t batch_id{};
         std::atomic_bool expired_by_director{};
@@ -173,6 +179,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::atomic<std::int64_t> independent_period{},independent_reserve{};
     std::atomic_bool director_enabled{true};
     std::atomic_bool clean_bypass{};
+    std::atomic_bool passthrough_admission{};
     std::atomic_bool buffered{};
     std::atomic_bool ready_clock{};
     std::atomic_bool rife_handoff{};
@@ -229,12 +236,14 @@ struct PrivateOpenXrRuntime::Impl {
     std::uint64_t binding_write{}; // mutex; current scoped packet on the D3D11 binding context
     std::weak_ptr<Packet> independent_preparing; // guarded by mutex
     std::atomic<std::uint64_t> independent_expired_count{};
-    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{};
+    std::atomic<std::uint64_t> independent_delivered_count{},independent_idle_count{},independent_starved_count{},independent_severe_starved_count{};
     std::atomic<std::int64_t> independent_clean_subcap_until_ns{};
+    std::atomic<std::int64_t> independent_passthrough_subcap_until_ns{};
     std::atomic<std::int64_t> independent_ready_residence{};
     IndependentPairHead independent_pair_head; // guarded by mutex
     std::atomic<std::int64_t> independent_cycle_at{};
     std::atomic<std::int64_t> independent_wait_slew_ns{};
+    std::atomic_bool independent_runtime_half_rate{};
     std::atomic_uint optional_work_active{};
     std::atomic<std::int64_t> optional_work_finished{};
     std::atomic<std::int64_t> generation_initialized_at{};
@@ -310,7 +319,7 @@ struct PrivateOpenXrRuntime::Impl {
     std::int64_t last_stalled_renewal{};
     bool seeded{},running{};
     std::uint64_t stop_epoch{}; // mutex; unpublished optional owners cannot cross stop/start
-    std::uint64_t sequence{},ready_serial{},copy_serial{};
+    std::uint64_t sequence{},ready_serial{},copy_serial{},acquire_serial{};
     std::uint64_t clean_last_ready{},clean_prev_ready{};
     ID3D12CommandQueue* last_copy_queue{};
     std::size_t pending{},outstanding_reservations{};
@@ -318,7 +327,7 @@ struct PrivateOpenXrRuntime::Impl {
     ComPtr<ID3D12CommandQueue> queue12;
     ComPtr<ID3D12CommandQueue> producer_queue12;
     ComPtr<ID3D12CommandQueue> fg_copy_queue12;
-    ComPtr<ID3D12Fence> ready12,copy12;
+    ComPtr<ID3D12Fence> ready12,copy12,acquired12;
     // Diagnostic-only timestamps on the existing copy list, read after its
     // existing fence. No extra submission/wait or change to queue ownership.
     ComPtr<ID3D12QueryHeap> copy_clock_heap;
@@ -562,6 +571,10 @@ struct PrivateOpenXrRuntime::Impl {
         packet.leases.push_back({it->second,*released,chain.images[*released].generation});
         packet.leases.back().publication_fence=chain.images[*released].publication_fence;
         packet.leases.back().publication_value=chain.images[*released].publication_value;
+        if(chain.external_backing) {
+            packet.leases.back().external_d12=chain.images[*released].d12;
+            packet.leases.back().external_keepalive=chain.images[*released].external_keepalive;
+        }
         if(options.d11_release_readiness && !d12())
             packet.ready=std::max(packet.ready,chain.images[*released].ready11_value);
         if(options.independent_pacing && d12())
@@ -573,27 +586,46 @@ struct PrivateOpenXrRuntime::Impl {
         return options.independent_pacing &&
             now < independent_clean_subcap_until_ns.load(std::memory_order_acquire);
     }
+    bool passthrough_subcap_active(std::int64_t now) const noexcept {
+        return options.independent_pacing &&
+            now < independent_passthrough_subcap_until_ns.load(std::memory_order_acquire);
+    }
     void note_independent_clean_starved_locked(std::int64_t now) {
-        if(!options.independent_pacing || !clean_bypass.load(std::memory_order_acquire) ||
+        if(!options.independent_pacing ||
            independent_delivered_count.load(std::memory_order_relaxed)==0)return;
-        independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);
-        changed.notify_all();
+        if(clean_bypass.load(std::memory_order_acquire)) {
+            independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);
+            changed.notify_all();
+        } else if(passthrough_admission.load(std::memory_order_acquire)) {
+            independent_passthrough_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);
+            changed.notify_all();
+        }
     }
     void note_independent_clean_starved(std::int64_t now) {
-        if(!options.independent_pacing || !clean_bypass.load(std::memory_order_acquire) ||
+        if(!options.independent_pacing ||
            independent_delivered_count.load(std::memory_order_relaxed)==0)return;
-        {std::scoped_lock lock(mutex);
-         independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);}
-        changed.notify_all();
+        if(clean_bypass.load(std::memory_order_acquire)) {
+            {std::scoped_lock lock(mutex);
+             independent_clean_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);}
+            changed.notify_all();
+        } else if(passthrough_admission.load(std::memory_order_acquire)) {
+            {std::scoped_lock lock(mutex);
+             independent_passthrough_subcap_until_ns.store(now+500'000'000LL,std::memory_order_release);}
+            changed.notify_all();
+        }
     }
     void release_copied_sources(Packet& packet) {
         // Only the completed copy fence authorizes this transition.
         // Native End retires its own target and FIFO credit independently.
+        std::vector<std::shared_ptr<void>> dropped_keepalives;
         {std::scoped_lock lock(mutex);
          for(auto& lease:packet.leases)if(!lease.source_released) {
              if(lease.chain->images[lease.image].readers)--lease.chain->images[lease.image].readers;
              lease.source_released=true;
+             lease.external_d12.Reset();
+             if(lease.external_keepalive)dropped_keepalives.push_back(std::move(lease.external_keepalive));
          }}
+        dropped_keepalives.clear();
         changed.notify_all();
         if(tracing())trace(26,packet.sequence,static_cast<std::int64_t>(packet.leases.size()));
     }
@@ -658,7 +690,8 @@ struct PrivateOpenXrRuntime::Impl {
                         auto* ext=static_cast<const XrCompositionLayerDepthInfoKHR*>(view.next);
                         if(ext->type!=XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR || ext->next)return XR_ERROR_LAYER_INVALID;
                         const auto depth_chain=chains.find(ext->subImage.swapchain);
-                        if((depth_chain!=chains.end() && depth_chain->second->unshared_d11_depth) ||
+                        if((depth_chain!=chains.end() &&
+                            (depth_chain->second->unshared_d11_depth || depth_chain->second->local_only_depth)) ||
                            !valid_sub_image(ext->subImage)) {
                             view.next=nullptr;
                         } else {
@@ -722,6 +755,7 @@ struct PrivateOpenXrRuntime::Impl {
             if(!reusable()) {
                 target=std::make_shared<PreparedTarget>();target->chain=chain;target->source=lease.image;
                 target->source_generation=lease.generation;
+                target->external_d12=lease.external_d12;
                 endpoint.latest_target=endpoint.pending_target=target;
                 std::erase_if(endpoint.retained_targets,[](auto& weak){return weak.expired();});
                 endpoint.retained_targets.push_back(target);
@@ -885,18 +919,19 @@ struct PrivateOpenXrRuntime::Impl {
                     if(FAILED(copied))break;
                     auto owner=target->chain.lock();if(!owner){copied=E_INVALIDARG;break;}
                     auto& chain=*owner;auto& endpoint=destination(chain);auto& image=chain.images[target->source];
-                    if(target->index>=endpoint.real12.size()){copied=E_INVALIDARG;break;}
+                    ID3D12Resource* const src_d12=target->external_d12?target->external_d12.Get():image.d12.Get();
+                    if(!src_d12 || target->index>=endpoint.real12.size()){copied=E_INVALIDARG;break;}
                     const auto state=chain.image_state;
                     const auto native_state=native_image_state(endpoint);
                     D3D12_RESOURCE_BARRIER barriers[2]{};
                     for(auto& b:barriers){b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;}
-                    barriers[0].Transition.pResource=image.d12.Get();barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    barriers[0].Transition.pResource=src_d12;barriers[0].Transition.StateBefore=state;barriers[0].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
                     barriers[1].Transition.pResource=endpoint.real12[target->index].Get();barriers[1].Transition.StateBefore=native_state;barriers[1].Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;
                     commands->ResourceBarrier(2,barriers);
                     const UINT dst_mips=endpoint.real12[target->index]->GetDesc().MipLevels;
-                    const UINT src_mips=image.d12->GetDesc().MipLevels;
+                    const UINT src_mips=src_d12->GetDesc().MipLevels;
                     if(dst_mips==src_mips) {
-                        commands->CopyResource(endpoint.real12[target->index].Get(),image.d12.Get());
+                        commands->CopyResource(endpoint.real12[target->index].Get(),src_d12);
                     } else {
                         const UINT slices=std::max(1U,chain.info.arraySize);
                         for(UINT slice=0;slice<slices;++slice) {
@@ -905,7 +940,7 @@ struct PrivateOpenXrRuntime::Impl {
                             dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                             dst.SubresourceIndex=slice*dst_mips;
                             D3D12_TEXTURE_COPY_LOCATION src{};
-                            src.pResource=image.d12.Get();
+                            src.pResource=src_d12;
                             src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                             src.SubresourceIndex=slice*src_mips;
                             commands->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
@@ -924,15 +959,23 @@ struct PrivateOpenXrRuntime::Impl {
                 if(SUCCEEDED(copied))copied=commands->Close();
                 if(SUCCEEDED(copied) && last_copy_queue && last_copy_queue!=copy_queue && copy_serial)
                     copied=await(copy12.Get(),copy_serial,false);
+                // xrWaitSwapchainImage makes the native image writable on the XR
+                // binding queue. Carry that ordering to the queue that writes it.
+                // Use a separate timeline under copy_mutex for this direction.
+                if(SUCCEEDED(copied) && copy_queue!=queue12.Get()) {
+                    const auto ticket=++acquire_serial;
+                    copied=queue12->Signal(acquired12.Get(),ticket);
+                    if(SUCCEEDED(copied))copied=copy_queue->Wait(acquired12.Get(),ticket);
+                }
                 if(SUCCEEDED(copied)){ID3D12CommandList* lists[]={commands.Get()};copy_queue->ExecuteCommandLists(1,lists);
                     if(packet.capture_token)two_frame_capture_submission(copy_queue,1,lists);
                     copied=copy_queue->Signal(copy12.Get(),copy_serial+1);
                     if(SUCCEEDED(copied)){
                         ++copy_serial;last_copy_queue=copy_queue;
-                        // When FG final copy runs on a dedicated HIGH-priority queue,
-                        // order the NORMAL runtime binding queue after it on the GPU
-                        // without a CPU round-trip.
-                        if(!packet.used_producer_copy && copy_queue!=queue12.Get())
+                        // Order the runtime binding queue after any copy executed on a
+                        // different queue (producer_queue12 clean_bypass or fg_copy_queue12)
+                        // on the GPU without a CPU fence round-trip.
+                        if(copy_queue!=queue12.Get())
                             copied=queue12->Wait(copy12.Get(),copy_serial);
                     }}
                 if(bank && SUCCEEDED(copied)) {
@@ -1022,7 +1065,7 @@ struct PrivateOpenXrRuntime::Impl {
             std::scoped_lock lock(mutex);
             // Learn only when its GPU/source readiness is known. Our FIFO and
             // native target ownership must not purchase more expiry allowance.
-            const auto available=packet->source_ready_at;
+            const auto available=packet->source_ready_at.load(std::memory_order_acquire);
             if(available)independent_misses.push_back({packet->independent_due,available,packet->recovery,d11_binding_handoff(*packet)});
         }
         if(packet->delivery)packet->delivery->discarded();
@@ -1070,10 +1113,11 @@ struct PrivateOpenXrRuntime::Impl {
                     // A source already complete when dequeued may have spent time
                     // behind a real-chain lease. Do not mistake that backlog for
                     // input jitter and add refill delay on every prepared image.
-                    packet->source_ready_at=source_pending?clock_ns():packet->accepted_at;
+                    const auto ready_at=source_pending?clock_ns():packet->accepted_at;
+                    packet->source_ready_at.store(ready_at,std::memory_order_release);
                     packet->source_ready.store(true,std::memory_order_release);
-                    if(source_pending)packet->work_ns=std::max(std::int64_t{},packet->source_ready_at-source_wait_enter);
-                    if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,source_pending?1:0);
+                    if(source_pending)packet->work_ns=std::max(std::int64_t{},ready_at-source_wait_enter);
+                    if(tracing())options.trace(10,packet->sequence,ready_at,source_pending?1:0);
                 }
                 if(SUCCEEDED(ready) && options.independent_pacing &&
                     (packet->expired_by_director.load() || expired_independent(*packet))) {
@@ -1125,7 +1169,7 @@ struct PrivateOpenXrRuntime::Impl {
         // Native target acquisition and final-copy queue residence are delivery
         // costs, not recurring producer lateness. Counting them here trains
         // startup backpressure into future stale-frame tolerance.
-        packet->independent_available_at=packet->source_ready_at;
+        packet->independent_available_at=packet->source_ready_at.load(std::memory_order_acquire);
         {std::scoped_lock lock(mutex);prepared.push_back(std::move(packet));}
         changed.notify_all();
         if(options.independent_pacing)SetEvent(independent_ready);
@@ -1147,12 +1191,13 @@ struct PrivateOpenXrRuntime::Impl {
                 : d12()
                     ? await(copy12.Get(),packet->copy_value,false,copy_completion_event)
                     : await(copy11.Get(),packet->copy_value,false,copy_completion_event);
-            if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
             if(SUCCEEDED(completed) && packet->used_producer_copy) {
-                packet->source_ready_at=clock_ns();
+                const auto ready_at=clock_ns();
+                packet->source_ready_at.store(ready_at,std::memory_order_release);
                 packet->source_ready.store(true,std::memory_order_release);
-                if(tracing())options.trace(10,packet->sequence,packet->source_ready_at,1);
+                if(tracing())options.trace(10,packet->sequence,ready_at,1);
             }
+            if(SUCCEEDED(completed) && packet->copy_owns_sources)packet->copy_completed_at=clock_ns();
             try {
                 if(packet->copy_bank<copy_banks.size()) {
                     auto& bank=copy_banks[packet->copy_bank];
@@ -1461,53 +1506,33 @@ struct PrivateOpenXrRuntime::Impl {
     // learned RIFE gate or generator-specific timing enters it. Its automatic
     // allowance changes expiry/admission margin, never the native refresh grid.
     // The preceding native End has returned. Release ONLY the prepared FIFO
-    // head now, so the preparer may acquire/wait/copy the following image while
-    // this head waits for its physical End slot. Keep it in the FIFO: no later
-    // packet may replace the last-released native image before its own turn.
-    bool release_independent_head_before(std::int64_t boundary,std::int64_t begin_lead,bool& early_begin) {
-        if(options.hold_shared_sink_until_end)return sleep_until(boundary,1'250'000);
-        while(!stopping) {
-            std::shared_ptr<Packet> head;
-            {std::scoped_lock lock(mutex);
-             if(!prepared.empty())head=prepared.front();
-             else ResetEvent(independent_ready);}
-            if(head) {
-                if(!expired_independent(*head)) {
-                    const bool new_release=tracing() && std::any_of(head->targets.begin(),head->targets.end(),
-                        [](const auto& target){return !target->released;});
-                    const auto result=release_prepared(*head);
-                    if(XR_FAILED(result)){if(!stopping)fail(result,"independent_release_head");return false;}
-                    if(new_release)options.trace(73,head->sequence,clock_ns(),boundary);
-                    if(begin_lead && head->copy_owns_sources && d11_binding_handoff(*head)) {
-                        // Give the copy until the earlier setup appointment.
-                        // An in-flight copy retains the normal V1077 cycle.
-                        if(!sleep_until(boundary-begin_lead,250'000))return false;
-                        if(head->copy_completed_at.load() && clock_ns()<boundary && !expired_independent(*head)) {
-                            std::optional<XrFrameState> next;
-                            {
-                                std::scoped_lock lock(mutex);
-                                if(wait_result && wait_result->result==XR_SUCCESS &&
-                                   wait_result->prediction.shouldRender &&
-                                   wait_result->prediction.predictedDisplayTime>last_end_prediction.load())
-                                    next=wait_result->prediction;
-                            }
-                            if(next && prediction_qpc(*next).value_or(0)>boundary+1'250'000) {
-                                early_begin=true;
-                                return true;
-                            }
-                        }
-                    }
-                }
-                return sleep_until(boundary,1'250'000);
-            }
-            const auto left=boundary-clock_ns();if(left<=0)return true;
-            if(left<=1'250'000){YieldProcessor();continue;}
-            LARGE_INTEGER due{};due.QuadPart=-std::max<std::int64_t>(1,(left-1'250'000+99)/100);
-            if(!SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){fail(XR_ERROR_RUNTIME_FAILURE,"independent_head_timer");return false;}
-            HANDLE wake[]={independent_ready,timer};
-            if(WaitForMultipleObjects(2,wake,FALSE,INFINITE)==WAIT_FAILED){fail(XR_ERROR_RUNTIME_FAILURE,"independent_head_wait");return false;}
+    // head now (zero sleep), so the preparer may acquire/wait/copy the
+    // following image while serial xrWaitFrame blocks. Keep it in the FIFO:
+    // no later packet may replace the last-released native image before its own turn.
+    bool release_independent_head_now() {
+        if(options.hold_shared_sink_until_end)return true;
+        std::shared_ptr<Packet> head;
+        {std::scoped_lock lock(mutex);
+         if(!prepared.empty())head=prepared.front();}
+        if(head && !expired_independent(*head)) {
+            const bool new_release=tracing() && std::any_of(head->targets.begin(),head->targets.end(),
+                [](const auto& target){return !target->released;});
+            const auto result=release_prepared(*head);
+            if(XR_FAILED(result)){if(!stopping)fail(result,"independent_release_head");return false;}
+            if(new_release)options.trace(73,head->sequence,clock_ns(),clock_ns());
         }
-        return false;
+        return true;
+    }
+    WaitResult run_serial_independent_wait(std::uint64_t& ordinal) noexcept {
+        WaitResult result;
+        result.entered=clock_ns();
+        try {result.result=real_wait(result.prediction);}
+        catch(...) {result.result=XR_ERROR_RUNTIME_FAILURE;}
+        result.returned=clock_ns();
+        if(options.trace)try {
+            options.trace(86,++ordinal,result.entered,result.returned);
+        }catch(...) {}
+        return result;
     }
     void run_independent() noexcept {
         bool begun=false;
@@ -1537,7 +1562,12 @@ struct PrivateOpenXrRuntime::Impl {
             bool advance{true};
             bool pair_head{};
             bool protect_next{};
-            ~FinishCycle(){if(advance)clock.finish(handed,pair_head,protect_next);}
+            bool reanchor_serial{};
+            ~FinishCycle(){
+                if(!advance)return;
+                if(reanchor_serial && handed)clock.reanchor(handed,protect_next);
+                else clock.finish(handed,pair_head,protect_next);
+            }
         };
         std::int64_t last_wait_cost{},last_period{11'111'111};
         std::int64_t last_binding_handoff{};
@@ -1601,12 +1631,20 @@ struct PrivateOpenXrRuntime::Impl {
              for(const auto& lease:held->leases){--lease.chain->consumers;--destination(*lease.chain).replay_users;}}
             changed.notify_all();
         };
+        std::optional<WaitResult> pending_seed_wait;
+        bool have_waited_cycle=false;
         try {
-            // Keep exactly one native Wait ahead, using the same worker as
-            // Framework. The consumer remains the sole Begin/End owner.
-            bool wait_in_flight=false;
-            if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID);}
-            else wait_in_flight=true;
+            // Execute xrWaitFrame -> xrBeginFrame -> xrEndFrame strictly serially
+            // on this single consumer thread. Wait for application frame demand
+            // before touching the native runtime (OpenComposite startup contract).
+            std::uint64_t independent_wait_ordinal{};
+            {
+                std::unique_lock lock(mutex);
+                changed.wait(lock,[&]{return stopping || independent_frame_requested;});
+            }
+            if(!stopping) {
+                pending_seed_wait=run_serial_independent_wait(independent_wait_ordinal);
+            }
             // OpenComposite (e.g. Skyrim VR) can Wait/Begin once on a throwaway
             // startup session without ever submitting xrEndFrame before
             // xrDestroySession. Keep the seed Wait for predict_frame(), but do
@@ -1614,179 +1652,258 @@ struct PrivateOpenXrRuntime::Impl {
             {
                 std::unique_lock lock(mutex);
                 changed.wait(lock,[&]{return stopping || accepted_packets>0 || !prepared.empty() ||
-                    (wait_result && XR_FAILED(wait_result->result));});
+                    (pending_seed_wait && XR_FAILED(pending_seed_wait->result));});
             }
             unsigned expired_cycles{};
             std::int64_t expired_started{};
             bool seen_physical_clock=false;
             bool streaming_physical_clock=false;
             std::int64_t last_clean_delivery_ns{};
+            std::int64_t vdxr_grid_anchor{};
+            std::int64_t vdxr_end_block_ns{};
+            std::int64_t pimax_wake_anchor{};
+            std::int64_t serial_cycle_anchor{};
+            std::int64_t prev_wait_leave_ns{};
+            unsigned consecutive_nonblocking_waits{};
+            unsigned consecutive_idle_replays{};
+            bool prev_cycle_slept_grid{};
+            std::int64_t last_end_duration_ns{};
+            unsigned consecutive_end_blocked_fast_waits{};
+            bool steamvr_end_paced_grid{};
+            RuntimeHalfRateDetector half_rate;
+            const auto observe_vdxr_end_block=[&](std::int64_t end_dur,std::int64_t grace_waited) {
+                if(!options.virtual_desktop_runtime)return;
+                // When xrEndFrame still blocked (>= 1 ms) after a grace wait,
+                // the total remaining window from ready_wait_start to
+                // PoseUpdatedEvent includes both the grace wait and the block.
+                // When xrEndFrame returned immediately (< 1 ms), drop quickly
+                // so replay_grace never overshoots PoseUpdatedEvent.
+                const auto sample=std::clamp<std::int64_t>(
+                    end_dur>=1'000'000 ? end_dur+grace_waited : end_dur,0,last_period);
+                if(!vdxr_end_block_ns)vdxr_end_block_ns=sample;
+                else vdxr_end_block_ns+=sample<vdxr_end_block_ns
+                    ? (sample-vdxr_end_block_ns)/2
+                    : (sample-vdxr_end_block_ns)/8;
+            };
             while(!stopping) {
                 bool clean_demand_cycle=false;
-                if(!wait_in_flight && clean_bypass.load(std::memory_order_acquire) && clean_subcap_active(clock_ns())) {
+                bool waited_for_clean_demand=false;
+                if(!pending_seed_wait &&
+                   clean_bypass.load(std::memory_order_acquire) && clean_subcap_active(clock_ns())) {
                     clean_demand_cycle=true;
-                    {
-                        std::unique_lock lock(mutex);
-                        if(prepared.empty()) {
-                            // In sub-cap all-off passthrough, wait for the next
-                            // real game frame instead of spinning full-rate replays.
-                            // Keep a ~5 Hz (200 ms) keep-alive heartbeat so runtimes
-                            // like StrandXR/AVP stay connected during pauses or
-                            // headset home switches.
-                            changed.wait_for(lock,std::chrono::milliseconds(200),[&]{
-                                return stopping || !clean_bypass.load(std::memory_order_acquire) || !prepared.empty();
-                            });
-                            if(stopping)break;
-                            const auto woke=clock_ns();
-                            if(prepared.empty() || (last_clean_delivery_ns && woke-last_clean_delivery_ns>last_period))
-                                note_independent_clean_starved_locked(woke);
-                        }
-                    }
-                    if(!streaming_physical_clock) {
-                        if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID,"independent_post_wait_clean");break;}
-                        wait_in_flight=true;
+                    std::unique_lock lock(mutex);
+                    if(prepared.empty()) {
+                        // In sub-cap all-off passthrough, wait for the next
+                        // real game frame instead of spinning full-rate replays.
+                        // Keep a ~5 Hz (200 ms) keep-alive heartbeat so runtimes
+                        // stay connected during pauses or headset home switches.
+                        waited_for_clean_demand=true;
+                        changed.wait_for(lock,std::chrono::milliseconds(200),[&]{
+                            return stopping || !clean_bypass.load(std::memory_order_acquire) || !prepared.empty();
+                        });
+                        if(stopping)break;
+                        const auto woke=clock_ns();
+                        last_end_duration_ns=0;
+                        if(prepared.empty() || (last_clean_delivery_ns && woke-last_clean_delivery_ns>last_period))
+                            note_independent_clean_starved_locked(woke);
                     }
                 }
-                // Native timing runs concurrently with generation/preparation.
-                // A Wait grants a delivery window. Prepared images wake this
-                // consumer immediately within it; Wait return is not a cutoff.
-                const auto sync_now=clock_ns();
+                // Release the prepared FIFO head before blocking in serial
+                // xrWaitFrame so the preparer can acquire/copy the next frame
+                // concurrently (skipped when hold_shared_sink_until_end is set).
+                if(!release_independent_head_now())break;
                 bool has_physical_clock=false;
+                std::int64_t phys_anchor_at{};
+                std::int64_t phys_anchor_period{};
                 if(options.physical_clock)if(const auto phys=options.physical_clock()) {
                     has_physical_clock=true;
                     seen_physical_clock=true;
+                    phys_anchor_at=phys->at;
+                    phys_anchor_period=phys->period;
                     if(phys->streaming_vsync && !streaming_physical_clock) {
                         streaming_physical_clock=true;
                         if(tracing())options.trace(107,2,phys->at,phys->period?phys->period:last_period);
                     }
-                    if(!streaming_physical_clock) {
-                        const auto step=cadence.sync_physical_clock(phys->at,
-                            phys->period?phys->period:last_period);
-                        if(step && tracing())options.trace(107,0,step,cadence.target());
-                    }
                 }
-                const bool steamvr_physical_session=has_physical_clock || seen_physical_clock;
-                if(!steamvr_physical_session) {
-                    const auto step=cadence.sync_wait_boundary(sync_now,last_period);
-                    if(step>0)independent_wait_slew_ns.fetch_add(step,std::memory_order_relaxed);
-                    if(step && tracing())options.trace(107,1,step,cadence.target());
+                const bool steamvr_physical_session=has_physical_clock || seen_physical_clock || options.steamvr_runtime;
+                // Execute xrWaitFrame(N) serially on the consumer thread after
+                // xrEndFrame(N-1) completed. No cross-thread overlap, no
+                // open-loop sync_physical_clock / sync_wait_boundary chasing.
+                WaitResult clock;
+                if(pending_seed_wait) {
+                    clock=std::move(*pending_seed_wait);
+                    pending_seed_wait.reset();
+                } else {
+                    clock=run_serial_independent_wait(independent_wait_ordinal);
                 }
-                cadence.claim(clock_ns(),last_period);
-                const bool fast_wait=!streaming_physical_clock && !clean_demand_cycle && last_wait_cost<last_period/2;
-                const auto boundary=fast_wait?cadence.entry(clock_ns(),true,false):clock_ns();
-                const auto begin_lead=options.release_on_d11_binding_submit && cadence.delivered() && fast_wait && !begun
-                    ? std::min<std::int64_t>(4'000'000,last_period*3/8) : 0;
-                bool early_begin=false;
-                if(!streaming_physical_clock) {
-                    if(!release_independent_head_before(boundary,begin_lead,early_begin))break;
-                }
-                // On streaming SteamVR drivers (Steam Link / Steam Frame,
-                // detected by negative GetTimeSinceLastVsync offsets), run
-                // xrWaitFrame strictly serially after the prior xrEndFrame and
-                // let SteamVR's WaitGetPoses pace delivery instead of
-                // overlapping WaitFrame(N+1) inside Begin..End(N) or sleeping
-                // on an external vsync_at - 3ms timer.
-                if(!wait_in_flight) {
-                    if(!post_wait(0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID,"independent_post_wait_serial");break;}
-                    wait_in_flight=true;
-                }
-                auto clock=take_wait();wait_in_flight=false;if(!clock)break;
-                if(streaming_physical_clock) {
-                    if(!release_independent_head_before(clock_ns(),0,early_begin))break;
+                if(stopping) {
+                    if(XR_SUCCEEDED(clock.result))pending_seed_wait=std::move(clock);
+                    break;
                 }
                 const auto prev_wait_prediction=last_native_cycle_prediction.load();
-                prediction=clock->prediction;
+                prediction=clock.prediction;
                 struct RecordCyclePrediction {
                     std::atomic<XrTime>& slot;
                     XrTime value{};
                     bool done{};
                     ~RecordCyclePrediction(){if(!done && value>0)slot.store(value);}
                 } record_cycle{last_native_cycle_prediction,prediction.predictedDisplayTime};
-                const auto wait_enter=clock->entered,wait_leave=clock->returned;
-                auto result=clock->result;
+                const auto wait_enter=clock.entered,wait_leave=clock.returned;
+                auto result=clock.result;
                 if(XR_FAILED(result)){if(!stopping)fail(result,"independent_wait");break;}
-                XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
-                const auto begin_started=clock_ns();
-                const auto begin_enter=options.release_on_d11_binding_submit?begin_started:0;
-                result=options.real.begin(options.real.session,&begin);
-                if(XR_FAILED(result)){if(!stopping)fail(result,"independent_begin");break;}
-                begun=true;
-                const auto begun_at=clock_ns();
-                const auto begin_cost=begun_at-begin_started;
-                // Start the next Wait independently of End. An early Begin
-                // must not move the next native Wait ahead of this slot.
-                // On streaming SteamVR drivers or sub-cap all-off passthrough,
-                // defer the next native Wait until the prior End finishes (and,
-                // in sub-cap clean_bypass, until a fresh frame or 200 ms heartbeat).
-                const bool defer_clean_wait=clean_bypass.load(std::memory_order_acquire) && clean_subcap_active(begun_at);
-                if(!streaming_physical_clock && !defer_clean_wait) {
-                    if(!post_wait(early_begin?boundary:0,false)){if(!stopping)fail(XR_ERROR_CALL_ORDER_INVALID,"independent_post_wait");break;}
-                    wait_in_flight=true;
+                have_waited_cycle=true;
+                const auto raw_period=prediction.predictedDisplayPeriod>=2'000'000 && prediction.predictedDisplayPeriod<=50'000'000
+                    ? prediction.predictedDisplayPeriod : period(prediction.predictedDisplayPeriod);
+                const auto wait_cost=wait_leave-wait_enter;
+                const auto prior_wait_cost=last_wait_cost;
+                last_wait_cost=wait_cost;
+                const auto base_for_distinct=half_rate.base_period()?half_rate.base_period():raw_period;
+                const bool distinct_prediction=!last_end_prediction ||
+                    prediction.predictedDisplayTime>=last_end_prediction+base_for_distinct/2;
+                const bool clamped_duplicate=last_end_prediction>0 &&
+                    prediction.predictedDisplayTime<=last_end_prediction+1'000;
+                const auto hr=half_rate.observe(raw_period,prediction.predictedDisplayTime,distinct_prediction && !clamped_duplicate);
+                if(hr.transitioned) {
+                    independent_runtime_half_rate.store(hr.active,std::memory_order_relaxed);
+                    if(options.trace)options.trace(113,hr.active?1:0,raw_period,hr.display_delta);
                 }
-                const auto physical=period(prediction.predictedDisplayPeriod);
-                last_wait_cost=wait_leave-wait_enter;last_period=physical;
-                if(!steamvr_physical_session)cadence.observe_wait_boundary(wait_enter,wait_leave,physical);
-                cadence.claim(begun_at,physical,prediction.predictedDisplayTime>last_end_prediction);
+                const auto physical=hr.active?hr.effective_period:period(prediction.predictedDisplayPeriod);
+                if(options.independent_pacing)independent_period.store(physical,std::memory_order_relaxed);
+                last_period=physical;
+                if(options.virtual_desktop_runtime && wait_cost>=1'000'000)vdxr_grid_anchor=wait_leave;
+                // Only count a <1 ms xrWaitFrame return as evidence of a
+                // non-blocking runtime when the preceding cycle did NOT already
+                // spend >= 3/4 P between prev_wait_leave and wait_enter (e.g. a
+                // hitch, long End, or previous grid sleep). Requiring >= 2 such
+                // fast waits prevents a single slow frame on SteamVR/Pimax from
+                // self-latching into open-loop cadence sleeps for the rest of
+                // the session.
+                const std::int64_t inter_wait_ns=(prev_wait_leave_ns>0 && wait_enter>prev_wait_leave_ns)
+                    ? (wait_enter-prev_wait_leave_ns) : 0;
+                if(wait_cost>=1'000'000) {
+                    consecutive_nonblocking_waits=0;
+                    consecutive_end_blocked_fast_waits=0;
+                    steamvr_end_paced_grid=false;
+                } else if(waited_for_clean_demand) {
+                    // Keep steamvr_end_paced_grid latched across transient
+                    // demand waits: EndFrame blocking is a runtime property.
+                    consecutive_end_blocked_fast_waits=0;
+                } else {
+                    if(!clean_demand_cycle && !prev_cycle_slept_grid &&
+                       (prev_wait_leave_ns==0 || inter_wait_ns<physical*3/4)) {
+                        ++consecutive_nonblocking_waits;
+                    }
+                    if(steamvr_physical_session && !steamvr_end_paced_grid && !prev_cycle_slept_grid) {
+                        if(last_end_duration_ns>=physical/3) {
+                            if(++consecutive_end_blocked_fast_waits>=3) {
+                                steamvr_end_paced_grid=true;
+                            }
+                        } else {
+                            consecutive_end_blocked_fast_waits=0;
+                        }
+                    }
+                }
+                prev_wait_leave_ns=wait_leave;
+                const auto cycle_start=clock_ns();
+                const bool steamvr_end_grid_active=steamvr_end_paced_grid && !waited_for_clean_demand;
+                if(steamvr_end_grid_active && has_physical_clock && phys_anchor_at>0) {
+                    const auto step=cadence.sync_physical_clock(
+                        phys_anchor_at,phys_anchor_period?phys_anchor_period:physical);
+                    if(step && tracing())options.trace(107,0,step,cadence.target());
+                }
+                cadence.claim(cycle_start,physical,distinct_prediction);
                 FinishCycle cycle{cadence};
-                // A prefetched prediction can arrive during the prior End.
-                // Bound its delivery horizon at THIS Begin, while a genuinely
-                // expired predicted time still closes the window immediately.
                 const auto predicted_qpc=prediction_qpc(prediction);
-                const auto window_start=early_begin?std::max(begun_at,boundary):begun_at;
+                const auto window_start=cycle_start;
                 auto window=independent_window_end(window_start,predicted_qpc.value_or(0),physical);
-                independent_cycle_at=streaming_physical_clock?begun_at:cadence.target();
-                auto cutoff=window-1'250'000; // wake before the final native-entry guard
+                // Serial xrWaitFrame is the primary pacemaker. Keep
+                // IndependentDeliveryClock's grid only as a safety fallback
+                // when xrWaitFrame repeatedly returns non-blocking (< 1 ms)
+                // without prior inter-wait work explaining the short wait, or
+                // when SteamVR/Steam Frame shifts blocking into xrEndFrame.
+                const bool nonblocking_wait=!streaming_physical_clock && !clean_demand_cycle &&
+                    cadence.delivered() && wait_cost<1'000'000 && consecutive_nonblocking_waits>=2;
+                if(!serial_cycle_anchor || std::abs(cycle_start-(serial_cycle_anchor+physical))>physical/2) {
+                    serial_cycle_anchor=cycle_start;
+                } else {
+                    serial_cycle_anchor+=physical;
+                    serial_cycle_anchor+=(cycle_start-serial_cycle_anchor)/16;
+                }
+                const bool use_grid=nonblocking_wait || steamvr_end_grid_active;
+                independent_cycle_at=use_grid?cadence.target():serial_cycle_anchor;
+                auto cutoff=window-1'250'000;
                 auto entry_deadline=window-250'000;
                 const bool guided_late=options.late_guided_readiness && options.late_guided_readiness();
-                // Blocking Wait supplies runtime pacing, but a prefetched
-                // prediction does not guarantee spacing after a late End.
-                // Protected optical outputs retain that actual-handoff floor.
-                // Fast Waits additionally use the absolute appointment.
-                const bool use_grid=!streaming_physical_clock && !clean_demand_cycle && cadence.delivered() && last_wait_cost<physical/2;
+                cycle.reanchor_serial=!use_grid;
                 const auto entry_checked=clock_ns();
                 const auto spaced=cadence.entry(entry_checked,use_grid);
-                auto granted=std::max(early_begin?boundary:std::int64_t{},
-                    cadence.entry_in_window(entry_checked,use_grid,cutoff));
-                // Both SteamVR (physical clock) and multi-refresh non-physical-clock
-                // runtimes (e.g. VDXR, ~5-6 refreshes ahead) cap window at
-                // window_start+P. When a blocking Wait (use_grid == false) delivers
-                // early before cadence.target() and the next prefetched Wait returns
-                // fast (use_grid == true), granted can land 1-4ms past
-                // window_start+P-1.25ms while predicted_qpc is still well ahead.
-                // Extend window (bounded to 2*physical on non-physical runtimes)
-                // instead of discarding the begun cycle into a self-sustaining
-                // discard + blocking-wait + duplicate-prediction loop.
+                auto granted=cadence.entry_in_window(entry_checked,use_grid,cutoff);
+                // VDXR fast-wait spin-suppression hold: advance the VDXR anchor
+                // by whole physical periods (+P) rather than resetting to the
+                // held submit timestamp, preventing cumulative -spin_lead drift.
+                bool vdxr_held=false;
+                std::int64_t vdxr_next_tick{};
+                if(options.virtual_desktop_runtime && !clean_demand_cycle &&
+                   wait_cost<1'000'000 && vdxr_grid_anchor>0) {
+                    const auto spin_lead=std::min<std::int64_t>(3'500'000,physical/3);
+                    auto next_tick=vdxr_grid_anchor+physical;
+                    if(next_tick<entry_checked-physical/2) {
+                        next_tick+=((entry_checked-next_tick+physical/2)/physical)*physical;
+                    }
+                    vdxr_next_tick=next_tick;
+                    auto vdxr_hold=next_tick-spin_lead;
+                    const bool can_extend_window=predicted_qpc && *predicted_qpc>vdxr_hold+1'250'000 &&
+                        distinct_prediction && vdxr_hold<=window_start+2*physical;
+                    if(!can_extend_window && vdxr_hold>=cutoff)vdxr_hold=cutoff-250'000;
+                    if(vdxr_hold>entry_checked && vdxr_hold<=window_start+physical+1'000'000) {
+                        granted=std::max(granted,vdxr_hold);
+                        vdxr_held=true;
+                    }
+                }
+                // Pimax wake-jitter-absorbing pre-Begin cushion: pi_server's
+                // Adaptive Frame Start uses mean(doneTime - waitReturnTime) + 2ms
+                // on a standard CreateWaitableTimerW. Holding ~2ms before
+                // xrBeginFrame on early/normal wakes (shrinking to 0ms on late
+                // wakes) absorbs CreateWaitableTimerW/RPC wake jitter while
+                // keeping doneTime - beginTime tiny (Smart Smoothing safe).
+                bool pimax_held=false;
+                std::int64_t pimax_cushion{};
+                if(options.pimax_runtime && !clean_demand_cycle && wait_cost>=1'000'000) {
+                    if(!pimax_wake_anchor || std::abs(wait_leave-(pimax_wake_anchor+physical))>physical/2) {
+                        pimax_wake_anchor=wait_leave;
+                    } else {
+                        pimax_wake_anchor+=physical;
+                        pimax_wake_anchor+=(wait_leave-pimax_wake_anchor)/16;
+                    }
+                    pimax_cushion=std::min<std::int64_t>(2'000'000,physical/5);
+                    const auto pimax_hold=std::min(pimax_wake_anchor+pimax_cushion,
+                        entry_checked+pimax_cushion+500'000);
+                    if(pimax_hold>entry_checked && pimax_hold<cutoff) {
+                        granted=std::max(granted,pimax_hold);
+                        pimax_held=true;
+                    }
+                }
+                prev_cycle_slept_grid=(use_grid || vdxr_held) && granted>entry_checked+1'000'000;
                 if(granted>=cutoff && predicted_qpc && *predicted_qpc>granted+1'250'000 &&
-                   (steamvr_physical_session || granted<=window_start+2*physical)) {
+                   (steamvr_physical_session || (distinct_prediction && granted<=window_start+2*physical))) {
                     window=independent_window_end(std::max(window_start,granted),*predicted_qpc,physical);
                     cutoff=window-1'250'000;
                     entry_deadline=window-250'000;
-                    granted=std::max(early_begin?boundary:std::int64_t{},
-                        cadence.entry_in_window(entry_checked,use_grid,cutoff));
+                    if(vdxr_held)granted=std::min(granted,cutoff-250'000);
+                    else granted=cadence.entry_in_window(entry_checked,use_grid,cutoff);
                 }
-                // A prefetched prediction may be too old for this appointment.
-                // Consume a fresh native cycle without advancing the output
-                // grid or discarding the prepared FIFO head.
-                if(granted>=cutoff){
+                const bool expired_prediction=predicted_qpc && *predicted_qpc<=entry_checked+1'250'000;
+                if((clamped_duplicate && !expired_prediction) || granted>=cutoff || expired_prediction) {
                     if(tracing())options.trace(98,0,granted,cutoff);
                     cycle.advance=false;
-                    const bool expired_prediction=predicted_qpc && *predicted_qpc<=entry_checked+1'250'000;
-                    if(!expired_prediction) {
-                        expired_cycles=0;expired_started=0;
-                        continue;
-                    }
+                    if(!distinct_prediction || clamped_duplicate)last_wait_cost=prior_wait_cost;
                     if(!expired_cycles)expired_started=entry_checked;
                     ++expired_cycles;
-                    // Some runtimes (e.g. VDXR/LibOVR) do not advance their
-                    // frame index or predictedDisplayTime across repeated
-                    // XR_FRAME_DISCARDED cycles without an xrEndFrame, returning
-                    // prev+1ns immediately in a tight spin loop. On SteamVR
-                    // (physical clock), back-to-back XR_FRAME_DISCARDED calls
-                    // block inside xrBeginFrame for 6-8 refreshes (~83-89ms),
-                    // which can itself expire a 90 Hz prediction. Close cleanly
-                    // with a safe held replay when possible, or close immediately
-                    // via stage 56 once xrBeginFrame stalled >= 2P.
-                    if(steamvr_physical_session && prediction.shouldRender && pin_held()) {
+                    XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+                    result=options.real.begin(options.real.session,&begin);
+                    if(XR_FAILED(result)){if(!stopping)fail(result,clamped_duplicate?"independent_begin_dup":"independent_begin_expired");break;}
+                    have_waited_cycle=false;begun=true;
+                    if(!expired_prediction && prediction.shouldRender && pin_held()) {
                         auto end=held->info;
                         auto recovery_time=display_time(prediction);
                         const auto prev_end=last_end_display.load();
@@ -1794,12 +1911,17 @@ struct PrivateOpenXrRuntime::Impl {
                         end.displayTime=recovery_time;
                         const auto entered=clock_ns();
                         const auto end_result=options.real.end(options.real.session,&end);
+                        const auto end_done=clock_ns();
                         begun=false;
                         unpin_held();
                         if(XR_SUCCEEDED(end_result)) {
+                            last_end_duration_ns=std::max<std::int64_t>(0,end_done-entered);
                             if(recovery_time>prev_end)last_end_display=recovery_time;
-                            if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
+                            if(prediction.predictedDisplayTime>last_end_prediction.load())
+                                last_end_prediction=prediction.predictedDisplayTime;
+                            if(options.trace)options.trace(70,held->sequence,entered,end_done);
                         } else {
+                            last_end_duration_ns=0;
                             held.reset();
                             if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
                                end_result==XR_ERROR_SESSION_NOT_RUNNING) {
@@ -1807,10 +1929,12 @@ struct PrivateOpenXrRuntime::Impl {
                                 break;
                             }
                         }
-                        if(expired_cycles>1 && last_wait_cost<physical/2 && !sleep_until(clock_ns()+physical,1'250'000))break;
-                        continue;
-                    }
-                    if(steamvr_physical_session || expired_cycles>=8 || entry_checked-expired_started>=100'000'000 || begin_cost>=2*physical) {
+                    } else if(!steamvr_physical_session && clamped_duplicate && !expired_prediction && expired_cycles==1) {
+                        // A newer frame already replaced the native swapchain image so held
+                        // cannot be pinned. Do not flash a 0-layer black frame on a single
+                        // duplicate +1ns prediction; let the next Wait/Begin discard this
+                        // duplicate slot and deliver the waiting fresh frame on a distinct slot.
+                    } else {
                         XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
                         empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                         auto recovery_time=display_time(prediction);
@@ -1819,45 +1943,46 @@ struct PrivateOpenXrRuntime::Impl {
                         empty.displayTime=recovery_time;
                         const auto end_result=options.real.end(options.real.session,&empty);
                         begun=false;
+                        last_end_duration_ns=0;
                         if(XR_SUCCEEDED(end_result)) {
                             if(recovery_time>prev_end)last_end_display=recovery_time;
+                            if(prediction.predictedDisplayTime>last_end_prediction.load())
+                                last_end_prediction=prediction.predictedDisplayTime;
                         } else if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
                                   end_result==XR_ERROR_SESSION_NOT_RUNNING) {
                             if(!stopping)fail(end_result);
                             break;
                         }
                         if(tracing())options.trace(56,0,entry_checked-expired_started,expired_cycles);
-                        if((!steamvr_physical_session || expired_cycles>1) && last_wait_cost<physical/2 &&
-                           !sleep_until(clock_ns()+physical,1'250'000))break;
-                        if(!steamvr_physical_session) {expired_cycles=6;expired_started=clock_ns();}
                     }
+                    if(expired_cycles>1 && wait_cost<1'000'000 && !sleep_until(clock_ns()+physical,1'250'000))break;
                     continue;
                 }
                 expired_cycles=0;expired_started=0;
                 const auto replay_cutoff=steamvr_physical_session && cadence.delivered() && !guided_late
                     ? independent_physical_replay_cutoff(granted,
-                        streaming_physical_clock?begun_at:cadence.target(),physical,cadence.lead(),cutoff)
+                        use_grid?cadence.target():wait_leave,physical,cadence.lead(),cutoff)
                     : cutoff;
                 const auto readiness_deadline=guided_late
                     ? independent_readiness_deadline(window,true)
                     : replay_cutoff;
-                if(!sleep_until(granted,500'000))break;
+                if(granted>clock_ns() && !sleep_until(granted,500'000))break;
                 const auto cap=options.independent_buffer?std::min(kIndependentMaximumReserveFrames,options.independent_buffer()):kIndependentMaximumReserveFrames;
                 if(options.release_on_d11_binding_submit && independent_interrupted_before.load())
                     independent_reserve_limit=physical*cap;
                 reserve.set_limit(physical*cap);independent_reserve=reserve.reserve();
                 if(last_binding_handoff>independent_interrupted_before.load() &&
-                   begun_at-last_binding_handoff>2*physical) {
+                   wait_leave-last_binding_handoff>2*physical) {
                     const auto stalled=std::find_if(pending_samples.begin(),pending_samples.end(),[&](const auto& sample) {
                         return d11_binding_handoff(*sample.packet) &&
-                            independent_copy_interrupted(last_binding_handoff,begun_at,
+                            independent_copy_interrupted(last_binding_handoff,wait_leave,
                                 sample.packet->prepared_at,sample.packet->copy_completed_at.load(),physical);
                     });
                     if(stalled!=pending_samples.end()) {
                         independent_reserve_limit=physical*cap;
-                        independent_interrupted_before=begun_at;
+                        independent_interrupted_before=wait_leave;
                         reserve.interrupted();
-                        if(tracing())options.trace(110,stalled->packet->sequence,last_binding_handoff,begun_at);
+                        if(tracing())options.trace(110,stalled->packet->sequence,last_binding_handoff,wait_leave);
                     }
                 }
                 std::deque<IndependentMiss> misses;
@@ -1870,7 +1995,7 @@ struct PrivateOpenXrRuntime::Impl {
                     const auto& [sample,entered]=pending_samples.front();
                     const auto ready=sample->copy_completed_at.load();
                     if(!ready)break;
-                    const auto available=sample->source_ready_at;
+                    const auto available=sample->source_ready_at.load(std::memory_order_acquire);
                     const bool binding=d11_binding_handoff(*sample);
                     if(sample->independent_due && !interrupted_slot(sample->independent_due,binding)) {
                         observe_lateness(available,sample->independent_due,physical,sample->recovery,binding);
@@ -1888,9 +2013,6 @@ struct PrivateOpenXrRuntime::Impl {
                     const auto at=clock_ns();
                     if(independent_expired(preparing->independent_due,at,
                         independent_allowance(*preparing,reserve.reserve()),physical)) {
-                        // The preparer will report exact availability after its
-                        // source fence completes. Native decision time includes
-                        // our queue residence and is not a GPU lateness sample.
                         preparing->expired_by_director=true;
                         changed.notify_all();
                     }
@@ -1898,24 +2020,73 @@ struct PrivateOpenXrRuntime::Impl {
                 std::shared_ptr<Packet> packet;
                 const auto ready_wait_start=clock_ns();
                 std::int64_t ready_wait_ns{};
+                std::int64_t active_replay_grace{};
                 auto wait_deadline=readiness_deadline;
                 auto active_window=window;
                 auto active_entry_deadline=entry_deadline;
                 bool idle_recorded=false;
                 bool pinned_replay=false;
                 bool superseded_clean=false;
-                while(!stopping) {
+                bool superseded_this_cycle=false;
+                bool clean_cap_proven=false;
+                // Allow a short bounded grace wait when prepared is empty so
+                // sub-ms late fresh frames are not lost to an immediate replay,
+                // while staying inside Pimax's pre-Begin cushion budget. Applies
+                // to guided DLSS-G/FSR3/Hybrid sessions too so blocking wakes
+                // never sleep ~10.8ms waiting out the refresh on an empty queue.
+                if(prediction.shouldRender) {
+                    auto replay_grace=std::min<std::int64_t>(1'500'000,physical/6);
+                    if(options.virtual_desktop_runtime) {
+                        if(consecutive_idle_replays==0) {
+                            // On VDXR, once PoseUpdatedEvent fires asyncSubmissionThread
+                            // sits idle for the rest of the refresh. Let a transient late
+                            // frame land inside the same refresh instead of replaying
+                            // 1-7 ms before synthesis completes; once idle replays once,
+                            // drop back to fast heartbeat cadence.
+                            replay_grace=std::max(replay_grace,physical*3/5);
+                        }
+                        if(vdxr_end_block_ns>2'500'000) {
+                            // On VDXR, xrWaitFrame's P-2ms running-start escape can
+                            // wake well before asyncSubmissionThread finishes
+                            // PoseUpdatedEvent, leaving xrEndFrame blocked for
+                            // 3-12 ms. Waiting up to (vdxr_end_block_ns - 2 ms),
+                            // bounded by remaining refresh budget, lets late fresh
+                            // frames land before VDXR could even consume a replay.
+                            const auto vdxr_margin=std::min<std::int64_t>(2'000'000,physical/5);
+                            const auto remaining_budget=std::max<std::int64_t>(0,physical-wait_cost-vdxr_margin);
+                            const auto vdxr_grace=std::min({vdxr_end_block_ns-vdxr_margin,remaining_budget,physical*3/4});
+                            if(vdxr_grace>replay_grace)replay_grace=vdxr_grace;
+                        }
+                    } else if(options.pimax_runtime) {
+                        // On Pimax, xrBeginFrame is called after this wait so Smart
+                        // Smoothing (doneTime - beginTime) stays minimal. Avoid clamping
+                        // late wakes to pimax_wake_anchor + pimax_cushion (which yielded
+                        // 0 ms grace after sleep_until(granted) or on late wakes); allow
+                        // up to P/2 total wait from wake during active rendering and
+                        // fall back to fast heartbeat on sustained idle.
+                        const auto pimax_slept=pimax_held
+                            ? std::max<std::int64_t>(0,ready_wait_start-entry_checked)
+                            : std::int64_t{};
+                        const auto pimax_budget=consecutive_idle_replays==0
+                            ? std::max(replay_grace,physical/2)
+                            : replay_grace;
+                        replay_grace=std::max<std::int64_t>(0,pimax_budget-pimax_slept);
+                    }
+                    const auto grace_deadline=std::min(wait_deadline,ready_wait_start+replay_grace);
+                    if(grace_deadline>ready_wait_start) {
+                        active_replay_grace=grace_deadline-ready_wait_start;
+                        wait_deadline=grace_deadline;
+                    } else {
+                        std::scoped_lock lock(mutex);
+                        if(prepared.empty() && pin_held_locked())pinned_replay=true;
+                    }
+                }
+                while(!stopping && !pinned_replay) {
                     bool waited_this_pass{};
                     for(;;) {
                         {std::scoped_lock lock(mutex);
                          if(stopping || !prepared.empty())break;
                          if(clock_ns()>=wait_deadline) {
-                             // replay_cutoff exists only to keep a safe heartbeat
-                             // replay inside SteamVR's compositor_render_start
-                             // margin. If held cannot be pinned right now (e.g. a
-                             // fresh packet owns pending_target and is ~0.2ms from
-                             // prepared, or held is OSR/unreusable), keep waiting
-                             // up to cutoff instead of abandoning this begun cycle.
                              if(wait_deadline<cutoff && !held_reusable_locked()) {
                                  wait_deadline=cutoff;
                                  if(clock_ns()>=wait_deadline)break;
@@ -1924,8 +2095,6 @@ struct PrivateOpenXrRuntime::Impl {
                          ResetEvent(independent_ready);}
                         const auto left=wait_deadline-clock_ns();if(left<=0)break;
                         waited_this_pass=true;
-                        // Finish within the existing native window. A coarse
-                        // timer must not hide a ready image in its last 1ms.
                         const auto fine_window=wait_deadline>cutoff && wait_deadline==readiness_deadline?1'000'000:0;
                         if(left<=fine_window) {
                             while(!stopping && clock_ns()<wait_deadline &&
@@ -1958,18 +2127,12 @@ struct PrivateOpenXrRuntime::Impl {
                              wait_deadline=cutoff;
                              continue;
                          }
-                         // On SteamVR (physical clock), abandoning a begun cycle
-                         // without xrEndFrame triggers a 6-8 refresh (~83-89ms)
-                         // stall on the next xrBeginFrame (XR_FRAME_DISCARDED).
-                         // When held cannot be replayed (e.g. post-expiry serial
-                         // advance or OSR), keep this begun cycle open until a
-                         // fresh image arrives or the prediction horizon ends.
                          if(steamvr_physical_session && prediction.shouldRender && predicted_qpc) {
                              const auto horizon_cutoff=*predicted_qpc-1'250'000;
                              if(wait_deadline<horizon_cutoff && now<horizon_cutoff) {
                                  if(!idle_recorded) {
                                      ++independent_idle_count;
-                                     note_independent_clean_starved_locked(now);
+                                     if(!clean_cap_proven)note_independent_clean_starved_locked(now);
                                      if(options.trace)options.trace(68,0,now,reserve.reserve());
                                      idle_recorded=true;
                                  }
@@ -1982,41 +2145,45 @@ struct PrivateOpenXrRuntime::Impl {
                          break;
                      }
                      packet=std::move(prepared.front());prepared.pop_front();
-                     // All-off passthrough is a mailbox on runtimes that allow
-                     // releasing a superseded image before EndFrame (SteamVR/VDXR).
-                     // Runtimes with hold_shared_sink_until_end (Pimax, Somnium VR1,
-                     // etc.) require every released shared sink to reach xrEndFrame.
                      if(options.independent_pacing && packet->clean_bypass && !options.hold_shared_sink_until_end) {
-                         if(!prepared.empty() && prepared.front()->clean_bypass) {
-                             superseded_clean=true;
-                         } else if(now+1'500'000<active_entry_deadline) {
+                         const bool has_prepared_next=!prepared.empty() && prepared.front()->clean_bypass;
+                         bool has_ready_preparing=false;
+                         if(!has_prepared_next) {
                              if(const auto next=independent_preparing.lock();
                                 next && next!=packet && next->clean_bypass &&
                                 (next->source_ready.load(std::memory_order_acquire) ||
                                  (next->used_producer_copy && d12() && ready12 &&
                                   ready12->GetCompletedValue()!=UINT64_MAX &&
                                   ready12->GetCompletedValue()>=next->ready)))
-                                 superseded_clean=true;
+                                 has_ready_preparing=true;
+                         }
+                         if(has_prepared_next || has_ready_preparing) {
+                             // A newer ready frame is already waiting behind this one: the producer
+                             // is at/above headset cap, so exit sub-cap mode and restore pending < 1
+                             // backpressure immediately (even when grid-paced delivery is near cutoff).
+                             clean_cap_proven=true;
+                             independent_clean_subcap_until_ns.store(0,std::memory_order_release);
+                         }
+                         if(has_prepared_next ||
+                            (has_ready_preparing && !idle_recorded && !superseded_this_cycle && now+1'500'000<cutoff)) {
+                             superseded_clean=true;
+                             superseded_this_cycle=true;
                          }
                      }}
                     if(readiness_deadline>cutoff && packet->prepared_at>=cutoff && tracing())
                         options.trace(106,packet->sequence,packet->prepared_at,window);
                     if(packet->copy_owns_sources)pending_samples.push_back({packet});
                     if(!pending_samples.empty()) {
-                        // An immutable repeat behind an outstanding write has
-                        // no independent GPU sample to add to the learner.
                         packet->deadline_observed=true;
                     } else if(packet->independent_due && !packet->deadline_observed.exchange(true)) {
                         observe_lateness(packet->independent_available_at,packet->independent_due,physical,packet->recovery,d11_binding_handoff(*packet));
                         independent_reserve=reserve.reserve();
                         packet->deadline_observed=true;
                     }
-                    // Even an expired native image must balance acquire/wait/
-                    // release under the binding's synchronization contract.
                     result=release_prepared(*packet);
                     if(XR_FAILED(result)){if(!stopping)fail(result,"independent_release_prepared");retire(packet);fifo->retire();packet.reset();break;}
                     if(superseded_clean) {
-                        packet->deadline_observed=true; // a newer frame, not lateness
+                        packet->deadline_observed=true;
                         if(options.trace)options.trace(112,packet->sequence,packet->prepared_at,clock_ns());
                         if(packet->delivery)packet->delivery->discarded();
                         retire(packet);fifo->retire();
@@ -2055,29 +2222,59 @@ struct PrivateOpenXrRuntime::Impl {
                     if(!idle_recorded) {
                         const auto idle_at=clock_ns();
                         ++independent_idle_count;
-                        note_independent_clean_starved(idle_at);
+                        if(!clean_cap_proven)note_independent_clean_starved(idle_at);
                         if(options.trace)options.trace(68,0,idle_at,reserve.reserve());
                     }
-                    // Keep the runtime scene alive without claiming a new
-                    // image. Reuse only the exact last released pixels/poses;
-                    // any pending target, new release or destroyed owner vetoes
-                    // replay. Pins prevent concurrent overwrite/destruction.
-                    // The extended guided window is for a fresh image only.
-                    // A heartbeat must retain its original setup budget.
+                    ++consecutive_idle_replays;
+                    // Call xrBeginFrame immediately before xrEndFrame so we
+                    // never hold an open begun cycle or emit XR_FRAME_DISCARDED.
+                    XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+                    result=options.real.begin(options.real.session,&begin);
+                    if(XR_FAILED(result)){if(pinned_replay)unpin_held();if(!stopping)fail(result,"independent_begin_idle");break;}
+                    have_waited_cycle=false;begun=true;
                     if(pinned_replay) {
                         auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
                         const auto entered=clock_ns();
                         result=options.real.end(options.real.session,&end);begun=false;
-                        if(result==XR_SUCCESS)cycle.handed=entered;
+                        const auto replay_done=clock_ns();
+                        if(result==XR_SUCCESS) {
+                            last_end_duration_ns=std::max<std::int64_t>(0,replay_done-entered);
+                            cycle.handed=entered;
+                            observe_vdxr_end_block(replay_done-entered,ready_wait_ns);
+                            if(end.displayTime>last_end_display.load())last_end_display=end.displayTime;
+                            if(prediction.predictedDisplayTime>last_end_prediction.load())
+                                last_end_prediction=prediction.predictedDisplayTime;
+                            if(options.virtual_desktop_runtime && vdxr_next_tick>0)
+                                vdxr_grid_anchor=vdxr_next_tick;
+                        } else {
+                            last_end_duration_ns=0;
+                        }
                         unpin_held();
-                        if(options.trace)options.trace(70,held->sequence,entered,clock_ns());
+                        if(options.trace)options.trace(70,held->sequence,entered,replay_done);
                         if(XR_FAILED(result))held.reset();
-                    } else if(steamvr_physical_session && prediction.shouldRender && predicted_qpc &&
-                              clock_ns()>=*predicted_qpc-1'250'000) {
-                        // We held this SteamVR begun cycle across its entire
-                        // prediction horizon with no fresh image and no reusable
-                        // held image. Close it cleanly before the next xrBeginFrame
-                        // so SteamVR does not stall 6-8 refreshes on XR_FRAME_DISCARDED.
+                    } else if((!predicted_qpc || *predicted_qpc>clock_ns()+250'000) && prediction.shouldRender && pin_held()) {
+                        // Prefer replaying a pinnable held frame over emitting
+                        // a 0-layer blank EndFrame on all runtimes.
+                        auto end=held->info;end.displayTime=prediction.predictedDisplayTime;
+                        const auto entered=clock_ns();
+                        result=options.real.end(options.real.session,&end);begun=false;
+                        const auto replay_done=clock_ns();
+                        if(result==XR_SUCCESS) {
+                            last_end_duration_ns=std::max<std::int64_t>(0,replay_done-entered);
+                            cycle.handed=entered;
+                            observe_vdxr_end_block(replay_done-entered,ready_wait_ns);
+                            if(end.displayTime>last_end_display.load())last_end_display=end.displayTime;
+                            if(prediction.predictedDisplayTime>last_end_prediction.load())
+                                last_end_prediction=prediction.predictedDisplayTime;
+                            if(options.virtual_desktop_runtime && vdxr_next_tick>0)
+                                vdxr_grid_anchor=vdxr_next_tick;
+                        } else {
+                            last_end_duration_ns=0;
+                        }
+                        unpin_held();
+                        if(options.trace)options.trace(70,held->sequence,entered,replay_done);
+                        if(XR_FAILED(result))held.reset();
+                    } else {
                         XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
                         empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
                         auto recovery_time=display_time(prediction);
@@ -2086,6 +2283,7 @@ struct PrivateOpenXrRuntime::Impl {
                         empty.displayTime=recovery_time;
                         const auto end_result=options.real.end(options.real.session,&empty);
                         begun=false;
+                        last_end_duration_ns=0;
                         if(XR_SUCCEEDED(end_result)) {
                             if(recovery_time>prev_end)last_end_display=recovery_time;
                         } else if(end_result==XR_ERROR_SESSION_LOST || end_result==XR_ERROR_INSTANCE_LOST ||
@@ -2093,31 +2291,81 @@ struct PrivateOpenXrRuntime::Impl {
                             if(!stopping)fail(end_result);
                             break;
                         }
-                        if(tracing())options.trace(56,0,clock_ns()-begun_at,0);
+                        if(tracing())options.trace(56,0,clock_ns()-wait_leave,0);
                     }
                     continue;
                 }
-                if(ready_wait_ns>=std::min<std::int64_t>(2'000'000,physical/4)) {
+                consecutive_idle_replays=0;
+                const auto base_starved_ns=std::min<std::int64_t>(2'000'000,physical/4);
+                if(ready_wait_ns>=base_starved_ns) {
                     ++independent_starved_count;
-                    note_independent_clean_starved(clock_ns());
+                    if(!clean_cap_proven)note_independent_clean_starved(clock_ns());
+                    // Only escalate the dynamic jitter cushion when a late frame
+                    // actually crowds the active replay-grace ceiling (>=60%),
+                    // so transient 2-5ms VDXR/Pimax grace saves do not arm +1P
+                    // pose latency (wider ATW black borders) needlessly.
+                    const auto severe_starved_ns=std::max(base_starved_ns,active_replay_grace*3/5);
+                    if(ready_wait_ns>=severe_starved_ns)++independent_severe_starved_count;
                 }
-                // The empty-queue wake cutoff leaves time for a safe replay.
-                // A smaller final guard protects the actual native call edge;
-                // testing the exact window can pass then enter after prediction.
                 if(clock_ns()>=active_entry_deadline && steamvr_physical_session && prediction.shouldRender &&
                    predicted_qpc && active_entry_deadline<*predicted_qpc-250'000) {
                     active_window=*predicted_qpc;
                     active_entry_deadline=*predicted_qpc-250'000;
                 }
-                if(clock_ns()>=active_entry_deadline) {retire_expired(packet);continue;}
+                if(clock_ns()>=active_entry_deadline) {
+                    retire_expired(packet);
+                    // Close the waited cycle cleanly so we never discard it.
+                    // On SteamVR, replay the held frame instead of emitting a
+                    // 0-layer blank frame whenever a held frame is pinnable.
+                    XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+                    result=options.real.begin(options.real.session,&begin);
+                    if(XR_FAILED(result)){if(!stopping)fail(result,"independent_begin_late");break;}
+                    have_waited_cycle=false;begun=true;
+                    if((!predicted_qpc || *predicted_qpc>clock_ns()+250'000) && prediction.shouldRender && pin_held()) {
+                        auto end=held->info;
+                        auto recovery_time=display_time(prediction);
+                        const auto prev_end=last_end_display.load();
+                        if(prev_end>0 && recovery_time<=prev_end)recovery_time=prev_end+1;
+                        end.displayTime=recovery_time;
+                        const auto entered=clock_ns();
+                        const auto end_result=options.real.end(options.real.session,&end);
+                        const auto end_done=clock_ns();
+                        begun=false;
+                        unpin_held();
+                        if(XR_SUCCEEDED(end_result)) {
+                            last_end_duration_ns=std::max<std::int64_t>(0,end_done-entered);
+                            if(recovery_time>prev_end)last_end_display=recovery_time;
+                            if(prediction.predictedDisplayTime>last_end_prediction.load())
+                                last_end_prediction=prediction.predictedDisplayTime;
+                            if(options.trace)options.trace(70,held->sequence,entered,end_done);
+                        } else {
+                            last_end_duration_ns=0;
+                            held.reset();
+                        }
+                    } else {
+                        XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};
+                        empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                        auto recovery_time=display_time(prediction);
+                        const auto prev_end=last_end_display.load();
+                        if(prev_end>0 && recovery_time<=prev_end)recovery_time=prev_end+1;
+                        empty.displayTime=recovery_time;
+                        const auto end_result=options.real.end(options.real.session,&empty);
+                        begun=false;
+                        last_end_duration_ns=0;
+                        if(XR_SUCCEEDED(end_result) && recovery_time>prev_end)last_end_display=recovery_time;
+                    }
+                    continue;
+                }
+                // Call xrBeginFrame immediately before xrEndFrame (zero sleep
+                // and zero speculative begins inside Begin..End).
+                XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+                const auto begin_started=clock_ns();
+                const auto begin_enter=options.release_on_d11_binding_submit?begin_started:0;
+                result=options.real.begin(options.real.session,&begin);
+                if(XR_FAILED(result)){if(!stopping)fail(result,"independent_begin");retire(packet);fifo->retire();break;}
+                have_waited_cycle=false;begun=true;
+                const auto begun_at=clock_ns();
                 auto end=packet->info;
-                // OSR has already reconstructed both eyes for content_time.
-                // SteamVR must reproject from that pose instant even when the
-                // Independent consumer uses a different native delivery slot.
-                // SteamVR rejects displayTime <= the previous xrWaitFrame's
-                // prediction with XR_ERROR_TIME_INVALID (-30); nudge sub-ms
-                // vsync clock drift (integer display_period vs real refresh)
-                // 1 ns past that floor.
                 constexpr XrDuration kOsrClockDriftAllowanceNs=1'000'000;
                 XrTime target_display_time=packet->content_time?packet->content_time:prediction.predictedDisplayTime;
                 if(packet->content_time && prev_wait_prediction>0 &&
@@ -2130,15 +2378,16 @@ struct PrivateOpenXrRuntime::Impl {
                 if(result==XR_SUCCESS && end.layerCount){
                     cycle.handed=entered;
                     cycle.pair_head=packet->phase_head;
-                    cycle.protect_next=packet->recovery.protect_next_output || streaming_physical_clock;
+                    cycle.protect_next=packet->recovery.protect_next_output ||
+                        ((streaming_physical_clock || steamvr_end_grid_active) && wait_cost<1'000'000);
                 }
                 const auto returned=clock_ns();begun=false;
+                last_end_duration_ns=(result==XR_SUCCESS && end.layerCount)
+                    ? std::max<std::int64_t>(0,returned-entered) : 0;
+                if(result==XR_SUCCESS)observe_vdxr_end_block(returned-entered,ready_wait_ns);
                 finish_binding_end(*packet);
                 if(pending_samples.empty() && result==XR_SUCCESS && end.layerCount && packet->independent_due &&
                     !interrupted_slot(packet->independent_due,d11_binding_handoff(*packet))) {
-                    // GPU readiness alone does not prove that native queue age
-                    // has drained. Preserve expiry allowance while source-phase
-                    // recovery consumes that age, using its same residence goal.
                     if(independent_ready_residence.load()<=physical/2+2'000'000)
                         reserve.delivered(std::max(packet->independent_available_at,packet->prepared_at),
                             packet->independent_due+reserve.reserve(),entered,physical,packet->recovery.accelerated);
@@ -2156,28 +2405,32 @@ struct PrivateOpenXrRuntime::Impl {
                 if(options.accepted_output && result==XR_SUCCESS && end.layerCount)options.accepted_output(returned);
                 if(result==XR_SUCCESS && end.layerCount)remember(packet);
                 if(options.trace) {
-                    // Relate OSR's reconstruction instant to this packet's
-                    // actual native delivery slot. Diagnostic receipts only.
                     options.trace(93,packet->sequence,prediction.predictedDisplayTime,packet->content_time);
                     options.trace(94,packet->sequence,packet->info.displayTime,packet->clean_bypass);
                     if(begin_enter && d11_binding_handoff(*packet)) {
                         options.trace(108,packet->sequence,begin_enter,begun_at);
-                        options.trace(109,packet->sequence,boundary,early_begin);
+                        options.trace(109,packet->sequence,granted,0);
                     }
                     options.trace(60,packet->sequence,wait_enter,wait_leave);
                     options.trace(61,packet->sequence,entered,packet->prepared_at);
                     options.trace(62,packet->sequence,reserve.reserve(),reserve.take_refill());
                     if(pending_samples.empty())options.trace(63,packet->sequence,packet->independent_available_at,packet->independent_due);
-                    options.trace(64,packet->sequence,std::max(std::int64_t{},boundary-wait_leave),wait_leave-wait_enter);
+                    options.trace(64,packet->sequence,std::max(std::int64_t{},granted-wait_leave),wait_leave-wait_enter);
                     options.trace(65,packet->sequence,cap,physical*cap);
                     options.trace(67,packet->sequence,packet->independent_due+reserve.reserve(),entered);
-                    options.trace(71,packet->sequence,streaming_physical_clock?begun_at:cadence.target(),cadence.lead());
+                    options.trace(71,packet->sequence,use_grid?cadence.target():wait_leave,cadence.lead());
                     options.trace(72,packet->sequence,active_window,entered);
                     if(packet->recovery.protect_next_output)
                         options.trace(97,packet->sequence,std::max(std::int64_t{},granted-entry_checked),use_grid?1:0);
                     if(granted<spaced)options.trace(98,packet->sequence,spaced,cutoff);
                 }
-                if(XR_SUCCEEDED(result)){last_end_display=end.displayTime;if(packet->clean_bypass)last_clean_delivery_ns=returned;trace(2,packet->sequence);}
+                if(XR_SUCCEEDED(result)){
+                    last_end_display=end.displayTime;
+                    if(packet->clean_bypass)last_clean_delivery_ns=returned;
+                    if(options.virtual_desktop_runtime && vdxr_next_tick>0)
+                        vdxr_grid_anchor=vdxr_next_tick;
+                    trace(2,packet->sequence);
+                }
                 result=drop_refused_frame(packet->sequence,result,packet->content_time>0);
                 if(XR_FAILED(result) && !stopping)fail(result,"independent_end");
                 retire(packet,prediction.predictedDisplayTime);record_cycle.done=true;fifo->retire();
@@ -2189,15 +2442,21 @@ struct PrivateOpenXrRuntime::Impl {
             empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
             options.real.end(options.real.session,&empty);
         }
-        // A successful prefetched Wait must be joined and balanced exactly
-        // once, including stop/failure before the next Begin or after FG-off.
         stopping=true;changed.notify_all();
         if(waiter.joinable())waiter.join();
-        std::optional<WaitResult> remaining;
+        std::optional<WaitResult> remaining=std::move(pending_seed_wait);
         bool skip_unused_destroy_balance=false;
-        {std::scoped_lock lock(mutex);remaining=std::move(wait_result);wait_result.reset();wait_job.reset();
+        {std::scoped_lock lock(mutex);
+         if(!remaining)remaining=std::move(wait_result);
+         wait_result.reset();wait_job.reset();
          skip_unused_destroy_balance=destroying_session && accepted_packets==0;}
-        if(remaining && XR_SUCCEEDED(remaining->result) && !skip_unused_destroy_balance) {
+        if(have_waited_cycle && !skip_unused_destroy_balance) {
+            XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
+            if(XR_SUCCEEDED(options.real.begin(options.real.session,&begin))) {
+                XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                empty.displayTime=display_time(prediction);options.real.end(options.real.session,&empty);
+            }
+        } else if(remaining && XR_SUCCEEDED(remaining->result) && !skip_unused_destroy_balance) {
             XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
             if(XR_SUCCEEDED(options.real.begin(options.real.session,&begin))) {
                 XrFrameEndInfo empty{XR_TYPE_FRAME_END_INFO};empty.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -2468,8 +2727,9 @@ struct PrivateOpenXrRuntime::Impl {
                     // not a rounded refresh slot, supplies the exact late hold.
                     // Fallback keeps its existing bounded pair refill. Buffer
                     // capacity changes admission, never the temporal policy.
-                    const auto refill=slots.valid()?0:schedule.input_ready(packet->source_ready_at,2);
-                    if(diagnostic && refill)options.trace(11,packet->sequence,packet->source_ready_at,refill);
+                    const auto ready_at=packet->source_ready_at.load(std::memory_order_acquire);
+                    const auto refill=slots.valid()?0:schedule.input_ready(ready_at,2);
+                    if(diagnostic && refill)options.trace(11,packet->sequence,ready_at,refill);
                     if(!slots.valid())schedule.ready(packet->prepared_at);
                     // Reserve headroom for native Wait/Begin, not for a later GPU
                     // completion. Recharging it after every late copy adds a fresh
@@ -2791,6 +3051,12 @@ HRESULT PrivateOpenXrRuntime::initialize() {
         s.fg_copy_queue12=s.options.fg_copy_queue12;
         s.initialize_step=2;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.ready12));
         if(SUCCEEDED(result)){s.initialize_step=3;result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.copy12));}
+        const bool cross_queue=(s.options.independent_pacing && s.producer_queue12.Get()!=s.queue12.Get()) ||
+                               (s.fg_copy_queue12 && s.fg_copy_queue12.Get()!=s.queue12.Get());
+        if(SUCCEEDED(result) && cross_queue) {
+            s.initialize_step=9;
+            result=s.device12->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.acquired12));
+        }
         if(SUCCEEDED(result)){s.initialize_step=4;result=s.device12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&s.allocator));}
         if(SUCCEEDED(result)){s.initialize_step=5;result=s.device12->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,s.allocator.Get(),nullptr,IID_PPV_ARGS(&s.list));}
         if(SUCCEEDED(result)){s.initialize_step=6;result=s.list->Close();}
@@ -2830,14 +3096,17 @@ XrResult PrivateOpenXrRuntime::start() {
     s.independent_misses.clear();s.independent_preparing.reset();
     s.copying.clear();s.preparer_done=false;s.copy_completion_active=false;s.d11_deferred_publications=0;
     for(auto& bank:s.copy_banks)bank.busy=false;
-    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_starved_count=0;s.independent_ready_residence=0;
+    s.independent_delivered_count=0;s.independent_idle_count=0;s.independent_starved_count=0;s.independent_severe_starved_count=0;s.independent_ready_residence=0;
+    s.independent_runtime_half_rate=false;
     s.independent_pair_head={};s.next_independent_end={};
     s.refresh_wait_policy=PrivateRefreshWaitPolicy{};s.independent_period=0;s.independent_reserve=0;s.independent_expired_count=0;s.independent_cycle_at=0;
     s.independent_interrupted_before=0;s.independent_reserve_limit=0;
     s.last_independent_source_sequence=0;s.newest_independent_batch_id=0;
     s.clean_last_ready=0;s.clean_prev_ready=0;s.last_copy_queue=nullptr;
+    s.independent_clean_subcap_until_ns.store(0,std::memory_order_release);
+    s.independent_passthrough_subcap_until_ns.store(0,std::memory_order_release);
     s.failure=XR_SUCCESS;s.stopping=false;s.seeded=false;s.independent_frame_requested=false;s.destroying_session=false;s.running=true;s.waits=s.begun=0;s.virtual_time=0;
-    if(s.options.independent_pacing || !s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only)s.waiter=std::thread([&s]{s.wait_loop();});
+    if(!s.options.independent_pacing && (!s.options.native_frame_contract || s.options.native_adaptive_wait_lookahead || s.options.native_director_only))s.waiter=std::thread([&s]{s.wait_loop();});
     if(s.pipelined_copy() || s.options.pipeline_d11_pair_copies)
         s.copy_completer=std::thread([&s]{s.complete_copies();});
     s.preparer=std::thread([&s]{s.prepare();});
@@ -2847,6 +3116,8 @@ void PrivateOpenXrRuntime::stop(bool destroying) {
     auto& s=*impl_;
     std::scoped_lock serial_stop(s.stop_mutex);
     {std::scoped_lock lock(s.mutex);++s.stop_epoch;s.destroying_session=destroying;s.stopping=true;if(s.fifo)s.fifo->stop();}
+    s.independent_clean_subcap_until_ns.store(0,std::memory_order_release);
+    s.independent_passthrough_subcap_until_ns.store(0,std::memory_order_release);
     s.changed.notify_all();SetEvent(s.independent_ready);if(s.clean_lag_event)SetEvent(s.clean_lag_event);if(s.consumer.joinable())s.consumer.join();if(s.preparer.joinable())s.preparer.join();if(s.copy_completer.joinable())s.copy_completer.join();
     std::scoped_lock accept(s.accept_mutex);
     // An interrupted GPU wait never authorizes reuse/free. Drain submitted
@@ -2964,6 +3235,17 @@ void PrivateOpenXrRuntime::set_clean_bypass(bool enabled) {
     s.changed.notify_all();
 }
 bool PrivateOpenXrRuntime::clean_bypass_enabled() const noexcept {return impl_->clean_bypass.load();}
+void PrivateOpenXrRuntime::set_passthrough_admission(bool enabled) {
+    auto& s=*impl_;
+    if(s.passthrough_admission.load()==enabled)return;
+    {std::scoped_lock lock(s.mutex);
+     if(s.passthrough_admission.exchange(enabled)==enabled)return;
+     s.independent_passthrough_subcap_until_ns.store(0,std::memory_order_release);}
+    s.changed.notify_all();
+}
+bool PrivateOpenXrRuntime::passthrough_admission_enabled() const noexcept {
+    return impl_->passthrough_admission.load();
+}
 XrResult PrivateOpenXrRuntime::set_buffer_capacity(std::size_t capacity,bool stabilization_active,bool reset_learning) {
     if(impl_->options.independent_pacing)return XR_SUCCESS;
     if(capacity!=2 && capacity!=3)return XR_ERROR_VALIDATION_FAILURE;
@@ -3009,7 +3291,7 @@ PrivateOpenXrRuntime::IndependentLoad PrivateOpenXrRuntime::independent_load() c
     const auto physical=observed>0?observed:11'111'111;
     return {s.pending,std::min(s.independent_reserve.load(),physical*cap),physical,s.independent_expired_count.load(),s.independent_cycle_at.load(),
         s.prepared.size(),s.independent_ready_residence.load(),s.independent_delivered_count.load(),s.independent_idle_count.load(),s.independent_pair_head,
-        s.independent_starved_count.load()};
+        s.independent_starved_count.load(),s.independent_runtime_half_rate.load(std::memory_order_relaxed),s.independent_severe_starved_count.load()};
 }
 std::int64_t PrivateOpenXrRuntime::consume_wait_boundary_slew_ns() noexcept {
     return impl_->independent_wait_slew_ns.exchange(0,std::memory_order_acq_rel);
@@ -3032,10 +3314,18 @@ XrResult PrivateOpenXrRuntime::wait_for_clean_admission() {
     {
         auto& s=*impl_;std::unique_lock lock(s.mutex);
         s.changed.wait(lock,[&]{
-            const std::size_t limit = s.clean_subcap_active(clock_ns())
-                ? std::numeric_limits<std::size_t>::max() : std::size_t{1};
-            return s.stopping || XR_FAILED(s.failure) ||
-                !s.running || !s.clean_bypass.load() || s.pending < limit;
+            if(s.stopping || XR_FAILED(s.failure) || !s.running)return true;
+            if(s.clean_bypass.load()) {
+                const std::size_t limit = s.clean_subcap_active(clock_ns())
+                    ? std::numeric_limits<std::size_t>::max() : std::size_t{1};
+                return s.pending < limit;
+            }
+            if(s.options.independent_pacing && s.passthrough_admission.load()) {
+                const std::size_t limit = s.passthrough_subcap_active(clock_ns())
+                    ? std::size_t{2} : std::size_t{1};
+                return s.pending < limit;
+            }
+            return true;
         });
         if(XR_FAILED(s.failure))return s.failure;
         if(!s.running || s.stopping)return XR_ERROR_SESSION_NOT_RUNNING;
@@ -3236,17 +3526,17 @@ XrResult PrivateOpenXrRuntime::end_frame_reserved(const XrFrameEndInfo* info,
     reservation->accepted();
     s.trace(1,packet->sequence);return XR_SUCCESS;
 }
-XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane) {
-    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false);
+XrResult PrivateOpenXrRuntime::create_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool shared_simultaneous,bool native_1x1_sink,bool external_backing) {
+    return create_swapchain_impl(info,output,image_state,image_count,publication_source,d11_output_owner,publication_lane,false,false,shared_simultaneous,native_1x1_sink,external_backing);
 }
 XrResult PrivateOpenXrRuntime::create_optional_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output) {
     return create_swapchain_impl(info,output,D3D12_RESOURCE_STATE_RENDER_TARGET,3,XR_NULL_HANDLE,nullptr,0,true);
 }
 XrResult PrivateOpenXrRuntime::create_background_swapchain(const XrSwapchainCreateInfo* info,XrSwapchain* output,
-    D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane) {
-    return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true);
+    D3D12_RESOURCE_STATES state,std::uint32_t count,XrSwapchain source,unsigned lane,bool external_backing) {
+    return create_swapchain_impl(info,output,state,count,source,nullptr,lane,false,true,false,false,external_backing);
 }
-XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background) {
+XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo* info,XrSwapchain* output,D3D12_RESOURCE_STATES image_state,std::uint32_t image_count,XrSwapchain publication_source,ID3D12Device* d11_output_owner,unsigned publication_lane,bool optional,bool background,bool shared_simultaneous,bool native_1x1_sink,bool external_backing) {
     if(!info || !output || info->type!=XR_TYPE_SWAPCHAIN_CREATE_INFO || image_count<1 || image_count>3)return XR_ERROR_VALIDATION_FAILURE;
     const bool pooled=publication_source!=XR_NULL_HANDLE;
     // A packed stereo image or texture array is still one source domain: its
@@ -3308,8 +3598,24 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     try {
     if(background && off_map && s.tracing())
         s.options.trace(104,xr_handle_bits(publication_source),pooled?1:0,created?1:0);
+    const bool want_1x1_depth = native_1x1_sink && !pooled && s.d12() &&
+        (info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)!=0 &&
+        info->faceCount==1 && (info->width>1 || info->height>1 || info->arraySize>1 || info->mipCount>1);
+    bool created_1x1_depth=false;
     if(created) {
-        auto result=s.options.real.create(s.options.real.session,info,&endpoint.handle);
+        XrResult result=XR_ERROR_RUNTIME_FAILURE;
+        if(want_1x1_depth) {
+            XrSwapchainCreateInfo tiny=*info;
+            tiny.width=1;tiny.height=1;tiny.arraySize=1;tiny.mipCount=1;tiny.sampleCount=1;
+            result=s.options.real.create(s.options.real.session,&tiny,&endpoint.handle);
+            if(XR_SUCCEEDED(result)) {
+                created_1x1_depth=true;
+                chain->local_only_depth=true;
+            }
+        }
+        if(!created_1x1_depth) {
+            result=s.options.real.create(s.options.real.session,info,&endpoint.handle);
+        }
         if(XR_FAILED(result)) {
             // The extra lane is an overlap optimization, never a reason to
             // refuse a working runtime's swapchain budget. Existing source/
@@ -3338,13 +3644,51 @@ XrResult PrivateOpenXrRuntime::create_swapchain_impl(const XrSwapchainCreateInfo
     const unsigned private_count=(info->createFlags&XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT)?1:image_count;
     chain->images.resize(private_count);HRESULT made=S_OK;
     if(s.d12()) {
+        if(external_backing && pooled) {
+            chain->external_backing=true;
+            chain->image_state=D3D12_RESOURCE_STATE_COMMON;
+        } else {
         auto desc=endpoint.real12.front()->GetDesc();D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+        if(created_1x1_depth) {
+            desc.Width=info->width;
+            desc.Height=info->height;
+            desc.DepthOrArraySize=static_cast<UINT16>(std::max<std::uint32_t>(1,info->arraySize));
+            desc.MipLevels=static_cast<UINT16>(std::max<std::uint32_t>(1,info->mipCount));
+            desc.SampleDesc.Count=std::max<std::uint32_t>(1,info->sampleCount);
+            desc.SampleDesc.Quality=0;
+        }
         if(s.options.share_source_native_sink && pooled && !created &&
            info->mipCount && info->mipCount<desc.MipLevels)
             desc.MipLevels=static_cast<UINT16>(info->mipCount);
-        for(auto& image:chain->images) {
-            made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
-            image.d12->SetName(L"OFXR private distributor image");
+        bool allocated_shared=false;
+        if(shared_simultaneous && !pooled && !created_1x1_depth &&
+           desc.SampleDesc.Count==1 && desc.MipLevels==1 &&
+           !(info->usageFlags&XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+            auto shared_desc=desc;
+            shared_desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            shared_desc.Flags|=D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if(info->usageFlags&XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT)
+                shared_desc.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            HRESULT shared_hr=S_OK;
+            for(auto& image:chain->images) {
+                shared_hr=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_SHARED,&shared_desc,
+                    D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&image.d12));
+                if(FAILED(shared_hr))break;
+                image.d12->SetName(L"OFXR shared private distributor image");
+            }
+            if(SUCCEEDED(shared_hr)) {
+                allocated_shared=true;
+                chain->image_state=D3D12_RESOURCE_STATE_COMMON;
+            } else {
+                for(auto& image:chain->images)image.d12.Reset();
+            }
+        }
+        if(!allocated_shared) {
+            for(auto& image:chain->images) {
+                made=s.device12->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,chain->image_state,nullptr,IID_PPV_ARGS(&image.d12));if(FAILED(made))break;
+                image.d12->SetName(L"OFXR private distributor image");
+            }
+        }
         }
     } else {
         D3D11_TEXTURE2D_DESC desc{};endpoint.real11.front()->GetDesc(&desc);
@@ -3477,7 +3821,15 @@ XrResult PrivateOpenXrRuntime::acquire_image_impl(XrSwapchain handle,const XrSwa
         return XR_TIMEOUT_EXPIRED;
     s.changed.wait(lock,[&]{return (s.running && s.stopping) || chain->destroying || available().has_value();});
     if(s.running && s.stopping)return XR_FAILED(s.failure)?s.failure:XR_ERROR_SESSION_NOT_RUNNING;if(chain->destroying)return XR_ERROR_HANDLE_INVALID;
-    auto index=*available();chain->images[index].acquired=true;chain->images[index].waited=false;chain->acquired.push_back(index);chain->cursor=(index+1)%chain->images.size();*output=index;return XR_SUCCESS;
+    auto index=*available();chain->images[index].acquired=true;chain->images[index].waited=false;chain->acquired.push_back(index);chain->cursor=(index+1)%chain->images.size();*output=index;
+    std::shared_ptr<void> released_keepalive;
+    if(chain->external_backing) {
+        chain->images[index].d12.Reset();
+        released_keepalive=std::move(chain->images[index].external_keepalive);
+    }
+    lock.unlock();
+    released_keepalive.reset();
+    return XR_SUCCESS;
 }
 XrResult PrivateOpenXrRuntime::wait_image(XrSwapchain handle,const XrSwapchainImageWaitInfo* info) {
     if(!info || info->type!=XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO || info->next)return XR_ERROR_VALIDATION_FAILURE;
@@ -3525,6 +3877,34 @@ XrResult PrivateOpenXrRuntime::release_completed_image12(XrSwapchain handle,
     released.publication_fence.Reset();released.publication_value=0;
     chain.acquired.pop_front();released.acquired=false;released.waited=false;
     ++released.generation;chain.released=index;s.changed.notify_all();return XR_SUCCESS;
+}
+XrResult PrivateOpenXrRuntime::release_external_image12(XrSwapchain handle,
+    const XrSwapchainImageReleaseInfo* info,std::uint32_t index,ID3D12Resource* image,
+    ID3D12Fence* fence,std::uint64_t value,std::shared_ptr<void> keepalive) {
+    if(!valid(info,XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO) || !image || !fence || !value || value==UINT64_MAX)
+        return XR_ERROR_VALIDATION_FAILURE;
+    std::shared_ptr<void> previous_keepalive;
+    {
+        auto& s=*impl_;std::scoped_lock lock(s.mutex);
+        if(!s.options.independent_pacing || !s.d12())return XR_ERROR_FUNCTION_UNSUPPORTED;
+        auto it=s.chains.find(handle);if(it==s.chains.end())return XR_ERROR_HANDLE_INVALID;
+        auto& chain=*it->second;
+        if(!chain.external_backing || chain.acquired.empty() || chain.acquired.front()!=index ||
+            !chain.images[index].waited)return XR_ERROR_CALL_ORDER_INVALID;
+        const auto completed=fence->GetCompletedValue();
+        if(completed==UINT64_MAX)return XR_ERROR_RUNTIME_FAILURE;
+        if(completed<value)return XR_ERROR_CALL_ORDER_INVALID;
+        auto& released=chain.images[index];
+        released.d12=image;
+        previous_keepalive=std::move(released.external_keepalive);
+        released.external_keepalive=std::move(keepalive);
+        released.ready12_value=0;
+        released.publication_fence.Reset();released.publication_value=0;
+        chain.acquired.pop_front();released.acquired=false;released.waited=false;
+        ++released.generation;chain.released=index;s.changed.notify_all();
+    }
+    previous_keepalive.reset();
+    return XR_SUCCESS;
 }
 XrResult PrivateOpenXrRuntime::release_completed_image(XrSwapchain handle,
     const XrSwapchainImageReleaseInfo* info,std::uint32_t index,ID3D11Texture2D* published_image,

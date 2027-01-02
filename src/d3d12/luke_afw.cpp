@@ -21,6 +21,7 @@
 #include "luke_depth_convert_shader.hpp"
 #include "luke_depth_calibrate_shader.hpp"
 #include "luke_compose_motion_shader.hpp"
+#include "uevr_osr_guide_shader.hpp"
 #include "luke_afw_color_scale.hpp"
 #include "osr_hole_fill_pass.hpp"
 #include "xrfg/osr_hole_fill.hpp"
@@ -571,6 +572,127 @@ struct LukeAfwSynthesizer::Impl {
     std::array<ULONGLONG, 64> input_rejection_report_ticks{};
     bool frame_buffers_ready{};
     bool clean_frame_buffers{true};
+    struct PostOsrGuides {
+        static constexpr UINT kSlots = 4;
+        static constexpr UINT kDescriptors = 6;
+        static constexpr UINT kCbvStride = 512;
+        struct Constants {
+            float shown_to_previous[16];
+            float shown_to_source[16];
+            float source_to_history[16];
+            float attached_to_previous[16];
+            UINT size[2];
+            float motion_scale[2];
+            float object_weight;
+            float locked_depth;
+            UINT flags;
+            UINT pad;
+        };
+        static_assert(sizeof(Constants) <= kCbvStride);
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
+        Microsoft::WRL::ComPtr<ID3D12Resource> cbv;
+        std::uint8_t* cbv_mapped{};
+        std::array<std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSlots>, 2> motion;
+        Microsoft::WRL::ComPtr<ID3D12Resource> depth_scratch;
+        UINT width{}, height{}, increment{}, slot_cursor{};
+        std::array<Matrix4x4, 2> shown_world_to_view{};
+        std::array<Matrix4x4, 2> shown_view_to_clip{};
+        std::array<bool, 2> shown_valid{};
+        std::array<std::uint64_t, 2> serial{};
+        std::uint64_t epoch{1}, publication{}, last_fence{};
+
+        ~PostOsrGuides() { release(); }
+
+        void release() noexcept {
+            if (cbv && cbv_mapped) { cbv->Unmap(0, nullptr); cbv_mapped = nullptr; }
+            cbv.Reset();
+            heap.Reset();
+            pipeline.Reset();
+            root.Reset();
+            for (auto& ring : motion) for (auto& tex : ring) tex.Reset();
+            depth_scratch.Reset();
+            width = height = 0;
+            shown_valid = {};
+            last_fence = 0;
+        }
+        HRESULT ensure(ID3D12Device* dev, UINT w, UINT h) noexcept {
+            if (!dev || !w || !h) return E_INVALIDARG;
+            if (!root) {
+                D3D12_DESCRIPTOR_RANGE ranges[2]{};
+                ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                ranges[0].NumDescriptors = 4;
+                ranges[0].OffsetInDescriptorsFromTableStart = 0;
+                ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                ranges[1].NumDescriptors = 2;
+                ranges[1].OffsetInDescriptorsFromTableStart = 4;
+                D3D12_ROOT_PARAMETER params[2]{};
+                params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[0].DescriptorTable = {2, ranges};
+                params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+                params[1].Descriptor = {0, 0};
+                D3D12_ROOT_SIGNATURE_DESC desc{};
+                desc.NumParameters = 2;
+                desc.pParameters = params;
+                Microsoft::WRL::ComPtr<ID3DBlob> blob, err;
+                HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err);
+                if (FAILED(hr)) return hr;
+                hr = dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
+                if (FAILED(hr)) return hr;
+                D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};
+                ps.pRootSignature = root.Get();
+                ps.CS = {g_xrfg_uevr_osr_guide_shader, sizeof(g_xrfg_uevr_osr_guide_shader)};
+                hr = dev->CreateComputePipelineState(&ps, IID_PPV_ARGS(&pipeline));
+                if (FAILED(hr)) return hr;
+                D3D12_DESCRIPTOR_HEAP_DESC hd{};
+                hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                hd.NumDescriptors = kSlots * 2 * kDescriptors;
+                hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap));
+                if (FAILED(hr)) return hr;
+                increment = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                D3D12_HEAP_PROPERTIES up{};
+                up.Type = D3D12_HEAP_TYPE_UPLOAD;
+                D3D12_RESOURCE_DESC bd{};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                bd.Width = kSlots * 2 * kCbvStride;
+                bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                hr = dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbv));
+                if (FAILED(hr)) return hr;
+                void* p = nullptr;
+                hr = cbv->Map(0, nullptr, &p);
+                if (FAILED(hr)) return hr;
+                cbv_mapped = static_cast<std::uint8_t*>(p);
+            }
+            if (width != w || height != h || !depth_scratch || !motion[0][0]) {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC td{};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+                td.SampleDesc.Count = 1; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                td.Format = DXGI_FORMAT_R16G16_FLOAT;
+                for (UINT e = 0; e < 2; ++e) {
+                    for (UINT s = 0; s < kSlots; ++s) {
+                        const HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(motion[e][s].ReleaseAndGetAddressOf()));
+                        if (FAILED(hr)) return hr;
+                    }
+                }
+                td.Format = DXGI_FORMAT_R32_FLOAT;
+                const HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(depth_scratch.ReleaseAndGetAddressOf()));
+                if (FAILED(hr)) return hr;
+                width = w; height = h;
+                shown_valid = {};
+                ++epoch;
+            }
+            return S_OK;
+        }
+    } post_guides;
 
     ~Impl() {
         // Normal live resets already retired last_submission_fence above.
@@ -1519,8 +1641,10 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
     std::uint32_t source_eye,
     float xr_eye_baseline,
     const embedded::AfwSettings& settings,bool native_peer_camera,
-    std::optional<Vec3>* reconstructed_position,const LukeAfwVerifiedPeer* verified_peer,bool camera_phase_allowed) noexcept {
+    std::optional<Vec3>* reconstructed_position,const LukeAfwVerifiedPeer* verified_peer,bool camera_phase_allowed,
+    std::array<std::shared_ptr<const DlssMotionVectorSet>, 2>* post_osr_guides) noexcept {
     if(reconstructed_position)reconstructed_position->reset();
+    if(post_osr_guides)*post_osr_guides={};
     try {
         std::scoped_lock lock(mutex_);
         report_stage(AfwStage::enter, S_OK, source_eye, guide.publication);
@@ -3178,6 +3302,129 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
         }
         report_stage(AfwStage::evaluate_end, S_OK, source_eye,
             guide.publication);
+        bool post_guides_recorded = false;
+        UINT post_guides_slot = 0;
+        if (full_osr && post_osr_guides != nullptr && SUCCEEDED(result) &&
+            input.depth.texture != nullptr && impl_->osr_full.stereo_depth() != nullptr &&
+            impl_->depth_width > 0 && impl_->depth_height > 0 &&
+            SUCCEEDED(impl_->post_guides.ensure(impl_->device.Get(), impl_->depth_width, impl_->depth_height))) {
+            auto& pg = impl_->post_guides;
+            if (guide.reset) { pg.shown_valid = {}; ++pg.epoch; }
+            post_guides_slot = pg.slot_cursor;
+            pg.slot_cursor = (pg.slot_cursor + 1U) % Impl::PostOsrGuides::kSlots;
+            const unsigned peer_eye = 1U - source_eye;
+            ID3D12Resource* const stereo_depth = impl_->osr_full.stereo_depth();
+            const D3D12_RESOURCE_STATES stereo_state = impl_->osr_full.stereo_depth_state();
+            ID3D12Resource* const history_splat = impl_->osr_full.history_splat_depth();
+            const D3D12_RESOURCE_STATES history_splat_state = history_splat
+                ? impl_->osr_full.history_splat_depth_state() : D3D12_RESOURCE_STATE_COMMON;
+            const bool have_history_splat = history_splat != nullptr && impl_->osr_full.history(peer_eye).publication != 0;
+            const bool have_motion = impl_->motion_resource != nullptr &&
+                impl_->motion_description.Width == pg.width &&
+                impl_->motion_description.Height == pg.height;
+            std::array<D3D12_RESOURCE_BARRIER, 6> pre_b{};
+            UINT pre_n = 0;
+            const auto add_pre = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+                if (r && a != b) {
+                    D3D12_RESOURCE_BARRIER tb{};
+                    tb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    tb.Transition.pResource = r;
+                    tb.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    tb.Transition.StateBefore = a;
+                    tb.Transition.StateAfter = b;
+                    pre_b[pre_n++] = tb;
+                }
+            };
+            add_pre(input.depth.texture, input.depth.initial_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            add_pre(stereo_depth, stereo_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (have_history_splat) add_pre(history_splat, history_splat_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (have_motion) add_pre(impl_->motion_resource.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            add_pre(pg.motion[0][post_guides_slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            add_pre(pg.motion[1][post_guides_slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (pre_n) command_list->ResourceBarrier(pre_n, pre_b.data());
+            ID3D12DescriptorHeap* pg_heaps[]{pg.heap.Get()};
+            command_list->SetDescriptorHeaps(1, pg_heaps);
+            command_list->SetComputeRootSignature(pg.root.Get());
+            command_list->SetPipelineState(pg.pipeline.Get());
+            Matrix4x4 ident{}; identity(ident);
+            const Matrix4x4 backward_source = multiply(multiply(multiply(
+                provider_camera.destination_clip_to_view, provider_camera.destination_view_to_world),
+                provider_camera.source_world_to_view), provider_camera.source_view_to_clip);
+            const float locked_source = osr_full_attachment_depth(
+                osr_full_depth_at(provider_camera.source_view_to_clip.values,
+                    kOsrFullLockedDistanceMetres * impl_->calibrated_units_per_metre),
+                guide.raw_motion_variable_interval);
+            const float locked_peer = osr_full_attachment_depth(
+                osr_full_depth_at(provider_camera.destination_view_to_clip.values,
+                    kOsrFullLockedDistanceMetres * impl_->calibrated_units_per_metre),
+                guide.raw_motion_variable_interval);
+            for (int i = 0; i < 2; ++i) {
+                const UINT eye = i == 0 ? source_eye : peer_eye;
+                const auto& shown_v2w = i == 0 ? provider_camera.source_view_to_world : provider_camera.destination_view_to_world;
+                const auto& shown_c2v = i == 0 ? provider_camera.source_clip_to_view : provider_camera.destination_clip_to_view;
+                Impl::PostOsrGuides::Constants c{};
+                c.size[0] = pg.width; c.size[1] = pg.height;
+                c.locked_depth = i == 0 ? locked_source : locked_peer;
+                if (i == 0) c.flags |= 8u;
+                if (i == 1 && have_history_splat) c.flags |= 4u;
+                if (pg.shown_valid[eye]) {
+                    const Matrix4x4 s2p = multiply(multiply(multiply(
+                        shown_c2v, shown_v2w), pg.shown_world_to_view[eye]), pg.shown_view_to_clip[eye]);
+                    std::copy_n(s2p.values, 16, c.shown_to_previous);
+                    c.flags |= 1u;
+                }
+                std::copy_n((i == 0 ? ident : backward_source).values, 16, c.shown_to_source);
+                if (have_motion && temporal_camera_valid && !guide.raw_motion_variable_interval) {
+                    std::copy_n(previous_same_transform.values, 16, c.source_to_history);
+                    c.motion_scale[0] = guide.scale_x;
+                    c.motion_scale[1] = guide.scale_y;
+                    c.object_weight = 0.5F;
+                }
+                const UINT slot_index = post_guides_slot * 2U + static_cast<UINT>(i);
+                const UINT offset = slot_index * Impl::PostOsrGuides::kDescriptors * pg.increment;
+                auto cpu = pg.heap->GetCPUDescriptorHandleForHeapStart();
+                cpu.ptr += offset;
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Texture2D.MipLevels = 1;
+                srv.Format = DXGI_FORMAT_R32_UINT;
+                impl_->device->CreateShaderResourceView(stereo_depth, &srv, cpu); cpu.ptr += pg.increment;
+                srv.Format = DXGI_FORMAT_R32_FLOAT;
+                impl_->device->CreateShaderResourceView(input.depth.texture, &srv, cpu); cpu.ptr += pg.increment;
+                srv.Format = DXGI_FORMAT_R16G16_FLOAT;
+                ID3D12Resource* const idle_motion = pg.motion[eye][(post_guides_slot + 1U) % Impl::PostOsrGuides::kSlots].Get();
+                impl_->device->CreateShaderResourceView(have_motion ? impl_->motion_resource.Get() : idle_motion, &srv, cpu); cpu.ptr += pg.increment;
+                srv.Format = DXGI_FORMAT_R32_UINT;
+                impl_->device->CreateShaderResourceView(i == 1 && have_history_splat ? history_splat : stereo_depth, &srv, cpu); cpu.ptr += pg.increment;
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+                uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                uav.Format = DXGI_FORMAT_R16G16_FLOAT;
+                impl_->device->CreateUnorderedAccessView(pg.motion[eye][post_guides_slot].Get(), nullptr, &uav, cpu); cpu.ptr += pg.increment;
+                uav.Format = DXGI_FORMAT_R32_FLOAT;
+                impl_->device->CreateUnorderedAccessView(pg.depth_scratch.Get(), nullptr, &uav, cpu);
+                const UINT cbv_offset = slot_index * Impl::PostOsrGuides::kCbvStride;
+                std::memcpy(pg.cbv_mapped + cbv_offset, &c, sizeof(c));
+                auto gpu = pg.heap->GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr += offset;
+                command_list->SetComputeRootDescriptorTable(0, gpu);
+                command_list->SetComputeRootConstantBufferView(1, pg.cbv->GetGPUVirtualAddress() + cbv_offset);
+                command_list->Dispatch((pg.width + 7U) / 8U, (pg.height + 7U) / 8U, 1);
+                if (i == 0) {
+                    D3D12_RESOURCE_BARRIER uav_b{};
+                    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    uav_b.UAV.pResource = pg.depth_scratch.Get();
+                    command_list->ResourceBarrier(1, &uav_b);
+                }
+            }
+            for (UINT k = 0; k < pre_n; ++k) std::swap(pre_b[k].Transition.StateBefore, pre_b[k].Transition.StateAfter);
+            if (pre_n) command_list->ResourceBarrier(pre_n, pre_b.data());
+            post_guides_recorded = true;
+        } else if (post_osr_guides == nullptr && impl_->post_guides.root &&
+                   impl_->submission_fence &&
+                   impl_->submission_fence->GetCompletedValue() >= impl_->post_guides.last_fence) {
+            impl_->post_guides.release();
+        }
         impl_->gpu_timing.mark(command_list,2);
         if (SUCCEEDED(result)) {
             TextureDesc destination{};
@@ -3260,6 +3507,55 @@ HRESULT LukeAfwSynthesizer::synthesize(ID3D12Resource* source_color,
             embedded::report_afw_shading_rate(impl_->active_shading_rate);
             embedded::report_osr_configuration(full_osr?2:0,full_osr && impl_->osr_full.lower_quality_active());
             if (full_osr) impl_->osr_full.commit();
+            if (post_guides_recorded && post_osr_guides != nullptr) {
+                auto& pg = impl_->post_guides;
+                const unsigned peer_eye = 1U - source_eye;
+                const UINT phys_w = static_cast<UINT>(physical_destination_desc.Width);
+                const UINT phys_h = physical_destination_desc.Height;
+                const UINT full_w = static_cast<UINT>(color_desc.Width);
+                const UINT full_h = color_desc.Height;
+                const bool cropped = eye_canvas && (phys_w != full_w || phys_h != full_h) && full_w > 0 && full_h > 0;
+                for (UINT eye = 0; eye < 2; ++eye) {
+                    auto g = std::make_shared<DlssMotionVectorFrame>();
+                    const bool continued = pg.shown_valid[eye] && pg.serial[eye] != 0;
+                    g->stream = 0x4C554B4500000000ULL | (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(impl_.get())) & 0xffffff00ULL) | (eye + 1U);
+                    g->epoch = pg.epoch;
+                    g->previous_serial = continued ? pg.serial[eye] : 0;
+                    g->serial = ++pg.serial[eye];
+                    g->publication = ++pg.publication;
+                    g->reset = !continued;
+                    g->motion_vectors = pg.motion[eye][post_guides_slot];
+                    g->motion_width = pg.width;
+                    g->motion_height = pg.height;
+                    g->output_width = phys_w;
+                    g->output_height = phys_h;
+                    if (cropped) {
+                        g->placed = true;
+                        g->placed_motion_rect = {0.0F, 0.0F,
+                            static_cast<float>(pg.width) * static_cast<float>(phys_w) / static_cast<float>(full_w),
+                            static_cast<float>(pg.height) * static_cast<float>(phys_h) / static_cast<float>(full_h)};
+                    }
+                    g->resource_state = D3D12_RESOURCE_STATE_COMMON;
+                    g->producer_queue = impl_->queue;
+                    g->verified_producer_device = impl_->device;
+                    g->motion_snapshot_device = impl_->device;
+                    g->producer_fence = impl_->submission_fence;
+                    g->producer_fence_device = impl_->device;
+                    g->producer_fence_value = fence_value;
+                    auto set = std::make_shared<DlssMotionVectorSet>();
+                    set->eye_count = 1;
+                    set->resolved_eye = static_cast<int>(eye);
+                    set->eyes[0] = std::move(g);
+                    (*post_osr_guides)[eye] = std::move(set);
+                }
+                pg.shown_world_to_view[source_eye] = provider_camera.source_world_to_view;
+                pg.shown_view_to_clip[source_eye] = provider_camera.source_view_to_clip;
+                pg.shown_valid[source_eye] = true;
+                pg.shown_world_to_view[peer_eye] = provider_camera.destination_world_to_view;
+                pg.shown_view_to_clip[peer_eye] = provider_camera.destination_view_to_clip;
+                pg.shown_valid[peer_eye] = true;
+                pg.last_fence = fence_value;
+            }
             if(full_osr && reconstructed_position) {
                 float game_baseline{};
                 if(luke_game_eye_baseline(xr_eye_baseline,impl_->world_scale,units,game_baseline)) {

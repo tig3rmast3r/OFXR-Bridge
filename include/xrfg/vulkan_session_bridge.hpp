@@ -125,6 +125,7 @@ public:
 
     [[nodiscard]] VulkanBridgePath path() const noexcept;
     [[nodiscard]] DXGI_FORMAT shared_format() const noexcept;
+    [[nodiscard]] bool adopted_runtime_images() const noexcept;
     // What the application is given: the imported images on the direct
     // path, its own depth images on the other.
     [[nodiscard]] std::span<const VkImage> vulkan_images() const noexcept;

@@ -1,3 +1,123 @@
+static int vram_opt_rolling_rings_test() {
+    xrfg_fixture::ControlProfile profile;
+    independent_fixture_mode=true;
+    // Independent D3D12 3X-6X optical/Hybrid Normal allocates rolling synthetic
+    // rings (min(2*batch, batch+2): 3X=4, 4X=5, 5X=6, 6X=7) so batch N does not
+    // stall on batch N-1's S1/S2 leases/copies; Fast retains minimal single-bank
+    // allocation. Both static VRAM (1/16 cap) and live DXGI headroom (90% budget)
+    // guard extra rings.
+    {
+        Fixture f(true);f.unblock();f.throttled=false;
+        for(bool steamvr:{false,true}) {
+            auto dispatch=std::make_shared<Dispatch>();dispatch->steamvr_runtime=steamvr;
+            auto state=std::make_shared<SessionState>(dispatch);
+            state->private_runtime=f.transport;state->graphics_binding=SessionGraphicsBinding::d3d12;
+            state->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
+            state->independent_pacing=true;state->nvidia_options.rife_model=-1;
+            state->nvidia_options.hybrid=true;
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
+                state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
+                const auto minimal=native_synthetic_rings(*state);
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent optical Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
+            }
+            state->lower_vram=0;
+            XrSwapchainCreateInfo hi{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            hi.width=6780;hi.height=6694;hi.arraySize=1;hi.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            XrSwapchainCreateInfo mid{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            mid.width=3072;mid.height=3216;mid.arraySize=1;mid.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            constexpr std::uint64_t kGiB=1024ULL*1024ULL*1024ULL;
+            state->nvidia_options.rife_multiplier=3;
+            state->dedicated_vram_bytes.store(32ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==4U,"32 GiB GPU must allow 6.8K 3X rolling rings");
+            state->dedicated_vram_bytes.store(8ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==2U,"8 GiB GPU must keep 6.8K 3X on one bank");
+            check(source_synthetic_rings(*state,false,&mid)==4U,"8 GiB GPU must still allow 3K 3X rolling rings");
+            state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(8ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"8 GiB GPU must keep 6.8K 4X on one bank");
+            state->dedicated_vram_bytes.store(16ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&mid)==5U,"16 GiB GPU must allow 3K 4X rolling 5-ring");
+            check(source_synthetic_rings(*state,false,&hi)==5U,"16 GiB GPU fits 6.8K 4X rolling 5-ring (2 extra <= 1 GiB)");
+            state->dedicated_vram_bytes.store(24ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==5U,"24 GiB GPU uses 6.8K 4X rolling 5-ring");
+            // Live DXGI budget pressure drops extra rolling rings cleanly to single bank.
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB); // 14 + 0.726 > 14.4 (90% of 16 GiB)
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop 6.8K 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB); // plenty of headroom
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep 6.8K 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            // Independent RIFE uses the same rolling synthetic rings (batch+2)
+            // and live DXGI VRAM headroom guard across runtimes (including 5X/6X
+            // and bridged D3D11/Vulkan), while legacy non-Independent SteamVR
+            // RIFE retains its 2*batch bank allocation and legacy bridged 2X cap.
+            state->nvidia_options.hybrid=false;
+            state->nvidia_options.rife_model=3;
+            state->dedicated_vram_bytes.store(0);
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
+                state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
+                const auto minimal=native_synthetic_rings(*state);
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent RIFE Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
+            }
+            state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=6;
+            // Verify Independent D3D11 and Vulkan bridges support RIFE multiframe,
+            // rolling rings, and async synthesis queue; non-Independent retains legacy 2X/inline.
+            D3D12_COMMAND_QUEUE_DESC synth_q_desc{};synth_q_desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> app_q,synth_q;
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&app_q)),"RIFE parity app queue");
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&synth_q)),"RIFE parity synthesis queue");
+            state->d3d12_queue=app_q;state->d3d12_synthesis_queue=synth_q;
+            for(int bridge:{0,1}) {
+                state->d3d11_bridge = (bridge == 0) ? std::make_unique<SessionState::D3D11Bridge>() : nullptr;
+                state->vulkan_bridge = (bridge == 1) ? std::make_unique<SessionState::VulkanBridge>() : nullptr;
+                check(rife_multiframe_capable(*state),"Independent bridged RIFE must allow multiframe");
+                check(async_rife_queue(*state),"Independent bridged RIFE must allow async synthesis queue");
+                check(rife_frames(*state)==6U,"Independent bridged RIFE must support up to 6X");
+                check(source_synthetic_rings(*state,false)==7U,"Independent bridged RIFE 6X must allocate 7 rolling rings");
+                state->independent_pacing=false;
+                check(!rife_multiframe_capable(*state),"Legacy non-Independent bridged RIFE keeps 2X cap");
+                check(!async_rife_queue(*state),"Legacy non-Independent bridged RIFE stays inline");
+                state->independent_pacing=true;
+            }
+            state->d3d11_bridge.reset();state->vulkan_bridge.reset();
+            state->d3d12_synthesis_queue.Reset();state->d3d12_queue.Reset();
+            // Verify Independent RIFE Auto mode eligibility and 6X ceiling.
+            state->menu_enabled=true;state->auto_multiplier_requested=true;
+            state->auto_allow_1x_requested=true;state->auto_max_multiplier_requested=6;
+            check(auto_multiplier_session_eligible(*state),"Independent RIFE must be eligible for Auto multiplier");
+            check(auto_multiplier_ceiling(*state)==6U,"Independent RIFE Auto ceiling must reach 6X");
+            state->nvidia_options.ofr=true;
+            check(!auto_multiplier_session_eligible(*state),"RIFE AER must remain excluded from Auto multiplier");
+            state->nvidia_options.ofr=false;
+            state->auto_multiplier_requested=false;state->menu_enabled=false;
+            state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(24ULL*kGiB);
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop Independent RIFE 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep Independent RIFE 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            if(steamvr) {
+                state->independent_pacing=false;
+                check(source_synthetic_rings(*state,false)==6U,"Legacy non-Independent SteamVR RIFE 4X retains 2*batch banks");
+                state->independent_pacing=true;
+            }
+            state->private_runtime.reset();
+        }
+    }
+    independent_fixture_mode=false;
+    std::puts("VRAM_OPT_ROLLING_RINGS 3X-6X rolling rings + live DXGI VRAM headroom guard PASS");
+    return 0;
+}
+
 static int independent_optical_first_test() {
     xrfg_fixture::ControlProfile profile;
     independent_fixture_mode=true;
@@ -186,14 +306,15 @@ static int independent_optical_first_test() {
             state->frame_generation_mode=xrfg::D3D12FrameGenerationMode::ofxr;
             state->independent_pacing=true;state->nvidia_options.rife_model=-1;
             state->nvidia_options.hybrid=true;
-            for(unsigned factor:{2U,3U,4U})for(bool fast:{false,true}) {
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
                 state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
                 const auto minimal=native_synthetic_rings(*state);
-                check(source_synthetic_rings(*state,false)==(!fast && factor>2 ? 2U*(factor-1) : minimal),
-                    "Independent optical Normal must allocate two banks at 3X/4X; Fast keeps minimal rings");
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent optical Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
             }
-            // Proportional hardware-VRAM guard: keep Bank 2 within 1/16 of static
-            // dedicated VRAM so high-res allocations stay on 1 bank on small GPUs.
+            // Proportional hardware-VRAM guard + live DXGI headroom guard:
+            // keep extra rolling rings within 1/16 of static VRAM and 90% of live DXGI budget.
             state->lower_vram=0;
             XrSwapchainCreateInfo hi{XR_TYPE_SWAPCHAIN_CREATE_INFO};
             hi.width=6780;hi.height=6694;hi.arraySize=1;hi.format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -202,16 +323,86 @@ static int independent_optical_first_test() {
             constexpr std::uint64_t kGiB=1024ULL*1024ULL*1024ULL;
             state->nvidia_options.rife_multiplier=3;
             state->dedicated_vram_bytes.store(32ULL*kGiB);
-            check(source_synthetic_rings(*state,false,&hi)==4U,"32 GiB GPU must allow 6.8K 3X two-bank");
+            check(source_synthetic_rings(*state,false,&hi)==4U,"32 GiB GPU must allow 6.8K 3X rolling rings");
             state->dedicated_vram_bytes.store(8ULL*kGiB);
             check(source_synthetic_rings(*state,false,&hi)==2U,"8 GiB GPU must keep 6.8K 3X on one bank");
-            check(source_synthetic_rings(*state,false,&mid)==4U,"8 GiB GPU must still allow 3K 3X two-bank");
+            check(source_synthetic_rings(*state,false,&mid)==4U,"8 GiB GPU must still allow 3K 3X rolling rings");
             state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(8ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"8 GiB GPU must keep 6.8K 4X on one bank");
             state->dedicated_vram_bytes.store(16ULL*kGiB);
-            check(source_synthetic_rings(*state,false,&hi)==3U,"16 GiB GPU must keep 6.8K 4X on one bank");
-            check(source_synthetic_rings(*state,false,&mid)==6U,"16 GiB GPU must allow 3K 4X two-bank");
+            check(source_synthetic_rings(*state,false,&mid)==5U,"16 GiB GPU must allow 3K 4X rolling 5-ring");
+            check(source_synthetic_rings(*state,false,&hi)==5U,"16 GiB GPU fits 6.8K 4X rolling 5-ring (2 extra <= 1 GiB)");
             state->dedicated_vram_bytes.store(24ULL*kGiB);
-            check(source_synthetic_rings(*state,false,&hi)==6U,"24 GiB GPU must allow 6.8K 4X two-bank");
+            check(source_synthetic_rings(*state,false,&hi)==5U,"24 GiB GPU uses 6.8K 4X rolling 5-ring");
+            // Live DXGI budget pressure drops extra rolling rings cleanly to single bank.
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB); // 14 + 0.726 > 14.4 (90% of 16 GiB)
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop 6.8K 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB); // plenty of headroom
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep 6.8K 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            // Independent RIFE uses the same rolling synthetic rings (batch+2)
+            // and live DXGI VRAM headroom guard across runtimes (including 5X/6X
+            // and bridged D3D11/Vulkan), while legacy non-Independent SteamVR
+            // RIFE retains its 2*batch bank allocation and legacy bridged 2X cap.
+            state->nvidia_options.hybrid=false;
+            state->nvidia_options.rife_model=3;
+            state->dedicated_vram_bytes.store(0);
+            for(unsigned factor:{2U,3U,4U,5U,6U})for(bool fast:{false,true}) {
+                state->nvidia_options.rife_multiplier=factor;state->lower_vram=fast?1:0;
+                const auto minimal=native_synthetic_rings(*state);
+                const auto expected=(!fast && factor>2) ? std::min(2U*(factor-1), (factor-1)+2U) : minimal;
+                check(source_synthetic_rings(*state,false)==expected,
+                    "Independent RIFE Normal must allocate rolling rings (batch+2) at 3X-6X; Fast keeps minimal rings");
+            }
+            state->lower_vram=0;
+            state->nvidia_options.rife_multiplier=6;
+            // Verify Independent D3D11 and Vulkan bridges support RIFE multiframe,
+            // rolling rings, and async synthesis queue; non-Independent retains legacy 2X/inline.
+            D3D12_COMMAND_QUEUE_DESC synth_q_desc{};synth_q_desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+            ComPtr<ID3D12CommandQueue> app_q,synth_q;
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&app_q)),"RIFE parity app queue");
+            ok(f.device12->CreateCommandQueue(&synth_q_desc,IID_PPV_ARGS(&synth_q)),"RIFE parity synthesis queue");
+            state->d3d12_queue=app_q;state->d3d12_synthesis_queue=synth_q;
+            for(int bridge:{0,1}) {
+                state->d3d11_bridge = (bridge == 0) ? std::make_unique<SessionState::D3D11Bridge>() : nullptr;
+                state->vulkan_bridge = (bridge == 1) ? std::make_unique<SessionState::VulkanBridge>() : nullptr;
+                check(rife_multiframe_capable(*state),"Independent bridged RIFE must allow multiframe");
+                check(async_rife_queue(*state),"Independent bridged RIFE must allow async synthesis queue");
+                check(rife_frames(*state)==6U,"Independent bridged RIFE must support up to 6X");
+                check(source_synthetic_rings(*state,false)==7U,"Independent bridged RIFE 6X must allocate 7 rolling rings");
+                state->independent_pacing=false;
+                check(!rife_multiframe_capable(*state),"Legacy non-Independent bridged RIFE keeps 2X cap");
+                check(!async_rife_queue(*state),"Legacy non-Independent bridged RIFE stays inline");
+                state->independent_pacing=true;
+            }
+            state->d3d11_bridge.reset();state->vulkan_bridge.reset();
+            state->d3d12_synthesis_queue.Reset();state->d3d12_queue.Reset();
+            // Verify Independent RIFE Auto mode eligibility and 6X ceiling.
+            state->menu_enabled=true;state->auto_multiplier_requested=true;
+            state->auto_allow_1x_requested=true;state->auto_max_multiplier_requested=6;
+            check(auto_multiplier_session_eligible(*state),"Independent RIFE must be eligible for Auto multiplier");
+            check(auto_multiplier_ceiling(*state)==6U,"Independent RIFE Auto ceiling must reach 6X");
+            state->nvidia_options.ofr=true;
+            check(!auto_multiplier_session_eligible(*state),"RIFE AER must remain excluded from Auto multiplier");
+            state->nvidia_options.ofr=false;
+            state->auto_multiplier_requested=false;state->menu_enabled=false;
+            state->nvidia_options.rife_multiplier=4;
+            state->dedicated_vram_bytes.store(24ULL*kGiB);
+            state->vram_budget_bytes.store(16ULL*kGiB);
+            state->vram_usage_bytes.store(14ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==3U,"Live DXGI budget pressure must drop Independent RIFE 4X extra rings");
+            state->vram_usage_bytes.store(10ULL*kGiB);
+            check(source_synthetic_rings(*state,false,&hi)==5U,"Adequate live DXGI headroom must keep Independent RIFE 4X rolling 5-ring");
+            state->vram_budget_bytes.store(0);
+            state->vram_usage_bytes.store(0);
+            if(steamvr) {
+                state->independent_pacing=false;
+                check(source_synthetic_rings(*state,false)==6U,"Legacy non-Independent SteamVR RIFE 4X retains 2*batch banks");
+                state->independent_pacing=true;
+            }
             state->private_runtime.reset();
         }
     }

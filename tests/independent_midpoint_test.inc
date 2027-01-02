@@ -63,7 +63,23 @@ static int independent_midpoint_test() {
     }
     {auto s=make_state();s->independent_pacing=false;unchanged(s,"legacy Pimax temporal policy changed");}
     {auto s=make_state();s->frame_generation_mode=xrfg::D3D12FrameGenerationMode::fsr3;unchanged(s,"FSR temporal policy changed");}
-    {auto s=make_state();s->nvidia_options.rife_model=0;unchanged(s,"RIFE temporal policy changed");}
+    // Independent RIFE 2X (manual 2X and Auto stepping to 2X across D12/D11/Vulkan)
+    // occupies fixed physical output slots too and must not jitter with XR intervals.
+    for(auto backend:{xrfg::D3D12OpticalFlowBackend::fidelity_fx,xrfg::D3D12OpticalFlowBackend::nvidia})
+    for(int bridge=0;bridge<3;++bridge)
+    for(int configured_mult:{2,6}) {
+        auto s=make_state();s->optical_flow_backend=backend;s->nvidia_options.rife_model=3;
+        s->nvidia_options.rife_multiplier=configured_mult;
+        if(bridge==1)s->d3d11_bridge=std::make_unique<SessionState::D3D11Bridge>();
+        else if(bridge==2)s->vulkan_bridge=std::make_unique<SessionState::VulkanBridge>();
+        for(XrDuration gap:{27'312'000LL,17'572'700LL,29'393'500LL,11'200'000LL,12'666'000LL,31'274'000LL}) {
+            current_frame.display_time=previous.display_time+gap;
+            const auto fraction=synthetic_interpolation_fraction(s,previous,current_frame,0,2U);
+            check(fraction==.5F,"Independent RIFE 2X must retain a fixed midpoint across prediction jitter");
+        }
+    }
+    current_frame.display_time=previous.display_time+27'312'000;
+    {auto s=make_state();s->independent_pacing=false;s->optical_flow_backend=xrfg::D3D12OpticalFlowBackend::nvidia;s->nvidia_options.rife_model=0;unchanged(s,"legacy RIFE temporal policy changed");}
     {auto s=make_state();s->luke_afw_enabled=true;unchanged(s,"Luke temporal policy changed");}
     {auto s=make_state();s->nvidia_options.ofr=true;unchanged(s,"AER temporal policy changed");}
     {auto s=make_state();s->djules_route=true;unchanged(s,"legacy engine temporal policy changed");}

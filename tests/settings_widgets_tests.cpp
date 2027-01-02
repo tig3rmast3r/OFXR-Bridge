@@ -206,9 +206,9 @@ void route_motion_widgets() {
     headset.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     require(snapshot().desired.backend == 3, "new display order keeps 0.2.13 on persisted backend 3");
     tray.draw();
-    tray.choose("Frame generation", 4, "RIFE");
+    tray.choose("Frame generation", 2, "RIFE");
     require(snapshot().desired.frame_generation == 4,
-        "RIFE is displayed last while keeping its persisted mode ID 4");
+        "RIFE is displayed third while keeping its persisted mode ID 4");
     headset.draw();
     headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
@@ -220,14 +220,14 @@ void route_motion_widgets() {
     headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0, "Hybrid preserves independent OFXR optical flow selection");
     tray.draw();
-    tray.choose("Frame generation", 3, "FSR 3.1");
+    tray.choose("Frame generation", 4, "FSR 3.1");
     require(snapshot().desired.frame_generation == 1, "actual tray selects FSR");
     headset.draw();
     headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
         "returning from FSR restores OFXR optical flow");
     tray.draw();
-    tray.choose("Frame generation", 2, "DLSS-G");
+    tray.choose("Frame generation", 3, "DLSS-G");
     headset.draw();
     headset.choose("Frame generation", 1, "OpticalFlow");
     require(snapshot().desired.motion_vectors == 0,
@@ -244,7 +244,7 @@ void route_multiplier_widgets() {
     tray.choose("Multiplier", 1, "3X");
     require(snapshot().desired.triple_frame_gen, "actual DJ menu selects 3X");
     headset.draw();
-    headset.choose("Frame generation", 2, "DLSS-G");
+    headset.choose("Frame generation", 3, "DLSS-G");
     require(!snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its own 2X after DJ selects 3X");
     headset.choose("Multiplier", 1, "3X");
@@ -253,7 +253,7 @@ void route_multiplier_widgets() {
     // after leaving it instead of assuming DLSS-G retained a Djules presenter.
     tray.choose("OpticalFlow engine", 2, "Nvidia 0.2.13");
     tray.choose("Multiplier", 0, "2X");
-    headset.draw(); headset.choose("Frame generation", 2, "DLSS-G");
+    headset.draw(); headset.choose("Frame generation", 3, "DLSS-G");
     require(snapshot().desired.triple_frame_gen,
         "DLSS-G keeps its 3X after DJ selects 2X");
     tray.draw(); tray.choose("Frame generation", 1, "OpticalFlow");
@@ -1229,7 +1229,7 @@ void aer_framegen_widgets() {
 void aer_native_guide_widgets() {
     const auto saved=snapshot().desired;
     constexpr const char* cards[]{"OpticalFlow","FSR 3.1","DLSS-G","Hybrid","RIFE"};
-    constexpr int ui_indices[]{1,3,2,0,4};
+    constexpr int ui_indices[]{1,4,3,0,2};
     for(bool compact:{false,true})for(int method:{0,1,2,3,4}) {
         auto settings=saved;settings.advanced_mode=true;settings.independent_pacing=false;settings.ofr_enabled=true;
         settings.ofr_swap=true;settings.enabled=true;settings.afw_mode=3;
@@ -1280,7 +1280,7 @@ void radeon_routes() {
         view.injected_snapshot=&amd;view.draw();view.draw();
         view.choose("OpticalFlow engine",1,"Nvidia 0.2.1");
         require(view.widgets.draft.backend==0,"Radeon rejects queued activation of NVIDIA OFA");
-        view.choose("Frame generation",2,"DLSS-G");
+        view.choose("Frame generation",3,"DLSS-G");
         require(view.widgets.draft.frame_generation!=2,"Radeon rejects queued activation of DLSS-G");
         amd.desired.frame_generation=3;amd.desired.hybrid_backend=0;++amd.revision;view.draw();view.draw();
         view.choose("Optical flow engine",1,"Nvidia 0.2.1");
@@ -1303,11 +1303,11 @@ void release_040_widgets() {
         Context view(compact?ImVec2(1024,768):ImVec2(690,900),compact);
         view.widgets.section=7;view.draw();view.draw(true);
         require(view.widgets.section==0,"hidden Tests selection returns to Frame generation");
-        require(view.rendered_text.find("0.5.1")!=std::string::npos &&
+        require(view.rendered_text.find("0.5.2")!=std::string::npos &&
             view.rendered_text.find("OpticalFlow")!=std::string::npos && view.rendered_text.find("Experimental")==std::string::npos,
             "new product and generator labels appear on both surfaces");
         require(view.rendered_text.find("Without vectors")==std::string::npos,"Basic never renders test controls");
-        view.choose("Frame generation",4,"RIFE");require(snapshot().desired.frame_generation==4,"last card selects RIFE stable ID");
+        view.choose("Frame generation",2,"RIFE");require(snapshot().desired.frame_generation==4,"third card selects RIFE stable ID");
         view.choose("Frame generation",0,"Hybrid");require(snapshot().desired.frame_generation==3,"first card selects Hybrid stable ID");
         view.choose("Frame generation",1,"OpticalFlow");
         RuntimeStatus runtime{};runtime.sessions=1;runtime.process_id=GetCurrentProcessId();runtime.luke_detected=true;
@@ -1315,17 +1315,17 @@ void release_040_widgets() {
         auto desired=snapshot().desired;desired.afw_mode=3;require(request(desired),"select reconstruction");
         view.draw();view.draw(true);const auto original=snapshot().desired.frame_generation;
         for(const auto* name:{"FSR 3.1","DLSS-G"}) {
-            view.choose("Frame generation",name[0]=='F'?3:2,name);
+            view.choose("Frame generation",name[0]=='F'?4:3,name);
             require(snapshot().desired.frame_generation==original,"incompatible reconstruction method cannot activate by keyboard navigation");
         }
         require(view.rendered_text.find("Unavailable with OSR/AFW")!=std::string::npos,"disabled generators explain compatibility");
         desired=snapshot().desired;desired.luke_osr=0;require(request(desired),"select legacy AFW");view.draw();
-        view.choose("Frame generation",3,"FSR 3.1");require(snapshot().desired.frame_generation==original,"legacy AFW also blocks native-guide generation");
+        view.choose("Frame generation",4,"FSR 3.1");require(snapshot().desired.frame_generation==original,"legacy AFW also blocks native-guide generation");
         desired=snapshot().desired;desired.ofr_enabled=true;require(request(desired),"AER bypasses reconstruction");view.draw();
-        view.choose("Frame generation",3,"FSR 3.1");require(snapshot().desired.frame_generation==1,"raw AER permits vector generation");
+        view.choose("Frame generation",4,"FSR 3.1");require(snapshot().desired.frame_generation==1,"raw AER permits vector generation");
         desired=snapshot().desired;desired.ofr_enabled=false;desired.afw_mode=0;require(request(desired),"restore normal stereo");
         runtime.luke_detected=false;runtime.afw_running=false;runtime.applied_revision=snapshot().revision;report_runtime(runtime);view.draw();
-        view.choose("Frame generation",2,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
+        view.choose("Frame generation",3,"DLSS-G");require(snapshot().desired.frame_generation==2,"stereo permits vector generation");
         {
             Snapshot stale_osr=snapshot();
             stale_osr.connected=false;stale_osr.runtime.uevr_osr=true;

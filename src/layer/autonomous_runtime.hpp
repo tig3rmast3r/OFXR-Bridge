@@ -64,8 +64,8 @@ inline void apply_runtime_settings() {
     auto latched_settings = s;
     latched_settings.independent_pacing = independent;
     e.rife_multiplier=runtime_multiplier(latched_settings);
-    const bool auto_eligible=independent && !s.ofr_enabled && s.frame_generation!=4;
-    const bool high_mult_route=!s.ofr_enabled && optical_multiplier_route(latched_settings);
+    const bool auto_eligible=independent && !s.ofr_enabled;
+    const bool high_mult_route=!s.ofr_enabled && (optical_multiplier_route(latched_settings) || s.frame_generation==4);
     e.auto_multiplier=auto_eligible && s.auto_multiplier;
     e.auto_allow_1x=e.auto_multiplier && (s.frame_generation==1 || s.auto_allow_1x);
     e.auto_max_multiplier=s.frame_generation==1 ? 2 : std::clamp(s.auto_max_multiplier,2,high_mult_route?6:4);
@@ -76,9 +76,12 @@ inline void apply_runtime_settings() {
         s.advanced_mode ? s.hybrid_mouse_cursor_max_size : 3,
         s.advanced_mode ? s.hybrid_mouse_cursor_tolerance : 50,
         s.advanced_mode && s.hybrid_mouse_cursor_debug);
-    set_hybrid_hud_fix(s.frame_generation==3 && s.hybrid_hud_fix);
+    set_hybrid_hud_fix((s.frame_generation==3 || s.frame_generation==4) && s.hybrid_hud_fix);
     set_hybrid_hud_tuning(s.hybrid_hud_strength, s.hybrid_hud_margin);
+    e.rife_anti_shimmer=s.frame_generation==4 ? std::clamp(s.rife_anti_shimmer,0,2) : 0;
+    set_rife_anti_shimmer(e.rife_anti_shimmer);
     e.rife_model=s.frame_generation==4?s.rife_model:-1;
+    e.rife_legacy=s.advanced_mode && s.rife_legacy;
     e.rife_resolution=s.rife_resolution;
     if(e.hybrid) e.backend=s.hybrid_backend; // Hybrid's own engine, independent of OFXR's.
     e.native_scale=static_cast<unsigned>(s.native_scale);
@@ -271,6 +274,7 @@ inline void publish_runtime_status(unsigned native_generated_frames=0,
         out.rife_execution_active=rife.active && rife.updated_ms>=rife_after_ms;
         out.rife_optimizing=rife.active && rife.optimizing;
         out.rife_tensorrt=rife.active && rife.tensorrt;
+        out.rife_airframe_active=out.rife_execution_active && rife.airframe;
         out.rife_vulkan=rife.active && rife.vulkan;
         out.rife_error=rife.active?rife.error:0U;
         if (out.rife_execution_active) out.rife_compile=rife.compile;

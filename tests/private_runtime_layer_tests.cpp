@@ -741,6 +741,7 @@ int main(int argc,char** argv) {
     if(argc>1 && std::string_view(argv[1])=="uevr-turn-stop")return uevr_turn_stop_test();
     if(argc>1 && std::string_view(argv[1])=="independent-overlap-recovery")return independent_overlap_recovery_test();
 if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return independent_optical_first_test();
+    if(argc>1 && std::string_view(argv[1])=="vram-opt-rolling-rings")return vram_opt_rolling_rings_test();
     if(argc>1 && std::string_view(argv[1])=="independent-pipelined-admission")return independent_pipelined_admission_test();
     if(argc>1 && std::string_view(argv[1])=="independent-credit-lifecycle")return independent_source_credit_lifecycle_test();
     if(argc>1 && std::string_view(argv[1])=="independent-native-binding-handoff"){for(unsigned runtime=0;runtime<4;++runtime)independent_native_binding_handoff(runtime);independent_native_binding_handoff(1,false);return 0;}
@@ -3611,8 +3612,11 @@ if(argc>1 && std::string_view(argv[1])=="independent-optical-first")return indep
                     check(found!=mapping->end() && (!sink || sink==found->native),"one source must use one native output sink");sink=found->native;
                     XrSwapchainImageD3D12KHR image{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR};unsigned count{};
                     xr_ok(f.transport->enumerate_images(handle,1,&count,reinterpret_cast<XrSwapchainImageBaseHeader*>(&image)),"independent panel work image");
-                    check(count==1,"panel work-image count changed");const auto desc=image.texture->GetDesc();
-                    work_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                    check(count==1,"panel work-image count changed");
+                    if (image.texture) {
+                        const auto desc=image.texture->GetDesc();
+                        work_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                    }
                 }
                 const auto& native=f.chains.at(sink);check(native.d12.size()==3,"measured panel runtime has three native images");
                 UINT64 native_bytes{};for(const auto& image:native.d12){const auto desc=image->GetDesc();native_bytes+=f.device12->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;}

@@ -64,6 +64,8 @@ struct Settings {
     int motion_vectors{1}; // 0 optical flow, 1 native game guides (default matches Hybrid)
     int rife_multiplier{2}; // experimental RIFE 2X/3X/4X
     int rife_resolution{18}; // Medium; inference presets10/15/18/21/25/30/36, native output unchanged
+    bool rife_legacy{}; // Advanced only, retained NVIDIA Python runtime
+    int rife_anti_shimmer{2}; // RIFE: 0 Off, 1 Standard, 2 Guided [DLSS] (default)
     int rife_model{3}; // 2 4.6, 3 4.4, 4 4.3; retired Lite IDs0/1 map to2
     int frame_generation{3}; // 0 OFXR, 1 FSR 3, 2 native DLSS Frame Generation, 3 Hybrid (default), 4 RIFE
     int hybrid_backend{}; // Hybrid's own OFXR engine: 0 FidelityFX, 1 0.2.1, 2 0.3.0 (never 0.2.13)
@@ -256,6 +258,7 @@ struct RuntimeStatus {
     bool shared_queue{}; // actual capture/OFXR queue fallback, not the requested pacing
     bool afw_flat_scene{};
     bool rife_optimizing{}; // asynchronous engine compilation; existing generation can continue
+    bool rife_airframe_active{};
     bool rife_tensorrt{}; // backend used by the latest RIFE inference, independent of desired state
     bool rife_vulkan{};
     unsigned rife_max_multiplier{2}; // actual active session capability, independent of requested engine
@@ -464,8 +467,8 @@ BenchmarkResultsSnapshot benchmark_results() noexcept;
 bool apply_benchmark_result(std::size_t index) noexcept;
 
 // UI card order: 0 Hybrid (3), 1 OpticalFlow (0), 2 DLSS-G (2), 3 FSR 3.1 (1), 4 RIFE (4).
-constexpr int generation_ui_index(int mode) noexcept { return mode==0 ? 1 : mode==2 ? 2 : mode==1 ? 3 : mode==4 ? 4 : 0; }
-constexpr int generation_from_ui(int index) noexcept { return index==1 ? 0 : index==2 ? 2 : index==3 ? 1 : index==4 ? 4 : 3; }
+constexpr int generation_ui_index(int mode) noexcept { return mode==0 ? 1 : mode==4 ? 2 : mode==2 ? 3 : mode==1 ? 4 : 0; }
+constexpr int generation_from_ui(int index) noexcept { return index==1 ? 0 : index==2 ? 4 : index==3 ? 2 : index==4 ? 1 : 3; }
 void select_generation(Settings& value, int generation, int ofxr_engine) noexcept;
 Settings sanitize(Settings value) noexcept;
 // OFXR's FidelityFX, 0.2.1 and 0.3.0 engines and Hybrid: the routes whose

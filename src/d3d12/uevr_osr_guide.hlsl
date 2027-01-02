@@ -22,7 +22,7 @@ cbuffer Guide : register(b0) {
     float2 MotionScale;  // raw vectors -> texels; zero: no object motion
     float ObjectWeight;  // share of the vectors' object motion that falls in one frame
     float LockedDepth;   // reversed-Z threshold for camera-attached close surfaces (weapons/hands); 2 = none
-    uint Flags;          // 1: previous frame known, 2: AttachedToPrevious valid, 4: HistoryDepth valid
+    uint Flags;          // 1: previous frame known, 2: AttachedToPrevious valid, 4: HistoryDepth valid, 8: real eye direct SourceDepth
 };
 
 static const float FarDepth = 1e-6;
@@ -78,7 +78,13 @@ bool project(float2 pixel, float z, float4x4 m, out float2 landed, out float lan
 [numthreads(8, 8, 1)]
 void UevrOsrGuide(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= Size)) return;
-    const float z = shown_depth(int2(id.xy));
+    float z = FarDepth;
+    if ((Flags & 8u) != 0u) {
+        const float raw_z = SourceDepth.Load(int3(id.xy, 0));
+        z = (isfinite(raw_z) && raw_z > FarDepth) ? raw_z : FarDepth;
+    } else {
+        z = shown_depth(int2(id.xy));
+    }
     DepthOut[id.xy] = z;
     float2 motion = 0;
     const float2 pixel = float2(id.xy) + 0.5;

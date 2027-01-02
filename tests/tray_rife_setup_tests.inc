@@ -15,42 +15,28 @@ void rife_setup_ui_tests() {
     namespace r=xrfg::rife_setup;
     RifeInstallDialog dialog{L"C:\\Users\\Tester\\AppData\\Local\\ofxr-bridge\\RIFE\\runtime",L"RIFE is not installed."};
     auto answer=run_rife_dialog(dialog,[&](HWND window){
-        require(IsDlgButtonChecked(window,IDC_RIFE_NVIDIA)==BST_CHECKED,"NVIDIA selected by default");
-        require(IsWindowEnabled(GetDlgItem(window,IDC_RIFE_NVIDIA))!=FALSE,"NVIDIA is available");
-        require(IsWindowEnabled(GetDlgItem(window,IDC_RIFE_AMD))==FALSE,"AMD Radeon RDNA stays disabled");
-        require(IsDlgButtonChecked(window,IDC_RIFE_AMD)==BST_UNCHECKED,"future AMD is not selected");
+        require(!GetDlgItem(window,IDC_RIFE_NVIDIA),"no NVIDIA installer control");
+        require(!IsWindowEnabled(GetDlgItem(window,IDOK)),"no install without a Radeon payload");
         wchar_t text[1024]{};GetDlgItemTextW(window,IDC_RIFE_DESTINATION,text,1024);
         require(std::filesystem::path(text)==dialog.destination,"actual AppData destination is shown");
         GetDlgItemTextW(window,IDC_RIFE_REASON,text,1024);require(std::wstring(text)==dialog.reason,"check failure reason is shown");
         GetDlgItemTextW(window,IDC_RIFE_SPACE,text,1024);
-        require(std::wstring_view(text).find(L"8 GB")!=std::wstring_view::npos&&std::wstring_view(text).find(L"14 GB")!=std::wstring_view::npos&&
-            std::wstring_view(text).find(L"caches")!=std::wstring_view::npos,"actual dialog warns about installed, staging and future cache space");
+        require(std::wstring_view(text).find(L"2 GB")!=std::wstring_view::npos,"Radeon staging space shown");
         GetDlgItemTextW(window,IDC_RIFE_PROGRESS,text,1024);
         require(std::wstring_view(text).find(L"PowerShell")!=std::wstring_view::npos&&std::wstring_view(text).find(L"No further input")!=std::wstring_view::npos,
             "actual dialog explains visible unattended progress");
-        // Even a synthetic control change cannot submit the disabled backend.
-        CheckRadioButton(window,IDC_RIFE_NVIDIA,IDC_RIFE_AMD,IDC_RIFE_AMD);
-        SendMessageW(window,WM_COMMAND,IDOK,0);require(IsWindow(window)!=FALSE,"unavailable backend cannot submit installation");
-        CheckRadioButton(window,IDC_RIFE_NVIDIA,IDC_RIFE_AMD,IDC_RIFE_NVIDIA);
         SendMessageW(window,WM_COMMAND,IDOK,0);
+        require(IsWindow(window)!=FALSE,"unavailable backend cannot submit installation");
+        SendMessageW(window,WM_COMMAND,IDCANCEL,0);
     });
-    require(answer==IDOK&&!dialog.vulkan_selected,"actual NVIDIA confirmation accepts Install");
+    require(answer==IDCANCEL,"no installation without a payload");
     dialog.vulkan_available=true;
     answer=run_rife_dialog(dialog,[](HWND window){
-        require(IsWindowEnabled(GetDlgItem(window,IDC_RIFE_AMD))!=FALSE,"Radeon is available when its payload is packaged");
-        require(IsDlgButtonChecked(window,IDC_RIFE_NVIDIA)==BST_CHECKED,"NVIDIA remains the default with the optional payload");
-        require(IsWindowEnabled(GetDlgItem(window,IDC_RIFE_NVIDIA))!=FALSE,"NVIDIA remains available with the optional payload");
-        CheckRadioButton(window,IDC_RIFE_NVIDIA,IDC_RIFE_AMD,IDC_RIFE_AMD);
-        require(IsDlgButtonChecked(window,IDC_RIFE_AMD)==BST_CHECKED,"Radeon radio selection is actually checked");
+        require(!GetDlgItem(window,IDC_RIFE_NVIDIA),"packaging Vulkan must not enable NVIDIA installation");
+        require(IsWindowEnabled(GetDlgItem(window,IDOK)),"Radeon payload enables Install");
         SendMessageW(window,WM_COMMAND,IDOK,0);
     });
-    std::cout<<"Radeon dialog answer="<<answer<<" available="<<dialog.vulkan_available<<" selected="<<dialog.vulkan_selected<<"\n";
     require(answer==IDOK&&dialog.vulkan_selected,"packaged Radeon selection accepts Install");
-    answer=run_rife_dialog(dialog,[](HWND window){
-        require(IsDlgButtonChecked(window,IDC_RIFE_NVIDIA)==BST_CHECKED,"NVIDIA remains the default on reopening the dialog");
-        SendMessageW(window,WM_COMMAND,IDOK,0);
-    });
-    require(answer==IDOK&&!dialog.vulkan_selected,"NVIDIA installation still accepts with the Radeon payload present");
     dialog.vulkan_available=false;
     answer=run_rife_dialog(dialog,[](HWND window){SendMessageW(window,WM_COMMAND,IDCANCEL,0);});
     require(answer==IDCANCEL,"Cancel does not accept an installation");
@@ -96,6 +82,16 @@ void rife_setup_ui_tests() {
     require(!r::parse_result("{\"schema\":1,\"schema\":1}",0),"duplicate JSON fields rejected");
     require(!r::parse_result(json("ready")+"trailing",0),"trailing invalid JSON rejected");
     Fixture fixture;auto& app=fixture.state;
+    const auto runtime=app.local_directory/L"startup-runtime";
+    std::filesystem::create_directories(runtime/L"python");
+    std::ofstream(runtime/L"python/python.exe").put('x');
+    require(!should_update_rife_on_startup(0x10de,runtime),"NVIDIA must leave the FUNK runtime alone");
+    require(!should_update_rife_on_startup(0x1002,runtime),"Radeon must not update a Python-only runtime");
+    std::filesystem::create_directories(runtime/L"vulkan");
+    std::ofstream(runtime/L"vulkan/backend.json")<<"{}";
+    require(!should_update_rife_on_startup(0x10de,runtime),"NVIDIA skips even a retained Vulkan install");
+    require(!should_update_rife_on_startup(0,runtime),"unknown vendor skips startup updates");
+    require(should_update_rife_on_startup(0x1002,runtime),"Radeon keeps Vulkan startup updates");
     const auto root_menu=CreatePopupMenu();const auto rife_menu=append_rife_menu(root_menu,app);
     require(rife_menu && GetMenuItemCount(rife_menu)==3,"RIFE submenu contains exactly Check, Reinstall and Pre-compile");
     require(GetMenuItemID(rife_menu,0)==check_rife && GetMenuItemID(rife_menu,1)==reinstall_rife &&

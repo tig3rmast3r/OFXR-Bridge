@@ -1,9 +1,10 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [Parameter(Mandatory=$true)][string]$OutDir,
-    [int]$Version=1344,
+    [int]$Version=1389,
     [string]$SourceDir,
     [string]$CrtSource,
+    [string]$AirFrameSource,
     [switch]$StandaloneInstaller,
     [switch]$AllowMissingX86Layer
 )
@@ -15,6 +16,29 @@ $OutDir=[IO.Path]::GetFullPath($OutDir)
 $release=Join-Path $BuildDir 'Release'
 if(-not (Test-Path -LiteralPath (Join-Path $release 'OFXRBridgeTray.exe'))){$release=$BuildDir}
 function Hash([string]$Path){return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+function PeAuthenticodeHash([string]$Path){
+    $data=[IO.File]::ReadAllBytes($Path)
+    if($data.Length -lt 64 -or $data[0] -ne 77 -or $data[1] -ne 90){throw "Not a PE binary: $Path"}
+    $pe=[BitConverter]::ToInt32($data,60)
+    if($pe -lt 0 -or $pe+24+112+40 -gt $data.Length -or [BitConverter]::ToUInt32($data,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($data,$pe+24) -ne 0x20b){throw "Not a PE32+ binary: $Path"}
+    $chkOff=$pe+24+64
+    $secDirOff=$pe+24+112+32
+    $secVa=[BitConverter]::ToUInt32($data,$secDirOff)
+    $secSz=[BitConverter]::ToUInt32($data,$secDirOff+4)
+    $end=$data.Length
+    if($secSz -gt 0){
+        if($secVa -lt $secDirOff+8 -or ([int64]$secVa+$secSz) -ne $data.Length){throw "Invalid PE security directory: $Path"}
+        $end=$secVa
+    }elseif($secVa -ne 0){throw "Invalid PE security directory: $Path"}
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $ms=[IO.MemoryStream]::new()
+    try{
+        $ms.Write($data,0,$chkOff)
+        $ms.Write($data,$chkOff+4,$secDirOff-($chkOff+4))
+        $ms.Write($data,$secDirOff+8,$end-($secDirOff+8))
+        return ([BitConverter]::ToString($sha.ComputeHash($ms.ToArray()))).Replace('-','').ToLowerInvariant()
+    }finally{$ms.Dispose();$sha.Dispose()}
+}
 function Assert-RifeVulkanPayload([string]$Root){
     $rootPath=[IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $payload=Join-Path $rootPath 'rife-vulkan'
@@ -22,7 +46,7 @@ function Assert-RifeVulkanPayload([string]$Root){
     if(-not (Test-Path -LiteralPath $manifest)){throw 'The integrated Radeon installer requires a sealed rife-vulkan payload. Build it before packaging.'}
     $data=Get-Content -LiteralPath $manifest -Raw|ConvertFrom-Json
     if($data.schema -ne 1 -or $data.backend -ne 'vulkan' -or @($data.source.PSObject.Properties).Count -eq 0){throw 'Invalid Radeon payload/source manifest.'}
-    foreach($required in @('native/rife_vulkan/worker.cpp','native/rife_vulkan/fused_warp.hpp','native/rife_vulkan/CMakeLists.txt','tools/prepare_rife_vulkan_deps.py','tools/vulkan_compile.py','tools/install_rife_vulkan.py')){
+    foreach($required in @('native/rife_vulkan/worker.cpp','native/rife_vulkan/fused_warp.hpp','native/rife_vulkan/CMakeLists.txt','tools/prepare_rife_vulkan_deps.py','tools/vulkan_compile.py','tools/install_rife_vulkan.py','tools/rife_install_common.py','tools/rife_archive.py')){
         if($null -eq $data.source.PSObject.Properties[$required]){throw ('Missing Radeon source pin: '+$required)}
     }
     foreach($required in @('dependencies.json','ofxr_rife_vulkan.exe','pnnx.exe')){
@@ -75,7 +99,31 @@ foreach($item in $overlayFiles){
 }
 $actualOverlay=@(Get-ChildItem -LiteralPath $appRoot -Recurse -File|Where-Object{$_.FullName -notmatch '[\\/]__pycache__[\\/]' -and $_.Name -ne 'overlay-manifest.json'})
 if($actualOverlay.Count -ne $overlayFiles.Count){throw 'Unlisted files exist in the RIFE overlay source.'}
+if(-not $AirFrameSource){$AirFrameSource=Join-Path $SourceDir 'airframe'}
+$airframe=[ordered]@{
+    'airframexr_rife.dll'='c62beb8e4cfc02e6d337a49dcaf27910b1aadcb32fe57beaa0842bdd66bfe6f8'
+    'rife44.afxw'='c844ab0f69a154abafa840bc7906c7084bb5299950a65aeb585b15742e78e18f'
+    'fp8/airframexr_rife.dll'='301049753844b56edd29168ab683ef771618e8f320609133c4e848e7d1b2c0e8'
+    'fp8/rife44.afxw'='b38fe9bcbc4620c77b8ae235d5c6877fad26fa6a5ff6de746780ac2ab38ec48f'
+    'LICENSE'='2713280e2d4eb8dc0a34d9e784d19b645fab70885f7d5cbc112275c6f257b406'
+    'SOURCE.txt'='018846790ec46a6ecb9233588bbd5a133b983d0d131990c9bdee93b62d942e3a'
+    'third_party/licenses/CUTLASS-LICENSE.txt'='ad1513ca983da737a6843364ad19e8424a56d860736c2da773b8c5be527e1475'
+    'third_party/licenses/Practical-RIFE-LICENSE.txt'='7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd'
+    'third_party/licenses/vs-rife-LICENSE.txt'='aea942caf766b16e6ef0b26e033fa92c0dea3124f6f7ad4a18ca1fb43e010d40'
+    'THIRD_PARTY_NOTICES.md'='9f73af48dc06914b44afed3f6b656b5c63eaaf2fa2542dcaaf0b9e9751b60077'
+}
+$airframeDllAuthHashes=@{
+    'airframexr_rife.dll'='b3c323f923fa3a45c3dcbdfde8e4f54041e5562129e3b9cc7608b9374aea2840'
+    'fp8/airframexr_rife.dll'='e0c22eed7484a058c518e006b85d15d1b4cc5cff7aa8c0641207447d8b135492'
+}
+foreach($entry in $airframe.GetEnumerator()){
+    $assetPath=Join-Path $AirFrameSource $entry.Key
+    if($airframeDllAuthHashes.ContainsKey($entry.Key)){
+        if((PeAuthenticodeHash $assetPath) -ne $airframeDllAuthHashes[$entry.Key]){throw "AirFrameXR v2.0.6/2.0.7 PE digest mismatch: $($entry.Key)"}
+    }elseif((Hash $assetPath) -ne $entry.Value){throw "AirFrameXR v2.0.6/2.0.7 asset mismatch: $($entry.Key)"}
+}
 $binaries=[ordered]@{
+    'airframe/ofxr_rife_cuda.exe'='ofxr_rife_cuda.exe'
     'OFXRBridgeTray.exe'='OFXRBridgeTray.exe'
     'ofxr/XR_APILAYER_XRFrameBridge_diagnostic.dll'='XR_APILAYER_XRFrameBridge_diagnostic.dll'
     'ofxr/XR_APILAYER_OFXR_foveated.dll'='XR_APILAYER_OFXR_foveated.dll'
@@ -99,7 +147,7 @@ if(Test-Path -LiteralPath $x86Layer){
     throw 'Missing 32-bit layer (ofxr_x86/XR_APILAYER_XRFrameBridge_diagnostic.dll). Build with Build-Autonomous.ps1 (without -SkipX86Layer) before packaging.'
 }
 $versionInfo=[Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $release 'OFXRBridgeTray.exe'))
-if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 5 -or $versionInfo.FileBuildPart -ne 1 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.5.1 build.'}
+if($versionInfo.FileMajorPart -ne 0 -or $versionInfo.FileMinorPart -ne 5 -or $versionInfo.FileBuildPart -ne 2 -or $versionInfo.FilePrivatePart -ne $Version){throw 'Tray binary version does not match the requested 0.5.2 build.'}
 foreach($name in $providers.Keys){
     $path=Join-Path (Join-Path $release 'ofxr') $name
     Require-X64 $path
@@ -129,13 +177,13 @@ foreach($optional in @('CREDITS.md','THIRD_PARTY.md')){if(Test-Path -LiteralPath
 $licenseRoot=Join-Path $SourceDir 'licenses'
 foreach($file in Get-ChildItem -LiteralPath $licenseRoot -Recurse -File){$documents+='licenses/'+$file.FullName.Substring($licenseRoot.Length+1).Replace('\','/')}
 $documents=@($documents|Sort-Object -Unique)
-$tools=@('tools/update_rife_overlay.py','tools/Precompile-Rife.ps1','tools/precompile_rife.py','tools/Inspect-NrCapture.py','tools/Setup-RifeRuntime.ps1','tools/prepare_rife_runtime.py','tools/install_rife_runtime.py','tools/build_rife_overlay_manifest.py')
+$tools=@('tools/update_rife_overlay.py','tools/Precompile-Rife.ps1','tools/precompile_rife.py','tools/Inspect-NrCapture.py','tools/Setup-RifeRuntime.ps1','tools/rife_archive.py','tools/rife_install_common.py','tools/build_rife_overlay_manifest.py')
 $tools+=@('tools/install_rife_vulkan.py','tools/vulkan_compile.py','tools/precompile_rife_vulkan.py','tools/Test-RifeVulkan.ps1','tools/test_rife_vulkan.py')
 $documents+='LEGGIMI-RADEON.txt'
 if($StandaloneInstaller){$tools+=@('tools/Install-RifeVulkan.ps1','Install-RIFE-Vulkan.cmd')}
 $documents+='docs/RIFE_VULKAN.md'
 foreach($relative in $documents+$tools){if(-not (Test-Path -LiteralPath (Join-Path $SourceDir $relative))){throw "Missing distribution source file: $relative"}}
-$name='OFXR-BRIDGE-0.5.1-v'+$Version
+$name='OFXR-BRIDGE-0.5.2-v'+$Version
 $stage=Join-Path $OutDir $name
 $archive=Join-Path $OutDir ($name+'.zip')
 if((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $archive)){throw 'Existing package is preserved. Choose another empty output directory.'}
@@ -147,6 +195,9 @@ if($StandaloneInstaller){
     $buildPython=(Get-Command python -ErrorAction Stop).Source
 }
 [IO.Directory]::CreateDirectory($stage)|Out-Null
+foreach($file in $airframe.Keys){Copy-Relative (Join-Path $AirFrameSource $file) ('airframe/'+$file) $stage}
+Copy-Relative (Join-Path $BuildDir 'native/rife_cuda/planes.ptx') 'airframe/planes.ptx' $stage
+Copy-Relative (Join-Path $BuildDir 'native/rife_cuda/json/LICENSE.MIT') 'airframe/third_party/licenses/json.txt' $stage
 foreach($relative in $binaries.Keys){Copy-Relative (Join-Path $release $binaries[$relative]) $relative $stage}
 foreach($provider in $providers.Keys){Copy-Relative (Join-Path (Join-Path $release 'ofxr') $provider) ('ofxr/'+$provider) $stage}
 foreach($relative in $documents+$tools){Copy-Relative (Join-Path $SourceDir $relative) $relative $stage}
@@ -167,7 +218,7 @@ if(Test-Path -LiteralPath (Join-Path $SourceDir '.git')){
     $sourceCommit=(& git -C $SourceDir rev-parse HEAD).Trim()
     if($LASTEXITCODE){throw 'Unable to identify the source commit.'}
 }
-$proof=[ordered]@{schema=1;version=$Version;source_commit=$sourceCommit;runtime_lock_sha256=(NormalizedHash $lockPath);overlay_sha256=(NormalizedHash $manifestPath);overlay_files=$overlayFiles.Count;crt_version=$lock.msvc_crt.version;crt_files=@($lock.msvc_crt.files).Count;crt_license_sha256=(Hash $crtLicense);crt_license_normalized_sha256=(NormalizedHash $crtLicense);providers=$providers;runtime_or_model_weights_bundled=$false;authenticode_signing='Package only already-built/signed binaries; this helper never signs or modifies executable bytes.'}
+$proof=[ordered]@{schema=1;version=$Version;source_commit=$sourceCommit;runtime_lock_sha256=(NormalizedHash $lockPath);overlay_sha256=(NormalizedHash $manifestPath);overlay_files=$overlayFiles.Count;crt_version=$lock.msvc_crt.version;crt_files=@($lock.msvc_crt.files).Count;crt_license_sha256=(Hash $crtLicense);crt_license_normalized_sha256=(NormalizedHash $crtLicense);providers=$providers;runtime_or_model_weights_bundled=$true;airframe_version="2.0.6+2.0.7-fp8";airframe_assets=$airframe;nvidia_installer=$false;authenticode_signing='Package only already-built/signed binaries; this helper never signs or modifies executable bytes.'}
 $proof['integrated_vulkan_installer']=$true
 $proof['vulkan_source_verified']=$true
 $proof['vulkan_manifest_sha256']=Hash (Join-Path $vulkanPayload 'manifest.json')
@@ -218,4 +269,4 @@ if($StandaloneInstaller){
     & $buildPython $installerBuilder --package $stage --output $installerOutput
     if($LASTEXITCODE -ne 0){throw 'Standalone installer build failed; the sealed main package was preserved.'}
     Write-Host 'Integrated and standalone Radeon installers were built from the same staged payload.'
-}else{Write-Host 'One complete OFXR ZIP; install RIFE from the tray. Radeon Vulkan is available for testing when its payload is packaged.'}
+}else{Write-Host 'OFXR ZIP with bundled AirFrameXR CUDA and the Radeon Vulkan installer.'}

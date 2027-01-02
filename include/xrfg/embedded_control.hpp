@@ -37,6 +37,8 @@ struct Settings {
     bool auto_allow_1x{};   // Optional 1X warm passthrough floor
     int auto_max_multiplier{4}; // 2..6 (OpticalFlow/Hybrid) or 2..4 (DLSS-G) ceiling when auto_multiplier is enabled
     int rife_resolution{18}; // Medium; RIFE-only motion inference preset
+    bool rife_legacy{};
+    int rife_anti_shimmer{2}; // 0 Off, 1 Standard, 2 Guided [DLSS] (default)
     int rife_model{-1}; // -1 ordinary routes; otherwise portable RIFE model
     bool operator==(const Settings&) const = default;
 };

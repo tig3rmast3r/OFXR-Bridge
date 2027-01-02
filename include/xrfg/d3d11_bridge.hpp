@@ -51,6 +51,13 @@ struct D3D11BridgeSwapchainDescription {
     std::uint32_t requested_sample_count{1};
     bool unordered_access{};
     bool depth_stencil{};
+    // Optional explicit application dimensions (used when runtime depth images
+    // are shrunk to 1x1 for depth_private). Zero inherits from runtime_images.
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t array_size{};
+    std::uint32_t mip_levels{};
+    bool force_private_depth{};
 };
 
 // One application swapchain of a bridged D3D11 session: the runtime owns
@@ -61,8 +68,8 @@ struct D3D11BridgeSwapchainDescription {
 // shared one. See SessionState::d3d11_bridge in the layer for why the
 // runtime is handed a D3D12 session at all.
 //
-// Every method returns immediately; the two sides are ordered on one shared
-// fence, and the only CPU wait is wait_for_idle at teardown.
+// Each side signals its own shared fence. CPU waits are limited to
+// reusing an in-flight copy list and draining the queue at teardown.
 class D3D11BridgeSwapchain final {
 public:
     D3D11BridgeSwapchain();
@@ -85,6 +92,7 @@ public:
 
     [[nodiscard]] D3D11BridgePath path() const noexcept;
     [[nodiscard]] DXGI_FORMAT shared_format() const noexcept;
+    [[nodiscard]] bool adopted_runtime_images() const noexcept;
     // What the application is given: the shared textures on the direct
     // path, its own textures on the others.
     [[nodiscard]] std::span<ID3D11Texture2D* const> d3d11_images() const noexcept;

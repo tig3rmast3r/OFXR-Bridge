@@ -15,6 +15,10 @@ namespace xrfg::implicit_layer {
                                       std::wstring* error = nullptr) noexcept;
 [[nodiscard]] bool signal_arm_stop(const std::filesystem::path& manifest,
                                     std::wstring* error = nullptr) noexcept;
+[[nodiscard]] bool signal_arm_stop_event(std::wstring_view event_name,
+                                          std::wstring* error = nullptr) noexcept;
+[[nodiscard]] std::wstring read_control_event_name(
+    const std::filesystem::path& module_directory) noexcept;
 // The tray's "Pause frame generation" switch: a second manual-reset event
 // per arm, set while paused and reset on resume. Unlike the stop it goes both
 // ways, and a session that cannot open it is simply never paused. The name
@@ -42,6 +46,15 @@ inline constexpr wchar_t kRegistrySubkey[] =
 inline constexpr wchar_t kManifestPrefix[] =
     L"XR_APILAYER_OFXRBridge_manual-";
 inline constexpr wchar_t kManifestSuffix[] = L".json";
+// Stable, version-independent manifest names under RuntimeLayer\ used when the
+// user opts into keeping OpenXR registrations across exit/disable so third-party
+// API layer ordering is preserved across restarts and version upgrades.
+inline constexpr wchar_t kPersistentManifestName[] =
+    L"XR_APILAYER_OFXRBridge.json";
+inline constexpr wchar_t kPersistentX86ManifestName[] =
+    L"XR_APILAYER_OFXRBridge_x86.json";
+inline constexpr wchar_t kPersistentFoveatedManifestName[] =
+    L"XR_APILAYER_OFXRBridge_foveated.json";
 // The Vulkan implicit layer that serialises queue submissions, registered
 // beside the OpenXR one while the bridge is armed with Vulkan support on.
 // Same value scheme: the manifest path as the value name, DWORD 0.
@@ -74,6 +87,12 @@ inline constexpr wchar_t kFoveatedManifestPrefix[] = L"XR_APILAYER_OFXRBridge_fo
 inline constexpr wchar_t kFoveatedLayerDllName[] = L"XR_APILAYER_OFXR_foveated.dll";
 [[nodiscard]] std::filesystem::path foveated_manifest_for(
     const std::filesystem::path& manifest);
+[[nodiscard]] std::filesystem::path persistent_manifest_path(
+    const std::filesystem::path& local_directory);
+[[nodiscard]] std::filesystem::path persistent_x86_manifest_path(
+    const std::filesystem::path& local_directory);
+[[nodiscard]] std::filesystem::path persistent_foveated_manifest_path(
+    const std::filesystem::path& local_directory);
 
 enum class RegistryScope {
     current_user,
@@ -236,6 +255,20 @@ private:
     std::wstring* error = nullptr,
     std::wstring_view registry_subkey = kRegistrySubkey) noexcept;
 
+// Sets an existing OpenXR implicit-layer registry value to DWORD 1 (disabled)
+// in-place without deleting the value or JSON file, preserving its registry
+// enumeration position. Succeeds without creating a value when absent.
+[[nodiscard]] bool disable_manifest(
+    const std::filesystem::path& manifest,
+    RegistryScope scope,
+    std::wstring* error = nullptr,
+    std::wstring_view registry_subkey = kRegistrySubkey) noexcept;
+
+[[nodiscard]] bool manifest_entry_present(
+    const std::filesystem::path& manifest,
+    RegistryScope scope,
+    std::wstring_view registry_subkey = kRegistrySubkey) noexcept;
+
 [[nodiscard]] bool manifest_registered(
     const std::filesystem::path& manifest,
     RegistryScope scope,
@@ -255,6 +288,13 @@ private:
     const std::filesystem::path& local_directory,
     std::wstring_view prefix = kManifestPrefix) noexcept;
 
+// Recognizes only tray-owned persistent OpenXR manifests directly under
+// RuntimeLayer\ (XR_APILAYER_OFXRBridge*.json).
+[[nodiscard]] bool persistent_registration_path(
+    const std::filesystem::path& manifest,
+    const std::filesystem::path& local_directory,
+    std::wstring_view prefix = kManifestPrefix) noexcept;
+
 // Disable before deleting; read back registry state, and retain the JSON when
 // deregistration fails. The caller must report a false result, never claim Off.
 [[nodiscard]] bool retire_manifest(
@@ -265,11 +305,15 @@ private:
 
 // Registry-first recovery across ALL versions, including missing JSON files.
 // Removes only owned registration values and owned JSONs, never DLLs/settings.
+// When `retain_persistent` is true, persistent OpenXR entries are disabled
+// in-place (DWORD 1) and their JSON files are kept; ephemeral entries are
+// still retired and deleted.
 [[nodiscard]] bool cleanup_owned_registrations(
     const std::filesystem::path& local_directory,
     RegistryScope scope,
     std::wstring* error = nullptr,
     std::wstring_view registry_subkey = kRegistrySubkey,
-    std::wstring_view prefix = kManifestPrefix) noexcept;
+    std::wstring_view prefix = kManifestPrefix,
+    bool retain_persistent = false) noexcept;
 
 } // namespace xrfg::implicit_layer

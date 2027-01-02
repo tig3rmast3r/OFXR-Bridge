@@ -108,7 +108,7 @@ inline constexpr unsigned kIndependentOutputCredits=12;
 // stops starving delivery; sustained clean stretches where the top tier is not
 // needed step the cushion back down one refresh at a time to zero.
 class IndependentPhaseAcquisition {
-    std::int64_t receipt_{},first_{},minimum_{},last_{},cooldown_due_{};
+    std::int64_t receipt_{},first_{},minimum_{},copy_minimum_{},last_{},cooldown_due_{};
     std::uint64_t progress_{};
     unsigned heads_{};
     std::int64_t advance_first_{},advance_max_{},advance_last_{};
@@ -120,14 +120,15 @@ class IndependentPhaseAcquisition {
     std::int64_t healthy_since_{},disturbance_window_start_{},last_disturbance_{},clean_since_{};
     unsigned disturbances_{},starved_streak_{};
     void clear() noexcept {
-        first_=minimum_=last_=0;progress_=0;heads_=0;
+        first_=minimum_=copy_minimum_=last_=0;progress_=0;heads_=0;
         advance_first_=advance_max_=advance_last_=0;advance_progress_=0;advance_heads_=0;
     }
 public:
     std::int64_t cushion() const noexcept {return cushion_;}
     std::int64_t observe(std::int64_t now,std::int64_t p,unsigned divisor,
         const IndependentPairHead& head,std::uint64_t fresh,bool missed,
-        bool starved=false,std::int64_t elapsed=0,std::size_t pending=0) noexcept {
+        bool starved=false,std::int64_t elapsed=0,std::size_t pending=0,
+        bool severe_starved=true) noexcept {
         const auto base_target=p/2+2'000'000;
         const auto max_cushion=2*p;
         const bool pause_gap=!elapsed || elapsed>std::int64_t(divisor)*p*4 || !fresh;
@@ -146,9 +147,10 @@ public:
             if(cushion_>0 && !advance_stuck_ && (missed || !in_starved_streak_)) {
                 advanced_=0;advance_start_age_=0;
             }
-            // Only steady full-rate sessions (past startup/loading) may arm the cushion.
+            // Only steady full-rate sessions (past startup/loading) may arm the cushion,
+            // and only on actual replays/expiries or waits crowding the grace ceiling.
             const bool armed=healthy_since_>0 && now-healthy_since_>=1'000'000'000LL;
-            if(!pause_gap && armed && now>=cushion_cooldown_until_) {
+            if((missed || severe_starved) && !pause_gap && armed && now>=cushion_cooldown_until_) {
                 if(!disturbance_window_start_ || now-disturbance_window_start_>6'000'000'000LL) {
                     disturbance_window_start_=now;last_disturbance_=now;disturbances_=1;
                 } else if(now-last_disturbance_>=500'000'000LL) {
@@ -218,10 +220,11 @@ public:
         if(cushion_>0) {
             // Reset the decay timer only when a frame actually dipped into the
             // active top cushion tier (below base_target + cushion_ - p).
-            // Decay asymmetrically: shed 2P quickly (6s) once spikes ease, and
-            // hold the 1P shield longer (10s) to avoid flapping on streaming spikes.
+            // Decay asymmetrically: shed 2P quickly (3s) once deep spikes ease,
+            // and hold the 1P shield for 5s (> 4s escalation cooldown) to bridge
+            // back-to-back head turns without lingering ATW pose latency.
             const auto tier_floor=base_target+std::max<std::int64_t>(0,cushion_-p);
-            const auto decay_window=cushion_>p?6'000'000'000LL:10'000'000'000LL;
+            const auto decay_window=cushion_>p?3'000'000'000LL:5'000'000'000LL;
             if(age<tier_floor) {
                 clean_since_=0;
             } else if(!clean_since_) {
@@ -270,16 +273,24 @@ public:
         // While a jitter cushion is active, widen the upper trim deadband to
         // +P/2 so ordinary source jitter does not shave the cushion back down
         // before it is needed; 0-cushion flights keep the original +P/4 band.
+        // Also require actual copy-ready residence (head.entered - head.ready)
+        // above copy_floor so blocking xrEndFrame runtimes (e.g. VDXR) cannot
+        // let synthesis-ready age trick trimming into starving the consumer,
+        // and bleed surplus smoothly (<= min(2 ms, P/6) per step) instead of
+        // injecting a single +1P game-frame hitch when cushion decays.
         const auto trim_band=cushion_>0?p/2:p/4;
-        if(head.source_due<=cooldown_due_ || age<=target+trim_band) {clear();return 0;}
+        const auto copy_floor=std::min(base_target,p*3/4);
+        if(!pending || head.source_due<=cooldown_due_ || age<=target+trim_band || copy_age<=copy_floor) {clear();return 0;}
         if(!first_ || head.entered-last_>std::int64_t(divisor)*p*2) {
-            clear();first_=head.entered;minimum_=age;
+            clear();first_=head.entered;minimum_=age;copy_minimum_=copy_age;
         }
-        minimum_=std::min(minimum_,age);last_=head.entered;
+        minimum_=std::min(minimum_,age);copy_minimum_=std::min(copy_minimum_,copy_age);last_=head.entered;
         if(++heads_<3)return 0;
         const auto elapsed_heads=head.entered-first_;
         const bool full_rate=elapsed_heads>0 && progress_*std::uint64_t(p)*100>=std::uint64_t(elapsed_heads)*90;
-        const auto step=full_rate?std::min(p,minimum_-target):0;
+        const auto max_trim_step=std::min<std::int64_t>(2'000'000,p/6);
+        const auto copy_slack=std::max<std::int64_t>(0,copy_minimum_-copy_floor);
+        const auto step=full_rate?std::min({max_trim_step,minimum_-target,copy_slack}):std::int64_t{};
         clear();
         if(step>0)cooldown_due_=head.source_due+2*std::int64_t(divisor)*p;
         return std::max(std::int64_t{},step);
@@ -292,7 +303,7 @@ public:
 // a quarter-refresh hysteresis band distinguishes extra age from steady jitter.
 class IndependentSourcePhase {
     std::int64_t period_{},last_{},trimmed_{};
-    std::uint64_t delivered_{},expired_{},idle_{},starved_{};
+    std::uint64_t delivered_{},expired_{},idle_{},starved_{},severe_starved_{};
     IndependentRecoveryWindow recovery_;
     IndependentPhaseAcquisition acquisition_;
     bool split_aer_{},one_recovering_{},stereo_mode_{};
@@ -309,15 +320,17 @@ public:
         std::size_t ready,std::int64_t residence,std::uint64_t delivered,
         std::uint64_t expired,std::uint64_t idle,bool split_aer=false,
         const IndependentPairHead* head=nullptr,bool stereo_recovery=false,
-        std::uint64_t starved=0,std::size_t pending=0) noexcept {
+        std::uint64_t starved=0,std::size_t pending=0,
+        std::uint64_t severe_starved=~std::uint64_t{0}) noexcept {
         if((divisor<1 || divisor>6) || physical<2'000'000 || physical>50'000'000 || now<=0){reset();return 0;}
+        const auto eff_severe=severe_starved==~std::uint64_t{0}?starved:severe_starved;
         const bool paired=head && divisor==2 && !split_aer && !stereo_recovery;
         const bool stereo=stereo_recovery && divisor>=2 && !split_aer && !paired;
         const bool one_ready=split_aer || stereo;
         const auto period_diff=period_>physical?period_-physical:physical-period_;
         if(!period_ || period_diff>physical/20 || split_aer_!=split_aer || paired_head_mode_!=paired || stereo_mode_!=stereo ||
             (stereo && stereo_divisor_!=divisor) ||
-            delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_) {
+            delivered<delivered_ || expired<expired_ || idle<idle_ || starved<starved_ || eff_severe<severe_starved_) {
             reset();period_=physical;split_aer_=split_aer;
             paired_head_mode_=paired;stereo_mode_=stereo;stereo_divisor_=stereo?divisor:0;
             if(paired)last_head_=head->entered;
@@ -330,9 +343,10 @@ public:
         const auto lost=expired-expired_;
         const bool missed=lost || idle!=idle_;
         const bool starved_now=starved!=starved_;
-        delivered_=delivered;expired_=expired;idle_=idle;starved_=starved;
+        const bool severe_starved_now=eff_severe!=severe_starved_;
+        delivered_=delivered;expired_=expired;idle_=idle;starved_=starved;severe_starved_=eff_severe;
         if(stereo && head) {
-            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed,starved_now,elapsed,pending);
+            const auto step=acquisition_.observe(now,physical,divisor,*head,fresh,missed,starved_now,elapsed,pending,severe_starved_now);
             if(step>0)trimmed_+=step;
             return step;
         }
@@ -638,7 +652,7 @@ public:
     std::int64_t sync_physical_clock(std::int64_t vsync_at,std::int64_t period) noexcept {
         if(!delivered_ || !target_ || vsync_at<=0 || period<2'000'000 || period>50'000'000)return 0;
         period=std::clamp<std::int64_t>(period,2'000'000,50'000'000);
-        const auto anchor_lead=std::min<std::int64_t>(3'000'000,period/3);
+        const auto anchor_lead=std::min<std::int64_t>(4'500'000,period*2/5);
         const auto anchor=vsync_at-anchor_lead;
         auto rem=(target_-anchor)%period;
         if(rem>period/2)rem-=period;
@@ -726,6 +740,16 @@ public:
         // whether our absolute grid predicts a short interval.
         minimum_next_=protect_spacing && handoff?handoff+period_/2:0;
     }
+    // Keep the fallback clock anchored to actual serial blocking handoffs so a
+    // later transition into non-blocking fallback never lands on a stale target.
+    void reanchor(std::int64_t handoff,bool protect_spacing=false) noexcept {
+        if(!handoff)return;
+        target_=handoff+period_;
+        last_handoff_=handoff;
+        delivered_=true;
+        paired_earliest_=0;
+        minimum_next_=protect_spacing?handoff+period_/2:0;
+    }
 };
 // Filter small sub-refresh jitter in (predictedDisplayTime - wait_leave) when
 // Independent pacing seeds virtual application predictions. Alternating 0ms vs
@@ -740,6 +764,76 @@ inline std::int64_t smooth_independent_anchor_offset(
     if(abs_diff>period)return raw;
     return current+diff/8;
 }
+// Detect runtime-side half-rate / reprojection throttling across all OpenXR
+// runtimes:
+//   1. Period-doubling (StrandXR Auto-Gear, SteamVR Motion Smoothing, VDXR SSW,
+//      Pimax Smart Smoothing): sustained predictedDisplayPeriod >= 1.75 * P_base.
+//   2. DisplayTime-doubling with fixed predictedDisplayPeriod (Meta Horizon
+//      Link Auto-ASW): sustained predictedDisplayTime(N) - (N-1) >= 1.75 * P_base
+//      (bounded < 4 * P_base so pauses/hitches never false-trigger).
+// Protects OFXR's internal clock estimators by returning P_base while active.
+class RuntimeHalfRateDetector {
+    std::int64_t base_period_{};
+    std::int64_t prev_display_time_{};
+    unsigned period_half_streak_{};
+    unsigned delta_half_streak_{};
+    unsigned full_rate_streak_{};
+    bool active_{};
+    bool period_doubled_{};
+public:
+    struct Observation {
+        std::int64_t effective_period{};
+        std::int64_t display_delta{};
+        bool active{};
+        bool transitioned{};
+    };
+    Observation observe(std::int64_t raw_period,std::int64_t display_time,bool fresh_cycle=true) noexcept {
+        raw_period=std::clamp<std::int64_t>(raw_period,2'000'000,50'000'000);
+        if(!base_period_) {
+            base_period_=raw_period;
+        } else if(raw_period<base_period_*9/10) {
+            base_period_=raw_period;
+        }
+        std::int64_t display_delta{};
+        if(fresh_cycle && prev_display_time_>0 && display_time>prev_display_time_)
+            display_delta=display_time-prev_display_time_;
+        if(fresh_cycle && display_time>0)prev_display_time_=display_time;
+        const auto threshold=base_period_*7/4;
+        const bool raw_period_half=raw_period>=threshold;
+        const bool raw_delta_half=display_delta>=threshold && display_delta<base_period_*4;
+        const bool was_active=active_;
+        if(raw_period_half) {
+            full_rate_streak_=0;
+            if(++period_half_streak_>=2) {
+                period_doubled_=true;
+                active_=true;
+            }
+        } else {
+            period_half_streak_=0;
+        }
+        if(raw_delta_half) {
+            full_rate_streak_=0;
+            if(++delta_half_streak_>=3) {
+                active_=true;
+            }
+        } else if(fresh_cycle && display_delta>0) {
+            delta_half_streak_=0;
+        }
+        if(!raw_period_half && !raw_delta_half && fresh_cycle && active_) {
+            if(period_doubled_) {
+                if(!display_delta || display_delta<threshold) {
+                    if(++full_rate_streak_>=2) {active_=false;period_doubled_=false;full_rate_streak_=0;}
+                }
+            } else if(display_delta>0 && display_delta<threshold) {
+                if(++full_rate_streak_>=3) {active_=false;full_rate_streak_=0;}
+            }
+        }
+        return {active_?base_period_:raw_period,display_delta,active_,active_!=was_active};
+    }
+    [[nodiscard]] bool active() const noexcept {return active_;}
+    [[nodiscard]] std::int64_t base_period() const noexcept {return base_period_;}
+    void reset() noexcept {*this={};}
+};
 // At a source appointment, allow one outstanding batch plus earned reserve.
 // The new source will add the next batch; allocated capacity is never a target.
 inline std::int64_t independent_recovery_delay(unsigned work,unsigned divisor,
@@ -769,4 +863,54 @@ inline bool independent_delivery_budget_available(std::size_t gpu_batches,
     const auto used=gpu_batches*factor+outputs+native_pending;
     return used+factor<=2*factor+static_cast<std::size_t>(extra);
 }
+// Prevents pipelined games (e.g. UEVR when source-budget admission blocks Wait)
+// from locating views/spaces at a displayTime earlier than an already-completed
+// EndFrame. On runtimes with historical pose rings (StrandXR) this prevents
+// snapping back to an older cached tracking packet; on velocity-extrapolating
+// runtimes (SteamVR, VDXR, Pimax, Meta Link) it prevents backwards pose wobble.
+class IndependentLocateTimeGuard {
+    std::int64_t last_wait_time_{};
+    std::int64_t period_{};
+    std::int64_t last_end_time_{};
+    std::int64_t remapped_raw_{};
+    std::int64_t remapped_target_{};
+    bool has_remap_{};
+public:
+    void reset() noexcept { *this = {}; }
+    void observe_wait(std::int64_t predicted_time, std::int64_t predicted_period) noexcept {
+        if (predicted_period > 0) period_ = predicted_period;
+        if (predicted_time > last_wait_time_) last_wait_time_ = predicted_time;
+    }
+    void observe_end(std::int64_t submitted_time) noexcept {
+        if (submitted_time <= 0) return;
+        // Ignore bogus far-future timestamps that could permanently latch the floor.
+        if (last_wait_time_ > 0 && period_ > 0 && submitted_time > last_wait_time_ + period_ * 2)
+            return;
+        if (submitted_time > last_end_time_) last_end_time_ = submitted_time;
+    }
+    [[nodiscard]] std::int64_t clamp_locate_views(std::int64_t requested, bool& clamped) noexcept {
+        clamped = false;
+        if (has_remap_ && requested == remapped_raw_) {
+            clamped = true;
+            return remapped_target_;
+        }
+        if (requested <= 0 || last_end_time_ <= 0 || requested >= last_end_time_) {
+            has_remap_ = false;
+            return requested;
+        }
+        const auto max_slip = period_ > 0 ? period_ * 4 : std::int64_t{50'000'000};
+        if (last_end_time_ - requested > max_slip) return requested;
+        const auto target = std::max(last_end_time_, last_wait_time_);
+        remapped_raw_ = requested;
+        remapped_target_ = target;
+        has_remap_ = true;
+        clamped = true;
+        return target;
+    }
+    [[nodiscard]] std::int64_t map_locate_space(std::int64_t requested) const noexcept {
+        if (has_remap_ && requested == remapped_raw_) return remapped_target_;
+        return requested;
+    }
+    [[nodiscard]] std::int64_t last_end_time() const noexcept { return last_end_time_; }
+};
 }

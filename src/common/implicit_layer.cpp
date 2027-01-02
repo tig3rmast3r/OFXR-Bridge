@@ -116,6 +116,22 @@ std::wstring_view registry_scope_name(RegistryScope scope) noexcept {
 namespace {
 constexpr std::wstring_view kArmSignalPrefix = L"Local\\OFXRBridgeArmStop-";
 constexpr std::wstring_view kPauseSignalPrefix = L"Local\\OFXRBridgePause-";
+bool valid_arm_signal_event_name(std::wstring_view value) noexcept {
+    if (!value.starts_with(kArmSignalPrefix) || value.size() <= kArmSignalPrefix.size()) {
+        return false;
+    }
+    for (wchar_t c : value.substr(kArmSignalPrefix.size())) {
+        if (c < L'0' || c > L'9') return false;
+    }
+    return true;
+}
+
+std::wstring_view persistent_filename_for_prefix(std::wstring_view prefix) noexcept {
+    if (equal_case_insensitive(prefix, kManifestPrefix)) return kPersistentManifestName;
+    if (equal_case_insensitive(prefix, kX86ManifestPrefix)) return kPersistentX86ManifestName;
+    if (equal_case_insensitive(prefix, kFoveatedManifestPrefix)) return kPersistentFoveatedManifestName;
+    return {};
+}
 }
 
 std::wstring arm_signal_name(const std::filesystem::path& manifest) {
@@ -168,9 +184,12 @@ void* create_arm_signal(const std::filesystem::path& manifest, std::wstring* err
     }
 }
 
-bool signal_arm_stop(const std::filesystem::path& manifest, std::wstring* error) noexcept {
+bool signal_arm_stop_event(std::wstring_view event_name, std::wstring* error) noexcept {
     try {
-        const auto name = arm_signal_name(manifest);
+        if (!valid_arm_signal_event_name(event_name)) {
+            return true;
+        }
+        const std::wstring name(event_name);
         HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
         if (!event) {
             const auto status = GetLastError();
@@ -186,6 +205,30 @@ bool signal_arm_stop(const std::filesystem::path& manifest, std::wstring* error)
     } catch (...) {
         if (error) *error = L"Unable to signal the loaded OFXR layer.";
         return false;
+    }
+}
+
+bool signal_arm_stop(const std::filesystem::path& manifest, std::wstring* error) noexcept {
+    try {
+        return signal_arm_stop_event(arm_signal_name(manifest), error);
+    } catch (...) {
+        if (error) *error = L"Unable to signal the loaded OFXR layer.";
+        return false;
+    }
+}
+
+std::wstring read_control_event_name(const std::filesystem::path& module_directory) noexcept {
+    try {
+        if (module_directory.empty()) return {};
+        std::array<wchar_t, 128> name{};
+        const auto ini = module_directory / L"ofxr_bridge.ini";
+        const DWORD count = GetPrivateProfileStringW(L"ofxr", L"control_event", L"",
+            name.data(), static_cast<DWORD>(name.size()), ini.c_str());
+        if (count == 0 || count >= name.size() - 1) return {};
+        const std::wstring_view value(name.data(), count);
+        return valid_arm_signal_event_name(value) ? std::wstring(value) : std::wstring{};
+    } catch (...) {
+        return {};
     }
 }
 
@@ -523,6 +566,9 @@ ConfiguredNvidiaOptions read_nvidia_options(
 
 std::filesystem::path x86_manifest_for(const std::filesystem::path& manifest) {
     const std::wstring name = manifest.filename().wstring();
+    if (equal_case_insensitive(name, kPersistentManifestName)) {
+        return manifest.parent_path() / kPersistentX86ManifestName;
+    }
     const std::wstring_view prefix(kManifestPrefix);
     if (name.size() <= prefix.size() ||
         !equal_case_insensitive(std::wstring_view(name).substr(0, prefix.size()), prefix)) {
@@ -534,6 +580,9 @@ std::filesystem::path x86_manifest_for(const std::filesystem::path& manifest) {
 
 std::filesystem::path foveated_manifest_for(const std::filesystem::path& manifest) {
     const std::wstring name = manifest.filename().wstring();
+    if (equal_case_insensitive(name, kPersistentManifestName)) {
+        return manifest.parent_path() / kPersistentFoveatedManifestName;
+    }
     const std::wstring_view prefix(kManifestPrefix);
     if (name.size() <= prefix.size() ||
         !equal_case_insensitive(std::wstring_view(name).substr(0, prefix.size()), prefix)) {
@@ -541,6 +590,18 @@ std::filesystem::path foveated_manifest_for(const std::filesystem::path& manifes
     }
     return manifest.parent_path() /
         (std::wstring(kFoveatedManifestPrefix) + name.substr(prefix.size()));
+}
+
+std::filesystem::path persistent_manifest_path(const std::filesystem::path& local_directory) {
+    return local_directory / L"RuntimeLayer" / kPersistentManifestName;
+}
+
+std::filesystem::path persistent_x86_manifest_path(const std::filesystem::path& local_directory) {
+    return local_directory / L"RuntimeLayer" / kPersistentX86ManifestName;
+}
+
+std::filesystem::path persistent_foveated_manifest_path(const std::filesystem::path& local_directory) {
+    return local_directory / L"RuntimeLayer" / kPersistentFoveatedManifestName;
 }
 
 bool register_manifest(
@@ -652,6 +713,87 @@ bool unregister_manifest(
     }
 }
 
+bool disable_manifest(
+    const std::filesystem::path& manifest,
+    RegistryScope scope,
+    std::wstring* error,
+    std::wstring_view registry_subkey) noexcept {
+    try {
+        const std::wstring subkey(registry_subkey);
+        HKEY key = nullptr;
+        const LSTATUS open_status = RegOpenKeyExW(
+            registry_root(scope),
+            subkey.c_str(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &key);
+        if (open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        if (open_status != ERROR_SUCCESS) {
+            if (error) *error = registry_error(L"Opening the OpenXR layer key", open_status);
+            return false;
+        }
+        const std::wstring value_name = normalized_path(manifest);
+        DWORD size = 0;
+        LSTATUS status = RegQueryValueExW(key, value_name.c_str(), nullptr, nullptr, nullptr, &size);
+        if (status == ERROR_FILE_NOT_FOUND) {
+            RegCloseKey(key);
+            return true;
+        }
+        if (status == ERROR_SUCCESS) {
+            constexpr DWORD disabled = 1;
+            status = RegSetValueExW(key, value_name.c_str(), 0, REG_DWORD,
+                reinterpret_cast<const BYTE*>(&disabled), sizeof(disabled));
+            if (status == ERROR_SUCCESS) {
+                DWORD actual = 0, type = 0;
+                size = sizeof(actual);
+                status = RegQueryValueExW(key, value_name.c_str(), nullptr, &type,
+                    reinterpret_cast<BYTE*>(&actual), &size);
+                if (status == ERROR_SUCCESS &&
+                    (type != REG_DWORD || size != sizeof(actual) || actual != 1)) {
+                    status = ERROR_INVALID_DATA;
+                }
+            }
+        }
+        RegCloseKey(key);
+        if (status == ERROR_SUCCESS) {
+            return true;
+        }
+        if (error) *error = registry_error(L"Disabling OFXR registration", status);
+        return false;
+    } catch (...) {
+        if (error) *error = L"Disabling the OpenXR layer failed.";
+        return false;
+    }
+}
+
+bool manifest_entry_present(
+    const std::filesystem::path& manifest,
+    RegistryScope scope,
+    std::wstring_view registry_subkey) noexcept {
+    try {
+        const std::wstring subkey(registry_subkey);
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(
+                registry_root(scope),
+                subkey.c_str(),
+                0,
+                KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                &key) != ERROR_SUCCESS) {
+            return false;
+        }
+        const std::wstring value_name = normalized_path(manifest);
+        DWORD size = 0;
+        const LSTATUS status = RegQueryValueExW(
+            key, value_name.c_str(), nullptr, nullptr, nullptr, &size);
+        RegCloseKey(key);
+        return status == ERROR_SUCCESS;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool manifest_registered(
     const std::filesystem::path& manifest,
     RegistryScope scope,
@@ -747,6 +889,27 @@ bool owned_registration_path(
     } catch (...) { return false; }
 }
 
+bool persistent_registration_path(
+    const std::filesystem::path& manifest,
+    const std::filesystem::path& local_directory,
+    std::wstring_view prefix) noexcept {
+    try {
+        const std::wstring_view expected = persistent_filename_for_prefix(prefix);
+        if (expected.empty() || !manifest.is_absolute() || !local_directory.is_absolute()) {
+            return false;
+        }
+        for (const auto& part : manifest) {
+            if (part == L".." || part == L".") return false;
+        }
+        const auto root = local_directory.lexically_normal() / L"RuntimeLayer";
+        const auto parent = manifest.parent_path().lexically_normal();
+        return equal_case_insensitive(parent.wstring(), root.wstring()) &&
+               equal_case_insensitive(manifest.filename().wstring(), expected);
+    } catch (...) {
+        return false;
+    }
+}
+
 bool retire_manifest(
     const std::filesystem::path& manifest,
     RegistryScope scope,
@@ -784,7 +947,8 @@ bool cleanup_owned_registrations(
     RegistryScope scope,
     std::wstring* error,
     std::wstring_view registry_subkey,
-    std::wstring_view prefix) noexcept {
+    std::wstring_view prefix,
+    bool retain_persistent) noexcept {
     try {
         if (error) error->clear();
         bool success = true;
@@ -796,6 +960,7 @@ bool cleanup_owned_registrations(
             }
         };
         std::vector<std::filesystem::path> manifests;
+        std::vector<std::filesystem::path> persistent_manifests;
         HKEY key = nullptr;
         const std::wstring subkey(registry_subkey);
         const auto opened = RegOpenKeyExW(registry_root(scope), subkey.c_str(), 0,
@@ -813,7 +978,11 @@ bool cleanup_owned_registrations(
                     break;
                 }
                 const std::filesystem::path path(std::wstring(name.data(), count));
-                if (owned_registration_path(path, local_directory, prefix)) manifests.push_back(path);
+                if (owned_registration_path(path, local_directory, prefix)) {
+                    manifests.push_back(path);
+                } else if (persistent_registration_path(path, local_directory, prefix)) {
+                    persistent_manifests.push_back(path);
+                }
             }
             RegCloseKey(key);
         } else if (opened != ERROR_FILE_NOT_FOUND && opened != ERROR_PATH_NOT_FOUND) {
@@ -846,6 +1015,9 @@ bool cleanup_owned_registrations(
             scan_directory(root, [&](const std::filesystem::path& entry) {
                 if (owned_registration_path(entry, local_directory, prefix)) {
                     manifests.push_back(entry);
+                } else if (!retain_persistent &&
+                    persistent_registration_path(entry, local_directory, prefix)) {
+                    persistent_manifests.push_back(entry);
                 } else if (safe_directory(entry) &&
                     owned_registration_path(entry / probe, local_directory, prefix)) {
                     scan_directory(entry, [&](const std::filesystem::path& child) {
@@ -857,7 +1029,11 @@ bool cleanup_owned_registrations(
         }
         std::sort(manifests.begin(), manifests.end());
         manifests.erase(std::unique(manifests.begin(), manifests.end()), manifests.end());
-        for (const auto& manifest : manifests) {
+        std::sort(persistent_manifests.begin(), persistent_manifests.end());
+        persistent_manifests.erase(
+            std::unique(persistent_manifests.begin(), persistent_manifests.end()),
+            persistent_manifests.end());
+        const auto retire_entry = [&](const std::filesystem::path& manifest) {
             // Refuse file removal through reparse-point directories. We still
             // unregister the value, which alone prevents future discovery.
             const bool safe_parent = safe_directory(local_directory) && safe_directory(root) &&
@@ -875,9 +1051,23 @@ bool cleanup_owned_registrations(
             } else if (!retire_manifest(manifest, scope, &detail, registry_subkey)) {
                 fail(detail);
             }
+        };
+        for (const auto& manifest : manifests) {
+            retire_entry(manifest);
+        }
+        for (const auto& manifest : persistent_manifests) {
+            if (retain_persistent) {
+                std::wstring detail;
+                if (!disable_manifest(manifest, scope, &detail, registry_subkey)) {
+                    fail(detail);
+                }
+            } else {
+                retire_entry(manifest);
+            }
         }
         // Do not report Off if an owned registration survived or appeared while
-        // cleanup was running. Values disabled with DWORD 1 count as leftovers too.
+        // cleanup was running. Values disabled with DWORD 1 count as leftovers
+        // except for persistent entries when retain_persistent is enabled.
         key = nullptr;
         const auto verified = RegOpenKeyExW(registry_root(scope), subkey.c_str(), 0,
             KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
@@ -885,16 +1075,27 @@ bool cleanup_owned_registrations(
             std::vector<wchar_t> name(32768);
             for (DWORD index = 0;; ++index) {
                 DWORD count = static_cast<DWORD>(name.size());
+                DWORD type = 0;
+                DWORD value = 0;
+                DWORD value_size = sizeof(value);
                 const auto status = RegEnumValueW(key, index, name.data(), &count,
-                    nullptr, nullptr, nullptr, nullptr);
+                    nullptr, &type, reinterpret_cast<BYTE*>(&value), &value_size);
                 if (status == ERROR_NO_MORE_ITEMS) break;
-                if (status != ERROR_SUCCESS) {
+                if (status != ERROR_SUCCESS && status != ERROR_MORE_DATA) {
                     fail(registry_error(L"Verifying OFXR cleanup", status));
                     break;
                 }
                 const std::filesystem::path path(std::wstring(name.data(), count));
-                if (owned_registration_path(path, local_directory, prefix))
+                if (owned_registration_path(path, local_directory, prefix)) {
                     fail(L"OFXR registration remains after cleanup: " + path.wstring());
+                } else if (persistent_registration_path(path, local_directory, prefix)) {
+                    if (!retain_persistent) {
+                        fail(L"OFXR persistent registration remains after cleanup: " + path.wstring());
+                    } else if (status != ERROR_SUCCESS || type != REG_DWORD ||
+                               value_size != sizeof(value) || value != 1) {
+                        fail(L"OFXR persistent registration remains enabled after disable: " + path.wstring());
+                    }
+                }
             }
             RegCloseKey(key);
         } else if (verified != ERROR_FILE_NOT_FOUND && verified != ERROR_PATH_NOT_FOUND) {

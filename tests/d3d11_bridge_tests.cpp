@@ -5,6 +5,7 @@
 // is what that texture holds after a release.
 
 #include "xrfg/d3d11_bridge.hpp"
+#include "../src/d3d11/d3d11_copy_fence.hpp"
 
 #include <array>
 #include <cstdint>
@@ -182,6 +183,59 @@ struct Devices {
     return true;
 }
 
+void test_copy_fence(const Devices& devices) {
+    using xrfg::detail::wait_for_copy_fence;
+    constexpr HRESULT timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    ComPtr<ID3D12Fence> fence;
+    const HRESULT created = devices.d3d12->CreateFence(
+        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+    expect(SUCCEEDED(created), "copy fence: create");
+    if (FAILED(created)) return;
+    fence->SetName(L"D3D11BridgeTest::CopyComplete");
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    expect(event != nullptr, "copy fence: create event");
+    if (!event) return;
+
+    // Completing slot 1 after its timeout leaves a wake pending for slot 2.
+    expect(wait_for_copy_fence(fence.Get(), 1, event, 0) == timeout, "copy fence: first timeout");
+    expect(SUCCEEDED(fence->Signal(1)), "copy fence: late completion");
+    expect(wait_for_copy_fence(fence.Get(), 2, event, 0) == timeout,
+        "copy fence: an earlier wake cannot retire the next allocator");
+    expect(SUCCEEDED(fence->Signal(2)), "copy fence: second completion");
+    expect(wait_for_copy_fence(fence.Get(), 2, event, 0) == S_OK, "copy fence: retry");
+
+    struct ScriptedFence {
+        std::uint64_t completed{};
+        std::uint64_t next{};
+        unsigned registrations{};
+        HANDLE event{};
+        std::uint64_t GetCompletedValue() {
+            const auto observed = completed;
+            if (event && completed < next) {
+                completed = next;
+                expect(SetEvent(event) != FALSE, "copy fence: signal current registration");
+            }
+            return observed;
+        }
+        HRESULT SetEventOnCompletion(std::uint64_t, HANDLE wake) {
+            ++registrations;
+            event = wake;
+            return SetEvent(wake) ? S_OK : E_FAIL;
+        }
+    };
+    ScriptedFence delayed{1, 2};
+    expect(wait_for_copy_fence(&delayed, 2, nullptr) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)
+        && !delayed.registrations, "copy fence: reject an unbounded null-event wait");
+    expect(wait_for_copy_fence(&delayed, 2, event, 100) == S_OK && delayed.registrations == 1,
+        "copy fence: stale wake preserves the current registration");
+    ScriptedFence removed{0, UINT64_MAX};
+    expect(wait_for_copy_fence(&removed, 1, event, 100) == DXGI_ERROR_DEVICE_REMOVED,
+        "copy fence: removal after a stale wake");
+    expect(wait_for_copy_fence(&removed, 1, event, 0) == DXGI_ERROR_DEVICE_REMOVED && removed.registrations == 1,
+        "copy fence: device already removed");
+    CloseHandle(event);
+}
+
 void test_direct(const Devices& devices) {
     std::array<ComPtr<ID3D12Resource>, 2> runtime;
     for (auto& image : runtime) {
@@ -269,11 +323,35 @@ void test_direct_skip_runtime_copy(const Devices& devices) {
     expect(!bytes.empty() && bytes[0] == 0,
         "skip copy: runtime image remains untouched when copy_to_runtime=false");
 
-    expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
+    // A render on image 0 can finish while the queue still owes a copy of image 1.
+    ComPtr<ID3D12Fence> gate;
+    const HRESULT created = devices.d3d12->CreateFence(
+        0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate));
+    expect(SUCCEEDED(created), "skip copy: create queue gate");
+    if (FAILED(created)) return;
+    gate->SetName(L"D3D11BridgeTest::QueueGate");
+    for (UINT64 target : {1ULL, 2ULL}) {
+        expect(SUCCEEDED(devices.queue->Wait(gate.Get(), target)), "skip copy: hold queue");
+        expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: explicit copy_to_runtime");
+        if (target == 1) {
+            expect(SUCCEEDED(bridge.before_write(0)), "skip copy: before second render");
+            expect(SUCCEEDED(bridge.release(0, false)), "skip copy: signal another render");
+        }
+        const HRESULT blocked = bridge.wait_for_idle();
+        expect(SUCCEEDED(gate->Signal(target)), "skip copy: resume queue");
+        expect(blocked == HRESULT_FROM_WIN32(ERROR_TIMEOUT), target == 1
+            ? "skip copy: a D3D11 signal cannot retire a blocked D3D12 copy"
+            : "skip copy: a late idle event cannot retire the next copy");
+        // Readback proves the old signal arrived before the next gated copy.
+        expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
+        expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
+            "skip copy: explicit copy_to_runtime copies painted pixel to runtime image");
+    }
+    // Wrap the allocator ring after both timeouts to exercise normal reuse.
+    for (unsigned i = 0; i < 5; ++i) {
+        expect(SUCCEEDED(bridge.copy_to_runtime(1)), "skip copy: reuse retired copy list");
+    }
     expect(SUCCEEDED(bridge.wait_for_idle()), "skip copy: idle after explicit copy");
-    expect(read_back(devices, runtime[1].Get(), false, &bytes, &pitch), "skip copy: readback 2");
-    expect(bytes.size() >= 4 && bytes[0] == 180 && bytes[3] == 255,
-        "skip copy: explicit copy_to_runtime copies painted pixel to runtime image");
 }
 
 // Cyberpunk 2077 asks for four mip levels on its colour swapchains, and
@@ -470,6 +548,117 @@ void test_resolve(const Devices& devices) {
         "resolve: the runtime's single-sample image holds the resolved colour");
 }
 
+void test_direct_adopted(const Devices& devices) {
+    // Shared ALLOW_SIMULTANEOUS_ACCESS runtime images in COMMON state should be
+    // adopted directly by D3D11BridgeSwapchain with zero extra textures or copies.
+    std::array<ComPtr<ID3D12Resource>, 2> runtime;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 8;
+    desc.Height = 8;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+    for (auto& image : runtime) {
+        if (FAILED(devices.d3d12->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_SHARED, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(image.GetAddressOf())))) {
+            std::cerr << "adopted: driver declined shared simultaneous resource; skipping\n";
+            return;
+        }
+    }
+    std::vector<ID3D12Resource*> images{runtime[0].Get(), runtime[1].Get()};
+    xrfg::D3D11BridgeSwapchain bridge;
+    xrfg::D3D11BridgeSwapchainDescription requested{};
+    requested.requested_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    requested.requested_sample_count = 1;
+    std::uint32_t stage = 0;
+    const HRESULT init = bridge.initialize(
+        devices.d3d11.Get(), devices.context.Get(), devices.d3d12.Get(),
+        devices.queue.Get(), images, requested, &stage);
+    expect(SUCCEEDED(init), "adopted: bridge initialised");
+    if (FAILED(init)) return;
+    expect(bridge.path() == xrfg::D3D11BridgePath::direct, "adopted: path is direct");
+    expect(bridge.adopted_runtime_images(), "adopted: bridge adopted shared simultaneous runtime images directly");
+    expect(bridge.shared_images().size() == 2 &&
+        bridge.shared_images()[0] == runtime[0].Get() &&
+        bridge.shared_images()[1] == runtime[1].Get(),
+        "adopted: shared_images aliases runtime images with zero duplicate textures");
+
+    std::vector<std::uint8_t> pixels(8 * 8 * 4, 0);
+    for (std::size_t index = 0; index < pixels.size(); index += 4) {
+        pixels[index] = 123;
+        pixels[index + 1] = 45;
+        pixels[index + 3] = 255;
+    }
+    expect(SUCCEEDED(bridge.before_write(0)), "adopted: before_write");
+    devices.context->UpdateSubresource(bridge.d3d11_images()[0], 0, nullptr, pixels.data(), 8 * 4, 0);
+    expect(SUCCEEDED(bridge.release(0)), "adopted: release");
+    expect(SUCCEEDED(bridge.mark_read(0)), "adopted: mark_read");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "adopted: idle");
+    std::vector<std::uint8_t> bytes;
+    UINT pitch = 0;
+    expect(read_back(devices, runtime[0].Get(), false, &bytes, &pitch), "adopted: readback");
+    expect(bytes.size() >= 4 && bytes[0] == 123 && bytes[1] == 45 && bytes[3] == 255,
+        "adopted: runtime image holds exact D3D11 pixels with zero bridge copy");
+}
+
+void test_private_depth_1x1(const Devices& devices) {
+    // 1x1 dummy runtime depth image with full-size force_private_depth request.
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 1;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    ComPtr<ID3D12Resource> runtime;
+    expect(SUCCEEDED(devices.d3d12->CreateCommittedResource(
+        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        nullptr, IID_PPV_ARGS(runtime.GetAddressOf()))), "private depth 1x1: runtime created");
+    if (!runtime) return;
+
+    std::vector<ID3D12Resource*> images{runtime.Get()};
+    xrfg::D3D11BridgeSwapchain bridge;
+    xrfg::D3D11BridgeSwapchainDescription requested{};
+    requested.requested_format = DXGI_FORMAT_D32_FLOAT;
+    requested.requested_sample_count = 1;
+    requested.depth_stencil = true;
+    requested.width = 16;
+    requested.height = 16;
+    requested.array_size = 2;
+    requested.mip_levels = 1;
+    requested.force_private_depth = true;
+    std::uint32_t stage = 0;
+    const HRESULT init = bridge.initialize(
+        devices.d3d11.Get(), devices.context.Get(), devices.d3d12.Get(),
+        devices.queue.Get(), images, requested, &stage);
+    expect(SUCCEEDED(init), "private depth 1x1: bridge initialised");
+    if (FAILED(init)) return;
+    expect(bridge.path() == xrfg::D3D11BridgePath::depth_private, "private depth 1x1: path is depth_private");
+    expect(bridge.shared_images().empty(), "private depth 1x1: zero shared D3D12 copies allocated");
+    D3D11_TEXTURE2D_DESC d11_desc{};
+    bridge.d3d11_images()[0]->GetDesc(&d11_desc);
+    expect(d11_desc.Width == 16 && d11_desc.Height == 16 && d11_desc.ArraySize == 2,
+        "private depth 1x1: application receives full requested depth geometry");
+    expect(SUCCEEDED(bridge.before_write(0)), "private depth 1x1: before_write");
+    expect(SUCCEEDED(bridge.release(0)), "private depth 1x1: release");
+    expect(SUCCEEDED(bridge.mark_read(0)), "private depth 1x1: mark_read");
+    expect(SUCCEEDED(bridge.wait_for_idle()), "private depth 1x1: idle");
+}
+
 } // namespace
 
 int main() {
@@ -478,11 +667,14 @@ int main() {
         std::cerr << "no hardware D3D11 and D3D12 device on one adapter; skipping\n";
         return 77;
     }
+    test_copy_fence(devices);
     test_direct(devices);
     test_direct_skip_runtime_copy(devices);
+    test_direct_adopted(devices);
     test_mipmapped(devices);
     test_depth(devices);
     test_packed_depth(devices);
+    test_private_depth_1x1(devices);
     test_resolve(devices);
     if (g_failures != 0) {
         std::cerr << g_failures << " D3D11 bridge check(s) failed\n";

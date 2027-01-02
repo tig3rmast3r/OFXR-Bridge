@@ -398,9 +398,9 @@ void route_profiles() {
     using namespace xrfg::autonomous;
     require(Settings{}.frame_generation==3 && Settings{}.motion_vectors==1 && Settings{}.backend==0 && Settings{}.hybrid_backend==0 && Settings{}.scale==3 && parse_settings("").frame_generation==3 && parse_settings("").backend==0 && parse_settings("").scale==3,
         "Hybrid with FidelityFX and 25% optical flow resolution is the default");
-    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(2)==2 && generation_ui_index(1)==3 && generation_ui_index(4)==4,
+    require(generation_ui_index(3)==0 && generation_ui_index(0)==1 && generation_ui_index(4)==2 && generation_ui_index(2)==3 && generation_ui_index(1)==4,
         "Hybrid-first UI order preserves existing persisted generator IDs");
-    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==2 && generation_from_ui(3)==1 && generation_from_ui(4)==4,"UI selection maps to stable route IDs");
+    require(generation_from_ui(0)==3 && generation_from_ui(1)==0 && generation_from_ui(2)==4 && generation_from_ui(3)==2 && generation_from_ui(4)==1,"UI selection maps to stable route IDs");
     Settings hybrid;hybrid.advanced_mode=true;select_generation(hybrid,0,2);hybrid.scale=0;hybrid.motion_vectors=0;hybrid=sanitize(hybrid);
     select_generation(hybrid,3,2);hybrid.scale=1;hybrid.lower_vram=1;hybrid.hybrid_backend=1;hybrid=sanitize(hybrid);
     select_generation(hybrid,1,2);hybrid.native_scale=42;hybrid=sanitize(hybrid);
@@ -452,9 +452,20 @@ void route_profiles() {
         ex_dlss.frame_multiplier = 6; ex_dlss.auto_max_multiplier = 6; ex_dlss = sanitize(ex_dlss);
         require(ex_dlss.frame_multiplier == 4 && ex_dlss.auto_max_multiplier == 4,
             "DLSS-G clamps 5X/6X down to 4X");
-        Settings ex_rife; ex_rife.independent_pacing = true; select_generation(ex_rife, 4, 0);
-        ex_rife.rife_multiplier = 6; ex_rife = sanitize(ex_rife);
-        require(ex_rife.rife_multiplier == 4, "RIFE clamps multiplier to 4X");
+        Settings hi_rife; hi_rife.independent_pacing = true; select_generation(hi_rife, 4, 0);
+        hi_rife.rife_multiplier = 6; hi_rife.auto_max_multiplier = 6;
+        hi_rife = parse_settings(serialize_settings(hi_rife));
+        require(hi_rife.rife_multiplier == 6 && generation_multiplier(hi_rife) == 6 && runtime_multiplier(hi_rife) == 6,
+            "RIFE preserves 6X fixed multiplier");
+        require(hi_rife.auto_max_multiplier == 6, "RIFE preserves 6X Auto max multiplier");
+        hi_rife.auto_multiplier = true; hi_rife.auto_allow_1x = true;
+        hi_rife = parse_settings(serialize_settings(hi_rife));
+        require(hi_rife.auto_multiplier && hi_rife.auto_allow_1x &&
+            generation_multiplier(hi_rife) == 6 && runtime_multiplier(hi_rife) == 6,
+            "RIFE Auto with Allow 1X and max 6X persists and reaches layer as 6");
+        hi_rife.ofr_enabled = true; hi_rife = sanitize(hi_rife);
+        require(hi_rife.rife_multiplier == 4 && generation_multiplier(hi_rife) == 4 && runtime_multiplier(hi_rife) == 2,
+            "RIFE AER excludes 5X/6X");
         Settings ex_fsr; ex_fsr.independent_pacing = true; select_generation(ex_fsr, 1, 0);
         ex_fsr.frame_multiplier = 6; ex_fsr.auto_max_multiplier = 6; ex_fsr = sanitize(ex_fsr);
         require(ex_fsr.frame_multiplier == 2 && ex_fsr.auto_max_multiplier == 2,
@@ -562,6 +573,29 @@ void route_profiles() {
     auto basic=explicit_rife;basic.advanced_mode=false;
     require(sanitize(basic).rife_model==3,"leaving Advanced mode selects 4.4");
     require(minimal_rife.rife_resolution==18,"RIFE resolution defaults to Medium");
+    require(minimal_rife.rife_anti_shimmer==2,"RIFE anti-shimmer defaults to Guided [DLSS]");
+    auto off_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=0\n");
+    require(off_shimmer.rife_anti_shimmer==0 && parse_settings(serialize_settings(off_shimmer)).rife_anti_shimmer==0,
+        "RIFE anti-shimmer Off persists in Basic mode");
+    auto anti_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=1\n");
+    require(anti_shimmer.rife_anti_shimmer==1 && parse_settings(serialize_settings(anti_shimmer)).rife_anti_shimmer==1,
+        "RIFE anti-shimmer Standard persists in Basic mode");
+    auto guided_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=2\n");
+    require(guided_shimmer.rife_anti_shimmer==2 && parse_settings(serialize_settings(guided_shimmer)).rife_anti_shimmer==2,
+        "RIFE anti-shimmer Guided [DLSS] persists in Basic mode");
+    auto clamped_shimmer=parse_settings("[ofxr]\nframe_generation=4\nrife_anti_shimmer=9\n");
+    require(clamped_shimmer.rife_anti_shimmer==2,"RIFE anti-shimmer clamps upper bound");
+    auto afx=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=3\nrife_legacy=1\n");
+    require(!minimal_rife.rife_legacy && afx.rife_legacy && parse_settings(serialize_settings(afx,true)).rife_legacy,
+        "Legacy fallback is opt-in and persists for Advanced RIFE 4.4");
+    const auto afx_profile=serialize_settings(afx);
+    require(afx_profile.find("rife_legacy=1")!=std::string::npos && afx_profile.find("AdvancedMode=")==std::string::npos &&
+        !parse_settings(afx_profile).rife_legacy && parse_settings(afx_profile+"\n[ofxr]\nAdvancedMode=1\n").rife_legacy,
+        "per-game fallback obeys global Advanced mode");
+    afx.rife_model=2;
+    require(sanitize(afx).rife_legacy,"legacy supports other models");
+    afx.rife_model=3;afx.advanced_mode=false;
+    require(!sanitize(afx).rife_legacy,"Basic mode clears fallback");
     for(int percent:{10,15,18,21,25,30,36}) {
         auto slider=minimal_rife;slider.rife_resolution=percent;
         require(parse_settings(serialize_settings(slider)).rife_resolution==percent,"RIFE preset percentage roundtrip");
@@ -585,7 +619,7 @@ void route_profiles() {
     auto multi=parse_settings("[ofxr]\nframe_generation=4\nrife_model=3\nrife_multiplier=4\nscale=5\n");
     auto multi_copy=parse_settings(serialize_settings(multi));
     require(multi_copy.rife_multiplier==4 && multi_copy.scale==5,"RIFE4X and exact1/6 persist");
-    multi.rife_multiplier=8;multi=sanitize(multi);require(multi.rife_multiplier==4,"RIFE multiplier bounded to4X");
+    multi.rife_multiplier=8;multi=sanitize(multi);require(multi.rife_multiplier==6,"RIFE multiplier bounded to6X");
     auto retired=parse_settings("[ofxr]\nAdvancedMode=1\nframe_generation=4\nrife_model=1\n");
     require(retired.rife_model==2,"retired heavy Lite choice migrates to accepted 4.6");
     auto legacy = parse_settings("[ofxr]\nframe_generation=2\nbackend=3\nmotion_vectors=1\ntriple_frame_gen=1\nlower_vram=1\n");

@@ -161,6 +161,11 @@ public:
         // endpoint.pending_target until retire() (after real.end() returns)
         // and skip early head release.
         bool hold_shared_sink_until_end{};
+        bool steamvr_runtime{};
+        bool virtual_desktop_runtime{};
+        bool pimax_runtime{};
+        bool strandxr_runtime{};
+        bool oculus_runtime{};
     };
     explicit PrivateOpenXrRuntime(Options);
     ~PrivateOpenXrRuntime();
@@ -182,6 +187,8 @@ public:
     void set_output_retirement_observer(std::function<void(std::int64_t,std::int64_t,std::int64_t,std::int64_t)>);
     void set_clean_bypass(bool);
     [[nodiscard]] bool clean_bypass_enabled() const noexcept;
+    void set_passthrough_admission(bool);
+    [[nodiscard]] bool passthrough_admission_enabled() const noexcept;
     // Admission only: virtual callers retain their presenter's Wait/Begin owner.
     XrResult wait_for_clean_admission();
     void set_ready_clock(bool) noexcept;
@@ -192,7 +199,7 @@ public:
     [[nodiscard]] std::size_t buffer_capacity() const noexcept;
     struct IndependentLoad {std::size_t pending{};std::int64_t reserve{},period{};std::uint64_t expired{};std::int64_t cycle_ns{};
         std::size_t prepared{};std::int64_t ready_residence{};std::uint64_t delivered{},idle{};
-        IndependentPairHead pair_head{};std::uint64_t starved{};};
+        IndependentPairHead pair_head{};std::uint64_t starved{};bool runtime_half_rate{};std::uint64_t severe_starved{};};
     [[nodiscard]] IndependentLoad independent_load() const;
     [[nodiscard]] std::int64_t consume_wait_boundary_slew_ns() noexcept;
     // One-off generator construction is not recurring source lateness. Expire
@@ -255,14 +262,25 @@ public:
         ID3D12Device* d11_output_owner=nullptr,
         // Independent only: keep generated and real native publications
         // separate so either can be prepared while its peer awaits delivery.
-        unsigned publication_lane=0);
+        unsigned publication_lane=0,
+        // Bridged direct-path color only: allocate private D3D12 images with
+        // HEAP_FLAG_SHARED + ALLOW_SIMULTANEOUS_ACCESS in COMMON state so the
+        // D3D11/Vulkan bridge can adopt them directly with zero extra textures.
+        bool shared_simultaneous=false,
+        // Independent D3D12 depth only: shrink the unused real runtime sink to
+        // 1x1 while keeping app-visible private depth images at full size.
+        bool native_1x1_sink=false,
+        // Pooled D3D12 current output only: allocate 0 private backing textures
+        // and publish external history resources via release_external_image12.
+        bool external_backing=false);
     // Optional UI construction owns a new, unpublished chain. Native creation
     // and texture allocation must not hold the delivery/Wait-result mutex.
     XrResult create_optional_swapchain(const XrSwapchainCreateInfo*,XrSwapchain*);
     // Unpublished generator construction may allocate outside the delivery
     // mutex. Existing publication pools remain pinned until commit/cancel.
     XrResult create_background_swapchain(const XrSwapchainCreateInfo*,XrSwapchain*,
-        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,unsigned publication_lane=0);
+        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,unsigned publication_lane=0,
+        bool external_backing=false);
     XrResult destroy_swapchain(XrSwapchain);
     // Optional UI retirement: busy readers/consumers leave the chain intact
     // and return XR_ERROR_CALL_ORDER_INVALID for a later frame-thread retry.
@@ -278,6 +296,12 @@ public:
     // The consumer must not append readiness behind later application work.
     XrResult release_completed_image12(XrSwapchain,const XrSwapchainImageReleaseInfo*,
         std::uint32_t index,ID3D12Resource*,ID3D12Fence*,std::uint64_t value);
+    // Independent D12 external-backing output (direct history publication):
+    // binds a pinned COMMON-state history texture directly to this virtual slot
+    // and retains `keepalive` until the runtime copy fence completes.
+    XrResult release_external_image12(XrSwapchain,const XrSwapchainImageReleaseInfo*,
+        std::uint32_t index,ID3D12Resource*,ID3D12Fence*,std::uint64_t value,
+        std::shared_ptr<void> keepalive);
     // Completion proof for the EXACT acquired output; never a guessed serial.
     // Caller already CPU-observed this publication's fence. Unproven/foreign
     // images still go through release_image and its original-context marker.
@@ -296,7 +320,8 @@ public:
     [[nodiscard]] FailureDiagnostic last_failure() const noexcept;
 private:
     XrResult create_swapchain_impl(const XrSwapchainCreateInfo*,XrSwapchain*,
-        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false);
+        D3D12_RESOURCE_STATES,std::uint32_t,XrSwapchain,ID3D12Device*,unsigned,bool optional,bool background=false,
+        bool shared_simultaneous=false,bool native_1x1_sink=false,bool external_backing=false);
     XrResult destroy_swapchain_impl(XrSwapchain,bool blocking);
     XrResult acquire_image_impl(XrSwapchain,const XrSwapchainImageAcquireInfo*,std::uint32_t*,bool blocking);
     struct Impl;

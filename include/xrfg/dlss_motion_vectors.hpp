@@ -439,6 +439,7 @@ struct DlssMotionVectorStatistics {
 std::shared_ptr<const DlssMotionVectorFrame> publish_dlss_motion_vectors(
     const DlssMotionVectorPublication& publication) noexcept;
 void configure_dlss_motion_vector_tracking(bool enabled) noexcept;
+void configure_dlss_depth_capture(bool enabled) noexcept;
 // Scalar observation only: never grants GPU guide admission, retains a
 // snapshot, or synchronizes a producer. Used to verify native eye histories.
 struct DlssMotionVectorIdentity {
@@ -462,7 +463,8 @@ void invalidate_dlss_motion_vector_stream_history(std::uint64_t stream) noexcept
 // or guide admission is granted here; it only prevents a reentrant successful
 // Reset inside a proxy Execute from canceling potentially submitted copies.
 // Uses an atomic-only fast path when there are no cancelable recordings.
-void begin_dlss_motion_vector_submission(std::uint32_t,ID3D12CommandList* const*) noexcept;
+// Returns true if at least one pending snapshot slot was marked for receipt.
+bool begin_dlss_motion_vector_submission(std::uint32_t,ID3D12CommandList* const*) noexcept;
 // Original Execute threw before its post-call receipt. Keep resources in an
 // unknown-writer quarantine; a later reuse of the same COM list is not proof
 // that the abandoned attempt completed.
@@ -500,6 +502,11 @@ struct DlssReleasedEyeIdentity {
     // it is decided. A stream is learned only from a join, and with both eyes
     // evaluated before either release (Star Citizen) strict alone never joins.
     bool learn_from_order{};
+    // Optional OpenXR per-eye FOV tangents ({tan_left, tan_right, tan_up, tan_down})
+    // supplied by xrEndFrame so asymmetric-FOV Streamline cameras separate eyes
+    // deterministically on Frame 1 without falling back to discovery order.
+    bool has_eye_fovs{};
+    std::array<std::array<float, 4>, kDlssMotionVectorEyeCount> eye_fov_tangents{};
 };
 // 0.2 V546: two DLSS streams, one per eye, that nothing tells apart - each eye
 // in a swapchain of its own, both inputs at the same offset, no camera (Star

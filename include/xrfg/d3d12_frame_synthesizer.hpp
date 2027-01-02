@@ -186,6 +186,7 @@ struct D3D12NvidiaOpticalFlowOptions {
     bool pose_compensated_input{}; // Optional djules input/composition contract.
     std::uint32_t native_scale{100};
     bool hybrid{}; // explicit optional Hybrid route only
+    bool rife_legacy{};
     int rife_model{-1}; // experimental Python/CUDA generator, no OFA/engine guides
     int rife_multiplier{2};
     int rife_resolution_percent{}; //0 legacy exact fraction; otherwise10..40
@@ -479,6 +480,9 @@ public:
     [[nodiscard]] bool initialized() const noexcept;
     // Observer only: a real native RIFE worker exists, not merely a layer flag.
     [[nodiscard]] bool asynchronous_rife_enabled() const noexcept;
+    // Observer only: stereo NVOF eyes packed into a single shared NvOFHandle atlas.
+    [[nodiscard]] bool nvidia_shared_context_active() const noexcept;
+    [[nodiscard]] UINT nvidia_context_count() const noexcept;
 
     // Panel-only endpoint selection (djules75 V510). Remains off for eye images.
     void set_flat_panel(bool enabled) noexcept;
