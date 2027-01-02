@@ -59,3 +59,14 @@ The NVIDIA RIFE installer package includes the app-local Microsoft.VC143.CRT
 Microsoft license terms from that redistributable accompany them in
 [MSVC_CRT_LICENSE.rtf](MSVC_CRT_LICENSE.rtf). These files are installed only
 inside the per-user portable Python runtime.
+
+## AirFrameXR CUDA RIFE
+
+The bundled in-process NVIDIA CUDA RIFE 4.4 runtime (`airframe\airframexr_rife.dll`
+v2.0.6 FP16 and `airframe\fp8\airframexr_rife.dll` v2.0.7 FP8) is built from
+**AirFrameXR** by **Jean-François Bobier** (https://github.com/jfbobier/AirFrameXR),
+licensed under the MIT License (`Copyright (c) 2026 Jean-Francois Bobier (AirFrameXR)`).
+Full license text, build provenance, and upstream third-party notices—including
+NVIDIA **CUTLASS 4.8.1** (BSD-3-Clause), **Practical-RIFE** (MIT, hzwer), and
+**vs-rife** (MIT, HolyWu)—are bundled in `airframe\LICENSE`, `airframe\SOURCE.txt`,
+and `airframe\THIRD_PARTY_NOTICES.md`.

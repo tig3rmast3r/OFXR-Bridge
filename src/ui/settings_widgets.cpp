@@ -462,7 +462,7 @@ void state_pill(const Panel& p,Tone tone,const char* text,float right,bool capsu
 
 // Help text, condensed from the notes the panel used to show permanently.
 constexpr Help kHelpEnable{"Frame generation","Turns generated frames on for this profile. Reconstruction and Neural Rendering stay independent."};
-constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X-6X are available on Hybrid and OpticalFlow (3X-4X on compatible OSR/AFW, DLSS-G, and RIFE sessions). Needs a supported private SteamVR or native OpenXR session; other sessions stay at 2X."};
+constexpr Help kHelpMultiplier{"Multiplier","Frames shown per real frame. 3X-6X are available on Hybrid, OpticalFlow, and RIFE (3X-4X on compatible OSR/AFW and DLSS-G sessions). Needs a supported private SteamVR or native OpenXR session; other sessions stay at 2X."};
 constexpr Help kHelpQuality{"Flow quality","NVIDIA optical flow preset. Slower presets cost more GPU time."};
 constexpr Help kHelpResolution{"Flow resolution","Changes motion estimation only; output stays at full resolution. At high eye resolutions, 25% reduces OFA work with a detail tradeoff."};
 constexpr Help kHelpBidirectional{"Bidirectional flow","Estimates motion in both directions."};
@@ -473,7 +473,7 @@ constexpr Help kHelpPacingAdvanced{"Pacing","Framework bypasses director pacing.
 constexpr Help kHelpBuffer{"Increase buffer","SteamVR: an adaptive timing reserve near full refresh. Framework uses 3 deliveries instead of 2; Director uses 4 instead of 3. Independent of Fast mode. Other private runtimes change capacity only. Changes apply after queued frames complete."};
 constexpr Help kHelpFast{"Fast mode","Lower VRAM and latency, may reduce performance. Uses private synthesis textures and fewer XR swapchains. No effect with Luke Ross. At 3X and 4X it keeps the output capacity they need, so the VRAM saving may be limited."};
 constexpr Help kHelpRifeQuality{"Quality","Motion inference uses this preset; output stays at full resolution."};
-constexpr Help kHelpRifeMultiplier{"Multiplier","3X and 4X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
+constexpr Help kHelpRifeMultiplier{"Multiplier","3X-6X require supported private or native OpenXR delivery. Luke Ross also requires the isolated post-reconstruction synthesis queue. Additional intermediates increase GPU work and memory use."};
 constexpr Help kHelpRifeModel{"RIFE model","Installed compatible model weights."};
 constexpr Help kHelpRifeAntiShimmer{"Anti-shimmer","Reduces shimmer and instability on repeating patterns like grids and fences. Each option costs GPU time, with Guided [DLSS] being the costliest.\n- Off: standard RIFE output.\n- Standard: anti-aliased input prefilter plus head-turn stability and flow outlier guard (low GPU cost, no extra VRAM, works in all games).\n- Guided [DLSS]: adds DLSS motion-vector disambiguation for fast lateral moves and translating fences (higher GPU cost + small VRAM ring; falls back to Standard if DLSS motion vectors are unavailable). Live."};
 constexpr Help kHelpDepth{"Thin object fix","Uses the game's depth to keep thin near objects (bars, poles, wires) solid in generated frames. Costs GPU time at high resolutions."};
@@ -2795,7 +2795,7 @@ void header(Panel& p,SettingsWidgetOptions& options,std::optional<Snapshot>& sel
     {
         FaceScope scope(face_sans,p.m.label);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("0.5.1 (v%d)",XRFG_IMPLEMENTATION_VERSION);
+        ImGui::TextDisabled("0.5.2 (v%d)",XRFG_IMPLEMENTATION_VERSION);
     }
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX()+10.F*p.scale,rail_width+kPad));

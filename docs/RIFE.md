@@ -2,7 +2,12 @@
 
 ## NVIDIA
 
-AirFrameXR CUDA runs RIFE 4.4 by default on RTX 30 series and newer (SM 8.6+).
+Built-in in-process **AirFrameXR CUDA** ([jfbobier/AirFrameXR](https://github.com/jfbobier/AirFrameXR))
+runs RIFE 4.4 natively by default on **RTX 30 series and newer** (SM 8.6+):
+- **RTX 40 / 50 series (`sm_89` / `sm_120`):** runs **AirFrameXR v2.0.7 FP8**
+  (with automatic fallback to FP16 if needed).
+- **RTX 30 series (`sm_86`):** runs **AirFrameXR v2.0.6 FP16**.
+
 Keep the bundled `airframe` folder next to the tray. No Python installation or
 TensorRT compilation is needed. The Advanced option **Legacy RIFE fallback**
 uses a retained NVIDIA Python runtime for that game and enables its model picker.
@@ -39,10 +44,25 @@ predicts displacement and blending fields at the chosen Quality; OFXR then
 uses them to sample the original full-resolution colour images. It does not
 enlarge a low-resolution generated RGB frame. In ordinary frame generation, real frames remain unchanged.
 
-**2X** is the default. Ordinary frame generation also supports **3X** and
-**4X** in compatible sessions. **AER Frame Gen** supports **2X** and, on
+**2X** is the default. Ordinary frame generation supports **2X–6X** (including
+**Auto** scaling up to **6X**) in compatible sessions, using **single-inference
+multi-frame** at **3X–6X** (one RIFE inference per real frame with flow and
+mask re-timing for lower GPU cost). **AER Frame Gen** supports **2X** and, on
 compatible setups, **4X**. Speed, image quality and achievable headset frame
 rate depend on the game, GPU, resolution and other enabled features.
+
+## Anti-shimmer and HUD fix
+
+- **Anti-shimmer** stabilizes repeating patterns such as grids and fences:
+  - **Off:** standard RIFE output.
+  - **Standard:** anti-aliased input prefilter with head-turn stability and a
+    flow outlier guard (low GPU cost, no extra VRAM, works in all games).
+  - **Guided [DLSS]** *(default)*: adds DLSS motion-vector disambiguation to
+    keep translating fences and grids steady during fast lateral movement
+    (works on native stereo, Luke/UEVR AER, and Luke OSR + FG; falls back to
+    **Standard** automatically if DLSS motion vectors are unavailable).
+- **HUD fix** detects static cockpit and on-screen HUD elements and holds them
+  steady across generated frames, especially helpful at **3X** and above.
 
 ## Legacy NVIDIA fallback only
 

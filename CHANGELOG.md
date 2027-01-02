@@ -142,3 +142,14 @@
 - [fix] Fixed wireless stuttering on **Steam Link / Steam Frame** and session errors on strict third-party OpenXR runtimes (such as **Somnium VR1** and **Pimax**).
 - [fix] Fixed Post-tonemap Neural Rendering ghosting in **Luke Ross** games and frame drops / Bypass flashes when **Foveated NR** is off.
 - [fix] Fixed stereo Neural Rendering stalls, peripheral head-motion border artifacts with NVIDIA Optical Flow, ReShade D3D12/D3D11 guide capture, and false red/orange FPS overlay flashes.
+
+## V 0.5.2 (2027/01/02)
+
+- [new] **Built-in in-process NVIDIA RIFE (AirFrameXR CUDA):** RIFE 4.4 runs natively on RTX 30/40/50 GPUs with zero Python or TensorRT setup—using AirFrameXR v2.0.7 FP8 on RTX 40/50 (`sm_89`/`sm_120`, with automatic fallback) and v2.0.6 FP16 on RTX 30 (`sm_86`).
+- [new] **RIFE 5X & 6X + single-inference multi-frame:** 2X–6X support (including Auto up to 6X) running one RIFE inference per game frame across 3X–6X via flow and mask re-timing.
+- [new] **RIFE Anti-shimmer & HUD fix:** three-way **Anti-shimmer** (**Off / Standard / Guided [DLSS]**, default **Guided [DLSS]** across native stereo, Luke/UEVR AER, and Luke OSR + FG) to stabilize grids and fences, plus **HUD fix** for RIFE at 3X+.
+- [changed] **Major VRAM reductions & leak fixes:** unified bridge color textures, direct D3D12 history publishing, rolling synthetic rings with a DXGI 90% budget guard, shared NVIDIA Optical Flow handle, and VR-session-exit retention leak fixes.
+- [changed] **Unified Independent pacing** across SteamVR, VDXR, Pimax, Meta Link, and StrandXR, plus adaptive FOV-scaled **Mouse cursor fix** sizing and ghost self-collision fixes.
+- [changed] **`nvngx_dlssnr.dll` AppData lookup:** NVIDIA NGX Neural Rendering now checks `%LOCALAPPDATA%\ofxr-bridge\nvngx_dlssnr.dll` first (shared across OFXR updates, with an **Open folder** button in desktop Settings and live off/on reload), matching Hosted FP8/INT8 models.
+- [fix] Fixed Luke Ross OSR + FG stuck at 2X, global D3D12 command queue leak, and cross-queue `ERROR_BUSY` exits on AFW startup fallback.
+- [fix] Fixed AMD Radeon `E_OUTOFMEMORY` shader/PSO crashes (e.g. Assetto Corsa EVO), Steam Frame (`driver_vrlink.dll`) pacing and FG-OFF + NR passthrough backlog, and D3D11 bridge teardown and fence handling.

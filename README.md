@@ -4,7 +4,7 @@
 
 OFXR-BRIDGE adds extra frames between the ones your game draws, helping VR feel
 smoother when your game runs below the headset refresh rate. Frame delivery
-adjusts automatically. Version 0.5.1 supports SteamVR, VDXR, Pimax OpenXR and
+adjusts automatically. Version 0.5.2 supports SteamVR, VDXR, Pimax OpenXR and
 other OpenXR runtimes.
 
 OFXR Stereo Reconstruction (OSR) fills in the eye the game skips each frame in
@@ -29,7 +29,7 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
 4. **Press F10 in the headset** (or open **Settings...** from the tray) to adjust settings live.
 
 **Next steps:**
-- Adjust your **Multiplier** (**Auto**, **2X–4X**, or **5X–6X** on **Hybrid** and **OpticalFlow**) in the **Frame generation** tab.
+- Adjust your **Multiplier** (**Auto**, **2X–4X**, or **5X–6X** on **Hybrid**, **OpticalFlow**, and **RIFE**) in the **Frame generation** tab.
 - Enable [**Foveated rendering**](docs/FOVEATED.md) for extra GPU headroom (works with or without eye tracking).
 - Try [**Neural Rendering (DLSS 5)**](docs/NEURAL_RENDERING.md) for sharper detail and lighting (add `nvngx_dlssnr.dll`, or hosted FP8/INT8 `nvfp4` Pass-in-one models, first).
 - Playing with **Luke Ross**, **UEVR**, **REFramework**, **MSFS 2024**, or **Star Citizen**? See the [**Game and mod guides**](docs/GAMES_AND_MODS.md).
@@ -102,11 +102,14 @@ Not working, or not feeling smoother? See [Troubleshooting](#troubleshooting).
   motion data for cleaner moving objects and automatic OpticalFlow fallback.
 - **OpticalFlow** with **NVIDIA** or **FidelityFX** (defaulting to FidelityFX
   at 25% flow resolution).
-- **RIFE** frame generation on NVIDIA and experimental support on Radeon.
+- **RIFE** frame generation powered by built-in **AirFrameXR CUDA** on NVIDIA
+  RTX 30/40/50 (FP8 on RTX 40/50, FP16 on RTX 30, zero setup) with
+  **Anti-shimmer** (**Off / Standard / Guided [DLSS]**), **HUD fix**, and fast
+  single-inference **3X–6X**; experimental Vulkan support on Radeon.
 - **FSR 3.1** and **DLSS-G** frame generation in compatible games.
-- **Auto** and **2X–6X** multipliers (**5X** and **6X** on **Hybrid** and
-  **OpticalFlow**; **Auto** can scale up to 6X on those routes, defaulting to 4X
-  max), with lower video memory use at higher multipliers.
+- **Auto** and **2X–6X** multipliers (**5X** and **6X** on **Hybrid**,
+  **OpticalFlow**, and **RIFE**; **Auto** can scale up to 6X on those routes,
+  defaulting to 4X max), with lower video memory use across all modes.
 - **Smooth head movement** with synthetic pose interpolation enabled by default
   (configurable under **Frame generation → Advanced**).
 - **Mouse cursor fix** *(Hybrid)* keeps in-game VR mouse cursors (such as MSFS
@@ -200,7 +203,9 @@ compatible D3D12 games, set up OptiScaler first.
 
 On **NVIDIA RTX 30 series and newer** (SM 8.6+), extract the complete ZIP,
 keep the `airframe` folder next to the tray and select **RIFE** in Frame
-generation. AirFrameXR CUDA runs RIFE 4.4 without Python or TensorRT.
+generation. Built-in in-process **AirFrameXR CUDA** runs RIFE 4.4 natively
+without Python or TensorRT—using **FP8** (`v2.0.7`) on RTX 40/50 GPUs with
+automatic fallback to **FP16** (`v2.0.6`) on RTX 30 GPUs.
 
 On first launch the tray offers to delete the previous managed NVIDIA runtime
 and saved TensorRT builds. Choose **No** if you use older OFXR versions or
@@ -248,8 +253,8 @@ Smoothing, Meta ASW, Virtual Desktop SSW, Pimax Smart Smoothing or Pico Frame
 Interpolation, while using OFXR. Pick **Auto** under **Multiplier** to let OFXR
 adjust automatically, or choose a fixed multiplier your game and generator can
 sustain (2X needs roughly half the headset refresh rate, 3X a third, 4X a
-quarter; **5X** and **6X** are also available on **Hybrid** and
-**OpticalFlow**). AER framegen has a different role; see the [Game and mod
+quarter; **5X** and **6X** are also available on **Hybrid**, **OpticalFlow**,
+and **RIFE**). AER framegen has a different role; see the [Game and mod
 guides](docs/GAMES_AND_MODS.md).
 
 If a multi-threaded game (such as MSFS 2024) has CPU stutters, try switching
@@ -261,11 +266,11 @@ game window on the desktop, enable **Confine mouse to game window** under
 
 | Generator | What to expect |
 | --- | --- |
-| **Hybrid** *(recommended default)* | Likely the best default for most people: combines DLSS game motion vectors and depth with optical flow to keep moving objects clearer. Falls back to OpticalFlow automatically if DLSS is unavailable, with only a slightly higher cost. |
+| **Hybrid** *(default)* | Likely the best default for most people: combines DLSS game motion vectors and depth with optical flow to keep moving objects clearer. Falls back to OpticalFlow automatically if DLSS is unavailable, with only a slightly higher cost. |
 | **OpticalFlow** | A lightweight option with no game vectors needed. Choose **FidelityFX** on AMD or **NVIDIA** on supported NVIDIA cards. It can show ghosting around moving characters. |
+| **RIFE** *(best for RTX 40/50)* | Built-in **AirFrameXR CUDA** on RTX 30/40/50 (experimental Vulkan on Radeon). Excels at reducing ghosting around moving characters and supports **2X–6X**, **Anti-shimmer** (**Guided [DLSS]** default for grids/fences), and **HUD fix**. Costs more GPU time than OpticalFlow. |
 | **DLSS-G** | NVIDIA frame generation for supported graphics cards and games with DLSS enabled. |
 | **FSR 3.1** | Uses the game's motion and depth data for frame generation (needs DLSS). |
-| **RIFE** | Can reduce ghosting around moving characters, especially in third-person games. It usually costs more GPU time, and low **Quality** presets can shimmer. |
 
 Quality and artifacts vary by scene and configuration. **OpticalFlow** defaults
 to **FidelityFX** at **25%** **Flow resolution**; lower **Flow resolution**
@@ -382,6 +387,7 @@ The combined standalone distribution is licensed under [GPL-3.0](LICENSE). Origi
 
 - **Djules:** 3X frame generation, Auto multiplier, SteamVR behaviour, Vulkan support, expanded Luke Ross guide/camera handling, OSR (OFXR Stereo Reconstruction), Foveated DLSS, Foveated Neural Rendering and general contributions to stability and performance.
 - **Elliottate:** hybrid frame generation, DLSS-G integration and the on-screen information meter.
+- **Jean-François Bobier ([AirFrameXR](https://github.com/jfbobier/AirFrameXR)):** native CUDA RIFE 4.4 FP8/FP16 inference engine bundled with OFXR (MIT license).
 - **PureDark:** AFW provider.
 - **OptiScaler, wilsjo2, and RenoDX contributors:** components used by the capture, Neural Rendering, and integration paths.
 - **Khronos, NVIDIA, AMD and Dear ImGui contributors:** APIs, SDKs and libraries used by the project.
